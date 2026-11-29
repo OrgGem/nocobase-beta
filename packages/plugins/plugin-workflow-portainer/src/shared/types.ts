@@ -162,3 +162,147 @@ export interface PortainerInstanceSummary {
   lastVersion?: string | null;
   lastCheckedAt?: string | null;
 }
+
+export type BuildWaitMode = 'settlement' | 'container_exit_zero';
+export type GitPipelineRunState = 'queued' | 'running' | 'succeeded' | 'failed';
+export type GitPipelineStage = 'queued' | 'build' | 'deploy' | 'done';
+export type GitPipelineTriggerSource = 'schedule' | 'manual';
+
+export interface GitRepositorySummary {
+  id: number;
+  name: string;
+  repoUrl: string;
+  defaultBranch: string;
+  provider?: string;
+}
+
+export interface GitBranchSummary {
+  name: string;
+  sha?: string;
+  isDefault?: boolean;
+}
+
+export interface PortainerContainerInspectSummary {
+  id: string;
+  name: string;
+  state: string;
+  running: boolean;
+  exitCode: number | null;
+  oomKilled: boolean;
+  error?: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
+export interface PortainerGitPipelineRecord {
+  id: number;
+  name: string;
+  enabled: boolean;
+  gitRepositoryId: number;
+  gitRepositoryName?: string | null;
+  gitRepositoryUrl?: string | null;
+  branch: string;
+  pollIntervalSec: number;
+  lastKnownSha?: string | null;
+  lastCheckedAt?: string | null;
+  lastCheckError?: string | null;
+  injectGitEnv: boolean;
+  imageTagEnvName?: string | null;
+  imageTagTemplate?: string | null;
+  buildInstanceId?: number | null;
+  buildEndpointId?: number | null;
+  buildStackId: number;
+  buildStackName?: string | null;
+  buildGitReference?: string | null;
+  buildRepullImage: boolean;
+  buildPrune: boolean;
+  buildWaitMode: BuildWaitMode;
+  buildEnvText?: string | null;
+  buildTimeoutMs: number;
+  deployEnabled: boolean;
+  deployInstanceId?: number | null;
+  deployEndpointId?: number | null;
+  deployStackId?: number | null;
+  deployStackName?: string | null;
+  deployGitReference?: string | null;
+  deployRepullImage: boolean;
+  deployPrune: boolean;
+  deployEnvText?: string | null;
+  deployTimeoutMs: number;
+  lastRunId?: number | null;
+  lastRunState?: GitPipelineRunState | null;
+  lastRunAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface PortainerGitPipelineInput {
+  name: string;
+  enabled?: boolean;
+  gitRepositoryId: ID;
+  branch: string;
+  pollIntervalSec?: number;
+  injectGitEnv?: boolean;
+  imageTagEnvName?: string | null;
+  imageTagTemplate?: string | null;
+  buildInstanceId?: ID | null;
+  buildEndpointId?: ID | null;
+  buildStackId: ID;
+  buildStackName?: string | null;
+  buildGitReference?: string | null;
+  buildRepullImage?: boolean;
+  buildPrune?: boolean;
+  buildWaitMode?: BuildWaitMode;
+  buildEnvText?: string | null;
+  buildTimeoutMs?: number;
+  deployEnabled?: boolean;
+  deployInstanceId?: ID | null;
+  deployEndpointId?: ID | null;
+  deployStackId?: ID | null;
+  deployStackName?: string | null;
+  deployGitReference?: string | null;
+  deployRepullImage?: boolean;
+  deployPrune?: boolean;
+  deployEnvText?: string | null;
+  deployTimeoutMs?: number;
+}
+
+export interface PortainerGitPipelineStageSummary {
+  stackId: number;
+  stackName: string;
+  endpointId: number;
+  instanceId: number;
+  instanceName: string;
+  stackType: 'git' | 'compose';
+  waitMode?: BuildWaitMode;
+  healthy: boolean;
+  runningCount: number;
+  totalCount: number;
+  durationMs: number;
+  containers?: PortainerContainerSummary[];
+  exitStates?: PortainerContainerInspectSummary[];
+}
+
+export interface PortainerGitPipelineRunRecord {
+  id: number;
+  pipelineId: number;
+  gitRepositoryId: number;
+  branch: string;
+  commitSha: string;
+  previousSha?: string | null;
+  commitMessage?: string | null;
+  triggeredBy: GitPipelineTriggerSource;
+  workflowId?: number | null;
+  executionId?: number | null;
+  state: GitPipelineRunState;
+  currentStage: GitPipelineStage;
+  deployEnabled: boolean;
+  appliedEnv?: Record<string, string> | null;
+  buildResult?: PortainerGitPipelineStageSummary | null;
+  deployResult?: PortainerGitPipelineStageSummary | { skipped: true } | null;
+  errorMessage?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  durationMs?: number | null;
+  createdAt?: string;
+}

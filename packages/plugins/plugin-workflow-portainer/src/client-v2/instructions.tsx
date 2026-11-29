@@ -7,17 +7,18 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import { CloudUploadOutlined, ClusterOutlined } from '@ant-design/icons';
+import { BranchesOutlined, CloudUploadOutlined, ClusterOutlined } from '@ant-design/icons';
 import {
   defaultFieldNames,
   Instruction,
   type UseVariableOptions,
   type VariableOption,
 } from '@nocobase/plugin-workflow/client-v2';
+import { Typography } from 'antd';
 import React from 'react';
 import { DEFAULT_TIMEOUT_MS, INSTRUCTION_GROUP_KEY, INSTRUCTION_TYPES } from '../shared/constants';
 import type { PortainerStackControlConfig, PortainerStackRedeployConfig } from '../shared/types';
-import { tExpr } from './locale';
+import { tExpr, useT } from './locale';
 
 type NodeLike = {
   key: string;
@@ -147,6 +148,28 @@ export class PortainerStackControlInstructionV2 extends Instruction {
   }
 }
 
+function GitPipelineManagedNote() {
+  const t = useT();
+  return (
+    <Typography.Text>
+      {t('Managed automatically by Portainer Workflows -> Git Build & Deploy settings.')}
+    </Typography.Text>
+  );
+}
+
+export class PortainerGitPipelineInstructionV2 extends Instruction {
+  type = INSTRUCTION_TYPES.gitPipeline;
+  title = tExpr('Run Portainer Build & Deploy');
+  description = tExpr('Internal managed pipeline step for scheduled Git build and runtime stack deployment.');
+  group = INSTRUCTION_GROUP_KEY;
+  icon = (<BranchesOutlined />);
+  FieldsetLoader = async () => ({ default: GitPipelineManagedNote });
+
+  isAvailable() {
+    return false;
+  }
+}
+
 export type WorkflowInstructionRegistryLike<TBase> = {
   registerInstructionGroup?: (key: string, group: { key: string; label: string }) => void;
   registerInstruction?: (type: string, instruction: TBase | { new (): TBase }) => void;
@@ -159,4 +182,5 @@ export function registerInstructionsV2(workflow: WorkflowInstructionRegistryLike
   });
   workflow.registerInstruction?.(INSTRUCTION_TYPES.redeploy, PortainerStackRedeployInstructionV2);
   workflow.registerInstruction?.(INSTRUCTION_TYPES.control, PortainerStackControlInstructionV2);
+  workflow.registerInstruction?.(INSTRUCTION_TYPES.gitPipeline, PortainerGitPipelineInstructionV2);
 }

@@ -9,17 +9,25 @@
 
 export const PLUGIN_NAMESPACE = 'plugin-workflow-portainer';
 export const PORTAINER_INSTANCES_COLLECTION = 'portainerInstances';
+export const PORTAINER_GIT_PIPELINES_COLLECTION = 'portainerGitPipelines';
+export const PORTAINER_GIT_PIPELINE_RUNS_COLLECTION = 'portainerGitPipelineRuns';
 export const PORTAINER_RESOURCE = 'portainerWorkflow';
 export const PORTAINER_ACL_SNIPPET = 'pm.plugin-workflow-portainer';
 
 export const INSTRUCTION_GROUP_KEY = 'portainer';
+export const GIT_PIPELINE_WORKFLOW_KEY = 'portainer-git-pipeline';
 
 export const INSTRUCTION_TYPES = {
   redeploy: 'portainer-stack-redeploy',
   control: 'portainer-stack-control',
+  gitPipeline: 'portainer-git-pipeline-run',
 } as const;
 
 export const SECRET_MASK = '••••••••';
 export const DEFAULT_TIMEOUT_MS = 600_000;
+export const DEFAULT_BUILD_TIMEOUT_MS = 900_000;
+export const DEFAULT_POLL_INTERVAL_SEC = 300;
+export const MIN_POLL_INTERVAL_SEC = 30;
+export const MAX_POLL_INTERVAL_SEC = 86_400;
 export const MIN_TIMEOUT_MS = 1_000;
 export const MAX_TIMEOUT_MS = 3_600_000;

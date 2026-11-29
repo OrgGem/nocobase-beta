@@ -13,6 +13,7 @@ import { URL } from 'node:url';
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS } from '../../shared/constants';
 import type {
   ID,
+  PortainerContainerInspectSummary,
   PortainerContainerStats,
   PortainerContainerSummary,
   PortainerDeploymentRecord,
@@ -98,6 +99,20 @@ interface RawDockerContainer {
   Ports?: RawDockerPort[];
   NetworkSettings?: {
     Networks?: Record<string, { IPAddress?: string }>;
+  };
+}
+
+interface RawDockerContainerInspect {
+  Id?: string;
+  Name?: string;
+  State?: {
+    Status?: string;
+    Running?: boolean;
+    ExitCode?: number;
+    OOMKilled?: boolean;
+    Error?: string;
+    StartedAt?: string;
+    FinishedAt?: string;
   };
 }
 
@@ -835,6 +850,34 @@ export class PortainerClient {
       signal,
     });
     return demuxDockerLogBuffer(buf);
+  }
+
+  async inspectContainer(
+    endpointId: number,
+    containerId: string,
+    signal?: AbortSignal,
+  ): Promise<PortainerContainerInspectSummary> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    const validContainerId = assertValidContainerId(containerId);
+    const raw = await this.request<RawDockerContainerInspect>({
+      method: 'GET',
+      path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/containers/${encodeURIComponent(
+        validContainerId,
+      )}/json`,
+      timeoutMs: 15_000,
+      signal,
+    });
+    return {
+      id: String(raw?.Id ?? validContainerId).slice(0, 12),
+      name: String(raw?.Name ?? '').replace(/^\/+/, ''),
+      state: String(raw?.State?.Status ?? 'unknown').toLowerCase(),
+      running: Boolean(raw?.State?.Running),
+      exitCode: typeof raw?.State?.ExitCode === 'number' ? raw.State.ExitCode : null,
+      oomKilled: Boolean(raw?.State?.OOMKilled),
+      error: raw?.State?.Error ? String(raw.State.Error) : undefined,
+      startedAt: raw?.State?.StartedAt ? String(raw.State.StartedAt) : undefined,
+      finishedAt: raw?.State?.FinishedAt ? String(raw.State.FinishedAt) : undefined,
+    };
   }
 }
 

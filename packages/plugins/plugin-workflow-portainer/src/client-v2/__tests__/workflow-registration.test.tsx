@@ -59,6 +59,7 @@ vi.mock('@nocobase/plugin-workflow/client-v2', () => ({
   }) => <>{render({ value, onChange })}</>,
 }));
 vi.mock('@ant-design/icons', () => ({
+  BranchesOutlined: () => null,
   CloudUploadOutlined: () => null,
   ClusterOutlined: () => null,
   ReloadOutlined: () => null,
@@ -121,6 +122,8 @@ describe('Portainer workflow dual-runtime client registration', () => {
     await PluginWorkflowPortainerClient.prototype.load.call(pluginCtx as unknown as PluginWorkflowPortainerClient);
 
     expect(collections.has('portainerInstances')).toBe(true);
+    expect(collections.has('portainerGitPipelines')).toBe(true);
+    expect(collections.has('portainerGitPipelineRuns')).toBe(true);
     collections.delete('portainerInstances');
     reloadCallbacks[0]();
     expect(collections.has('portainerInstances')).toBe(true);
@@ -128,6 +131,7 @@ describe('Portainer workflow dual-runtime client registration', () => {
     expect(workflow.groups.has(INSTRUCTION_GROUP_KEY)).toBe(true);
     expect(workflow.instructions.has(INSTRUCTION_TYPES.redeploy)).toBe(true);
     expect(workflow.instructions.has(INSTRUCTION_TYPES.control)).toBe(true);
+    expect(workflow.instructions.has(INSTRUCTION_TYPES.gitPipeline)).toBe(true);
 
     const redeployInst = workflow.instructions.get(INSTRUCTION_TYPES.redeploy) as {
       useVariables: (node: { key: string; title: string }) => { children: Array<{ value: string }> };
@@ -160,12 +164,23 @@ describe('Portainer workflow dual-runtime client registration', () => {
     await PluginWorkflowPortainerClientV2.prototype.load.call(pluginCtx as unknown as PluginWorkflowPortainerClientV2);
 
     expect(pluginCtx.app.addProvider).toHaveBeenCalledWith(runtimes.ExtendCollectionsProvider, {
-      collections: [expect.objectContaining({ name: 'portainerInstances' })],
+      collections: [
+        expect.objectContaining({ name: 'portainerInstances' }),
+        expect.objectContaining({ name: 'portainerGitPipelines' }),
+        expect.objectContaining({ name: 'portainerGitPipelineRuns' }),
+      ],
     });
     expect(workflow.instructions.get(INSTRUCTION_TYPES.redeploy)).toBeInstanceOf(runtimes.V2Instruction);
     expect(workflow.instructions.get(INSTRUCTION_TYPES.control)).toBeInstanceOf(runtimes.V2Instruction);
+    const gitPipeInst = workflow.instructions.get(INSTRUCTION_TYPES.gitPipeline) as {
+      isAvailable: () => boolean;
+    };
+    expect(gitPipeInst).toBeInstanceOf(runtimes.V2Instruction);
+    expect(gitPipeInst.isAvailable()).toBe(false);
     expect(addMenuItem).toHaveBeenCalledTimes(1);
-    expect(addPageTabItem).toHaveBeenCalledTimes(1);
+    expect(addPageTabItem).toHaveBeenCalledTimes(2);
+    expect(addPageTabItem).toHaveBeenCalledWith(expect.objectContaining({ key: 'instances' }));
+    expect(addPageTabItem).toHaveBeenCalledWith(expect.objectContaining({ key: 'git-pipelines' }));
   });
 
   it('loads and renders RedeployFieldset and ControlFieldset without relying on upstream isWorkflowVariableValue', async () => {

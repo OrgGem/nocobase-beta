@@ -27,12 +27,19 @@ import {
   summarizeContainersHealth,
 } from '../services/PortainerClient';
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function getRequestParam(ctx: Context, key: string): unknown {
-  const params = (ctx.action?.params ?? {}) as Record<string, unknown>;
-  const values =
-    typeof params.values === 'object' && params.values !== null ? (params.values as Record<string, unknown>) : {};
-  if (typeof values[key] !== 'undefined') {
-    return values[key];
+  const params = isPlainRecord(ctx.action?.params) ? ctx.action.params : {};
+  const outerValues = isPlainRecord(params.values) ? params.values : {};
+  const innerValues = isPlainRecord(outerValues.values) ? outerValues.values : {};
+  if (typeof innerValues[key] !== 'undefined') {
+    return innerValues[key];
+  }
+  if (typeof outerValues[key] !== 'undefined') {
+    return outerValues[key];
   }
   return params[key];
 }

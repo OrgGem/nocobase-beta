@@ -19,9 +19,11 @@ import {
   PORTAINER_RESOURCE,
   SECRET_MASK,
 } from '../shared/constants';
+import { createGitPipelineResourceActions } from './actions/git-pipelines';
 import { createPortainerResourceActions } from './actions/portainer';
 import { PortainerStackControlInstruction } from './instructions/PortainerStackControlInstruction';
 import { PortainerStackRedeployInstruction } from './instructions/PortainerStackRedeployInstruction';
+import { GitPipelineService, PortainerGitPipelineInstruction } from './services/GitPipelineService';
 import { assertValidPortainerUrl, clampTimeoutMs } from './services/PortainerClient';
 
 const ENCRYPTED_FIELDS = ['apiKey', 'gitAccessToken'] as const;
@@ -64,6 +66,8 @@ function maskSecretFields(payload: unknown): unknown {
 }
 
 export class PluginWorkflowPortainerServer extends Plugin {
+  public gitPipelineService!: GitPipelineService;
+
   private canReadWorkflowMetadata(ctx: Context, action: (typeof METADATA_READ_ACTIONS)[number]): boolean {
     const userId = ctx.state?.currentUser?.id;
     const roles = ctx.state?.currentRoles;
@@ -143,14 +147,23 @@ export class PluginWorkflowPortainerServer extends Plugin {
       | WorkflowPlugin
       | undefined;
 
+    this.gitPipelineService = new GitPipelineService(this.app, workflow);
+
     if (workflow?.registerInstruction) {
       workflow.registerInstruction(INSTRUCTION_TYPES.redeploy, new PortainerStackRedeployInstruction(workflow));
       workflow.registerInstruction(INSTRUCTION_TYPES.control, new PortainerStackControlInstruction(workflow));
+      workflow.registerInstruction(
+        INSTRUCTION_TYPES.gitPipeline,
+        new PortainerGitPipelineInstruction(workflow, this.gitPipelineService),
+      );
     }
 
     this.app.resourceManager.define({
       name: PORTAINER_RESOURCE,
-      actions: createPortainerResourceActions(this.app),
+      actions: {
+        ...createPortainerResourceActions(this.app),
+        ...createGitPipelineResourceActions(this.app, () => this.gitPipelineService),
+      },
     });
 
     this.app.resourceManager.use(async (ctx, next) => {
@@ -168,6 +181,33 @@ export class PluginWorkflowPortainerServer extends Plugin {
     for (const action of METADATA_READ_ACTIONS) {
       this.app.acl.allow(PORTAINER_RESOURCE, action, (ctx: Context) => this.canReadWorkflowMetadata(ctx, action));
     }
+
+    this.app.on?.('afterStart', this.handleAfterStart);
+    if (typeof this.app.prependListener === 'function') {
+      this.app.prependListener('beforeStop', this.handleStop);
+    } else {
+      this.app.on?.('beforeStop', this.handleStop);
+    }
+    this.app.on?.('beforeDestroy', this.handleDestroy);
+  }
+
+  private handleAfterStart = async () => {
+    await this.gitPipelineService?.start();
+  };
+
+  private handleStop = async () => {
+    await this.gitPipelineService?.stop();
+  };
+
+  private handleDestroy = async () => {
+    this.app.off?.('afterStart', this.handleAfterStart);
+    this.app.off?.('beforeStop', this.handleStop);
+    this.app.off?.('beforeDestroy', this.handleDestroy);
+    await this.gitPipelineService?.stop();
+  };
+
+  async beforeDisable() {
+    await this.handleDestroy();
   }
 }
 

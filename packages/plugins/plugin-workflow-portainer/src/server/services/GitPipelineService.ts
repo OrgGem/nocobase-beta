@@ -1,0 +1,1127 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import type { Model } from '@nocobase/database';
+import type WorkflowPlugin from '@nocobase/plugin-workflow';
+import {
+  EXECUTION_STATUS,
+  Instruction,
+  JOB_STATUS,
+  type FlowNodeModel,
+  type JobModel,
+  type Processor,
+  type WorkflowModel,
+} from '@nocobase/plugin-workflow';
+import type Application from '@nocobase/server';
+import {
+  DEFAULT_BUILD_TIMEOUT_MS,
+  DEFAULT_POLL_INTERVAL_SEC,
+  DEFAULT_TIMEOUT_MS,
+  GIT_PIPELINE_WORKFLOW_KEY,
+  INSTRUCTION_TYPES,
+  MAX_POLL_INTERVAL_SEC,
+  MIN_POLL_INTERVAL_SEC,
+  PORTAINER_GIT_PIPELINE_RUNS_COLLECTION,
+  PORTAINER_GIT_PIPELINES_COLLECTION,
+  SECRET_MASK,
+} from '../../shared/constants';
+import { isLikelySensitiveKey } from '../../shared/env';
+import type {
+  BuildWaitMode,
+  GitPipelineTriggerSource,
+  ID,
+  PortainerContainerInspectSummary,
+  PortainerGitPipelineRecord,
+  PortainerGitPipelineRunRecord,
+  PortainerGitPipelineStageSummary,
+} from '../../shared/types';
+import { resolvePortainerInstance } from '../instructions/helpers';
+import { executePortainerRedeploy } from '../instructions/PortainerStackRedeployInstruction';
+import { fetchRemoteBranchHead } from './GitBranchWatcher';
+import { clampTimeoutMs, PortainerApiError } from './PortainerClient';
+
+const WORKFLOW_TIMEOUT_MS = 3_600_000;
+const SCHEDULER_TICK_MS = 30_000;
+
+export function clampPollIntervalSec(raw?: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) {
+    return DEFAULT_POLL_INTERVAL_SEC;
+  }
+  return Math.min(MAX_POLL_INTERVAL_SEC, Math.max(MIN_POLL_INTERVAL_SEC, Math.trunc(num)));
+}
+
+export function sanitizeDockerTagBranch(branch: string): string {
+  return (
+    branch
+      .trim()
+      .replace(/^refs\/heads\//, '')
+      .replace(/[^A-Za-z0-9_.-]+/g, '-')
+      .replace(/^[.-]+|[.-]+$/g, '')
+      .slice(0, 80) || 'branch'
+  );
+}
+
+export function renderImageTagTemplate(
+  template: string | null | undefined,
+  vars: { sha: string; shortSha: string; branch: string },
+): string {
+  const raw = String(template ?? '').trim() || '{{shortSha}}';
+  const branchSlug = sanitizeDockerTagBranch(vars.branch);
+  return raw
+    .replace(/\{\{\s*shortSha\s*\}\}/g, vars.shortSha)
+    .replace(/\{\{\s*sha\s*\}\}/g, vars.sha)
+    .replace(/\{\{\s*branch\s*\}\}/g, branchSlug);
+}
+
+export function buildGitDynamicEnv(params: {
+  injectGitEnv: boolean;
+  imageTagEnvName?: string | null;
+  imageTagTemplate?: string | null;
+  commitSha: string;
+  branch: string;
+}): Record<string, string> {
+  const shortSha = params.commitSha.slice(0, 7);
+  const env: Record<string, string> = {};
+  if (params.injectGitEnv) {
+    env.GIT_COMMIT_SHA = params.commitSha;
+    env.GIT_SHORT_SHA = shortSha;
+    env.GIT_BRANCH = params.branch;
+  }
+  const tagName = String(params.imageTagEnvName ?? '').trim();
+  if (tagName && /^[A-Za-z_][A-Za-z0-9_]*$/.test(tagName)) {
+    env[tagName] = renderImageTagTemplate(params.imageTagTemplate, {
+      sha: params.commitSha,
+      shortSha,
+      branch: params.branch,
+    });
+  }
+  return env;
+}
+
+function normalizeGitComparableUrl(rawUrl?: string | null): string {
+  if (!rawUrl) return '';
+  try {
+    const u = new URL(rawUrl.trim());
+    return `${u.host.toLowerCase()}/${u.pathname
+      .replace(/\.git$/i, '')
+      .replace(/^\/+|\/+$/g, '')
+      .toLowerCase()}`;
+  } catch {
+    return rawUrl
+      .trim()
+      .replace(/\.git$/i, '')
+      .toLowerCase();
+  }
+}
+
+function sameGitRepository(urlA?: string | null, urlB?: string | null): boolean {
+  const a = normalizeGitComparableUrl(urlA);
+  const b = normalizeGitComparableUrl(urlB);
+  return Boolean(a && b && a === b);
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new PortainerApiError('Pipeline execution aborted', { code: 'ECONNABORTED' }));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(new PortainerApiError('Pipeline execution aborted', { code: 'ECONNABORTED' }));
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function waitForBuildStackExitZero(params: {
+  app: Application;
+  instanceId?: ID | null;
+  endpointId: number;
+  stackId: number;
+  stackName: string;
+  redeployStartedAtMs: number;
+  timeoutMs: number;
+  pollIntervalMs?: number;
+  signal?: AbortSignal;
+}): Promise<PortainerContainerInspectSummary[]> {
+  const instance = await resolvePortainerInstance(params.app, params.instanceId ?? null);
+  const pollInterval = Math.max(50, params.pollIntervalMs ?? 1500);
+  const deadline = params.redeployStartedAtMs + clampTimeoutMs(params.timeoutMs, DEFAULT_BUILD_TIMEOUT_MS);
+  const emptyGraceDeadline = Math.min(deadline, Date.now() + 10_000);
+  let restartedStaleExited = false;
+
+  const settled = false;
+  while (!settled) {
+    if (params.signal?.aborted) {
+      throw new PortainerApiError('Build container wait aborted', { code: 'ECONNABORTED' });
+    }
+    const listed = await instance.client.listStackContainers(params.endpointId, params.stackName, params.signal);
+    if (listed.length === 0) {
+      if (Date.now() < emptyGraceDeadline) {
+        await sleepWithAbort(pollInterval, params.signal);
+        continue;
+      }
+      throw new PortainerApiError(
+        `Build stack "${params.stackName}" (#${params.stackId}) has no containers to verify exit status`,
+        { code: 'NO_BUILD_CONTAINERS', status: 502 },
+      );
+    }
+
+    const inspected = await Promise.all(
+      listed.map((c) => instance.client.inspectContainer(params.endpointId, c.id, params.signal)),
+    );
+
+    const anyActive = inspected.some(
+      (c) => c.running || ['created', 'running', 'restarting', 'paused', 'removing'].includes(c.state),
+    );
+
+    if (!anyActive && !restartedStaleExited) {
+      const allStale = inspected.every((c) => {
+        if (!c.finishedAt || c.finishedAt.startsWith('0001-')) return false;
+        const finishedMs = Date.parse(c.finishedAt);
+        return Number.isFinite(finishedMs) && finishedMs < params.redeployStartedAtMs - 2000;
+      });
+      if (allStale) {
+        restartedStaleExited = true;
+        const started = await instance.client.startStack(params.stackId, params.endpointId, params.signal);
+        await instance.client.waitForStackSettlement(params.stackId, started, {
+          timeoutMs: params.timeoutMs,
+          pollIntervalMs: pollInterval,
+          signal: params.signal,
+        });
+        continue;
+      }
+    }
+
+    if (!anyActive) {
+      const failed = inspected.find((c) => c.state !== 'exited' || c.exitCode !== 0 || c.oomKilled);
+      if (failed) {
+        const logTail = await instance.client
+          .getContainerLogs(params.endpointId, failed.id, 60, params.signal)
+          .catch(() => '');
+        const cleanTail = logTail.trim().slice(-1500);
+        const reason = failed.oomKilled
+          ? 'OOMKilled'
+          : `state=${failed.state}, exitCode=${failed.exitCode ?? 'unknown'}`;
+        throw new PortainerApiError(
+          `Build container "${failed.name || failed.id}" failed (${reason})${cleanTail ? `:\n${cleanTail}` : ''}`,
+          { code: 'BUILD_CONTAINER_FAILED', status: 502 },
+        );
+      }
+      return inspected;
+    }
+
+    if (Date.now() >= deadline) {
+      throw new PortainerApiError(
+        `Timed out waiting for build stack "${params.stackName}" containers to exit with code 0`,
+        { code: 'BUILD_TIMEOUT', status: 504 },
+      );
+    }
+
+    await sleepWithAbort(pollInterval, params.signal);
+  }
+}
+
+export function serializePipelineRow(
+  row: Model,
+  repoMap?: Map<string, { name: string; repoUrl: string }>,
+): PortainerGitPipelineRecord {
+  const repoId = Number(row.get('gitRepositoryId'));
+  const repoMeta = repoMap?.get(String(repoId));
+  return {
+    id: Number(row.get('id')),
+    name: String(row.get('name') ?? ''),
+    enabled: row.get('enabled') !== false,
+    gitRepositoryId: repoId,
+    gitRepositoryName: repoMeta?.name ?? null,
+    gitRepositoryUrl: repoMeta?.repoUrl ?? null,
+    branch: String(row.get('branch') ?? 'main'),
+    pollIntervalSec: clampPollIntervalSec(row.get('pollIntervalSec')),
+    lastKnownSha: (row.get('lastKnownSha') as string | null) ?? null,
+    lastCheckedAt: row.get('lastCheckedAt') ? new Date(String(row.get('lastCheckedAt'))).toISOString() : null,
+    lastCheckError: (row.get('lastCheckError') as string | null) ?? null,
+    injectGitEnv: row.get('injectGitEnv') !== false,
+    imageTagEnvName: (row.get('imageTagEnvName') as string | null) ?? null,
+    imageTagTemplate: (row.get('imageTagTemplate') as string | null) ?? '{{shortSha}}',
+    buildInstanceId: row.get('buildInstanceId') != null ? Number(row.get('buildInstanceId')) : null,
+    buildEndpointId: row.get('buildEndpointId') != null ? Number(row.get('buildEndpointId')) : null,
+    buildStackId: Number(row.get('buildStackId')),
+    buildStackName: (row.get('buildStackName') as string | null) ?? null,
+    buildGitReference: (row.get('buildGitReference') as string | null) ?? null,
+    buildRepullImage: row.get('buildRepullImage') !== false,
+    buildPrune: Boolean(row.get('buildPrune')),
+    buildWaitMode: row.get('buildWaitMode') === 'container_exit_zero' ? 'container_exit_zero' : 'settlement',
+    buildEnvText: (row.get('buildEnvText') as string | null) ?? null,
+    buildTimeoutMs: clampTimeoutMs(
+      Number(row.get('buildTimeoutMs') ?? DEFAULT_BUILD_TIMEOUT_MS),
+      DEFAULT_BUILD_TIMEOUT_MS,
+    ),
+    deployEnabled: Boolean(row.get('deployEnabled')),
+    deployInstanceId: row.get('deployInstanceId') != null ? Number(row.get('deployInstanceId')) : null,
+    deployEndpointId: row.get('deployEndpointId') != null ? Number(row.get('deployEndpointId')) : null,
+    deployStackId: row.get('deployStackId') != null ? Number(row.get('deployStackId')) : null,
+    deployStackName: (row.get('deployStackName') as string | null) ?? null,
+    deployGitReference: (row.get('deployGitReference') as string | null) ?? null,
+    deployRepullImage: row.get('deployRepullImage') !== false,
+    deployPrune: Boolean(row.get('deployPrune')),
+    deployEnvText: (row.get('deployEnvText') as string | null) ?? null,
+    deployTimeoutMs: clampTimeoutMs(Number(row.get('deployTimeoutMs') ?? DEFAULT_TIMEOUT_MS), DEFAULT_TIMEOUT_MS),
+    lastRunId: row.get('lastRunId') != null ? Number(row.get('lastRunId')) : null,
+    lastRunState: (row.get('lastRunState') as PortainerGitPipelineRecord['lastRunState']) ?? null,
+    lastRunAt: row.get('lastRunAt') ? new Date(String(row.get('lastRunAt'))).toISOString() : null,
+    createdAt: row.get('createdAt') ? new Date(String(row.get('createdAt'))).toISOString() : undefined,
+    updatedAt: row.get('updatedAt') ? new Date(String(row.get('updatedAt'))).toISOString() : undefined,
+  };
+}
+
+export function serializePipelineRunRow(row: Model): PortainerGitPipelineRunRecord {
+  const rawEnv = row.get('appliedEnv') as Record<string, string> | null | undefined;
+  let maskedEnv: Record<string, string> | null = null;
+  if (rawEnv && typeof rawEnv === 'object') {
+    maskedEnv = {};
+    for (const [k, v] of Object.entries(rawEnv)) {
+      maskedEnv[k] = isLikelySensitiveKey(k) ? SECRET_MASK : String(v ?? '');
+    }
+  }
+  return {
+    id: Number(row.get('id')),
+    pipelineId: Number(row.get('pipelineId')),
+    gitRepositoryId: Number(row.get('gitRepositoryId')),
+    branch: String(row.get('branch') ?? ''),
+    commitSha: String(row.get('commitSha') ?? ''),
+    previousSha: (row.get('previousSha') as string | null) ?? null,
+    commitMessage: (row.get('commitMessage') as string | null) ?? null,
+    triggeredBy: row.get('triggeredBy') === 'manual' ? 'manual' : 'schedule',
+    workflowId: row.get('workflowId') != null ? Number(row.get('workflowId')) : null,
+    executionId: row.get('executionId') != null ? Number(row.get('executionId')) : null,
+    state: (row.get('state') as PortainerGitPipelineRunRecord['state']) ?? 'queued',
+    currentStage: (row.get('currentStage') as PortainerGitPipelineRunRecord['currentStage']) ?? 'queued',
+    deployEnabled: Boolean(row.get('deployEnabled')),
+    appliedEnv: maskedEnv,
+    buildResult: (row.get('buildResult') as PortainerGitPipelineStageSummary | null) ?? null,
+    deployResult: (row.get('deployResult') as PortainerGitPipelineRunRecord['deployResult']) ?? null,
+    errorMessage: (row.get('errorMessage') as string | null) ?? null,
+    startedAt: row.get('startedAt') ? new Date(String(row.get('startedAt'))).toISOString() : null,
+    finishedAt: row.get('finishedAt') ? new Date(String(row.get('finishedAt'))).toISOString() : null,
+    durationMs: row.get('durationMs') != null ? Number(row.get('durationMs')) : null,
+    createdAt: row.get('createdAt') ? new Date(String(row.get('createdAt'))).toISOString() : undefined,
+  };
+}
+
+export class PortainerGitPipelineInstruction extends Instruction {
+  constructor(
+    workflow: WorkflowPlugin,
+    private readonly service: GitPipelineService,
+  ) {
+    super(workflow);
+  }
+
+  async run(node: FlowNodeModel, prevJob: JobModel | null, processor: Processor, options?: { signal?: AbortSignal }) {
+    const context = processor.execution.context as { data?: { id?: ID } } | undefined;
+    const runId = context?.data?.id;
+    if (runId == null) {
+      return { status: JOB_STATUS.ERROR, result: { error: 'Pipeline run ID is missing in workflow context' } };
+    }
+
+    if (processor.isInstructionSync(node)) {
+      try {
+        const result = await this.service.executeRun(
+          runId,
+          processor.execution.id,
+          processor.execution.workflowId,
+          options?.signal,
+        );
+        return { status: JOB_STATUS.RESOLVED, result };
+      } catch (error) {
+        return {
+          status: JOB_STATUS.FAILED,
+          result: { error: error instanceof Error ? error.message : String(error) },
+        };
+      }
+    }
+
+    const savedJob = processor.saveJob({
+      status: JOB_STATUS.PENDING,
+      nodeId: node.id,
+      nodeKey: node.key,
+      upstreamId: prevJob?.id ?? null,
+    });
+    const abort = processor.createBackgroundAbortHandle();
+    try {
+      await processor.exit();
+    } catch (error) {
+      abort.dispose();
+      throw error;
+    }
+
+    const settle = async () => {
+      let status: number = JOB_STATUS.RESOLVED;
+      let result: unknown;
+      try {
+        result = await this.service.executeRun(
+          runId,
+          processor.execution.id,
+          processor.execution.workflowId,
+          abort.signal,
+        );
+      } catch (error) {
+        status = abort.signal.aborted ? JOB_STATUS.ABORTED : JOB_STATUS.FAILED;
+        result = { error: error instanceof Error ? error.message : String(error) };
+      } finally {
+        abort.dispose();
+      }
+
+      if (this.service.isStopping()) {
+        return;
+      }
+      const job = (await this.workflow.db.getRepository('jobs').findOne({
+        filterByTk: savedJob.id,
+      })) as JobModel | null;
+      if (!job) return;
+      const execution = await job.getExecution();
+      const expired = await this.workflow.abortExecutionIfExpired(execution);
+      if (expired) return;
+      await execution.reload();
+      if (execution.status !== EXECUTION_STATUS.STARTED) return;
+
+      const [updatedCount] = await this.workflow.db.getRepository('jobs').update({
+        filter: { id: savedJob.id, status: JOB_STATUS.PENDING },
+        values: { status, result },
+      });
+      if (updatedCount) {
+        const refreshed = (await this.workflow.db.getRepository('jobs').findOne({
+          filterByTk: savedJob.id,
+        })) as JobModel | null;
+        if (refreshed && !this.service.isStopping()) {
+          await this.workflow.resume(refreshed);
+        }
+      }
+    };
+
+    settle().catch((error) => {
+      processor.logger.error('[plugin-workflow-portainer] git pipeline async job settle failed', { runId, error });
+    });
+  }
+
+  async resume(_node: FlowNodeModel, job: JobModel) {
+    return job;
+  }
+}
+
+export class GitPipelineService {
+  private timer: NodeJS.Timeout | null = null;
+  private tickPromise: Promise<void> | null = null;
+  private stopping = false;
+  private activeControllers = new Set<AbortController>();
+  private containerPollIntervalMs?: number;
+
+  constructor(
+    private readonly app: Application,
+    private readonly workflow?: WorkflowPlugin,
+    options?: { containerPollIntervalMs?: number },
+  ) {
+    this.containerPollIntervalMs = options?.containerPollIntervalMs;
+  }
+
+  isStopping(): boolean {
+    return this.stopping;
+  }
+
+  async start(): Promise<void> {
+    this.stopping = false;
+    await this.provisionWorkflow().catch((error) => {
+      this.app.log?.error?.('[plugin-workflow-portainer] failed to provision git pipeline workflow', { error });
+    });
+    if (!this.timer) {
+      this.timer = setInterval(() => {
+        if (!this.tickPromise) {
+          this.tickPromise = this.tick()
+            .catch((error) => {
+              this.app.log?.error?.('[plugin-workflow-portainer] git pipeline tick failed', { error });
+            })
+            .finally(() => {
+              this.tickPromise = null;
+            });
+        }
+      }, SCHEDULER_TICK_MS);
+      this.timer.unref?.();
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    for (const controller of this.activeControllers) {
+      controller.abort();
+    }
+    this.activeControllers.clear();
+    if (this.tickPromise) {
+      await this.tickPromise.catch(() => {});
+    }
+  }
+
+  async tick(): Promise<void> {
+    if (this.stopping) return;
+    if (this.workflow && typeof this.workflow.serving === 'function' && !this.workflow.serving()) {
+      return;
+    }
+    await this.reconcileRuns();
+    await this.pollDuePipelines();
+  }
+
+  async provisionWorkflow(): Promise<WorkflowModel | null> {
+    if (!this.workflow || !this.app.db.getCollection('workflows')) {
+      return null;
+    }
+    const lock = await this.app.lockManager.tryAcquire('portainer-git-pipeline:provision', 30_000);
+    return lock.runExclusive(async () => {
+      const repo = this.app.db.getRepository('workflows');
+      const existing = (await repo.findOne({
+        filter: { key: GIT_PIPELINE_WORKFLOW_KEY, enabled: true },
+      })) as WorkflowModel | null;
+      if (existing) {
+        return existing;
+      }
+      const anyRevision = (await repo.findOne({
+        filter: { key: GIT_PIPELINE_WORKFLOW_KEY },
+      })) as WorkflowModel | null;
+      if (anyRevision) {
+        return anyRevision;
+      }
+
+      return this.app.db.sequelize.transaction(async (transaction) => {
+        const flow = (await repo.create({
+          values: {
+            key: GIT_PIPELINE_WORKFLOW_KEY,
+            title: 'Portainer Git Build & Deploy Pipeline',
+            type: 'collection',
+            sync: false,
+            enabled: false,
+            config: {
+              collection: PORTAINER_GIT_PIPELINE_RUNS_COLLECTION,
+              mode: 1,
+              condition: { workflowKey: { $eq: GIT_PIPELINE_WORKFLOW_KEY } },
+            },
+            options: { timeout: WORKFLOW_TIMEOUT_MS },
+          },
+          transaction,
+        })) as WorkflowModel;
+        await flow.createNode(
+          {
+            type: INSTRUCTION_TYPES.gitPipeline,
+            title: 'Run Portainer Build & Deploy',
+            config: {},
+          },
+          { transaction },
+        );
+        await flow.update({ enabled: true }, { transaction });
+        return flow;
+      });
+    }, 60_000);
+  }
+
+  async enqueueRun(params: {
+    pipelineId: ID;
+    commitSha: string;
+    commitMessage?: string | null;
+    triggeredBy: GitPipelineTriggerSource;
+  }): Promise<PortainerGitPipelineRunRecord | null> {
+    if (this.stopping) {
+      throw new PortainerApiError('Portainer Git pipeline worker is stopping', {
+        code: 'SERVICE_STOPPING',
+        status: 503,
+      });
+    }
+    const flow = await this.provisionWorkflow();
+    if (!flow || !flow.get('enabled')) {
+      throw new PortainerApiError('Portainer Git pipeline workflow is disabled or unavailable', {
+        code: 'WORKFLOW_DISABLED',
+        status: 503,
+      });
+    }
+
+    return this.app.db.sequelize.transaction(async (transaction) => {
+      const pipelinesRepo = this.app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION);
+      const runsRepo = this.app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION);
+
+      const pipeline = await pipelinesRepo.findOne({
+        filterByTk: Number(params.pipelineId),
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!pipeline) {
+        throw new PortainerApiError('Git deploy pipeline was not found', { code: 'NOT_FOUND', status: 404 });
+      }
+
+      const activeRun = await runsRepo.findOne({
+        filter: {
+          pipelineId: Number(pipeline.get('id')),
+          state: { $in: ['queued', 'running'] },
+        },
+        transaction,
+      });
+      if (activeRun) {
+        if (params.triggeredBy === 'manual') {
+          throw new PortainerApiError('This pipeline already has an active run in progress', {
+            code: 'RUN_IN_PROGRESS',
+            status: 409,
+          });
+        }
+        return null;
+      }
+
+      const previousSha = (pipeline.get('lastKnownSha') as string | null) ?? null;
+      const now = new Date();
+      const createdRun = await runsRepo.create({
+        values: {
+          pipelineId: Number(pipeline.get('id')),
+          gitRepositoryId: Number(pipeline.get('gitRepositoryId')),
+          branch: String(pipeline.get('branch') ?? 'main'),
+          commitSha: params.commitSha,
+          previousSha,
+          commitMessage: params.commitMessage ?? null,
+          triggeredBy: params.triggeredBy,
+          workflowId: flow.id,
+          workflowKey: String(flow.key),
+          state: 'queued',
+          currentStage: 'queued',
+          deployEnabled: Boolean(pipeline.get('deployEnabled')),
+        },
+        transaction,
+      });
+
+      await pipeline.update(
+        {
+          lastKnownSha: params.commitSha,
+          lastCheckedAt: now,
+          lastCheckError: null,
+          lastRunId: createdRun.get('id'),
+          lastRunState: 'queued',
+          lastRunAt: now,
+        },
+        { transaction },
+      );
+
+      return serializePipelineRunRow(createdRun);
+    });
+  }
+
+  async checkSinglePipeline(
+    pipelineId: ID,
+    signal?: AbortSignal,
+  ): Promise<{
+    pipeline: PortainerGitPipelineRecord;
+    headSha: string;
+    changed: boolean;
+    initializedBaseline: boolean;
+    triggeredRun: PortainerGitPipelineRunRecord | null;
+  }> {
+    const pipelinesRepo = this.app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION);
+    const pipeline = await pipelinesRepo.findOne({ filterByTk: Number(pipelineId) });
+    if (!pipeline) {
+      throw new PortainerApiError('Git deploy pipeline was not found', { code: 'NOT_FOUND', status: 404 });
+    }
+
+    const repoId = Number(pipeline.get('gitRepositoryId'));
+    const branch = String(pipeline.get('branch') ?? 'main');
+    const now = new Date();
+
+    let head: { sha: string; message?: string | null };
+    try {
+      head = await fetchRemoteBranchHead(this.app, repoId, branch, signal);
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      await pipeline.update({
+        lastCheckedAt: now,
+        lastCheckError: errMsg,
+      });
+      throw error;
+    }
+
+    const lastKnownSha = String(pipeline.get('lastKnownSha') ?? '').trim();
+    if (!lastKnownSha) {
+      await pipeline.update({
+        lastKnownSha: head.sha,
+        lastCheckedAt: now,
+        lastCheckError: null,
+      });
+      return {
+        pipeline: serializePipelineRow(pipeline),
+        headSha: head.sha,
+        changed: false,
+        initializedBaseline: true,
+        triggeredRun: null,
+      };
+    }
+
+    if (lastKnownSha.toLowerCase() === head.sha.toLowerCase()) {
+      await pipeline.update({
+        lastCheckedAt: now,
+        lastCheckError: null,
+      });
+      return {
+        pipeline: serializePipelineRow(pipeline),
+        headSha: head.sha,
+        changed: false,
+        initializedBaseline: false,
+        triggeredRun: null,
+      };
+    }
+
+    const run = await this.enqueueRun({
+      pipelineId: Number(pipeline.get('id')),
+      commitSha: head.sha,
+      commitMessage: head.message ?? null,
+      triggeredBy: 'schedule',
+    });
+    const reloaded = await pipelinesRepo.findOne({ filterByTk: Number(pipeline.get('id')) });
+    return {
+      pipeline: serializePipelineRow(reloaded ?? pipeline),
+      headSha: head.sha,
+      changed: true,
+      initializedBaseline: false,
+      triggeredRun: run,
+    };
+  }
+
+  async runPipelineManually(pipelineId: ID, signal?: AbortSignal): Promise<PortainerGitPipelineRunRecord> {
+    const pipelinesRepo = this.app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION);
+    const pipeline = await pipelinesRepo.findOne({ filterByTk: Number(pipelineId) });
+    if (!pipeline) {
+      throw new PortainerApiError('Git deploy pipeline was not found', { code: 'NOT_FOUND', status: 404 });
+    }
+    const repoId = Number(pipeline.get('gitRepositoryId'));
+    const branch = String(pipeline.get('branch') ?? 'main');
+    const head = await fetchRemoteBranchHead(this.app, repoId, branch, signal);
+    const run = await this.enqueueRun({
+      pipelineId: Number(pipeline.get('id')),
+      commitSha: head.sha,
+      commitMessage: head.message ?? null,
+      triggeredBy: 'manual',
+    });
+    if (!run) {
+      throw new PortainerApiError('This pipeline already has an active run in progress', {
+        code: 'RUN_IN_PROGRESS',
+        status: 409,
+      });
+    }
+    return run;
+  }
+
+  async pollDuePipelines(): Promise<void> {
+    if (!this.app.db.getCollection(PORTAINER_GIT_PIPELINES_COLLECTION)) {
+      return;
+    }
+    const lock = await this.app.lockManager.tryAcquire('portainer-git-pipeline:poll', 60_000).catch(() => null);
+    if (!lock) return;
+    await lock.runExclusive(async () => {
+      const rows = await this.app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION).find({
+        filter: { enabled: true },
+        sort: ['id'],
+      });
+      const nowMs = Date.now();
+      for (const row of rows) {
+        if (this.stopping) return;
+        const intervalMs = clampPollIntervalSec(row.get('pollIntervalSec')) * 1000;
+        const lastCheckedRaw = row.get('lastCheckedAt');
+        const lastCheckedMs = lastCheckedRaw ? Date.parse(String(lastCheckedRaw)) : 0;
+        if (lastCheckedMs && Number.isFinite(lastCheckedMs) && nowMs - lastCheckedMs < intervalMs) {
+          continue;
+        }
+        try {
+          await this.checkSinglePipeline(Number(row.get('id')));
+        } catch (error) {
+          this.app.log?.warn?.('[plugin-workflow-portainer] git branch poll failed', {
+            pipelineId: row.get('id'),
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }, 120_000);
+  }
+
+  async executeRun(
+    runId: ID,
+    executionId: ID,
+    workflowId: ID,
+    externalSignal?: AbortSignal,
+  ): Promise<PortainerGitPipelineRunRecord> {
+    if (this.stopping) {
+      throw new PortainerApiError('Portainer Git pipeline worker is stopping', { code: 'SERVICE_STOPPING' });
+    }
+
+    const runsRepo = this.app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION);
+    const pipelinesRepo = this.app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION);
+
+    const startedAt = new Date();
+    const claimed = await this.app.db.sequelize.transaction(async (transaction) => {
+      const run = await runsRepo.findOne({
+        filterByTk: Number(runId),
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!run || String(run.get('workflowId')) !== String(workflowId) || run.get('state') !== 'queued') {
+        return null;
+      }
+      await run.update(
+        {
+          state: 'running',
+          currentStage: 'build',
+          executionId,
+          startedAt,
+        },
+        { transaction },
+      );
+      await pipelinesRepo.update({
+        filter: { id: Number(run.get('pipelineId')) },
+        values: { lastRunState: 'running', lastRunAt: startedAt },
+        transaction,
+      });
+      return run;
+    });
+
+    if (!claimed) {
+      throw new PortainerApiError('Pipeline run is already owned or bound to another workflow', {
+        code: 'ALREADY_OWNED',
+      });
+    }
+
+    const pipelineId = Number(claimed.get('pipelineId'));
+    const pipeline = await pipelinesRepo.findOne({ filterByTk: pipelineId });
+    if (!pipeline) {
+      await this.finalizeRun(Number(claimed.get('id')), pipelineId, executionId, {
+        state: 'failed',
+        currentStage: 'done',
+        errorMessage: 'Pipeline configuration was deleted before execution',
+        startedAt,
+      });
+      throw new PortainerApiError('Pipeline configuration was deleted before execution', { code: 'NOT_FOUND' });
+    }
+
+    let watchedRepoUrl: string | null = null;
+    if (this.app.db.getCollection('gitRepositories')) {
+      const repoRow = await this.app.db.getRepository('gitRepositories').findOne({
+        filterByTk: Number(claimed.get('gitRepositoryId')),
+      });
+      watchedRepoUrl = repoRow ? String(repoRow.get('repoUrl') ?? '') : null;
+    }
+
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+    if (externalSignal?.aborted) controller.abort();
+    this.activeControllers.add(controller);
+
+    const commitSha = String(claimed.get('commitSha') ?? '');
+    const branch = String(claimed.get('branch') ?? 'main');
+    const dynamicEnv = buildGitDynamicEnv({
+      injectGitEnv: pipeline.get('injectGitEnv') !== false,
+      imageTagEnvName: (pipeline.get('imageTagEnvName') as string | null) ?? null,
+      imageTagTemplate: (pipeline.get('imageTagTemplate') as string | null) ?? '{{shortSha}}',
+      commitSha,
+      branch,
+    });
+
+    let buildSummary: PortainerGitPipelineStageSummary | null = null;
+    let deploySummary: PortainerGitPipelineStageSummary | { skipped: true } | null = null;
+
+    try {
+      const buildInstanceId = pipeline.get('buildInstanceId') != null ? Number(pipeline.get('buildInstanceId')) : null;
+      const buildStackId = Number(pipeline.get('buildStackId'));
+      const buildTimeoutMs = clampTimeoutMs(
+        Number(pipeline.get('buildTimeoutMs') ?? DEFAULT_BUILD_TIMEOUT_MS),
+        DEFAULT_BUILD_TIMEOUT_MS,
+      );
+      const buildWaitMode: BuildWaitMode =
+        pipeline.get('buildWaitMode') === 'container_exit_zero' ? 'container_exit_zero' : 'settlement';
+
+      let effectiveBuildGitRef = String(pipeline.get('buildGitReference') ?? '').trim() || null;
+      if (!effectiveBuildGitRef) {
+        const buildInstance = await resolvePortainerInstance(this.app, buildInstanceId);
+        const buildDetail = await buildInstance.client.getStackDetail(buildStackId, controller.signal);
+        if (buildDetail.isGitStack && sameGitRepository(buildDetail.gitRepoUrl, watchedRepoUrl)) {
+          effectiveBuildGitRef = `refs/heads/${branch}`;
+        }
+      }
+
+      const buildStartMs = Date.now();
+      const buildExec = await executePortainerRedeploy(
+        this.app,
+        {
+          instanceId: buildInstanceId,
+          mode: 'stack',
+          endpointId: pipeline.get('buildEndpointId') != null ? Number(pipeline.get('buildEndpointId')) : null,
+          stackId: buildStackId,
+          gitReference: effectiveBuildGitRef,
+          repullImage: pipeline.get('buildRepullImage') !== false,
+          prune: Boolean(pipeline.get('buildPrune')),
+          envStrategy: 'merge',
+          dynamicEnv,
+          envText: (pipeline.get('buildEnvText') as string | null) ?? null,
+          timeoutMs: buildTimeoutMs,
+        },
+        controller.signal,
+      );
+
+      let exitStates: PortainerContainerInspectSummary[] | undefined;
+      if (buildWaitMode === 'container_exit_zero') {
+        exitStates = await waitForBuildStackExitZero({
+          app: this.app,
+          instanceId: buildExec.instanceId,
+          endpointId: Number(buildExec.endpointId),
+          stackId: Number(buildExec.stackId),
+          stackName: String(buildExec.stackName ?? ''),
+          redeployStartedAtMs: buildStartMs,
+          timeoutMs: buildTimeoutMs,
+          pollIntervalMs: this.containerPollIntervalMs,
+          signal: controller.signal,
+        });
+      }
+
+      buildSummary = {
+        stackId: Number(buildExec.stackId),
+        stackName: String(buildExec.stackName ?? ''),
+        endpointId: Number(buildExec.endpointId),
+        instanceId: buildExec.instanceId,
+        instanceName: buildExec.instanceName,
+        stackType: buildExec.stackType === 'git' ? 'git' : 'compose',
+        waitMode: buildWaitMode,
+        healthy: buildWaitMode === 'container_exit_zero' ? true : buildExec.healthy,
+        runningCount: buildExec.runningCount,
+        totalCount: buildExec.totalCount,
+        durationMs: Math.max(0, Date.now() - buildStartMs),
+        containers: buildExec.containers,
+        ...(exitStates ? { exitStates } : {}),
+      };
+
+      await runsRepo.update({
+        filter: { id: Number(claimed.get('id')), state: 'running' },
+        values: {
+          appliedEnv: dynamicEnv,
+          buildResult: buildSummary,
+          currentStage: pipeline.get('deployEnabled') ? 'deploy' : 'done',
+        },
+      });
+
+      if (pipeline.get('deployEnabled')) {
+        const deployStackIdRaw = pipeline.get('deployStackId');
+        if (deployStackIdRaw == null || Number(deployStackIdRaw) <= 0) {
+          throw new PortainerApiError('Runtime deploy stack ID is required when deployEnabled is true', {
+            code: 'INVALID_PARAM',
+            status: 400,
+          });
+        }
+        const deployInstanceId =
+          pipeline.get('deployInstanceId') != null ? Number(pipeline.get('deployInstanceId')) : buildInstanceId;
+        const deployStackId = Number(deployStackIdRaw);
+        const deployTimeoutMs = clampTimeoutMs(
+          Number(pipeline.get('deployTimeoutMs') ?? DEFAULT_TIMEOUT_MS),
+          DEFAULT_TIMEOUT_MS,
+        );
+
+        let effectiveDeployGitRef = String(pipeline.get('deployGitReference') ?? '').trim() || null;
+        if (!effectiveDeployGitRef) {
+          const deployInstance = await resolvePortainerInstance(this.app, deployInstanceId);
+          const deployDetail = await deployInstance.client.getStackDetail(deployStackId, controller.signal);
+          if (deployDetail.isGitStack && sameGitRepository(deployDetail.gitRepoUrl, watchedRepoUrl)) {
+            effectiveDeployGitRef = `refs/heads/${branch}`;
+          }
+        }
+
+        const deployStartMs = Date.now();
+        const deployExec = await executePortainerRedeploy(
+          this.app,
+          {
+            instanceId: deployInstanceId,
+            mode: 'stack',
+            endpointId: pipeline.get('deployEndpointId') != null ? Number(pipeline.get('deployEndpointId')) : null,
+            stackId: deployStackId,
+            gitReference: effectiveDeployGitRef,
+            repullImage: pipeline.get('deployRepullImage') !== false,
+            prune: Boolean(pipeline.get('deployPrune')),
+            envStrategy: 'merge',
+            dynamicEnv,
+            envText: (pipeline.get('deployEnvText') as string | null) ?? null,
+            timeoutMs: deployTimeoutMs,
+          },
+          controller.signal,
+        );
+
+        if (deployExec.containers.length > 0 && !deployExec.healthy) {
+          throw new PortainerApiError(
+            `Runtime deploy stack "${deployExec.stackName}" settled with unhealthy or stopped containers (${deployExec.runningCount}/${deployExec.totalCount} running)`,
+            { code: 'UNHEALTHY_RUNTIME_STACK', status: 502 },
+          );
+        }
+
+        deploySummary = {
+          stackId: Number(deployExec.stackId),
+          stackName: String(deployExec.stackName ?? ''),
+          endpointId: Number(deployExec.endpointId),
+          instanceId: deployExec.instanceId,
+          instanceName: deployExec.instanceName,
+          stackType: deployExec.stackType === 'git' ? 'git' : 'compose',
+          healthy: deployExec.healthy,
+          runningCount: deployExec.runningCount,
+          totalCount: deployExec.totalCount,
+          durationMs: Math.max(0, Date.now() - deployStartMs),
+          containers: deployExec.containers,
+        };
+      } else {
+        deploySummary = { skipped: true };
+      }
+
+      return await this.finalizeRun(Number(claimed.get('id')), pipelineId, executionId, {
+        state: 'succeeded',
+        currentStage: 'done',
+        appliedEnv: dynamicEnv,
+        buildResult: buildSummary,
+        deployResult: deploySummary,
+        errorMessage: null,
+        startedAt,
+      });
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      await this.finalizeRun(Number(claimed.get('id')), pipelineId, executionId, {
+        state: 'failed',
+        currentStage: 'done',
+        appliedEnv: dynamicEnv,
+        buildResult: buildSummary,
+        deployResult: deploySummary,
+        errorMessage: errMsg,
+        startedAt,
+      });
+      throw error;
+    } finally {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+      this.activeControllers.delete(controller);
+    }
+  }
+
+  private async finalizeRun(
+    runId: number,
+    pipelineId: number,
+    executionId: ID,
+    outcome: {
+      state: 'succeeded' | 'failed';
+      currentStage: 'done';
+      appliedEnv?: Record<string, string>;
+      buildResult?: PortainerGitPipelineStageSummary | null;
+      deployResult?: PortainerGitPipelineStageSummary | { skipped: true } | null;
+      errorMessage: string | null;
+      startedAt: Date;
+    },
+  ): Promise<PortainerGitPipelineRunRecord> {
+    const finishedAt = new Date();
+    const durationMs = Math.max(0, finishedAt.getTime() - outcome.startedAt.getTime());
+
+    return this.app.db.sequelize.transaction(async (transaction) => {
+      const runsRepo = this.app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION);
+      const pipelinesRepo = this.app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION);
+
+      const run = await runsRepo.findOne({
+        filterByTk: runId,
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!run) {
+        throw new PortainerApiError('Pipeline run record disappeared', { code: 'NOT_FOUND' });
+      }
+      if (run.get('state') === 'running' && String(run.get('executionId')) === String(executionId)) {
+        await run.update(
+          {
+            state: outcome.state,
+            currentStage: outcome.currentStage,
+            ...(outcome.appliedEnv ? { appliedEnv: outcome.appliedEnv } : {}),
+            ...(typeof outcome.buildResult !== 'undefined' ? { buildResult: outcome.buildResult } : {}),
+            ...(typeof outcome.deployResult !== 'undefined' ? { deployResult: outcome.deployResult } : {}),
+            errorMessage: outcome.errorMessage,
+            finishedAt,
+            durationMs,
+          },
+          { transaction },
+        );
+        await pipelinesRepo.update({
+          filter: { id: pipelineId },
+          values: {
+            lastRunId: runId,
+            lastRunState: outcome.state,
+            lastRunAt: finishedAt,
+          },
+          transaction,
+        });
+      }
+      return serializePipelineRunRow(run);
+    });
+  }
+
+  async reconcileRuns(): Promise<void> {
+    if (!this.workflow || !this.app.db.getCollection(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION)) {
+      return;
+    }
+    const lock = await this.app.lockManager.tryAcquire('portainer-git-pipeline:reconcile', 60_000).catch(() => null);
+    if (!lock) return;
+
+    await lock.runExclusive(async () => {
+      const runsRepo = this.app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION);
+      const pendingRuns = await runsRepo.find({
+        filter: { state: { $in: ['queued', 'running'] } },
+        sort: ['id'],
+        limit: 100,
+      });
+
+      for (const run of pendingRuns) {
+        if (this.stopping) return;
+        const state = String(run.get('state'));
+        const createdAtMs = Date.parse(String(run.get('createdAt') ?? ''));
+
+        if (state === 'queued' && Number.isFinite(createdAtMs) && Date.now() - createdAtMs > 60_000) {
+          const workflowId = run.get('workflowId');
+          if (!workflowId) continue;
+          const revision = (await this.app.db.getRepository('workflows').findOne({
+            filterByTk: workflowId,
+          })) as WorkflowModel | null;
+          if (revision?.enabled) {
+            await this.workflow.execute(
+              revision,
+              { data: run.get('id') },
+              { force: true, eventKey: `portainer-git-pipeline:${run.get('id')}` },
+            );
+          }
+        } else if (state === 'running' && run.get('executionId') != null) {
+          const execution = await this.app.db.getRepository('executions').findOne({
+            filterByTk: run.get('executionId'),
+          });
+          if (execution && typeof execution.status === 'number' && execution.status !== EXECUTION_STATUS.STARTED) {
+            await this.finalizeRun(
+              Number(run.get('id')),
+              Number(run.get('pipelineId')),
+              Number(run.get('executionId')),
+              {
+                state: 'failed',
+                currentStage: 'done',
+                errorMessage: 'Workflow execution ended unexpectedly before pipeline completion',
+                startedAt: run.get('startedAt') ? new Date(String(run.get('startedAt'))) : new Date(),
+              },
+            );
+          }
+        }
+      }
+    }, 120_000);
+  }
+}
