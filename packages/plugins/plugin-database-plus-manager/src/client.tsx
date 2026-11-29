@@ -1,1 +1,3 @@
-export { default } from './client-v2/plugin';
+// SPDX-License-Identifier: Apache-2.0
+
+export { default } from './client';

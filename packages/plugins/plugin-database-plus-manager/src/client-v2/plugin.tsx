@@ -1,4 +1,5 @@
-import React from 'react';
+// SPDX-License-Identifier: Apache-2.0
+
 import { Application, Plugin } from '@nocobase/client-v2';
 
 const PAGINATION_ACL_SNIPPET = 'pm.plugin-database-plus-manager';
@@ -18,6 +19,9 @@ export class PluginDatabasePlusManagerClient extends Plugin<Record<string, never
       aclSnippet: PAGINATION_ACL_SNIPPET,
       componentLoader: () => import('./pages/DatabasePlusPage'),
     });
+    if (typeof this.pluginSettingsManager.setPluginSettingsLink === 'function') {
+      this.pluginSettingsManager.setPluginSettingsLink('plugin-database-plus-manager', 'database-plus-manager');
+    }
   }
 }
 

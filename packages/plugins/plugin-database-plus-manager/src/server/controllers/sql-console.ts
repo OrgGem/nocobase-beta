@@ -1,18 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { QueryTypes } from 'sequelize';
-import { MAX_ROWS, assertSafeSelect, limitRows } from '../utils/sql-safety';
+import { getDialect, resolveDatabase } from '../utils/datasource';
 import { readParam } from '../utils/params';
+import { MAX_ROWS, assertSafeSelect, limitRows, normalizeSqlLimit } from '../utils/sql-safety';
 
 export async function runSql(ctx, next) {
   const sql = readParam<string>(ctx, 'sql');
   const statement = assertSafeSelect(sql);
+  const limit = normalizeSqlLimit(readParam(ctx, 'limit'), MAX_ROWS);
+  const { key, db } = resolveDatabase(ctx);
+  const dialect = getDialect(db);
 
-  const transaction = await ctx.db.sequelize.transaction();
+  const transaction = await db.sequelize.transaction();
   try {
-    const rows = await ctx.db.sequelize.query(limitRows(statement), {
+    if (dialect === 'postgres' || dialect === 'mysql' || dialect === 'mariadb') {
+      await db.sequelize.query('SET TRANSACTION READ ONLY', { transaction });
+    }
+    const rows = await db.sequelize.query(limitRows(statement, limit, dialect), {
       type: QueryTypes.SELECT,
       transaction,
     });
-    ctx.body = { rows, rowCount: Array.isArray(rows) ? rows.length : 0, limit: MAX_ROWS };
+    const list = Array.isArray(rows) ? rows : [];
+    ctx.body = {
+      rows: list,
+      rowCount: list.length,
+      limit,
+      truncated: list.length >= limit,
+      dataSource: key,
+    };
   } finally {
     await transaction.rollback();
   }

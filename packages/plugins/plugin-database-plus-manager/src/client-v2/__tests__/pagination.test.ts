@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { describe, expect, it, vi } from 'vitest';
-import { createCursorPager, type CursorPage } from '../api/pagination';
+import { createCursorPager, normalizeCursorPage, type CursorPage } from '../api/pagination';
 
 describe('cursor pager', () => {
   it('loads pages and carries the next cursor', async () => {
@@ -17,6 +19,32 @@ describe('cursor pager', () => {
     await pager.next();
 
     expect(request).toHaveBeenNthCalledWith(2, expect.objectContaining({ cursor: 'next' }));
+  });
+
+  it('normalizes NocoBase dataWrapping envelopes ({ data, meta })', async () => {
+    const wrapped = {
+      data: {
+        data: [{ id: 10 }],
+        meta: {
+          nextCursor: 'tok_2',
+          hasNext: true,
+          limit: 1,
+          sort: ['-createdAt', 'id'],
+          mode: 'keyset',
+          seekValues: { createdAt: '2026-01-01', id: 10 },
+        },
+      },
+    };
+    const page = normalizeCursorPage<{ id: number }>(wrapped);
+    expect(page).toEqual({
+      rows: [{ id: 10 }],
+      nextCursor: 'tok_2',
+      hasNext: true,
+      limit: 1,
+      sort: ['-createdAt', 'id'],
+      mode: 'keyset',
+      seekValues: { createdAt: '2026-01-01', id: 10 },
+    });
   });
 
   it('resets the cursor when the query signature changes', async () => {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 export const MAX_ROWS = 200;
 
 const FORBIDDEN_WORDS = new Set([
@@ -8,7 +10,6 @@ const FORBIDDEN_WORDS = new Set([
   'ALTER',
   'TRUNCATE',
   'CREATE',
-  'REPLACE',
   'MERGE',
   'GRANT',
   'REVOKE',
@@ -29,6 +30,26 @@ const FORBIDDEN_WORDS = new Set([
   'INTO',
   'OUTFILE',
   'DUMPFILE',
+]);
+
+const FORBIDDEN_FUNCTIONS = new Set([
+  'NEXTVAL',
+  'SETVAL',
+  'PG_TERMINATE_BACKEND',
+  'PG_CANCEL_BACKEND',
+  'PG_RELOAD_CONF',
+  'PG_ROTATE_LOGFILE',
+  'PG_ADVISORY_LOCK',
+  'PG_ADVISORY_XACT_LOCK',
+  'PG_SLEEP',
+  'LO_IMPORT',
+  'LO_EXPORT',
+  'LO_UNLINK',
+  'DBLINK',
+  'DBLINK_EXEC',
+  'PG_READ_FILE',
+  'PG_READ_BINARY_FILE',
+  'PG_LS_DIR',
 ]);
 
 function stripLeadingComments(sql: string): string {
@@ -66,7 +87,14 @@ function hasMultipleStatements(sql: string): boolean {
   return false;
 }
 
-function containsForbiddenWord(sql: string): { found: boolean; word?: string } {
+function nextNonSpaceChar(sql: string, start: number): string {
+  for (let idx = start; idx < sql.length; idx += 1) {
+    if (!/\s/.test(sql[idx])) return sql[idx];
+  }
+  return '';
+}
+
+function containsForbiddenToken(sql: string): { found: boolean; word?: string } {
   let single = false;
   let double = false;
   let backtick = false;
@@ -91,10 +119,16 @@ function containsForbiddenWord(sql: string): { found: boolean; word?: string } {
     if (ch === "'") single = true;
     else if (ch === '"') double = true;
     else if (ch === '`') backtick = true;
-    else if (/[A-Za-z_]/.test(ch)) word += ch;
+    else if (/[A-Za-z0-9_]/.test(ch)) word += ch;
     else {
-      if (word && FORBIDDEN_WORDS.has(word.toUpperCase())) {
-        return { found: true, word };
+      if (word) {
+        const upper = word.toUpperCase();
+        if (FORBIDDEN_WORDS.has(upper)) {
+          return { found: true, word };
+        }
+        if (FORBIDDEN_FUNCTIONS.has(upper) && nextNonSpaceChar(sql, i) === '(') {
+          return { found: true, word };
+        }
       }
       word = '';
     }
@@ -105,30 +139,52 @@ function containsForbiddenWord(sql: string): { found: boolean; word?: string } {
   return { found: false };
 }
 
+function badSqlError(message: string): Error {
+  return Object.assign(new Error(message), { status: 400 });
+}
+
 export function assertSafeSelect(sql: unknown): string {
-  if (typeof sql !== 'string') throw new Error('SQL must be a string');
-  if (sql.includes('\0')) throw new Error('SQL must not contain null bytes');
+  if (typeof sql !== 'string') throw badSqlError('SQL must be a string');
+  if (sql.includes('\0')) throw badSqlError('SQL must not contain null bytes');
 
-  const statement = stripLeadingComments(sql.trim()).trim();
-  if (!statement) throw new Error('SQL is required');
+  const raw = stripLeadingComments(sql.trim()).trim();
+  if (!raw) throw badSqlError('SQL is required');
 
-  if (hasMultipleStatements(statement.replace(/;+\s*$/, ''))) {
-    throw new Error('Multiple statements are not allowed');
+  const statement = raw.replace(/;+\s*$/, '').trim();
+  if (!statement) throw badSqlError('SQL is required');
+
+  if (hasMultipleStatements(statement)) {
+    throw badSqlError('Multiple statements are not allowed');
   }
 
   const firstToken = statement.match(/^[A-Za-z]+/)?.[0]?.toUpperCase();
   if (firstToken !== 'SELECT' && firstToken !== 'WITH') {
-    throw new Error(`Only SELECT queries are allowed (got ${firstToken || 'nothing'})`);
+    throw badSqlError(`Only SELECT queries are allowed (got ${firstToken || 'nothing'})`);
   }
 
-  const forbidden = containsForbiddenWord(statement);
+  const forbidden = containsForbiddenToken(statement);
   if (forbidden.found) {
-    throw new Error(`Keyword "${forbidden.word}" is not allowed in read-only queries`);
+    throw badSqlError(`Keyword "${forbidden.word}" is not allowed in read-only queries`);
   }
 
   return statement;
 }
 
-export function limitRows(sql: string): string {
-  return `SELECT * FROM (${sql}) __dpm LIMIT ${MAX_ROWS}`;
+export function normalizeSqlLimit(value: unknown, fallback = MAX_ROWS): number {
+  if (value === undefined || value === null || value === '') return fallback;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(MAX_ROWS, Math.max(1, Math.trunc(parsed)));
+}
+
+export function limitRows(sql: string, limit = MAX_ROWS, dialect?: string): string {
+  const cleanSql = sql.replace(/;+\s*$/, '').trim();
+  const safeLimit = normalizeSqlLimit(limit, MAX_ROWS);
+  if (dialect === 'mssql') {
+    return `SELECT TOP (${safeLimit}) * FROM (${cleanSql}) AS __dpm`;
+  }
+  if (dialect === 'oracle') {
+    return `SELECT * FROM (${cleanSql}) __dpm FETCH FIRST ${safeLimit} ROWS ONLY`;
+  }
+  return `SELECT * FROM (${cleanSql}) __dpm LIMIT ${safeLimit}`;
 }
