@@ -9,6 +9,7 @@ export default class DocumentUnderstandingInstruction extends Instruction {
   type = 'document-understanding';
   title = tExpr('Document Understanding');
   group = 'extended';
+  async = true;
   description = tExpr(
     'Parse, OCR, extract, analyze, transform, compare, or audit L/C & disbursement documents via Document Understanding.',
   );

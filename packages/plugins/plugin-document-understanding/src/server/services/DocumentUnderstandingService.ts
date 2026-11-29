@@ -10,6 +10,7 @@ import { ArtifactStorageService } from './ArtifactStorageService';
 import { BuiltinBusinessEngine } from './BuiltinBusinessEngine';
 import { ExternalDuReworkClient } from './ExternalDuReworkClient';
 import { OperationOrchestrator } from './OperationOrchestrator';
+import { settleUserWorkflowNodesForPipelineJob } from '../workflow/DocumentUnderstandingInstruction';
 import { seedDugateEndpoints } from '../dugate-seed';
 import {
   ClientServiceConfig,
@@ -140,6 +141,7 @@ export class DocumentUnderstandingService {
       this.nodeId,
       this.orchestrator,
       () => this.workflowAdapter,
+      (jobId) => settleUserWorkflowNodesForPipelineJob(this.app, this, jobId),
     );
 
     this.initialized = true;

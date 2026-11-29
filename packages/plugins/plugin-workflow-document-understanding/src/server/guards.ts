@@ -101,6 +101,10 @@ export async function guardManagedDuWorkflowActions(ctx: Context, next: Next) {
   const params = (ctx.action?.params || {}) as Record<string, unknown>;
   const values: unknown = params.values;
 
+  if (resource === 'doc_understanding_hitl_tasks') {
+    rejectManagedMutation(ctx);
+  }
+
   if (resource === 'workflows' && WORKFLOW_MUTATIONS.has(action)) {
     if (targetsManagedDuWorkflow(values)) {
       rejectManagedMutation(ctx);

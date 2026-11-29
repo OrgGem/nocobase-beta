@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { Op } from 'sequelize';
 import {
   EXECUTION_STATUS,
+  getExecutionLockKey,
   Instruction,
   JOB_STATUS,
   type FlowNodeModel,
@@ -18,11 +19,20 @@ import type {
   DocumentUnderstandingDomainService,
   DomainExecutionOutcome,
 } from './domain-types';
+import { ensureHitlTasksForOperation } from './hitl-tasks';
 import { assertSafeOperationWorkflow, assertSafePipelineWorkflow, type ID } from './provision';
 import { WORKFLOW_OP_KEY, WORKFLOW_PIPE_KEY } from './templates';
 
 const CHECKPOINTS_COLLECTION = 'doc_understanding_checkpoints';
 const TERMINAL_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'TIMED_OUT']);
+export const STEP_LEASE_MS = 30_000;
+const LEASE_RENEW_INTERVAL_MS = 10_000;
+
+export type BackgroundWorkTracker = (
+  key: string,
+  work: (signal: AbortSignal) => Promise<void>,
+  parentSignal?: AbortSignal,
+) => void;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -57,6 +67,7 @@ export async function upsertCheckpoint(
     jobId?: string | null;
     status: string;
     ownerToken?: string | null;
+    leaseExpiresAt?: Date | null;
     payload?: Record<string, unknown> | null;
   },
 ): Promise<void> {
@@ -76,6 +87,7 @@ export async function upsertCheckpoint(
     ...(params.jobId !== undefined ? { jobId: params.jobId } : {}),
     status: params.status,
     ...(params.ownerToken !== undefined ? { ownerToken: params.ownerToken } : {}),
+    ...(params.leaseExpiresAt !== undefined ? { leaseExpiresAt: params.leaseExpiresAt } : {}),
     ...(params.payload !== undefined ? { payload: params.payload } : {}),
   };
 
@@ -102,12 +114,44 @@ export async function upsertCheckpoint(
   }
 }
 
+async function runWithCheckpointHeartbeat<T>(
+  db: Database,
+  filter: { scopeType: string; scopeId: string; stepKey: string; status: string },
+  fn: () => Promise<T>,
+): Promise<T> {
+  const renew = () => {
+    db.getRepository(CHECKPOINTS_COLLECTION)
+      .update({
+        filter,
+        values: { leaseExpiresAt: new Date(Date.now() + STEP_LEASE_MS) },
+      })
+      .catch(() => undefined);
+  };
+  const timer = setInterval(renew, LEASE_RENEW_INTERVAL_MS);
+  timer.unref?.();
+  try {
+    return await fn();
+  } finally {
+    clearInterval(timer);
+  }
+}
+
 export async function resumeSavedJob(workflow: WorkflowPlugin, jobId: ID, processor?: Processor): Promise<void> {
   const job = await workflow.db.getRepository('jobs').findOne({ filterByTk: jobId });
   if (!job) return;
   try {
-    const execution = await job.getExecution();
-    if (!execution || execution.status !== EXECUTION_STATUS.STARTED) return;
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      const execution = await job.getExecution();
+      if (!execution) return;
+      if (execution.status === EXECUTION_STATUS.QUEUEING) {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        continue;
+      }
+      if (execution.status !== EXECUTION_STATUS.STARTED) return;
+      break;
+    }
+    const latestExec = await job.getExecution();
+    if (!latestExec || latestExec.status !== EXECUTION_STATUS.STARTED) return;
     await workflow.resume(job);
   } catch (error) {
     processor?.logger.error('Document Understanding workflow checkpoint saved, but workflow.resume failed', {
@@ -115,6 +159,76 @@ export async function resumeSavedJob(workflow: WorkflowPlugin, jobId: ID, proces
       message: error instanceof Error ? error.message : String(error),
     });
   }
+}
+
+export async function settlePendingWorkflowJob(params: {
+  workflow: WorkflowPlugin;
+  jobId: ID;
+  executionId?: ID | null;
+  status: number;
+  result: Record<string, unknown>;
+  processor?: Processor;
+}): Promise<boolean> {
+  const { workflow, jobId, executionId, status, result, processor } = params;
+  const resolvedExecId =
+    executionId ??
+    ((await workflow.db.getRepository('jobs').findOne({ filterByTk: jobId, fields: ['id', 'executionId'] }))?.get(
+      'executionId',
+    ) as ID | undefined);
+
+  const performUpdate = async (): Promise<boolean> => {
+    if (resolvedExecId != null) {
+      for (let attempt = 0; attempt < 25; attempt += 1) {
+        const execution = await workflow.db.getRepository('executions').findOne({ filterByTk: resolvedExecId });
+        if (!execution) return false;
+        if (execution.status === EXECUTION_STATUS.QUEUEING) {
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          continue;
+        }
+        if (execution.status !== EXECUTION_STATUS.STARTED) return false;
+        break;
+      }
+    }
+
+    const [updatedCount] = await workflow.db.getCollection('jobs').model.update(
+      { status, result },
+      {
+        where: {
+          id: jobId,
+          ...(resolvedExecId != null ? { executionId: resolvedExecId } : {}),
+          status: JOB_STATUS.PENDING,
+        },
+      },
+    );
+    return updatedCount > 0;
+  };
+
+  let updated = false;
+  if (resolvedExecId != null) {
+    let acquired = false;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      try {
+        const lock = await workflow.app.lockManager.tryAcquire(getExecutionLockKey(resolvedExecId), 60_000);
+        updated = await lock.runExclusive(performUpdate, 60_000);
+        acquired = true;
+        break;
+      } catch (error) {
+        if (attempt < 39) {
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          continue;
+        }
+        throw error;
+      }
+    }
+    if (!acquired) return false;
+  } else {
+    updated = await performUpdate();
+  }
+
+  if (updated && status !== JOB_STATUS.ABORTED) {
+    await resumeSavedJob(workflow, jobId, processor);
+  }
+  return updated;
 }
 
 function parseOperationTriggerContext(processor: Processor): { operationId: string; workflowRevisionId: string } {
@@ -218,6 +332,7 @@ export async function settleParentPipelineStepsForChildOperation(
         filterByTk: cp.id,
         values: {
           status: 'completed',
+          leaseExpiresAt: null,
           payload: {
             outputAlias,
             skipped: false,
@@ -236,18 +351,13 @@ export async function settleParentPipelineStepsForChildOperation(
           stepResults: { ...parentCtx.stepResults, [outputAlias]: responsePayload },
         },
       });
-      const [updatedCount] = await workflow.db.getCollection('jobs').model.update(
-        {
-          status: JOB_STATUS.RESOLVED,
-          result: { jobId: parentJobId, stepKey: cp.stepKey, childOperationId },
-        },
-        {
-          where: { id: cp.jobId, status: JOB_STATUS.PENDING },
-        },
-      );
-      if (updatedCount > 0) {
-        await resumeSavedJob(workflow, cp.jobId);
-      }
+      await settlePendingWorkflowJob({
+        workflow,
+        jobId: cp.jobId,
+        executionId: cp.executionId,
+        status: JOB_STATUS.RESOLVED,
+        result: { jobId: parentJobId, stepKey: cp.stepKey, childOperationId },
+      });
     } else {
       const errMsg =
         opRecord.errorProblem?.detail ||
@@ -257,23 +367,352 @@ export async function settleParentPipelineStepsForChildOperation(
         filterByTk: cp.id,
         values: {
           status: opRecord.state === 'CANCELLED' ? 'cancelled' : 'failed',
+          leaseExpiresAt: null,
           payload: { ...cp.payload, error: errMsg },
         },
       });
       await service.pipelineExecutor.failPipelineJob(parentJobId, errMsg, opRecord.state === 'CANCELLED');
-      const [updatedCount] = await workflow.db.getCollection('jobs').model.update(
-        {
-          status: opRecord.state === 'CANCELLED' ? JOB_STATUS.ABORTED : JOB_STATUS.ERROR,
-          result: { jobId: parentJobId, stepKey: cp.stepKey, error: errMsg },
-        },
-        {
-          where: { id: cp.jobId, status: JOB_STATUS.PENDING },
-        },
-      );
-      if (updatedCount > 0 && opRecord.state !== 'CANCELLED') {
-        await resumeSavedJob(workflow, cp.jobId);
-      }
+      await settlePendingWorkflowJob({
+        workflow,
+        jobId: cp.jobId,
+        executionId: cp.executionId,
+        status: opRecord.state === 'CANCELLED' ? JOB_STATUS.ABORTED : JOB_STATUS.ERROR,
+        result: { jobId: parentJobId, stepKey: cp.stepKey, error: errMsg },
+      });
     }
+  }
+}
+
+export async function executeAndSettleOpStep(params: {
+  workflow: WorkflowPlugin;
+  service: DocumentUnderstandingDomainService;
+  operationId: string;
+  executionId: ID;
+  jobId: ID;
+  ownerToken: string;
+  signal?: AbortSignal;
+  processor?: Processor;
+}): Promise<void> {
+  const { workflow, service, operationId, executionId, jobId, ownerToken, signal, processor } = params;
+  try {
+    const outcome = await runWithCheckpointHeartbeat(
+      workflow.db,
+      { scopeType: 'operation', scopeId: operationId, stepKey: 'execute', status: 'running' },
+      () => service.orchestrator.executeOperationDomain({ operationId, signal }),
+    );
+
+    await upsertCheckpoint(workflow.db, {
+      scopeType: 'operation',
+      scopeId: operationId,
+      stepKey: 'execute',
+      executionId: String(executionId),
+      jobId: String(jobId),
+      status: 'completed',
+      ownerToken,
+      leaseExpiresAt: null,
+      payload: outcome as unknown as Record<string, unknown>,
+    });
+
+    await settlePendingWorkflowJob({
+      workflow,
+      jobId,
+      executionId,
+      status: JOB_STATUS.RESOLVED,
+      result: {
+        operationId,
+        outcomeKind: outcome.kind,
+        model: outcome.usage.model,
+        inputTokens: outcome.usage.inputTokens,
+        outputTokens: outcome.usage.outputTokens,
+      },
+      processor,
+    });
+  } catch (error: unknown) {
+    const aborted = Boolean(signal?.aborted);
+    const message = error instanceof Error ? error.message : String(error);
+    await upsertCheckpoint(workflow.db, {
+      scopeType: 'operation',
+      scopeId: operationId,
+      stepKey: 'execute',
+      executionId: String(executionId),
+      jobId: String(jobId),
+      status: aborted ? 'cancelled' : 'failed',
+      ownerToken,
+      leaseExpiresAt: null,
+      payload: { error: message },
+    });
+    if (aborted) {
+      return;
+    }
+    await service.orchestrator.finalizeOperationFailed({ operationId, error });
+
+    await settlePendingWorkflowJob({
+      workflow,
+      jobId,
+      executionId,
+      status: JOB_STATUS.ERROR,
+      result: { operationId, error: message },
+      processor,
+    });
+  }
+}
+
+export async function settleHitlResumeExecution(params: {
+  workflow: WorkflowPlugin;
+  service: DocumentUnderstandingDomainService;
+  operationId: string;
+  executionId?: string | null;
+  hitlJobId: string;
+  nodeId?: ID | null;
+  workflowId?: ID | null;
+  resumedInput: Record<string, unknown>;
+  checkpointData?: Record<string, unknown>;
+  resumedBy?: string | null;
+  urlPrefix?: string;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const {
+    workflow,
+    service,
+    operationId,
+    executionId,
+    hitlJobId,
+    nodeId,
+    workflowId,
+    resumedInput,
+    checkpointData,
+    resumedBy,
+    urlPrefix,
+    signal,
+  } = params;
+
+  try {
+    const outcome = await runWithCheckpointHeartbeat(
+      workflow.db,
+      { scopeType: 'operation', scopeId: operationId, stepKey: 'hitl', status: 'resuming' },
+      () =>
+        service.orchestrator.executeOperationDomain({
+          operationId,
+          resumedInput,
+          checkpointData,
+          signal,
+        }),
+    );
+
+    await upsertCheckpoint(workflow.db, {
+      scopeType: 'operation',
+      scopeId: operationId,
+      stepKey: 'execute',
+      executionId: executionId ?? null,
+      status: 'completed',
+      leaseExpiresAt: null,
+      payload: outcome as unknown as Record<string, unknown>,
+    });
+
+    if (outcome.kind === 'waiting_input') {
+      await upsertCheckpoint(workflow.db, {
+        scopeType: 'operation',
+        scopeId: operationId,
+        stepKey: 'hitl',
+        executionId: executionId ?? null,
+        jobId: hitlJobId,
+        status: 'waiting_input',
+        leaseExpiresAt: null,
+        payload: {
+          waitId: outcome.waitState.waitId,
+          checkpointData: outcome.checkpointData,
+          waitState: outcome.waitState,
+          nodeId: nodeId ?? null,
+          workflowId: workflowId ?? null,
+        },
+      });
+      await service.orchestrator.markOperationWaitingInput({
+        operationId,
+        outcome,
+        urlPrefix,
+      });
+      if (executionId && workflowId != null) {
+        await ensureHitlTasksForOperation(workflow, {
+          operationId,
+          jobId: hitlJobId,
+          nodeId: nodeId ?? null,
+          executionId,
+          workflowId,
+          waitState: outcome.waitState,
+        });
+      }
+      return;
+    }
+
+    await upsertCheckpoint(workflow.db, {
+      scopeType: 'operation',
+      scopeId: operationId,
+      stepKey: 'hitl',
+      executionId: executionId ?? null,
+      jobId: hitlJobId,
+      status: 'completed',
+      leaseExpiresAt: null,
+      payload: {
+        resumedBy: resumedBy ?? null,
+        resumedAt: new Date().toISOString(),
+      },
+    });
+
+    await settlePendingWorkflowJob({
+      workflow,
+      jobId: hitlJobId,
+      executionId,
+      status: JOB_STATUS.RESOLVED,
+      result: { operationId, hitlRequired: true, resumed: true },
+    });
+  } catch (error: unknown) {
+    const aborted = Boolean(signal?.aborted);
+    const message = error instanceof Error ? error.message : String(error);
+    await upsertCheckpoint(workflow.db, {
+      scopeType: 'operation',
+      scopeId: operationId,
+      stepKey: 'hitl',
+      executionId: executionId ?? null,
+      jobId: hitlJobId,
+      status: aborted ? 'cancelled' : 'failed',
+      leaseExpiresAt: null,
+      payload: { error: message },
+    });
+    if (aborted) {
+      return;
+    }
+    await service.orchestrator.finalizeOperationFailed({
+      operationId,
+      error,
+      urlPrefix,
+    });
+    await settlePendingWorkflowJob({
+      workflow,
+      jobId: hitlJobId,
+      executionId,
+      status: JOB_STATUS.ERROR,
+      result: { operationId, error: message },
+    });
+  }
+}
+
+export async function executeAndSettlePipeStep(params: {
+  workflow: WorkflowPlugin;
+  service: DocumentUnderstandingDomainService;
+  jobId: number;
+  stepKey: string;
+  executionId: ID;
+  workflowJobId: ID;
+  ownerToken: string;
+  signal?: AbortSignal;
+  processor?: Processor;
+}): Promise<void> {
+  const { workflow, service, jobId, stepKey, executionId, workflowJobId, ownerToken, signal, processor } = params;
+  try {
+    const outcome = await runWithCheckpointHeartbeat(
+      workflow.db,
+      { scopeType: 'pipeline_job', scopeId: String(jobId), stepKey, status: 'running' },
+      () =>
+        service.pipelineExecutor.executePipelineStepDomain({
+          jobId,
+          stepKey,
+          signal,
+        }),
+    );
+
+    if (outcome.kind === 'waiting_child_op') {
+      await upsertCheckpoint(workflow.db, {
+        scopeType: 'pipeline_job',
+        scopeId: String(jobId),
+        stepKey,
+        executionId: String(executionId),
+        jobId: String(workflowJobId),
+        status: 'waiting_child_op',
+        ownerToken,
+        leaseExpiresAt: null,
+        payload: {
+          outputAlias: outcome.outputAlias,
+          childOperationId: outcome.childOperationId,
+        },
+      });
+      await settleParentPipelineStepsForChildOperation(workflow, service, outcome.childOperationId);
+      return;
+    }
+
+    if (outcome.kind === 'waiting_webhook') {
+      await upsertCheckpoint(workflow.db, {
+        scopeType: 'pipeline_job',
+        scopeId: String(jobId),
+        stepKey,
+        executionId: String(executionId),
+        jobId: String(workflowJobId),
+        status: 'waiting_webhook',
+        ownerToken,
+        leaseExpiresAt: null,
+        payload: {
+          outputAlias: outcome.outputAlias,
+          taskId: outcome.taskId,
+        },
+      });
+      return;
+    }
+
+    await upsertCheckpoint(workflow.db, {
+      scopeType: 'pipeline_job',
+      scopeId: String(jobId),
+      stepKey,
+      executionId: String(executionId),
+      jobId: String(workflowJobId),
+      status: 'completed',
+      ownerToken,
+      leaseExpiresAt: null,
+      payload: {
+        outputAlias: outcome.outputAlias,
+        skipped: outcome.kind === 'skipped',
+        responsePayload: outcome.kind === 'completed' ? outcome.responsePayload : null,
+      },
+    });
+
+    await settlePendingWorkflowJob({
+      workflow,
+      jobId: workflowJobId,
+      executionId,
+      status: JOB_STATUS.RESOLVED,
+      result: {
+        jobId,
+        stepKey,
+        skipped: outcome.kind === 'skipped',
+        ...(outcome.kind === 'completed' && outcome.operationId ? { operationId: outcome.operationId } : {}),
+      },
+      processor,
+    });
+  } catch (error: unknown) {
+    const aborted = Boolean(signal?.aborted);
+    const message = error instanceof Error ? error.message : String(error);
+    await upsertCheckpoint(workflow.db, {
+      scopeType: 'pipeline_job',
+      scopeId: String(jobId),
+      stepKey,
+      executionId: String(executionId),
+      jobId: String(workflowJobId),
+      status: aborted ? 'cancelled' : 'failed',
+      ownerToken,
+      leaseExpiresAt: null,
+      payload: { error: message },
+    });
+    await service.pipelineExecutor.failPipelineJob(jobId, message, aborted);
+    if (aborted) {
+      return;
+    }
+
+    await settlePendingWorkflowJob({
+      workflow,
+      jobId: workflowJobId,
+      executionId,
+      status: JOB_STATUS.ERROR,
+      result: { jobId, stepKey, error: message },
+      processor,
+    });
   }
 }
 
@@ -325,6 +764,13 @@ export class DuOpPrepareInstruction extends Instruction {
 }
 
 export class DuOpExecuteInstruction extends Instruction {
+  constructor(
+    workflow: WorkflowPlugin,
+    private readonly trackWork?: BackgroundWorkTracker,
+  ) {
+    super(workflow);
+  }
+
   async run(node: FlowNodeModel, prevJob: unknown, processor: Processor) {
     const { operationId } = parseOperationTriggerContext(processor);
     const service = resolveDomainService(this.workflow.app);
@@ -366,89 +812,36 @@ export class DuOpExecuteInstruction extends Instruction {
       jobId: String(job.id),
       status: 'running',
       ownerToken,
+      leaseExpiresAt: new Date(Date.now() + STEP_LEASE_MS),
     });
 
     const abort = processor.createBackgroundAbortHandle();
     await processor.exit();
 
-    const finish = async () => {
+    const runStep = async (signal: AbortSignal) => {
       try {
-        const outcome = await service.orchestrator.executeOperationDomain({
+        await executeAndSettleOpStep({
+          workflow: this.workflow,
+          service,
           operationId,
-          signal: abort.signal,
-        });
-
-        await upsertCheckpoint(this.workflow.db, {
-          scopeType: 'operation',
-          scopeId: operationId,
-          stepKey: 'execute',
-          executionId: String(processor.execution.id),
-          jobId: String(job.id),
-          status: 'completed',
+          executionId: processor.execution.id,
+          jobId: job.id,
           ownerToken,
-          payload: outcome as unknown as Record<string, unknown>,
+          signal,
+          processor,
         });
-
-        const [updatedCount] = await this.workflow.db.getCollection('jobs').model.update(
-          {
-            status: JOB_STATUS.RESOLVED,
-            result: {
-              operationId,
-              outcomeKind: outcome.kind,
-              model: outcome.usage.model,
-              inputTokens: outcome.usage.inputTokens,
-              outputTokens: outcome.usage.outputTokens,
-            },
-          },
-          {
-            where: {
-              id: job.id,
-              executionId: processor.execution.id,
-              status: JOB_STATUS.PENDING,
-            },
-          },
-        );
-        if (updatedCount > 0) {
-          await resumeSavedJob(this.workflow, job.id, processor);
-        }
-      } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        await upsertCheckpoint(this.workflow.db, {
-          scopeType: 'operation',
-          scopeId: operationId,
-          stepKey: 'execute',
-          executionId: String(processor.execution.id),
-          jobId: String(job.id),
-          status: abort.signal.aborted ? 'cancelled' : 'failed',
-          ownerToken,
-          payload: { error: message },
-        });
-        await service.orchestrator.finalizeOperationFailed({ operationId, error });
-
-        const [updatedCount] = await this.workflow.db.getCollection('jobs').model.update(
-          {
-            status: abort.signal.aborted ? JOB_STATUS.ABORTED : JOB_STATUS.ERROR,
-            result: { operationId, error: message },
-          },
-          {
-            where: {
-              id: job.id,
-              executionId: processor.execution.id,
-              status: JOB_STATUS.PENDING,
-            },
-          },
-        );
-        if (updatedCount > 0 && !abort.signal.aborted) {
-          await resumeSavedJob(this.workflow, job.id, processor);
-        }
       } finally {
         abort.dispose();
       }
     };
 
-    finish().catch((err: unknown) => {
-      processor.logger.error('Document Understanding execute step failed unexpectedly', err);
-    });
+    if (this.trackWork) {
+      this.trackWork(`op:${operationId}`, runStep, abort.signal);
+    } else {
+      runStep(abort.signal).catch((err: unknown) => {
+        processor.logger.error('Document Understanding execute step failed unexpectedly', err);
+      });
+    }
   }
 
   async resume(_node: FlowNodeModel, job: IJob, processor: Processor): Promise<IJob | void> {
@@ -509,18 +902,33 @@ export class DuOpHitlInstruction extends Instruction {
       executionId: String(processor.execution.id),
       jobId: String(job.id),
       status: 'waiting_input',
+      leaseExpiresAt: null,
       payload: {
         waitId: executeCp.payload.waitState.waitId,
         checkpointData: executeCp.payload.checkpointData,
+        waitState: executeCp.payload.waitState,
+        nodeId: node.id,
+        workflowId: processor.execution.workflowId,
       },
+    });
+
+    await processor.exit();
+
+    // Create Task Center todo rows and badge counters before transitioning `state = WAITING_INPUT`,
+    // so callers waking on `WAITING_INPUT` immediately observe both the pending job and Task Center tasks.
+    await ensureHitlTasksForOperation(this.workflow, {
+      operationId,
+      jobId: job.id,
+      nodeId: node.id,
+      executionId: processor.execution.id,
+      workflowId: processor.execution.workflowId,
+      waitState: executeCp.payload.waitState,
     });
 
     await service.orchestrator.markOperationWaitingInput({
       operationId,
       outcome: executeCp.payload,
     });
-
-    await processor.exit();
   }
 
   async resume(_node: FlowNodeModel, job: IJob, processor: Processor): Promise<IJob | void> {
@@ -624,6 +1032,13 @@ export class DuPipePrepareInstruction extends Instruction {
 }
 
 export class DuPipeStepInstruction extends Instruction {
+  constructor(
+    workflow: WorkflowPlugin,
+    private readonly trackWork?: BackgroundWorkTracker,
+  ) {
+    super(workflow);
+  }
+
   async run(node: FlowNodeModel, prevJob: unknown, processor: Processor) {
     const { jobId } = parsePipelineTriggerContext(processor);
     const parsedStepKey = processor.getParsedValue(node.config.stepKey, node.id);
@@ -667,128 +1082,37 @@ export class DuPipeStepInstruction extends Instruction {
       jobId: String(job.id),
       status: 'running',
       ownerToken,
+      leaseExpiresAt: new Date(Date.now() + STEP_LEASE_MS),
     });
 
     const abort = processor.createBackgroundAbortHandle();
     await processor.exit();
 
-    const finish = async () => {
+    const runStep = async (signal: AbortSignal) => {
       try {
-        const outcome = await service.pipelineExecutor.executePipelineStepDomain({
+        await executeAndSettlePipeStep({
+          workflow: this.workflow,
+          service,
           jobId,
           stepKey,
-          signal: abort.signal,
-        });
-
-        if (outcome.kind === 'waiting_child_op') {
-          await upsertCheckpoint(this.workflow.db, {
-            scopeType: 'pipeline_job',
-            scopeId: String(jobId),
-            stepKey,
-            executionId: String(processor.execution.id),
-            jobId: String(job.id),
-            status: 'waiting_child_op',
-            ownerToken,
-            payload: {
-              outputAlias: outcome.outputAlias,
-              childOperationId: outcome.childOperationId,
-            },
-          });
-          await settleParentPipelineStepsForChildOperation(this.workflow, service, outcome.childOperationId);
-          return;
-        }
-
-        if (outcome.kind === 'waiting_webhook') {
-          await upsertCheckpoint(this.workflow.db, {
-            scopeType: 'pipeline_job',
-            scopeId: String(jobId),
-            stepKey,
-            executionId: String(processor.execution.id),
-            jobId: String(job.id),
-            status: 'waiting_webhook',
-            ownerToken,
-            payload: {
-              outputAlias: outcome.outputAlias,
-              taskId: outcome.taskId,
-            },
-          });
-          return;
-        }
-
-        await upsertCheckpoint(this.workflow.db, {
-          scopeType: 'pipeline_job',
-          scopeId: String(jobId),
-          stepKey,
-          executionId: String(processor.execution.id),
-          jobId: String(job.id),
-          status: 'completed',
+          executionId: processor.execution.id,
+          workflowJobId: job.id,
           ownerToken,
-          payload: {
-            outputAlias: outcome.outputAlias,
-            skipped: outcome.kind === 'skipped',
-            responsePayload: outcome.kind === 'completed' ? outcome.responsePayload : null,
-          },
+          signal,
+          processor,
         });
-
-        const [updatedCount] = await this.workflow.db.getCollection('jobs').model.update(
-          {
-            status: JOB_STATUS.RESOLVED,
-            result: {
-              jobId,
-              stepKey,
-              skipped: outcome.kind === 'skipped',
-              ...(outcome.kind === 'completed' && outcome.operationId ? { operationId: outcome.operationId } : {}),
-            },
-          },
-          {
-            where: {
-              id: job.id,
-              executionId: processor.execution.id,
-              status: JOB_STATUS.PENDING,
-            },
-          },
-        );
-        if (updatedCount > 0) {
-          await resumeSavedJob(this.workflow, job.id, processor);
-        }
-      } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        await upsertCheckpoint(this.workflow.db, {
-          scopeType: 'pipeline_job',
-          scopeId: String(jobId),
-          stepKey,
-          executionId: String(processor.execution.id),
-          jobId: String(job.id),
-          status: abort.signal.aborted ? 'cancelled' : 'failed',
-          ownerToken,
-          payload: { error: message },
-        });
-        await service.pipelineExecutor.failPipelineJob(jobId, message, abort.signal.aborted);
-
-        const [updatedCount] = await this.workflow.db.getCollection('jobs').model.update(
-          {
-            status: abort.signal.aborted ? JOB_STATUS.ABORTED : JOB_STATUS.ERROR,
-            result: { jobId, stepKey, error: message },
-          },
-          {
-            where: {
-              id: job.id,
-              executionId: processor.execution.id,
-              status: JOB_STATUS.PENDING,
-            },
-          },
-        );
-        if (updatedCount > 0 && !abort.signal.aborted) {
-          await resumeSavedJob(this.workflow, job.id, processor);
-        }
       } finally {
         abort.dispose();
       }
     };
 
-    finish().catch((err: unknown) => {
-      processor.logger.error('Document Understanding pipeline step failed unexpectedly', err);
-    });
+    if (this.trackWork) {
+      this.trackWork(`pipe:${jobId}:${stepKey}`, runStep, abort.signal);
+    } else {
+      runStep(abort.signal).catch((err: unknown) => {
+        processor.logger.error('Document Understanding pipeline step failed unexpectedly', err);
+      });
+    }
   }
 
   async resume(_node: FlowNodeModel, job: IJob, processor: Processor): Promise<IJob | void> {

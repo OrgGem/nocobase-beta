@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, it, vi } from 'vitest';
+import { DU_HITL_TASK_TYPE } from '../../common/hitl-task-collection';
+import { duHitlTaskType } from '../HitlTasks';
+import PluginWorkflowDocumentUnderstandingClientV2 from '../plugin';
 import {
   DuOpExecuteClientInstruction,
   DuOpFinalizeClientInstruction,
@@ -52,5 +55,35 @@ describe('plugin-workflow-document-understanding client-v2 instructions', () => 
     for (const inst of instances) {
       expect(inst.isAvailable()).toBe(false);
     }
+  });
+
+  it('registers the du-hitl Task Center task type and collection metadata on client-v2', async () => {
+    const addProvider = vi.fn();
+    const registerTaskType = vi.fn();
+    const registerInstructionGroup = vi.fn();
+    const registerInstruction = vi.fn();
+
+    const plugin = new PluginWorkflowDocumentUnderstandingClientV2({}, {
+      addProvider,
+      pm: {
+        get: () => ({
+          registerInstructionGroup,
+          registerInstruction,
+          getInstruction: () => undefined,
+          registerTaskType,
+        }),
+      },
+    } as never);
+
+    await plugin.load();
+
+    expect(addProvider).toHaveBeenCalledTimes(1);
+    expect(registerTaskType).toHaveBeenCalledWith(DU_HITL_TASK_TYPE, duHitlTaskType);
+    expect(duHitlTaskType.collection).toBe('workflowDocumentUnderstanding');
+    expect(duHitlTaskType.action).toBe('tasks');
+    expect(duHitlTaskType.useActionParams?.('completed', 'workflow-du-operation-managed')).toEqual({
+      status: 'completed',
+      workflowKey: 'workflow-du-operation-managed',
+    });
   });
 });

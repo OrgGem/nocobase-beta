@@ -3,9 +3,15 @@
 import * as crypto from 'crypto';
 import { getApp } from '@nocobase/plugin-workflow-test';
 import type { MockServer } from '@nocobase/test';
-import { EXECUTION_STATUS } from '@nocobase/plugin-workflow';
+import { EXECUTION_STATUS, JOB_STATUS, type WorkflowModel } from '@nocobase/plugin-workflow';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import PluginDocumentUnderstandingServer from '../../../../plugin-document-understanding/src/server/plugin';
+import {
+  DocumentUnderstandingWorkflowInstruction,
+  reconcileUserWorkflowNodes,
+} from '../../../../plugin-document-understanding/src/server/workflow/DocumentUnderstandingInstruction';
 import {
   DU_RUNTIME_ACTIONS,
   type DuPrincipal,
@@ -13,6 +19,7 @@ import {
 import PluginWorkflowDocumentUnderstandingServer, {
   assertSafeOperationWorkflow,
   assertSafePipelineWorkflow,
+  DU_HITL_TASK_TYPE,
   WORKFLOW_OP_KEY,
   WORKFLOW_PIPE_KEY,
 } from '../index';
@@ -202,7 +209,7 @@ describe('Document Understanding managed native NocoBase Workflow Queue', () => 
     expect(jobs[0].timeline?.some((ev) => ev.stage === 'workflow_queue')).toBe(true);
   });
 
-  it('pauses on du_op_hitl for WAITING_INPUT and resumes via workflow.resume(job) to SUCCEEDED', async () => {
+  it('exposes HITL approvals in Task Center (du-hitl), updates counters, and resumes via Task Center or Gateway API', async () => {
     mockLlmInvoke.mockResolvedValue({
       content: JSON.stringify({ summary: 'Credit Approval Memo for Acme Corp', riskLevel: 'medium', findings: [] }),
       usage_metadata: { input_tokens: 25, output_tokens: 12 },
@@ -234,21 +241,52 @@ describe('Document Understanding managed native NocoBase Workflow Queue', () => 
     expect(waitingOp.waitState?.waitId).toBeTruthy();
     expect(waitingOp.executionId).toBeTruthy();
 
-    // While waiting for human review, the NocoBase workflow execution stays STARTED (0) with 1 PENDING hitl job
-    const execDuringWait = await app.db.getRepository('executions').findOne({
-      filterByTk: waitingOp.executionId ?? undefined,
+    // Verify NocoBase Task Center (`userWorkflowTasks` & `workflowDocumentUnderstanding:tasks`) shows the pending approval!
+    const taskCounterRow = await app.db.getRepository('userWorkflowTasks').findOne({
+      filter: { userId: adminUserId, type: DU_HITL_TASK_TYPE },
     });
-    expect(execDuringWait?.status).toBe(EXECUTION_STATUS.STARTED);
+    expect(taskCounterRow?.get('stats')).toMatchObject({ pending: 1 });
 
-    const resumeRes = await anonAgent
-      .post(`/api/du/v1/operations/${operationId}/resume`)
-      .set('Authorization', `Bearer ${apiKey}`)
-      .send({
+    const pendingListRes = await adminAgent.resource('workflowDocumentUnderstanding').tasks({
+      values: {},
+    });
+    expect(pendingListRes.status).toBe(200);
+    const pendingTasks = pendingListRes.body.data as Array<Record<string, unknown>>;
+    const myTask = pendingTasks.find((t) => t.operationId === operationId);
+    expect(myTask).toBeTruthy();
+    expect(myTask?.pending).toBe(true);
+
+    const taskDetailRes = await adminAgent.resource('workflowDocumentUnderstanding').task({
+      filterByTk: myTask?.id as number,
+    });
+    expect(taskDetailRes.status).toBe(200);
+    expect(taskDetailRes.body.data.waitId).toBe(waitingOp.waitState?.waitId);
+    expect(taskDetailRes.body.data.previewData).toBeTruthy();
+
+    // Explicit unprivileged role selection must be rejected with 403 rather than escalating to another assigned role
+    const restrictedAgent = app.agent();
+    await restrictedAgent.login((await app.db.getRepository('users').findOne({ filterByTk: adminUserId })) as never);
+    restrictedAgent.set('X-DU-Role', 'root');
+    const forbiddenRoleRes = await restrictedAgent.resource('workflowDocumentUnderstanding').submitTask({
+      filterByTk: myTask?.id as number,
+      values: {
         waitId: waitingOp.waitState?.waitId,
         expectedStateVersion: waitingOp.stateVersion,
-        input: { approved: true, note: 'Approved by Risk Officer' },
-      });
-    expect(resumeRes.status).toBe(202);
+        input: { approved: true, comment: 'Blocked cross-role fallback' },
+      },
+    });
+    expect(forbiddenRoleRes.status).toBe(403);
+
+    // Submit decision directly from NocoBase Task Center action!
+    const submitTaskRes = await adminAgent.resource('workflowDocumentUnderstanding').submitTask({
+      filterByTk: myTask?.id as number,
+      values: {
+        waitId: waitingOp.waitState?.waitId,
+        expectedStateVersion: waitingOp.stateVersion,
+        input: { approved: true, comment: 'Approved via Task Center' },
+      },
+    });
+    expect(submitTaskRes.status).toBe(202);
 
     const finalOp = await waitForCondition(
       () => duPlugin.service.orchestrator.getOperationRecordOrThrow('tenant-wf', operationId),
@@ -263,6 +301,22 @@ describe('Document Understanding managed native NocoBase Workflow Queue', () => 
       'workflow execution RESOLVED after HITL resume',
     );
     expect(execAfterResume?.status).toBe(EXECUTION_STATUS.RESOLVED);
+
+    // Task Center pending counter drops to 0 and completed list records the decision.
+    const updatedCounterRow = await app.db.getRepository('userWorkflowTasks').findOne({
+      filter: { userId: adminUserId, type: DU_HITL_TASK_TYPE },
+    });
+    expect(updatedCounterRow?.get('stats')).toMatchObject({ pending: 0 });
+
+    const completedListRes = await adminAgent.resource('workflowDocumentUnderstanding').tasks({
+      status: 'completed',
+    });
+    expect(completedListRes.status).toBe(200);
+    const settledTask = (completedListRes.body.data as Array<Record<string, unknown>>).find(
+      (t) => t.operationId === operationId,
+    );
+    expect(settledTask?.pending).toBe(false);
+    expect(settledTask?.decision).toBe('approve');
   });
 
   it('orchestrates multi-step pipelines through @nocobase/plugin-workflow-loop including webhook resume', async () => {
@@ -441,5 +495,327 @@ describe('Document Understanding managed native NocoBase Workflow Queue', () => 
     expect([EXECUTION_STATUS.ABORTED, EXECUTION_STATUS.CANCELED]).toContain(cancelledExec?.status);
     expect(cancelledExec?.reason).toBe('manual_cancel');
     releaseLlm?.();
+  });
+
+  it('links async user workflow document-understanding nodes durably and resumes via event or reconciler without RAM polling', async () => {
+    const sampleDir = resolve(process.cwd(), 'storage', 'uploads', 'du-async-user-wf-test');
+    const sampleFile = resolve(sampleDir, 'approval-doc.txt');
+    mkdirSync(sampleDir, { recursive: true });
+    writeFileSync(sampleFile, 'Board Resolution #88: Approve working capital line of $500,000.');
+
+    try {
+      mockLlmInvoke.mockResolvedValue({
+        content: JSON.stringify({ status: 'PASS', summary: 'Valid resolution', issues: [] }),
+        usage_metadata: { input_tokens: 30, output_tokens: 14 },
+      });
+
+      const workflowPlugin = app.pm.get('workflow') as {
+        trigger: (wf: WorkflowModel, ctx: Record<string, unknown>) => Promise<unknown>;
+      };
+
+      const userFlow = (await app.db.getRepository('workflows').create({
+        values: {
+          title: 'Async User Document Understanding Flow',
+          type: 'collection',
+          sync: false,
+          enabled: true,
+          config: { collection: 'users', mode: 1, condition: { id: { $eq: -999999 } } },
+        },
+      })) as WorkflowModel;
+
+      const duNode = await userFlow.createNode({
+        key: 'user_du_step',
+        type: 'document-understanding',
+        title: 'Run DU Review with HITL',
+        config: {
+          mode: 'business_action',
+          businessId: 'example-review',
+          action: 'review',
+          files: 'uploads/du-async-user-wf-test/approval-doc.txt',
+          inputJson: { requireApproval: true },
+          ignoreFail: false,
+        },
+      });
+
+      await duPlugin.service.updateConfig({
+        workflowActors: [
+          {
+            workflowKey: String(userFlow.get('key')),
+            userId: adminUserId,
+            roleName: testRoleName,
+          },
+        ],
+      });
+
+      await workflowPlugin.trigger(userFlow, { data: { id: adminUserId } });
+
+      // Wait until the user workflow creates a durable `user_workflow_node` checkpoint bound to a child operationId
+      const waitingNodeCp = await waitForCondition(
+        async () => {
+          const rows = await app.db.getRepository('doc_understanding_checkpoints').find({
+            filter: { scopeType: 'user_workflow_node', status: 'waiting' },
+            sort: ['-id'],
+          });
+          return rows[0]?.toJSON() as
+            | {
+                id: number;
+                jobId: string;
+                executionId: string;
+                payload?: { operationId?: string };
+              }
+            | undefined;
+        },
+        (cp) => Boolean(cp?.payload?.operationId),
+        'durable user_workflow_node checkpoint in waiting state',
+      );
+      const childOpId = String(waitingNodeCp?.payload?.operationId);
+
+      // Verify the user workflow `jobs` row stores the linked `operationId` while staying PENDING
+      const pendingUserJob = await app.db.getRepository('jobs').findOne({
+        filterByTk: waitingNodeCp?.jobId,
+      });
+      expect(pendingUserJob?.get('status')).toBe(JOB_STATUS.PENDING);
+      expect(pendingUserJob?.get('result')).toMatchObject({
+        stage: 'waiting_operation',
+        operationId: childOpId,
+      });
+
+      // Wait for child operation to reach WAITING_INPUT, then approve it via Task Center
+      const childWaitingOp = await waitForCondition(
+        () => duPlugin.service.orchestrator.getOperationRecordOrThrow('tenant-wf', childOpId),
+        (op) => op.state === 'WAITING_INPUT',
+        'child operation WAITING_INPUT',
+      );
+
+      const tasksRes = await adminAgent.resource('workflowDocumentUnderstanding').tasks({});
+      const childTask = (tasksRes.body.data as Array<Record<string, unknown>>).find((t) => t.operationId === childOpId);
+      expect(childTask).toBeTruthy();
+
+      const approveRes = await adminAgent.resource('workflowDocumentUnderstanding').submitTask({
+        filterByTk: childTask?.id as number,
+        values: {
+          waitId: childWaitingOp.waitState?.waitId,
+          expectedStateVersion: childWaitingOp.stateVersion,
+          input: { approved: true, comment: 'Looks good' },
+        },
+      });
+      expect(approveRes.status).toBe(202);
+
+      // Event hook automatically settles and resumes the outer user workflow execution to RESOLVED!
+      const resolvedUserExec = await waitForCondition(
+        () => app.db.getRepository('executions').findOne({ filterByTk: waitingNodeCp?.executionId }),
+        (ex) => ex?.status === EXECUTION_STATUS.RESOLVED,
+        'outer user workflow execution RESOLVED via event completion hook',
+      );
+      expect(resolvedUserExec?.status).toBe(EXECUTION_STATUS.RESOLVED);
+
+      const settledUserJob = await app.db.getRepository('jobs').findOne({
+        filterByTk: waitingNodeCp?.jobId,
+      });
+      expect(settledUserJob?.get('status')).toBe(JOB_STATUS.RESOLVED);
+      expect(settledUserJob?.get('result')).toMatchObject({
+        operationId: childOpId,
+        state: 'SUCCEEDED',
+      });
+
+      // Simulate a server crash where `user_workflow_node` stayed `waiting` with a PENDING job after child SUCCEEDED
+      const crashExec = await app.db.getRepository('executions').create({
+        values: {
+          workflowId: userFlow.id,
+          key: userFlow.get('key'),
+          status: EXECUTION_STATUS.STARTED,
+          context: { data: {} },
+        },
+      });
+      const crashJobId = Date.now() * 10 + 1;
+      const crashJob = await app.db.getRepository('jobs').create({
+        values: {
+          id: crashJobId,
+          executionId: crashExec.get('id'),
+          nodeId: duNode.id,
+          nodeKey: duNode.key,
+          status: JOB_STATUS.PENDING,
+          result: { stage: 'waiting_operation', operationId: childOpId },
+        },
+      });
+      await app.db.getRepository('doc_understanding_checkpoints').create({
+        values: {
+          scopeType: 'user_workflow_node',
+          scopeId: String(crashJob.get('id')),
+          stepKey: 'node',
+          executionId: String(crashExec.get('id')),
+          jobId: String(crashJob.get('id')),
+          status: 'waiting',
+          payload: {
+            workflowId: userFlow.id,
+            nodeId: duNode.id,
+            config: duNode.config,
+            ignoreFail: false,
+            targetKind: 'operation',
+            operationId: childOpId,
+            tenantId: 'tenant-wf',
+          },
+        },
+      });
+
+      await reconcileUserWorkflowNodes(app, duPlugin.service);
+
+      const recoveredUserExec = await waitForCondition(
+        () => app.db.getRepository('executions').findOne({ filterByTk: crashExec.get('id') }),
+        (ex) => ex?.status === EXECUTION_STATUS.RESOLVED,
+        'crashed user workflow execution recovered by reconciler',
+      );
+      expect(recoveredUserExec?.status).toBe(EXECUTION_STATUS.RESOLVED);
+
+      // Verify `ignoreFail: true` never overwrites JOB_STATUS.ABORTED in `resume()`
+      const instruction = new DocumentUnderstandingWorkflowInstruction({ app } as never);
+      const abortedJobMock = {
+        status: JOB_STATUS.ABORTED,
+        set: vi.fn(),
+      };
+      await instruction.resume({ config: { ignoreFail: true } } as never, abortedJobMock as never);
+      expect(abortedJobMock.set).not.toHaveBeenCalled();
+    } finally {
+      rmSync(sampleDir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers crashed in-flight managed operation steps with expired leases via reconciler', async () => {
+    mockLlmInvoke.mockResolvedValue({
+      content: JSON.stringify({ invoiceNumber: 'INV-RECOVERED-1', total: 990 }),
+      usage_metadata: { input_tokens: 20, output_tokens: 10 },
+    });
+
+    const art = await duPlugin.service.orchestrator.artifactStorage.createReadyArtifactFromBuffer({
+      tenantId: 'tenant-wf',
+      fileName: 'crash-recovery.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('Invoice INV-RECOVERED-1 Total $990'),
+      userId: adminUserId,
+    });
+
+    const status = await wfDuPlugin.getStatus();
+    const opWfId = String(status.operationWorkflow?.id);
+    const opNodes = await app.db.getRepository('flow_nodes').find({
+      filter: { workflowId: opWfId },
+    });
+    const prepareNode = opNodes.find((n) => n.get('key') === 'du_op_prepare');
+    const executeNode = opNodes.find((n) => n.get('key') === 'du_op_execute');
+    expect(prepareNode && executeNode).toBeTruthy();
+
+    const crashedOpId = `op-crash-${crypto.randomUUID()}`;
+    await app.db.getRepository('doc_understanding_checkpoints').create({
+      values: {
+        scopeType: 'operation',
+        scopeId: crashedOpId,
+        stepKey: 'input',
+        status: 'completed',
+        payload: {
+          input: { type: 'invoice' },
+          artifacts: [{ artifactId: art.artifactId, role: 'input' }],
+          _source: 'public_api',
+        },
+      },
+    });
+
+    // Insert already-RUNNING operation with non-null executionId so CollectionTrigger ignores or sees it owned
+    const fakeExec = await app.db.getRepository('executions').create({
+      values: {
+        workflowId: opWfId,
+        key: WORKFLOW_OP_KEY,
+        status: EXECUTION_STATUS.STARTED,
+        context: {
+          data: {
+            operationId: crashedOpId,
+            workflowKey: WORKFLOW_OP_KEY,
+            workflowRevisionId: opWfId,
+          },
+        },
+      },
+    });
+    const execIdStr = String(fakeExec.get('id'));
+
+    await app.db.getRepository('doc_understanding_operations').create({
+      values: {
+        operationId: crashedOpId,
+        tenantId: 'tenant-wf',
+        roleName: testRoleName,
+        authType: 'nocobase_api_key',
+        businessId: 'document-core',
+        businessVersion: '2.0.0',
+        action: 'extract',
+        variant: 'invoice',
+        state: 'RUNNING',
+        stateVersion: 2,
+        workflowKey: WORKFLOW_OP_KEY,
+        workflowRevisionId: opWfId,
+        executionId: execIdStr,
+        documentInputPlan: {
+          kind: 'documentInputPlan',
+          schemaVersion: 1,
+          items: [
+            {
+              artifactId: art.artifactId,
+              fileName: art.fileName,
+              mimeType: art.mimeType,
+              selection: { kind: 'all' },
+            },
+          ],
+        },
+      },
+    });
+
+    const prepJobId = Date.now() * 10 + 2;
+    const crashedExecJobId = Date.now() * 10 + 3;
+    const prepJob = await app.db.getRepository('jobs').create({
+      values: {
+        id: prepJobId,
+        executionId: fakeExec.get('id'),
+        nodeId: prepareNode?.get('id'),
+        nodeKey: 'du_op_prepare',
+        status: JOB_STATUS.RESOLVED,
+        result: { operationId: crashedOpId, executionId: execIdStr, stage: 'prepared' },
+      },
+    });
+    const crashedExecJob = await app.db.getRepository('jobs').create({
+      values: {
+        id: crashedExecJobId,
+        executionId: fakeExec.get('id'),
+        nodeId: executeNode?.get('id'),
+        nodeKey: 'du_op_execute',
+        upstreamId: prepJob.get('id'),
+        status: JOB_STATUS.PENDING,
+        result: { operationId: crashedOpId, stage: 'executing' },
+      },
+    });
+
+    await app.db.getRepository('doc_understanding_checkpoints').create({
+      values: {
+        scopeType: 'operation',
+        scopeId: crashedOpId,
+        stepKey: 'execute',
+        executionId: execIdStr,
+        jobId: String(crashedExecJob.get('id')),
+        status: 'running',
+        ownerToken: 'dead-process-token',
+        leaseExpiresAt: new Date(Date.now() - 120_000),
+      },
+    });
+
+    await (wfDuPlugin as unknown as { reconcile(): Promise<void> }).reconcile();
+
+    const recoveredOp = await waitForCondition(
+      () => duPlugin.service.orchestrator.getOperationRecordOrThrow('tenant-wf', crashedOpId),
+      (op) => op.state === 'SUCCEEDED',
+      'crashed RUNNING operation recovered to SUCCEEDED by reconciler',
+    );
+    expect(recoveredOp.outputPayload?.data).toMatchObject({ invoiceNumber: 'INV-RECOVERED-1' });
+
+    const recoveredWfExec = await waitForCondition(
+      () => app.db.getRepository('executions').findOne({ filterByTk: fakeExec.get('id') }),
+      (ex) => ex?.status === EXECUTION_STATUS.RESOLVED,
+      'crashed managed workflow execution RESOLVED',
+    );
+    expect(recoveredWfExec?.status).toBe(EXECUTION_STATUS.RESOLVED);
   });
 });

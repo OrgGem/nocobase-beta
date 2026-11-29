@@ -168,6 +168,7 @@ export class PipelineExecutor {
   private readonly nodeId: string;
   private readonly orchestrator?: OperationOrchestrator;
   private readonly getWorkflowAdapter: () => WorkflowQueueAdapter | undefined;
+  private readonly onJobSettled?: (jobId: number) => Promise<void>;
 
   constructor(
     db: Database,
@@ -176,6 +177,7 @@ export class PipelineExecutor {
     nodeId = '',
     orchestrator?: OperationOrchestrator,
     getWorkflowAdapter: () => WorkflowQueueAdapter | undefined = () => undefined,
+    onJobSettled?: (jobId: number) => Promise<void>,
   ) {
     this.db = db;
     this.apiClient = apiClient;
@@ -183,6 +185,7 @@ export class PipelineExecutor {
     this.nodeId = nodeId;
     this.orchestrator = orchestrator;
     this.getWorkflowAdapter = getWorkflowAdapter;
+    this.onJobSettled = onJobSettled;
   }
 
   private requireWorkflowAdapter(): WorkflowQueueAdapter {
@@ -930,6 +933,8 @@ export class PipelineExecutor {
       },
     });
 
+    await this.onJobSettled?.(jobId).catch(() => undefined);
+
     return {
       jobId,
       status: 'completed',
@@ -963,6 +968,8 @@ export class PipelineExecutor {
         leaseExpiresAt: null,
       },
     });
+
+    await this.onJobSettled?.(jobId).catch(() => undefined);
   }
 
   resolveMapping(mapping: Record<string, unknown>, context: ExecutionContext): Record<string, unknown> {

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { EXECUTION_STATUS } from '@nocobase/plugin-workflow';
+import type { Model, Transaction } from '@nocobase/database';
 import { Plugin } from '@nocobase/server';
 import { DU_RUNTIME_ACTIONS } from './services/DuAccessService';
 import type WorkflowPlugin from '@nocobase/plugin-workflow';
@@ -9,7 +11,11 @@ import { defineActions } from './actions';
 import { createDynamicPipelineToolsProvider } from './tools/document-understanding-tool';
 import { seedDugateEndpoints } from './dugate-seed';
 import { createDuDisableBodyParserMiddleware, createDuGatewayRouter } from './routes/du-gateway-router';
-import { DocumentUnderstandingWorkflowInstruction } from './workflow/DocumentUnderstandingInstruction';
+import {
+  cancelUserWorkflowNodesByExecution,
+  DocumentUnderstandingWorkflowInstruction,
+  reconcileUserWorkflowNodes,
+} from './workflow/DocumentUnderstandingInstruction';
 
 type DynamicToolsProvider = ReturnType<typeof createDynamicPipelineToolsProvider>;
 
@@ -33,9 +39,39 @@ export class PluginDocumentUnderstandingServer extends Plugin {
   public service!: DocumentUnderstandingService;
   private aiToolsRegistered = false;
   private startupCompleted = false;
+  private userWfTimer: NodeJS.Timeout | null = null;
+  private userWfReconciling?: Promise<void>;
   private readonly handleAfterStart = async () => {
     this.registerAITools();
     await this.afterStart();
+  };
+  private readonly handleExecutionAfterUpdate = async (
+    execution: Model,
+    options?: { transaction?: Transaction & { afterCommit?: (fn: () => void) => void } },
+  ) => {
+    const status = Number(execution.get('status'));
+    if (status !== EXECUTION_STATUS.CANCELED && status !== EXECUTION_STATUS.ABORTED) return;
+    const executionId = execution.get('id') as string | number | undefined;
+    if (executionId == null) return;
+    const runCancel = () => {
+      cancelUserWorkflowNodesByExecution(this.app, this.service, executionId).catch(() => undefined);
+    };
+    if (options?.transaction?.afterCommit) {
+      options.transaction.afterCommit(runCancel);
+    } else {
+      runCancel();
+    }
+  };
+  private readonly tickUserWorkflowNodes = () => {
+    if (this.userWfReconciling) return this.userWfReconciling;
+    this.userWfReconciling = reconcileUserWorkflowNodes(this.app, this.service)
+      .catch((err: unknown) => {
+        this.app.logger.warn('Document Understanding user-workflow node reconciler warning:', err);
+      })
+      .finally(() => {
+        this.userWfReconciling = undefined;
+      });
+    return this.userWfReconciling;
   };
 
   async afterAdd() {}
@@ -103,6 +139,9 @@ export class PluginDocumentUnderstandingServer extends Plugin {
 
     // 3. Register NocoBase Workflow Instruction node (graceful when plugin-workflow is present)
     this.registerWorkflowInstruction();
+    if (this.db.getCollection('executions')) {
+      this.db.on('executions.afterUpdate', this.handleExecutionAfterUpdate);
+    }
 
     // 4. Register Dynamic AI tools & startup catalog migration on app `afterStart`
     this.registerAITools();
@@ -206,6 +245,11 @@ export class PluginDocumentUnderstandingServer extends Plugin {
       await seedDugateEndpoints(this.db);
       // Backfill any historical operations not yet mirrored into unified Jobs history
       await this.service.orchestrator.historyLedger.backfillMissingOperations();
+      await this.tickUserWorkflowNodes();
+      if (!this.userWfTimer) {
+        this.userWfTimer = setInterval(this.tickUserWorkflowNodes, 30_000);
+        this.userWfTimer.unref?.();
+      }
     } catch (err) {
       this.startupCompleted = false;
       this.app.logger.warn('Document Understanding startup initialization / catalog sync warning:', err);
@@ -229,8 +273,14 @@ export class PluginDocumentUnderstandingServer extends Plugin {
   async remove() {}
 
   async beforeStop() {
+    this.db.off?.('executions.afterUpdate', this.handleExecutionAfterUpdate);
     this.app.off?.('afterStart', this.handleAfterStart);
     this.app.removeListener?.('afterStart', this.handleAfterStart);
+    if (this.userWfTimer) {
+      clearInterval(this.userWfTimer);
+      this.userWfTimer = null;
+    }
+    await this.userWfReconciling;
     this.startupCompleted = false;
     this.service?.destroy();
     const runtimeState = this.app as typeof this.app & DocumentToolRuntimeState;

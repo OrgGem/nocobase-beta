@@ -38,6 +38,7 @@ import { ArtifactStorageService, DuHttpError, type ArtifactRecord } from './Arti
 import { BuiltinBusinessEngine } from './BuiltinBusinessEngine';
 import { ExternalDuReworkClient } from './ExternalDuReworkClient';
 import { RunHistoryLedger } from './RunHistoryLedger';
+import { settleUserWorkflowNodesForOperation } from '../workflow/DocumentUnderstandingInstruction';
 
 const OPERATIONS_COLLECTION = 'doc_understanding_operations';
 const ARTIFACTS_COLLECTION = 'doc_understanding_artifacts';
@@ -1014,6 +1015,7 @@ export class OperationOrchestrator {
       parentJobId: privateSub._parentJobId,
       state: 'SUCCEEDED',
     });
+    await settleUserWorkflowNodesForOperation(this.app, undefined, params.operationId).catch(() => undefined);
   }
 
   async finalizeOperationFailed(params: {
@@ -1080,6 +1082,7 @@ export class OperationOrchestrator {
       parentJobId: privateSub._parentJobId,
       state: targetState,
     });
+    await settleUserWorkflowNodesForOperation(this.app, undefined, params.operationId).catch(() => undefined);
   }
 
   private async transitionOperation(operationId: string, patch: Partial<OperationRecord>): Promise<void> {
@@ -1383,6 +1386,7 @@ export class OperationOrchestrator {
         state: 'CANCELLED',
       });
     }
+    await settleUserWorkflowNodesForOperation(this.app, undefined, operationId).catch(() => undefined);
 
     const updated = await this.getOperationRecordOrThrow(tenantId, operationId);
     return {

@@ -123,9 +123,20 @@ export interface DomainOperationRecord {
   errorProblem?: { detail?: string; title?: string } | null;
 }
 
+export interface DomainPrincipalLike {
+  tenantId: string;
+  roleName: string;
+  userId: number;
+  kind: string;
+}
+
 export interface DocumentUnderstandingDomainService {
   ensureInitialized(): Promise<void>;
   registerWorkflowAdapter(adapter?: WorkflowQueueAdapter): void;
+  access: {
+    forIdentity(userId: number, roleName: unknown, kind: 'nocobase_user'): Promise<DomainPrincipalLike>;
+    applyDefaults(principal: DomainPrincipalLike, input: Record<string, unknown>): Record<string, unknown>;
+  };
   orchestrator: {
     getOperationRecordOrThrow(tenantId: string, operationId: string): Promise<DomainOperationRecord>;
     markOperationRunning(operationId: string, executionId: string): Promise<void>;
@@ -152,6 +163,16 @@ export interface DocumentUnderstandingDomainService {
       urlPrefix?: string;
     }): Promise<void>;
     cancelOperation(tenantId: string, operationId: string): Promise<unknown>;
+    resumeOperation(params: {
+      tenantId: string;
+      operationId: string;
+      waitId?: string;
+      expectedStateVersion?: number;
+      input: Record<string, unknown>;
+      resumedBy?: string;
+      principal?: DomainPrincipalLike;
+      urlPrefix?: string;
+    }): Promise<unknown>;
   };
   pipelineExecutor: {
     preparePipelineJob(jobId: number, executionId: string): Promise<{ stepKeys: string[]; pipelineName: string }>;
