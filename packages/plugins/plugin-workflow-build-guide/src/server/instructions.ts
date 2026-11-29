@@ -488,7 +488,7 @@ async function hasUnconsumedLinearCheckpoint(
   if (!artifact) return false;
 
   const downstreamCount = await workflow.db.getRepository('jobs').count({
-    filter: { executionId, upstreamId: job.id },
+    filter: { executionId, upstreamId: String(job.id) },
   });
   return Number(downstreamCount) === 0;
 }

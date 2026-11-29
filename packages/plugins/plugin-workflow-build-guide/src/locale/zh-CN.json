@@ -12,5 +12,6 @@
   "Chapter keys": "章节键",
   "Publish guide": "发布指南",
   "Validate and publish the complete guide.": "验证并发布完整指南。",
-  "This managed step validates and publishes the complete guide for its current run.": "此托管步骤会验证并发布当前运行的完整指南。"
+  "This managed step validates and publishes the complete guide for its current run.": "此托管步骤会验证并发布当前运行的完整指南。",
+  "Enable the Build Guide plugin before setting up its workflow.": "请先启用指南构建插件，再配置工作流。"
 }

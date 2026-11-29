@@ -48,12 +48,24 @@ function requireRoot(ctx: Context) {
 export default class PluginWorkflowBuildGuideServer extends Plugin {
   private timer: NodeJS.Timeout | null = null;
   private reconciling = false;
+  private reconciliation?: Promise<void>;
+  private stopping = false;
+
+  private domainAvailable() {
+    return Boolean(
+      this.app.pm.get('plugin-build-guide-block') &&
+        ['aiBuildGuideSpaces', 'aiBuildGuideRuns', 'aiBuildGuideRunSteps', 'aiBuildGuideRunArtifacts'].every((name) =>
+          this.db.getCollection(name),
+        ),
+    );
+  }
 
   private workflowPlugin() {
     return this.app.pm.get('workflow') as WorkflowPlugin | undefined;
   }
 
   async getActiveRevision(): Promise<WorkflowRevision | null> {
+    if (!this.domainAvailable()) return null;
     const revisions = await this.db.getRepository('workflows').find({
       filter: { key: WORKFLOW_KEY, enabled: true },
       sort: ['-id'],
@@ -392,7 +404,7 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
   }
 
   private async reconcile() {
-    if (this.reconciling) return;
+    if (this.reconciling || this.stopping || !this.domainAvailable()) return;
     const workflow = this.workflowPlugin();
     if (!workflow) return;
     this.reconciling = true;
@@ -405,6 +417,7 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
       });
 
       for (const runRecord of publishCheckpoints) {
+        if (this.stopping) return;
         const run = {
           id: runRecord.id as ID,
           workflowRevisionId: runRecord.get('workflowRevisionId') as ID,
@@ -439,6 +452,7 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
       }
 
       for (const runRecord of activeRuns) {
+        if (this.stopping) return;
         const run = {
           id: runRecord.id as ID,
           spaceId: runRecord.get('spaceId') as ID,
@@ -563,6 +577,7 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
     } catch (error) {
       this.log.error('Build Guide workflow reconciliation failed', {
         errorName: error instanceof Error ? error.name : 'Error',
+        message: error instanceof Error ? error.message : String(error),
       });
     } finally {
       this.reconciling = false;
@@ -582,11 +597,24 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
       actions: {
         status: async (ctx, next) => {
           requireRoot(ctx as Context);
-          ctx.body = { workflowKey: WORKFLOW_KEY, revision: await this.getActiveRevision() };
+          ctx.body = {
+            workflowKey: WORKFLOW_KEY,
+            revision: await this.getActiveRevision(),
+            blockers: this.domainAvailable() ? [] : ['build_guide_unavailable'],
+          };
           await next();
         },
         setup: async (ctx, next) => {
           requireRoot(ctx as Context);
+          if (!this.domainAvailable()) {
+            ctx.throw(
+              503,
+              ctx.t('Enable the Build Guide plugin before setting up its workflow.', {
+                ns: 'plugin-workflow-build-guide',
+              }),
+            );
+            return;
+          }
           const plugin = this.workflowPlugin();
           if (!plugin) {
             ctx.throw(503, ctx.t('Workflow plugin is unavailable', { ns: 'plugin-workflow-build-guide' }));
@@ -608,20 +636,43 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
       name: 'pm.plugin-workflow-build-guide.manage',
       actions: ['workflowBuildGuide:status', 'workflowBuildGuide:setup'],
     });
-    this.app.on('afterStart', async () => {
-      await this.reconcile();
-      if (!this.timer) {
-        this.timer = setInterval(() => {
-          this.reconcile();
-        }, 30_000);
-      }
-    });
-    this.app.on('beforeStop', () => this.stop());
-    this.app.on('beforeDestroy', () => this.stop());
+    this.app.on('afterStart', this.start);
+    this.app.prependListener('beforeStop', this.stop);
+    this.app.on('beforeDestroy', this.dispose);
   }
 
-  private stop() {
+  private tick = () => {
+    if (this.stopping || this.reconciliation || !this.workflowPlugin()?.serving()) return;
+    this.reconciliation = this.reconcile().finally(() => {
+      this.reconciliation = undefined;
+    });
+    return this.reconciliation;
+  };
+
+  private start = async () => {
+    this.stopping = false;
+    await this.tick();
+    if (!this.stopping && !this.timer) {
+      this.timer = setInterval(this.tick, 30_000);
+      this.timer.unref();
+    }
+  };
+
+  private stop = async () => {
+    this.stopping = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    await this.reconciliation;
+  };
+
+  private dispose = async () => {
+    this.app.off('afterStart', this.start);
+    this.app.off('beforeStop', this.stop);
+    this.app.off('beforeDestroy', this.dispose);
+    await this.stop();
+  };
+
+  async beforeDisable() {
+    await this.dispose();
   }
 }

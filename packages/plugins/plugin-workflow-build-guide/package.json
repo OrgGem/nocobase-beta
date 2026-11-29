@@ -4,13 +4,29 @@
   "displayName.zh-CN": "指南构建工作流",
   "displayName.vi-VN": "Luồng tạo hướng dẫn",
   "description": "Managed native Workflow integration for Build Guide generation.",
-  "version": "0.1.2",
+  "version": "0.2.1",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
-  "keywords": ["NocoBase", "Workflow", "AI", "Build Guide"],
-  "files": ["dist", "src", "client.js", "client-v2.js", "server.js", "client.d.ts", "client-v2.d.ts", "server.d.ts"],
+  "keywords": [
+    "NocoBase",
+    "Workflow",
+    "AI",
+    "Build Guide"
+  ],
+  "files": [
+    "dist",
+    "src",
+    "client.js",
+    "client-v2.js",
+    "server.js",
+    "client.d.ts",
+    "client-v2.d.ts",
+    "server.d.ts"
+  ],
   "nocobase": {
-    "supportedVersions": [">=2.2.40 <3.0.0"],
+    "supportedVersions": [
+      ">=2.2.40 <3.0.0"
+    ],
     "editionLevel": 0
   },
   "peerDependencies": {
@@ -24,6 +40,6 @@
     "@nocobase/plugin-ai": ">=2.2.40 <3.0.0",
     "@nocobase/plugin-workflow": ">=2.2.40 <3.0.0",
     "@nocobase/plugin-workflow-loop": ">=2.2.40 <3.0.0",
-    "plugin-build-guide-block": "^1.1.15"
+    "plugin-build-guide-block": "^1.2.0"
   }
 }

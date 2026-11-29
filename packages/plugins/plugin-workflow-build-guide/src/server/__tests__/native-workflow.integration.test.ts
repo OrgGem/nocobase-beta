@@ -151,6 +151,56 @@ describe('Build Guide managed native Workflow execution', () => {
     await app?.destroy();
   });
 
+  it('reports the missing domain without querying unregistered collections', async () => {
+    const plugin = app.pm.get('plugin-workflow-build-guide') as PluginWorkflowBuildGuideServer;
+    const originalGet = app.pm.get.bind(app.pm);
+    const lookup = vi
+      .spyOn(app.pm, 'get')
+      .mockImplementation((name) => (name === 'plugin-build-guide-block' ? undefined : originalGet(name)));
+    const query = vi.spyOn(app.db, 'getRepository');
+    try {
+      expect(await plugin.getActiveRevision()).toBeNull();
+      await (plugin as unknown as { reconcile(): Promise<void> }).reconcile();
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+      lookup.mockRestore();
+    }
+  });
+
+  it('drains reconciliation before stopping and removes its timer', async () => {
+    const plugin = app.pm.get('plugin-workflow-build-guide') as unknown as {
+      tick(): Promise<void>;
+      stop(): Promise<void>;
+      reconcile(): Promise<void>;
+      stopping: boolean;
+      timer: NodeJS.Timeout | null;
+    };
+    const gate = createDeferred();
+    const reconcile = vi.spyOn(plugin, 'reconcile').mockReturnValue(gate.promise);
+    const workflow = app.pm.get('workflow') as WorkflowPlugin;
+    const serving = vi.spyOn(workflow, 'serving').mockReturnValue(true);
+    try {
+      const pending = plugin.tick();
+      let stopped = false;
+      expect(app.listeners('beforeStop')).toContain(plugin.stop);
+      const stopping = plugin.stop().then(() => {
+        stopped = true;
+      });
+      await Promise.resolve();
+      expect(stopped).toBe(false);
+      gate.resolve();
+      await Promise.all([pending, stopping]);
+      expect(plugin.timer).toBeNull();
+      expect(plugin.stopping).toBe(true);
+    } finally {
+      gate.resolve();
+      reconcile.mockRestore();
+      serving.mockRestore();
+      plugin.stopping = false;
+    }
+  });
+
   it('builds and publishes two chapters through the native loop workflow', async () => {
     const admin = await app.db.getRepository('users').findOne();
     if (!admin) throw new Error('The disposable test database has no root user');
@@ -163,7 +213,7 @@ describe('Build Guide managed native Workflow execution', () => {
     const space = await app.db.getRepository('aiBuildGuideSpaces').create({
       values: {
         title: 'Native workflow fixture',
-        engine: 'workflow',
+        engine: 'legacy',
         llmService,
         model: llmModel,
         systemPrompt: 'PRIVATE-PROMPT-MUST-NOT-LEAK',
@@ -176,6 +226,7 @@ describe('Build Guide managed native Workflow execution', () => {
     const spaceId = String(space.get('id'));
     const build = await agent.resource('aiBuildGuideSpaces').build({ filterByTk: spaceId });
     expect(build.status).toBe(200);
+    expect((await app.db.getRepository('aiBuildGuideSpaces').findById(spaceId))?.get('engine')).toBe('workflow');
     const runId: unknown = build.body.data?.runId;
     expect(typeof runId).toBe('string');
 

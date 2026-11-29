@@ -12,5 +12,6 @@
   "Chapter keys": "Chapter keys",
   "Publish guide": "Publish guide",
   "Validate and publish the complete guide.": "Validate and publish the complete guide.",
-  "This managed step validates and publishes the complete guide for its current run.": "This managed step validates and publishes the complete guide for its current run."
+  "This managed step validates and publishes the complete guide for its current run.": "This managed step validates and publishes the complete guide for its current run.",
+  "Enable the Build Guide plugin before setting up its workflow.": "Enable the Build Guide plugin before setting up its workflow."
 }
