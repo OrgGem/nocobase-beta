@@ -8,8 +8,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BuildUITemplateManager,
   isSelectableCollection,
+  resolveCollectionTitle,
   resolveTemplateLibraryRoutePath,
 } from '../BuildUITemplateManager';
+import { BuildUITemplateManager as LegacyReExportedManager } from '../../client/BuildUITemplateManager';
+import { PluginBuildUiTemplateClient } from '../plugin';
 
 const mocks = vi.hoisted(() => {
   const spaceApi = {
@@ -28,6 +31,12 @@ const mocks = vi.hoisted(() => {
   };
   const navigate = vi.fn();
   const getRoutePath = vi.fn((name: string) => `/admin/settings/${name.replaceAll('.', '/')}`);
+  const flowContextT = vi.fn((value: string) => {
+    if (value === '{{t("Users")}}') {
+      return 'Người dùng';
+    }
+    return value;
+  });
   const apiClient = {
     resource: vi.fn((name: string) => {
       if (name === 'aiBuildUiTemplateSpaces') return spaceApi;
@@ -35,17 +44,37 @@ const mocks = vi.hoisted(() => {
       return aiApi;
     }),
   };
-  const t = (key: string, values?: Record<string, string | number>) =>
-    values ? key.replace(/\{\{(\w+)\}\}/g, (_match, k: string) => String(values[k])) : key;
+  const t = (key: string, values?: Record<string, unknown>) =>
+    values
+      ? key.replace(/\{\{(\w+)\}\}/g, (_match, k: string) => (values[k] !== undefined ? String(values[k]) : `{{${k}}}`))
+      : key;
 
-  return { spaceApi, collectionApi, aiApi, navigate, getRoutePath, apiClient, t };
+  class MockPluginBase {
+    options: Record<string, unknown>;
+    app: Record<string, unknown>;
+    pluginSettingsManager: Record<string, unknown>;
+
+    constructor(options: Record<string, unknown>, app: Record<string, unknown>) {
+      this.options = options;
+      this.app = app;
+      this.pluginSettingsManager = (app.pluginSettingsManager as Record<string, unknown>) || {};
+    }
+
+    t(text: string) {
+      return text;
+    }
+  }
+
+  return { spaceApi, collectionApi, aiApi, navigate, getRoutePath, flowContextT, apiClient, t, MockPluginBase };
 });
 
 vi.mock('@nocobase/client-v2', () => ({
+  Plugin: mocks.MockPluginBase,
   useApp: () => ({
     apiClient: mocks.apiClient,
     router: { navigate: mocks.navigate },
     pluginSettingsManager: { getRoutePath: mocks.getRoutePath },
+    flowEngine: { context: { t: mocks.flowContextT } },
   }),
 }));
 
@@ -53,7 +82,7 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: mocks.t }),
 }));
 
-describe('BuildUITemplateManager', () => {
+describe('client-v2 BuildUITemplateManager & PluginBuildUiTemplateClient', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -93,7 +122,7 @@ describe('BuildUITemplateManager', () => {
         ],
       },
     });
-    mocks.collectionApi.list.mockResolvedValue({ data: { data: [] } });
+    mocks.collectionApi.list.mockResolvedValue({ data: { data: [{ name: 'users', title: '{{t("Users")}}' }] } });
     mocks.aiApi.listLLMServices.mockResolvedValue({ data: { data: [{ name: 'openai', title: 'OpenAI' }] } });
 
     render(
@@ -105,7 +134,6 @@ describe('BuildUITemplateManager', () => {
     expect(await screen.findByText('Order Block Space')).toBeTruthy();
     expect(await screen.findByText('Order Popup Space')).toBeTruthy();
 
-    // Allow microtasks and additional renders to settle and verify no runaway loop occurs
     await new Promise((resolve) => setTimeout(resolve, 100));
 
     expect(mocks.spaceApi.list).toHaveBeenCalledTimes(1);
@@ -124,7 +152,7 @@ describe('BuildUITemplateManager', () => {
     expect(mocks.navigate).toHaveBeenCalledWith('/admin/settings/ui-templates/popup');
   });
 
-  it('filters out Build Guide, FlowModel, hidden, and system collections while keeping business collections beyond 20', () => {
+  it('filters out Build Guide, FlowModel, hidden, and system collections while resolving {{t(...)}} collection titles', () => {
     const rawCollections = [
       { name: 'aiBuildGuideRuns', title: 'Guide Runs' },
       { name: 'aiBuildGuideSpaces', title: 'Guide Spaces' },
@@ -145,8 +173,60 @@ describe('BuildUITemplateManager', () => {
     expect(selectable.some((c) => c.name === 'aiBuildUiTemplateSpaces')).toBe(false);
     expect(selectable.some((c) => c.name === 'business_col_22')).toBe(true);
 
+    expect(
+      resolveCollectionTitle('{{t("Users")}}', { flowEngine: { context: { t: mocks.flowContextT } } }, mocks.t),
+    ).toBe('Người dùng');
+    expect(resolveCollectionTitle('{{t("Roles", { ns: "acl" })}}', {}, (key) => `Translated:${key}`)).toBe(
+      'Translated:Roles',
+    );
+    expect(resolveCollectionTitle('Orders', {}, mocks.t)).toBe('Orders');
+
     const fallbackPopupRoute = resolveTemplateLibraryRoutePath({}, 'popup');
     expect(fallbackPopupRoute.routePath).toBe('/admin/settings/ui-templates/popup');
+  });
+
+  it('registers client-v2 settings menu, tab loader, setPluginSettingsLink, and preserves v1 -> v2 re-export', async () => {
+    expect(LegacyReExportedManager).toBe(BuildUITemplateManager);
+
+    const addMenuItem = vi.fn();
+    const addPageTabItem = vi.fn();
+    const setPluginSettingsLink = vi.fn();
+
+    const plugin = new PluginBuildUiTemplateClient(
+      { name: 'plugin-build-ui-template', packageName: 'plugin-build-ui-template' } as never,
+      {
+        pluginSettingsManager: {
+          addMenuItem,
+          addPageTabItem,
+          setPluginSettingsLink,
+        },
+      } as never,
+    );
+
+    await plugin.load();
+
+    expect(addMenuItem).toHaveBeenCalledWith(
+      expect.objectContaining({
+        key: 'ai-build-ui-template',
+        aclSnippet: 'pm.ai-build-ui-template',
+      }),
+    );
+    expect(addPageTabItem).toHaveBeenCalledWith(
+      expect.objectContaining({
+        menuKey: 'ai-build-ui-template',
+        key: 'index',
+        aclSnippet: 'pm.ai-build-ui-template',
+      }),
+    );
+
+    const tabConfig = addPageTabItem.mock.calls[0]?.[0] as {
+      componentLoader: () => Promise<{ default: unknown }>;
+    };
+    const loadedModule = await tabConfig.componentLoader();
+    expect(loadedModule.default).toBe(BuildUITemplateManager);
+
+    expect(setPluginSettingsLink).toHaveBeenCalledWith('plugin-build-ui-template', 'ai-build-ui-template');
+    expect(setPluginSettingsLink).toHaveBeenCalledWith('build-ui-template', 'ai-build-ui-template');
   });
 
   it('polls active builds without re-fetching collections or services', async () => {
@@ -197,7 +277,6 @@ describe('BuildUITemplateManager', () => {
       });
       expect(mocks.spaceApi.list).toHaveBeenCalledTimes(2);
 
-      // Once completed, polling stops
       await act(async () => {
         await vi.advanceTimersByTimeAsync(6500);
       });
