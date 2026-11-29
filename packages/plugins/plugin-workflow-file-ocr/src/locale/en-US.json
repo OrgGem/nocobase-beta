@@ -1,0 +1,7 @@
+{
+  "This node processes the file attached to the OCR request. No additional configuration is required.": "This node processes the file attached to the OCR request. No additional configuration is required.",
+  "File OCR": "File OCR",
+  "Process an authenticated OCR request": "Process an authenticated OCR request",
+  "OCR is unavailable. Check worker dependencies.": "OCR is unavailable. Check worker dependencies.",
+  "OCR processing failed. Check the server logs and retry.": "OCR processing failed. Check the server logs and retry."
+}

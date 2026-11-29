@@ -1,0 +1,5 @@
+ARG NOCOBASE_IMAGE=nocobase/nocobase:2.2.49-full-no-nginx
+FROM ${NOCOBASE_IMAGE}
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-vie poppler-utils && rm -rf /var/lib/apt/lists/*
+RUN tesseract --list-langs && pdftoppm -v

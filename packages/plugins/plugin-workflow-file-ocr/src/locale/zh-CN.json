@@ -1,0 +1,7 @@
+{
+  "This node processes the file attached to the OCR request. No additional configuration is required.": "此节点处理 OCR 请求关联的文件，无需额外配置。",
+  "File OCR": "文件 OCR",
+  "Process an authenticated OCR request": "处理已授权的 OCR 请求",
+  "OCR is unavailable. Check worker dependencies.": "OCR 不可用，请检查工作节点依赖。",
+  "OCR processing failed. Check the server logs and retry.": "OCR 处理失败，请检查服务器日志后重试。"
+}
