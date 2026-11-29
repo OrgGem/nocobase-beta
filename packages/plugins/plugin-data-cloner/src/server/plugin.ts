@@ -1,49 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import path from 'path';
+import type { Transaction } from 'sequelize';
+import type { Model } from '@nocobase/database';
 import { Plugin } from '@nocobase/server';
-import { validateAction, startCloneAction, pauseCloneAction } from './actions/clone';
-import { CloneEngineService } from './services/CloneEngineService';
+import { createTaskAction, pauseCloneAction, startCloneAction, validateAction } from './actions/clone';
+import { DataClonerWorkflowService } from './services/DataClonerWorkflowService';
+
+export const DATA_CLONER_ACL_SNIPPET = 'pm.plugin-data-cloner';
+export const LEGACY_DATA_CLONER_ACL_SNIPPET = 'pm.data-cloner';
 
 export class PluginDataClonerServer extends Plugin {
+  workflowService!: DataClonerWorkflowService;
+
+  private readonly handleAfterStart = async () => {
+    await this.workflowService.startLifecycle();
+  };
+
+  private readonly handleBeforeStop = async () => {
+    await this.workflowService.stopLifecycle();
+  };
+
+  private readonly handleAfterDestroyTask = async (model: Model, options?: { transaction?: Transaction }) => {
+    const taskId = Number(model.get('id'));
+    if (Number.isInteger(taskId) && taskId > 0) {
+      await this.db.getRepository('clone_task_tables').destroy({
+        filter: { task_id: taskId },
+        transaction: options?.transaction,
+      });
+      await this.db.getRepository('clone_task_runs').destroy({
+        filter: { task_id: taskId },
+        transaction: options?.transaction,
+      });
+    }
+  };
+
   async afterAdd() {}
 
   async beforeLoad() {
-    this.db.import({
-      directory: __dirname + '/collections',
+    this.workflowService = new DataClonerWorkflowService(this.app);
+
+    this.db.addMigrations({
+      namespace: this.name,
+      directory: path.resolve(__dirname, 'migrations'),
+      context: {
+        plugin: this,
+      },
     });
+
+    this.db.import({
+      directory: path.resolve(__dirname, 'collections'),
+    });
+
+    this.db.on('clone_tasks.afterDestroy', this.handleAfterDestroyTask);
   }
 
   async load() {
+    this.workflowService.registerInstruction();
+
     this.app.resource({
       name: 'dataCloner',
       actions: {
         validate: validateAction,
+        createTask: createTaskAction,
         start: startCloneAction,
-        pause: pauseCloneAction
-      }
+        pause: pauseCloneAction,
+      },
     });
 
-    // Auto resume running tasks when server boots up
-    this.app.on('afterStart', async () => {
-      const cloneTaskRepo = this.db.getRepository('clone_tasks');
-      const runningTasks = await cloneTaskRepo.find({ filter: { status: 'running' } });
-      
-      const engine = new CloneEngineService(this.app);
-      for (const task of runningTasks) {
-        this.app.logger.info(`Auto-resuming task ${task.id} after server restart`);
-        engine.startTask(task.id).catch(async (err) => {
-          this.app.logger.error(`Failed to auto-resume task ${task.id}:`, err);
-          await engine.updateTaskStatus(task.id, 'error');
-        });
-      }
+    const allowedActions = [
+      'dataCloner:*',
+      'clone_tasks:*',
+      'clone_task_tables:*',
+      'clone_task_runs:*',
+      'dataSources:list',
+    ];
+    this.app.acl.registerSnippet({
+      name: DATA_CLONER_ACL_SNIPPET,
+      actions: allowedActions,
     });
+    this.app.acl.registerSnippet({
+      name: LEGACY_DATA_CLONER_ACL_SNIPPET,
+      actions: allowedActions,
+    });
+
+    this.app.on('afterStart', this.handleAfterStart);
+    this.app.prependListener?.('beforeStop', this.handleBeforeStop);
   }
 
   async install() {}
 
   async afterEnable() {}
 
-  async afterDisable() {}
+  async beforeDisable() {
+    await this.cleanupListeners();
+  }
 
-  async remove() {}
+  async afterDisable() {
+    await this.cleanupListeners();
+  }
+
+  async remove() {
+    await this.cleanupListeners();
+  }
+
+  private async cleanupListeners() {
+    this.app.off?.('afterStart', this.handleAfterStart);
+    this.app.removeListener?.('afterStart', this.handleAfterStart);
+    this.app.off?.('beforeStop', this.handleBeforeStop);
+    this.app.removeListener?.('beforeStop', this.handleBeforeStop);
+    this.db.off?.('clone_tasks.afterDestroy', this.handleAfterDestroyTask);
+    this.db.removeListener?.('clone_tasks.afterDestroy', this.handleAfterDestroyTask);
+    await this.workflowService?.stopLifecycle();
+  }
 }
 
 export default PluginDataClonerServer;

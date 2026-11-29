@@ -1,16 +1,11 @@
 # plugin-data-cloner
 
 ## Overview
-Gradually clone data from one MSSQL datasource to another.
+Gradually clone data from one SQL/MSSQL datasource to another in configurable batches, orchestrated synchronously across cluster workers via **NocoBase Workflow** (`@nocobase/plugin-workflow`).
 
 ## Features
-- **Incremental Sync**: Clone large datasets in batches to avoid locking or overloading the database.
-- **Datasource Mapping**: Map source collections from one MSSQL database to a target MSSQL database.
-- **Job Tracking**: Monitor the progress, success rate, and errors of cloning operations.
-
-## Usage
-1. Activate the plugin.
-2. Ensure you have at least two MSSQL datasources configured in NocoBase.
-3. Navigate to the Data Cloner management page.
-4. Create a new Clone Job: select source, target, and the collections to map.
-5. Start the job and monitor its progress in the built-in UI.
+- **Native NocoBase Workflow Orchestration**: Provisions a managed asynchronous `collection` workflow (`data-cloner` / instruction `data-cloner-sync`) backed by a durable `clone_task_runs` outbox, deduplicating concurrent triggers and serializing execution across HA workers via `data-cloner:capacity`.
+- **Cross-Dialect Schema Validation**: Inspects tables, columns, and primary keys across MSSQL, PostgreSQL, MySQL, MariaDB, and SQLite before cloning.
+- **Incremental Batch Sync**: Copies large datasets in configurable chunks (`chunkSize`, default `1000`) ordered by primary key (`sort_column`) with persisted checkpoints and idempotent `MAX(sort_column)` crash recovery.
+- **MSSQL Identity Safe**: Executes `SET IDENTITY_INSERT ON/OFF` and `bulkInsert` inside a single pinned database transaction per chunk.
+- **Dual Client UI (v1 & v2)**: Plugin settings page + Workflow node registration protected by ACL snippet `pm.plugin-data-cloner` with multilingual support (`en-US`, `zh-CN`, `vi-VN`).

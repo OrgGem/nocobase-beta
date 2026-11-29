@@ -1,5 +1,72 @@
-import { Application } from '@nocobase/server';
+// SPDX-License-Identifier: Apache-2.0
+
 import { Database } from '@nocobase/database';
+import { Application } from '@nocobase/server';
+
+export interface ValidatedTableSpec {
+  tableName: string;
+  sortColumn: string;
+  columns: string[];
+}
+
+export interface SchemaValidationResult {
+  isValid: boolean;
+  errors: string[];
+  tables: ValidatedTableSpec[];
+}
+
+interface RawTableColumnDescription {
+  type?: string;
+  allowNull?: boolean;
+  primaryKey?: boolean;
+  autoIncrement?: boolean;
+}
+
+type RawShowTablesEntry =
+  | string
+  | {
+      tableName?: string;
+      TABLE_NAME?: string;
+      schema?: string;
+      TABLE_SCHEMA?: string;
+    };
+
+export class DataClonerValidationError extends Error {
+  statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'DataClonerValidationError';
+    this.statusCode = statusCode;
+  }
+}
+
+export function resolveSequelizeDatabase(app: Application, dataSourceKey: string): Database {
+  const dataSource = app.dataSourceManager.get(dataSourceKey) as { collectionManager?: { db?: Database } } | undefined;
+  if (!dataSource) {
+    throw new DataClonerValidationError(`DataSource "${dataSourceKey}" was not found`, 400);
+  }
+  const db = dataSource.collectionManager?.db;
+  if (!db?.sequelize) {
+    throw new DataClonerValidationError(`DataSource "${dataSourceKey}" is not a SQL/Sequelize datasource`, 400);
+  }
+  return db;
+}
+
+function normalizeTableEntry(entry: RawShowTablesEntry): string | null {
+  if (typeof entry === 'string') {
+    return entry === 'sqlite_sequence' ? null : entry;
+  }
+  const schema = entry.schema ?? entry.TABLE_SCHEMA;
+  if (schema && schema !== 'dbo' && schema !== 'public') {
+    return null;
+  }
+  const name = entry.tableName ?? entry.TABLE_NAME ?? null;
+  if (!name || name === 'sqlite_sequence') {
+    return null;
+  }
+  return name;
+}
 
 export class SchemaValidatorService {
   app: Application;
@@ -9,86 +76,118 @@ export class SchemaValidatorService {
   }
 
   /**
-   * Query information_schema to get table/column info, adapting to dialect
+   * Inspect all user tables and column metadata across MSSQL, PostgreSQL, MySQL, MariaDB, and SQLite.
    */
-  async getSchemaInfo(db: Database) {
-    const dialect = db.sequelize.getDialect();
-    let query: string;
+  async getSchemaMap(db: Database): Promise<Record<string, Record<string, RawTableColumnDescription>>> {
+    const queryInterface = db.sequelize.getQueryInterface();
+    const rawTables = (await queryInterface.showAllTables()) as RawShowTablesEntry[];
+    const tableNames = Array.from(
+      new Set(rawTables.map(normalizeTableEntry).filter((name): name is string => Boolean(name))),
+    ).sort((a, b) => a.localeCompare(b));
 
-    if (dialect === 'mssql') {
-      query = `
-        SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH
-        FROM information_schema.columns
-        WHERE TABLE_SCHEMA = 'dbo'
-        ORDER BY TABLE_NAME, ORDINAL_POSITION
-      `;
-    } else if (dialect === 'postgres') {
-      query = `
-        SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH
-        FROM information_schema.columns
-        WHERE TABLE_SCHEMA = 'public'
-        ORDER BY TABLE_NAME, ORDINAL_POSITION
-      `;
-    } else {
-      // mysql, sqlite, mariadb
-      query = `
-        SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH
-        FROM information_schema.columns
-        WHERE TABLE_SCHEMA = DATABASE()
-        ORDER BY TABLE_NAME, ORDINAL_POSITION
-      `;
+    const schemaMap: Record<string, Record<string, RawTableColumnDescription>> = {};
+    for (const tableName of tableNames) {
+      const description = (await queryInterface.describeTable(tableName)) as Record<string, RawTableColumnDescription>;
+      schemaMap[tableName] = description;
     }
+    return schemaMap;
+  }
 
-    const [results] = await db.sequelize.query(query);
-    return results;
+  async countTableRecords(db: Database, tableName: string): Promise<number> {
+    const quotedTable = db.sequelize.getQueryInterface().quoteIdentifier(tableName);
+    const [rows] = (await db.sequelize.query(`SELECT COUNT(*) AS "total_count" FROM ${quotedTable}`)) as [
+      Array<Record<string, unknown>>,
+      unknown,
+    ];
+    const firstRow = rows?.[0];
+    if (!firstRow) return 0;
+    const rawVal = firstRow.total_count ?? firstRow.TOTAL_COUNT ?? Object.values(firstRow)[0];
+    const parsed = Number(rawVal);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
   }
 
   /**
-   * Compare schema between two datasources
+   * Compare schema between two datasources and extract clonable table metadata.
    */
-  async validate(sourceKey: string, targetKey: string) {
-    const sourceDataSource = this.app.dataSourceManager.get(sourceKey);
-    const targetDataSource = this.app.dataSourceManager.get(targetKey);
-
-    if (!sourceDataSource || !targetDataSource) {
-      throw new Error('DataSource not found');
+  async validate(
+    sourceKey: string,
+    targetKey: string,
+    selectedTables?: string[],
+    sortColumns?: Record<string, string>,
+  ): Promise<SchemaValidationResult> {
+    if (!sourceKey || !targetKey) {
+      throw new DataClonerValidationError('Source and Target datasource are required', 400);
+    }
+    if (sourceKey === targetKey) {
+      throw new DataClonerValidationError('Source and Target datasource must be different', 400);
     }
 
-    const sourceSchema = await this.getSchemaInfo((sourceDataSource.collectionManager as any).db);
-    const targetSchema = await this.getSchemaInfo((targetDataSource.collectionManager as any).db);
+    const sourceDb = resolveSequelizeDatabase(this.app, sourceKey);
+    const targetDb = resolveSequelizeDatabase(this.app, targetKey);
 
-    const sourceMap = this.groupByTable(sourceSchema);
-    const targetMap = this.groupByTable(targetSchema);
+    const sourceMap = await this.getSchemaMap(sourceDb);
+    const targetMap = await this.getSchemaMap(targetDb);
+
+    const candidateTables = selectedTables && selectedTables.length > 0 ? selectedTables : Object.keys(sourceMap);
 
     const errors: string[] = [];
+    const validTables: ValidatedTableSpec[] = [];
 
-    for (const [tableName, columns] of Object.entries(sourceMap)) {
-      if (!targetMap[tableName]) {
-        errors.push(`Table ${tableName} does not exist in target.`);
+    if (candidateTables.length === 0) {
+      errors.push(`Source datasource "${sourceKey}" contains no tables to clone.`);
+    }
+
+    for (const tableName of candidateTables) {
+      const sourceCols = sourceMap[tableName];
+      if (!sourceCols) {
+        errors.push(`Table ${tableName} does not exist in source.`);
         continue;
       }
 
       const targetCols = targetMap[tableName];
-      const targetColNames = targetCols.map((c: any) => c.COLUMN_NAME);
+      if (!targetCols) {
+        errors.push(`Table ${tableName} does not exist in target.`);
+        continue;
+      }
 
-      for (const col of columns as any[]) {
-        if (!targetColNames.includes(col.COLUMN_NAME)) {
-          errors.push(`Column ${col.COLUMN_NAME} in table ${tableName} does not exist in target.`);
+      const sourceColNames = Object.keys(sourceCols);
+      const targetColSet = new Set(Object.keys(targetCols));
+      let missingColumn = false;
+
+      for (const colName of sourceColNames) {
+        if (!targetColSet.has(colName)) {
+          errors.push(`Column ${colName} in table ${tableName} does not exist in target.`);
+          missingColumn = true;
         }
+      }
+
+      const requestedSortCol = sortColumns?.[tableName];
+      const detectedPkCol = sourceColNames.find((col) => Boolean(sourceCols[col]?.primaryKey));
+      const fallbackIdCol = sourceCols.id ? 'id' : sourceColNames[0];
+      const sortColumn = requestedSortCol || detectedPkCol || fallbackIdCol;
+
+      if (!sortColumn || !sourceCols[sortColumn]) {
+        errors.push(`Sort column "${sortColumn || ''}" does not exist in source table ${tableName}.`);
+        continue;
+      }
+      if (!targetColSet.has(sortColumn)) {
+        errors.push(`Sort column "${sortColumn}" in table ${tableName} does not exist in target.`);
+        continue;
+      }
+
+      if (!missingColumn) {
+        validTables.push({
+          tableName,
+          sortColumn,
+          columns: sourceColNames,
+        });
       }
     }
 
     return {
-      isValid: errors.length === 0,
+      isValid: errors.length === 0 && validTables.length > 0,
       errors,
+      tables: validTables,
     };
-  }
-
-  private groupByTable(schemaData: any[]) {
-    return schemaData.reduce((acc, row) => {
-      if (!acc[row.TABLE_NAME]) acc[row.TABLE_NAME] = [];
-      acc[row.TABLE_NAME].push(row);
-      return acc;
-    }, {} as Record<string, any[]>);
   }
 }
