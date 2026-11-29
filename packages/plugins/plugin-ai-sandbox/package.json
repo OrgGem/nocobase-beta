@@ -1,0 +1,43 @@
+{
+  "name": "plugin-ai-sandbox",
+  "displayName": "AI Sandbox",
+  "displayName.zh-CN": "AI 沙箱",
+  "displayName.vi-VN": "Sandbox AI",
+  "description": "Browser MicroPython tools for AI Employee and isolated Python/Node.js workflow execution.",
+  "version": "0.2.0",
+  "license": "Apache-2.0",
+  "main": "dist/server/index.js",
+  "keywords": [
+    "nocobase-plugin",
+    "ai",
+    "sandbox",
+    "workflow"
+  ],
+  "files": [
+    "dist",
+    "runtime",
+    "runner",
+    "scripts/prepare-runtime.mjs",
+    "README.md",
+    "client.js",
+    "client-v2.js",
+    "server.js"
+  ],
+  "nocobase": {
+    "supportedVersions": [
+      "2.x"
+    ],
+    "editionLevel": 0
+  },
+  "dependencies": {
+    "zod": "4.3.5"
+  },
+  "peerDependencies": {
+    "@nocobase/ai": "2.x",
+    "@nocobase/client": "2.x",
+    "@nocobase/client-v2": "2.x",
+    "@nocobase/server": "2.x",
+    "@nocobase/plugin-ai": "2.x",
+    "@nocobase/plugin-workflow": "2.x"
+  }
+}

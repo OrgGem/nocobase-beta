@@ -1,0 +1,12 @@
+# Deploy on a dedicated sandbox host, not on a host containing NocoBase data or secrets.
+# The broker needs a local (preferably rootless) Docker daemon. NocoBase gets only the HTTP URL/token.
+# Start the broker with Node.js: see README.md. This compose file only builds the job image.
+services:
+  runtime-image:
+    image: nocobase-ai-sandbox-runtime:0.2.0
+    build: ./runtime
+    profiles: [build-only]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
