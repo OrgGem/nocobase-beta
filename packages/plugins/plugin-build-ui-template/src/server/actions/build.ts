@@ -1,17 +1,30 @@
-import { Context, Next } from '@nocobase/actions';
-import { Repository } from '@nocobase/database';
+// SPDX-License-Identifier: Apache-2.0
+
+import type { Context, Next } from '@nocobase/actions';
+import type { Model, Repository, Transaction } from '@nocobase/database';
 import type { Application } from '@nocobase/server';
-// @ts-ignore
-import { PluginAIServer } from '@nocobase/plugin-ai';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { uid } from '@nocobase/utils';
+import {
+  assertTargetCollectionAccess,
+  buildDefaultSystemPrompt,
+  buildTemplateArtifact,
+  extractCollectionInfo,
+  parseTargetCollectionRef,
+  PLUGIN_NAMESPACE,
+} from '../flow-model-builder';
+import type { FlowModelNode } from '../flow-model-builder';
+import { cleanupUnusedGeneratedTemplate } from '../guards';
 
 export const WORKER_JOB_BUILD_UI_TEMPLATE_PROCESS = 'build-ui-template:process';
 const BUILD_TEMPLATE_QUEUE_CHANNEL = 'plugin-build-ui-template.build';
 const BUILD_TEMPLATE_WORKER_ALIASES = [BUILD_TEMPLATE_QUEUE_CHANNEL];
-const BUILD_TEMPLATE_QUEUE_TIMEOUT_MS = 10 * 60 * 1000;
+export const BUILD_TEMPLATE_QUEUE_TIMEOUT_MS = 10 * 60 * 1000;
+export const BUILD_TEMPLATE_STALE_HEARTBEAT_MS = 60 * 1000;
 const BUILD_TEMPLATE_QUEUE_POLL_INTERVAL_MS = 5000;
+const BUILD_TEMPLATE_HEARTBEAT_INTERVAL_MS = 10000;
 const BUILD_TEMPLATE_QUEUE_WAKE_CHANNEL = 'plugin-build-ui-template.build.wake';
+const ACTIVE_EXECUTION_PHASES = ['running', 'preparing', 'generating', 'saving'];
 
 type BuildQueueMessage = {
   spaceId: string;
@@ -22,31 +35,92 @@ type BuildQueueMessage = {
 type BuildRunContext = {
   spaceId: string;
   runId: string;
+  workerId: string;
 };
 
-let buildQueueTimer: NodeJS.Timeout | null = null;
-let buildQueueKickTimer: NodeJS.Timeout | null = null;
-let buildQueueProcessing = false;
-let buildQueueWakeHandler: ((message?: any) => Promise<void>) | null = null;
+interface QueueRuntimeState {
+  workerId: string;
+  pollTimer: ReturnType<typeof setInterval> | null;
+  kickTimer: ReturnType<typeof setTimeout> | null;
+  processing: boolean;
+  wakeHandler: ((message?: BuildQueueMessage) => Promise<void>) | null;
+}
 
-class StaleBuildRunError extends Error {
+interface PubSubManagerLike {
+  publish?: (channel: string, payload: unknown, options?: { skipSelf?: boolean }) => Promise<void>;
+  subscribe?: (channel: string, callback: (message?: BuildQueueMessage) => Promise<void>) => Promise<void>;
+  unsubscribe?: (channel: string, callback: (message?: BuildQueueMessage) => Promise<void>) => Promise<void>;
+}
+
+interface ChatModelLike {
+  invoke(messages: Array<SystemMessage | HumanMessage>): Promise<{ content: unknown }>;
+}
+
+interface AIPluginLike {
+  aiManager?: {
+    getLLMService(args: { llmService: string; model: string }): Promise<{
+      provider: { chatModel: ChatModelLike };
+    }>;
+  };
+}
+
+interface FlowModelRepositoryLike {
+  insertModel(model: FlowModelNode, options?: { transaction?: Transaction }): Promise<{ uid?: string } | null>;
+}
+
+const runtimeStates = new WeakMap<Application, QueueRuntimeState>();
+
+function getRuntimeState(app: Application): QueueRuntimeState {
+  let state = runtimeStates.get(app);
+  if (!state) {
+    state = {
+      workerId: uid(),
+      pollTimer: null,
+      kickTimer: null,
+      processing: false,
+      wakeHandler: null,
+    };
+    runtimeStates.set(app, state);
+  }
+  return state;
+}
+
+function getPubSub(app: Application): PubSubManagerLike | undefined {
+  return (app as unknown as { pubSubManager?: PubSubManagerLike }).pubSubManager;
+}
+
+export class StaleBuildRunError extends Error {
   constructor(spaceId: string, runId: string) {
     super(`Build run ${runId} for space ${spaceId} is no longer active`);
     this.name = 'StaleBuildRunError';
   }
 }
 
-// 1. Triggers building
-export async function build(ctx: Context, next: Next) {
-  const { filterByTk } = ctx.action.params;
+export async function build(ctx: Context, next: Next): Promise<void> {
+  const { filterByTk } = ctx.action.params as { filterByTk?: string | number };
   if (!filterByTk) {
-    return ctx.throw(400, 'spaceId is required');
+    ctx.throw(400, ctx.t('spaceId is required', { ns: PLUGIN_NAMESPACE }));
   }
 
   const spaceRepo = ctx.db.getRepository('aiBuildUiTemplateSpaces');
   const space = await spaceRepo.findById(filterByTk);
   if (!space) {
-    return ctx.throw(404, 'Space not found');
+    ctx.throw(404, ctx.t('Space not found', { ns: PLUGIN_NAMESPACE }));
+  }
+
+  if (space.get('status') === 'building') {
+    ctx.throw(409, ctx.t('A build is already in progress for this space', { ns: PLUGIN_NAMESPACE }));
+  }
+
+  const llmService = space.get('llmService');
+  const model = space.get('model');
+  if (typeof llmService !== 'string' || !llmService.trim() || typeof model !== 'string' || !model.trim()) {
+    ctx.throw(400, ctx.t('LLM Service and Model are required before building', { ns: PLUGIN_NAMESPACE }));
+  }
+
+  const targetCollection = space.get('targetCollection');
+  if (targetCollection) {
+    assertTargetCollectionAccess(ctx, targetCollection);
   }
 
   const runId = uid();
@@ -59,7 +133,10 @@ export async function build(ctx: Context, next: Next) {
       buildPhase: 'queued',
       buildRunId: runId,
       buildQueuedAt: now,
-      buildLog: 'Build requested, queuing job...',
+      buildStartedAt: null,
+      buildHeartbeatAt: null,
+      buildWorkerId: null,
+      buildLog: ctx.t('Build requested, queuing job...', { ns: PLUGIN_NAMESPACE }),
     },
     transaction: ctx.transaction,
   });
@@ -71,24 +148,26 @@ export async function build(ctx: Context, next: Next) {
 
   await next();
 
-  // Push to local event queue & wake worker
-  const app = ctx.app;
-  setTimeout(() => {
-    enqueueLocalBuild(app, { spaceId: String(filterByTk), runId });
-  }, 100);
+  const app = ctx.app as Application;
+  const wakeTimer = setTimeout(() => {
+    enqueueLocalBuild(app, { spaceId: String(filterByTk), runId, queuedAt: now.toISOString() });
+  }, 50);
+  wakeTimer.unref?.();
 }
 
-// 2. Queue Mechanics
-function enqueueLocalBuild(app: Application, message: BuildQueueMessage) {
-  app.log?.info(`[plugin-build-ui-template] Enqueued build ${message.runId} for space "${message.spaceId}"`);
+function enqueueLocalBuild(app: Application, message: BuildQueueMessage): void {
+  app.logger?.info?.(`[plugin-build-ui-template] Enqueued build ${message.runId} for space "${message.spaceId}"`);
   publishBuildQueueWake(app, message);
+  if (isBuildTemplateWorker(app)) {
+    scheduleBuildQueueTick(app, 0);
+  }
 }
 
-function isBuildTemplateWorker(app: Application) {
+export function isBuildTemplateWorker(app: Application): boolean {
   return app.serving(WORKER_JOB_BUILD_UI_TEMPLATE_PROCESS) || workerModeServesBuildTemplate();
 }
 
-function workerModeServesBuildTemplate() {
+function workerModeServesBuildTemplate(): boolean {
   const workerMode = process.env.WORKER_MODE || '';
   const workerModes = workerMode
     .split(',')
@@ -103,79 +182,143 @@ function workerModeServesBuildTemplate() {
   });
 }
 
-async function publishBuildQueueWake(app: Application, message?: BuildQueueMessage) {
+async function publishBuildQueueWake(app: Application, message?: BuildQueueMessage): Promise<void> {
   try {
-    await (app as any).pubSubManager?.publish?.(
+    await getPubSub(app)?.publish?.(
       BUILD_TEMPLATE_QUEUE_WAKE_CHANNEL,
       { spaceId: message?.spaceId, runId: message?.runId },
       { skipSelf: !isBuildTemplateWorker(app) },
     );
-  } catch (error: any) {
-    app.log?.debug(`[plugin-build-ui-template] Wake publish skipped: ${error?.message || error}`);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    app.logger?.debug?.(`[plugin-build-ui-template] Wake publish skipped: ${detail}`);
   }
 }
 
-export function registerBuildTemplateQueue(app: Application) {
+export function registerBuildTemplateQueue(app: Application): void {
   if (!isBuildTemplateWorker(app)) {
-    app.log?.debug?.('[plugin-build-ui-template] Queue processor disabled on non-worker node');
+    app.logger?.debug?.('[plugin-build-ui-template] Queue processor disabled on non-worker node');
     return;
   }
-  if (buildQueueTimer) return;
+  const state = getRuntimeState(app);
+  if (state.wakeHandler) {
+    return;
+  }
 
-  buildQueueWakeHandler = async () => {
+  state.wakeHandler = async () => {
     scheduleBuildQueueTick(app, 0);
   };
 
-  const subscribe = (app as any).pubSubManager?.subscribe?.(BUILD_TEMPLATE_QUEUE_WAKE_CHANNEL, buildQueueWakeHandler);
-  if (subscribe?.catch) {
-    subscribe.catch((error: any) => {
-      app.log?.debug(`[plugin-build-ui-template] Wake subscribe skipped: ${error?.message || error}`);
+  const subscription = getPubSub(app)?.subscribe?.(BUILD_TEMPLATE_QUEUE_WAKE_CHANNEL, state.wakeHandler);
+  if (subscription) {
+    subscription.catch((error: unknown) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      app.logger?.debug?.(`[plugin-build-ui-template] Wake subscribe skipped: ${detail}`);
     });
   }
+}
 
-  buildQueueTimer = setInterval(() => scheduleBuildQueueTick(app, 0), BUILD_TEMPLATE_QUEUE_POLL_INTERVAL_MS);
-  (buildQueueTimer as any).unref?.();
-  scheduleBuildQueueTick(app, 1000);
-  app.log?.info?.(
+export function startBuildTemplateQueue(app: Application): void {
+  if (!isBuildTemplateWorker(app)) {
+    return;
+  }
+  registerBuildTemplateQueue(app);
+  const state = getRuntimeState(app);
+  if (state.pollTimer) {
+    return;
+  }
+
+  state.pollTimer = setInterval(() => scheduleBuildQueueTick(app, 0), BUILD_TEMPLATE_QUEUE_POLL_INTERVAL_MS);
+  state.pollTimer.unref?.();
+  scheduleBuildQueueTick(app, 250);
+  app.logger?.info?.(
     `[plugin-build-ui-template] Queue processor started (interval ${BUILD_TEMPLATE_QUEUE_POLL_INTERVAL_MS}ms)`,
   );
 }
 
-export function unregisterBuildTemplateQueue(app: Application) {
-  if (buildQueueTimer) {
-    clearInterval(buildQueueTimer);
-    buildQueueTimer = null;
+export function unregisterBuildTemplateQueue(app: Application): void {
+  const state = runtimeStates.get(app);
+  if (!state) {
+    return;
   }
-  if (buildQueueKickTimer) {
-    clearTimeout(buildQueueKickTimer);
-    buildQueueKickTimer = null;
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
   }
-  if (buildQueueWakeHandler) {
-    (app as any).pubSubManager
-      ?.unsubscribe?.(BUILD_TEMPLATE_QUEUE_WAKE_CHANNEL, buildQueueWakeHandler)
-      .catch(() => undefined);
-    buildQueueWakeHandler = null;
+  if (state.kickTimer) {
+    clearTimeout(state.kickTimer);
+    state.kickTimer = null;
   }
-  buildQueueProcessing = false;
+  if (state.wakeHandler) {
+    const handler = state.wakeHandler;
+    state.wakeHandler = null;
+    getPubSub(app)
+      ?.unsubscribe?.(BUILD_TEMPLATE_QUEUE_WAKE_CHANNEL, handler)
+      ?.catch(() => undefined);
+  }
+  state.processing = false;
 }
 
-function scheduleBuildQueueTick(app: Application, delayMs: number) {
-  if (buildQueueKickTimer) return;
-  buildQueueKickTimer = setTimeout(() => {
-    buildQueueKickTimer = null;
-    runBuildQueueTick(app).catch((error) => {
-      app.log?.error('[plugin-build-ui-template] Queue tick failed', error);
+function scheduleBuildQueueTick(app: Application, delayMs: number): void {
+  const state = getRuntimeState(app);
+  if (state.kickTimer) {
+    return;
+  }
+  state.kickTimer = setTimeout(() => {
+    state.kickTimer = null;
+    runBuildQueueTick(app).catch((error: unknown) => {
+      app.logger?.error?.('[plugin-build-ui-template] Queue tick failed', error);
     });
   }, delayMs);
-  (buildQueueKickTimer as any).unref?.();
+  state.kickTimer.unref?.();
 }
 
-async function runBuildQueueTick(app: Application) {
-  if (buildQueueProcessing) return;
-  buildQueueProcessing = true;
+async function failTimedOutBuilds(spaceRepo: Repository): Promise<void> {
+  const timeoutCutoff = new Date(Date.now() - BUILD_TEMPLATE_QUEUE_TIMEOUT_MS);
+  const staleHeartbeatCutoff = new Date(Date.now() - BUILD_TEMPLATE_STALE_HEARTBEAT_MS);
+
+  const expiredRuns: Model[] = await spaceRepo.find({
+    filter: {
+      status: 'building',
+      buildPhase: { $in: ACTIVE_EXECUTION_PHASES },
+      buildStartedAt: { $lt: timeoutCutoff },
+      $or: [{ buildHeartbeatAt: null }, { buildHeartbeatAt: { $lt: staleHeartbeatCutoff } }],
+    },
+  });
+
+  for (const space of expiredRuns) {
+    const spaceId = String(space.get('id'));
+    const runId = space.get('buildRunId');
+    await spaceRepo.update({
+      filter: {
+        id: spaceId,
+        status: 'building',
+        ...(typeof runId === 'string' && runId ? { buildRunId: runId } : {}),
+      },
+      values: {
+        status: 'error',
+        buildPhase: 'error',
+        buildLog: 'Generation timed out after worker stopped responding.',
+      },
+    });
+  }
+}
+
+export async function runBuildQueueTick(app: Application): Promise<void> {
+  const state = getRuntimeState(app);
+  if (state.processing) {
+    return;
+  }
+  state.processing = true;
 
   try {
     const spaceRepo = app.db.getRepository('aiBuildUiTemplateSpaces');
+    if (!spaceRepo) {
+      return;
+    }
+
+    await failTimedOutBuilds(spaceRepo);
+
     const queuedSpaces = await spaceRepo.find({
       filter: {
         status: 'building',
@@ -193,51 +336,58 @@ async function runBuildQueueTick(app: Application) {
     const run: BuildRunContext = {
       spaceId: String(space.get('id')),
       runId: String(space.get('buildRunId')),
+      workerId: state.workerId,
     };
 
-    app.log?.info(`[plugin-build-ui-template] Starting async build for space ${run.spaceId}`);
-
-    // Claim run
-    const [affected] = await spaceRepo.update({
-      filter: {
-        id: run.spaceId,
-        status: 'building',
-        buildPhase: 'queued',
-        buildRunId: run.runId,
-      },
-      values: {
+    const now = new Date();
+    const [affectedCount] = await spaceRepo.model.update(
+      {
         buildPhase: 'running',
-        buildStartedAt: new Date(),
-        buildHeartbeatAt: new Date(),
+        buildStartedAt: now,
+        buildHeartbeatAt: now,
+        buildWorkerId: run.workerId,
       },
-    });
+      {
+        where: {
+          id: run.spaceId,
+          status: 'building',
+          buildPhase: 'queued',
+          buildRunId: run.runId,
+        },
+      },
+    );
 
-    if (affected <= 0) {
-      app.log?.warn(`[plugin-build-ui-template] Failed to claim build run ${run.runId}`);
+    if (!affectedCount || affectedCount <= 0) {
+      app.logger?.debug?.(`[plugin-build-ui-template] Run ${run.runId} was already claimed by another worker`);
       return;
     }
 
-    // Keep updating heartbeat during the build
     const heartbeatTimer = setInterval(() => {
       spaceRepo
         .update({
-          filter: { id: run.spaceId, buildRunId: run.runId },
+          filter: { id: run.spaceId, buildRunId: run.runId, status: 'building' },
           values: { buildHeartbeatAt: new Date() },
         })
         .catch(() => undefined);
-    }, 10000);
+    }, BUILD_TEMPLATE_HEARTBEAT_INTERVAL_MS);
+    heartbeatTimer.unref?.();
 
     try {
       await executeBuild(app, run);
-    } catch (err: any) {
-      app.log?.error(`[plugin-build-ui-template] Build ${run.runId} failed`, err);
+    } catch (err: unknown) {
+      if (err instanceof StaleBuildRunError) {
+        app.logger?.info?.(`[plugin-build-ui-template] Skipped stale build run ${run.runId}`);
+        return;
+      }
+      const errMessage = err instanceof Error ? err.message : String(err);
+      app.logger?.error?.(`[plugin-build-ui-template] Build ${run.runId} failed`, err);
       await spaceRepo
         .update({
           filter: { id: run.spaceId, buildRunId: run.runId },
           values: {
             status: 'error',
             buildPhase: 'error',
-            buildLog: `Generation failed: ${err.message || String(err)}`,
+            buildLog: `Generation failed: ${errMessage}`,
           },
         })
         .catch(() => undefined);
@@ -245,97 +395,118 @@ async function runBuildQueueTick(app: Application) {
       clearInterval(heartbeatTimer);
     }
   } finally {
-    buildQueueProcessing = false;
+    state.processing = false;
   }
 }
 
-export async function recoverInterruptedBuilds(app: Application) {
+export async function recoverInterruptedBuilds(app: Application): Promise<void> {
   if (!isBuildTemplateWorker(app)) {
     return;
   }
 
   const spaceRepo = app.db.getRepository('aiBuildUiTemplateSpaces');
-  const runningSpaces = await spaceRepo.find({
+  if (!spaceRepo) {
+    return;
+  }
+
+  await failTimedOutBuilds(spaceRepo);
+
+  const staleCutoff = new Date(Date.now() - BUILD_TEMPLATE_STALE_HEARTBEAT_MS);
+  const interruptedSpaces: Model[] = await spaceRepo.find({
     filter: {
       status: 'building',
-      buildPhase: 'running',
+      buildPhase: { $in: ACTIVE_EXECUTION_PHASES },
+      $or: [{ buildHeartbeatAt: null }, { buildHeartbeatAt: { $lt: staleCutoff } }],
     },
   });
 
-  for (const space of runningSpaces) {
+  for (const space of interruptedSpaces) {
     const spaceId = String(space.get('id'));
-    app.log?.info(`[plugin-build-ui-template] Re-queuing interrupted build for space ${spaceId}`);
+    const runId = space.get('buildRunId');
+    app.logger?.info?.(`[plugin-build-ui-template] Re-queuing interrupted build for space ${spaceId}`);
     await spaceRepo.update({
-      filterByTk: spaceId,
+      filter: {
+        id: spaceId,
+        status: 'building',
+        ...(typeof runId === 'string' && runId ? { buildRunId: runId } : {}),
+      },
       values: {
         buildPhase: 'queued',
         buildQueuedAt: new Date(),
-        buildLog: 'System restarted, re-queuing build job...',
+        buildHeartbeatAt: null,
+        buildWorkerId: null,
+        buildLog: 'Worker restarted, re-queuing build job...',
       },
     });
   }
 }
 
-// 3. Generation Logic
-async function executeBuild(app: Application, run: BuildRunContext) {
-  const spaceRepo = app.db.getRepository('aiBuildUiTemplateSpaces');
+async function assertRunStillActive(spaceRepo: Repository, run: BuildRunContext): Promise<Model> {
   const space = await spaceRepo.findById(run.spaceId);
-  if (!space) throw new Error('Space not found');
+  if (!space || space.get('status') !== 'building' || String(space.get('buildRunId') || '') !== run.runId) {
+    throw new StaleBuildRunError(run.spaceId, run.runId);
+  }
+  return space;
+}
 
-  const { title, llmService, model, systemPrompt, promptRequirements, type, targetCollection } = space.get();
-  if (!llmService || !model) throw new Error('LLM Service or model is missing in space settings');
+export async function executeBuild(app: Application, run: BuildRunContext): Promise<void> {
+  const spaceRepo = app.db.getRepository('aiBuildUiTemplateSpaces');
+  const space = await assertRunStillActive(spaceRepo, run);
 
-  // Load collection metadata
-  await updateSpace(app, run, 'preparing', 'Loading target collection metadata...');
-  let fieldsMeta = '';
-  if (targetCollection) {
-    const collection = app.db.getCollection(targetCollection);
-    if (collection) {
-      const fields = collection.fields;
-      fieldsMeta = Array.from(fields.values())
-        .map((f: any) => `- Name: ${f.name}, Type: ${f.type}, Title: ${f.options?.title || f.name}`)
-        .join('\n');
-    }
+  const rawValues = space.get() as Record<string, unknown>;
+  const title = typeof rawValues.title === 'string' ? rawValues.title : '';
+  const llmService = typeof rawValues.llmService === 'string' ? rawValues.llmService.trim() : '';
+  const model = typeof rawValues.model === 'string' ? rawValues.model.trim() : '';
+  const systemPrompt = typeof rawValues.systemPrompt === 'string' ? rawValues.systemPrompt.trim() : '';
+  const promptRequirements =
+    typeof rawValues.promptRequirements === 'string' ? rawValues.promptRequirements.trim() : '';
+  const templateType: 'block' | 'popup' = rawValues.type === 'popup' ? 'popup' : 'block';
+  const previousTemplateUid = typeof rawValues.templateUid === 'string' ? rawValues.templateUid.trim() : '';
+
+  if (!llmService || !model) {
+    throw new Error('LLM Service or model is missing in space settings');
   }
 
-  await updateSpace(app, run, 'generating', 'AI is generating UI flow models...');
+  await updateSpacePhase(app, run, 'preparing', 'Loading target collection metadata...');
 
-  const aiPlugin = app.pm.get('ai') as PluginAIServer;
-  if (!aiPlugin) throw new Error('Plugin AI is not available');
+  const parsedTarget = parseTargetCollectionRef(rawValues.targetCollection);
+  const collectionInfo = parsedTarget
+    ? extractCollectionInfo(app, parsedTarget.dataSourceKey, parsedTarget.collectionName)
+    : null;
+  if (parsedTarget && !collectionInfo) {
+    throw new Error(`Collection "${parsedTarget.collectionName}" is unavailable or cannot be used for UI templates`);
+  }
+
+  await updateSpacePhase(app, run, 'generating', 'AI is generating UI flow models...');
+
+  const aiPlugin = (app.pm.get('ai') || app.pm.get('@nocobase/plugin-ai')) as unknown as AIPluginLike | undefined;
+  if (!aiPlugin?.aiManager) {
+    throw new Error('Plugin AI is not available');
+  }
 
   const serviceData = await aiPlugin.aiManager.getLLMService({ llmService, model });
   const provider = serviceData.provider;
 
-  // Prompts LLM for layout
-  const messages = [];
-  if (systemPrompt) {
-    messages.push(new SystemMessage(systemPrompt));
+  const messages: Array<SystemMessage | HumanMessage> = [new SystemMessage(systemPrompt || buildDefaultSystemPrompt())];
+
+  let prompt = `Create a NocoBase v2 ${templateType === 'popup' ? 'Popup' : 'Block'} template`;
+  if (collectionInfo) {
+    prompt += ` for collection "${collectionInfo.collectionName}" (dataSource: "${collectionInfo.dataSourceKey}").`;
   } else {
-    messages.push(
-      new SystemMessage(
-        `You are a senior UI UX developer specializing in NocoBase V2. 
-        You construct professional block layouts using nested JSON FlowModels.
-        
-        Rules:
-        - Return ONLY a valid JSON structure representing the root FlowModel. No markdown code fences, no explanations.
-        - The root object must contain "use" representing the block type. Common types: "EditFormModel", "DetailsBlockModel", "TableBlockModel", "GridCardBlockModel".
-        - The layout is recursive. Sub-models should be defined in a "subModels" object, mapped by subKey.
-        - Every subModel must have a unique "uid" placeholder (you can output temporary strings like "node_1", "node_2").
-        - Always include standard grid layouts: a Form or Details block should have a subModel with key "grid" using "ReferenceFormGridModel" or "FormGridModel" containing a grid of fields.
-        - Ensure correct collection binding by using target fields provided in the prompt context.
-        `,
-      ),
-    );
+    prompt += ' (standalone, no bound collection).';
   }
+  prompt += `\nTemplate Title: ${title || 'Untitled Template'}`;
+  prompt += `\nUser Requirements: ${promptRequirements || 'Create a clean, well-structured layout.'}`;
 
-  let prompt = `Create a beautiful UI ${type === 'popup' ? 'Popup' : 'Block'} template for collection "${
-    targetCollection || 'unknown'
-  }".
-  Requirements: ${promptRequirements || 'Create a clean, functional dashboard/form layout'}
-  `;
-
-  if (fieldsMeta) {
-    prompt += `\nAvailable Database Fields for collection "${targetCollection}":\n${fieldsMeta}`;
+  if (collectionInfo && collectionInfo.fields.length > 0) {
+    const fieldsLines = collectionInfo.fields
+      .filter((f) => !f.isForeignKey)
+      .map(
+        (f) =>
+          `- field: "${f.name}", type: "${f.type}", interface: "${f.interfaceName || f.type}", title: "${f.title}"`,
+      )
+      .join('\n');
+    prompt += `\n\nAvailable Collection Fields:\n${fieldsLines}`;
   }
 
   messages.push(new HumanMessage(prompt));
@@ -343,151 +514,141 @@ async function executeBuild(app: Application, run: BuildRunContext) {
   const response = await provider.chatModel.invoke(messages);
   const rawText = stripThink(toPlainText(response.content));
 
-  await updateSpace(app, run, 'saving', 'Parsing and storing the new FlowModel...');
+  await assertRunStillActive(spaceRepo, run);
+  await updateSpacePhase(app, run, 'saving', 'Validating and storing NocoBase v2 FlowModel...');
 
-  // Parse layout tree - Highly resilient JSON boundary parsing
   const cleanJsonText = stripFence(rawText);
   const jsonStart = cleanJsonText.indexOf('{');
   const jsonEnd = cleanJsonText.lastIndexOf('}');
   const jsonText = jsonStart >= 0 && jsonEnd > jsonStart ? cleanJsonText.slice(jsonStart, jsonEnd + 1) : cleanJsonText;
 
-  let parsedModel: any;
+  let parsedOutput: unknown;
   try {
-    parsedModel = JSON.parse(jsonText);
-  } catch (err) {
+    parsedOutput = JSON.parse(jsonText);
+  } catch {
     throw new Error(`Failed to parse AI output as JSON: ${rawText.slice(0, 300)}`);
   }
 
-  // Set randomized UIDs to make them uniquely saveable
-  const uidMap: Record<string, string> = {};
-  const assignUids = (node: any) => {
-    if (!node || typeof node !== 'object') return;
-    const oldUid = node.uid || node['x-uid'] || uid();
-    const newUid = uid();
-    uidMap[oldUid] = newUid;
-    node.uid = newUid;
-    node['x-uid'] = newUid;
+  const artifact = buildTemplateArtifact({
+    parsedOutput,
+    templateType,
+    spaceTitle: title,
+    promptRequirements,
+    collection: collectionInfo,
+    app,
+  });
 
-    if (node.subModels && typeof node.subModels === 'object') {
-      for (const val of Object.values(node.subModels)) {
-        const items = Array.isArray(val) ? val : [val];
-        for (const item of items) {
-          assignUids(item);
-        }
-      }
-    }
-  };
-  assignUids(parsedModel);
-
-  // Highly robust recursive replacement of temporary placeholder UIDs inside nested objects
-  const replacePlaceholderUids = (val: any): any => {
-    if (typeof val === 'string') {
-      return uidMap[val] || val;
-    }
-    if (Array.isArray(val)) {
-      return val.map(replacePlaceholderUids);
-    }
-    if (val && typeof val === 'object') {
-      const next: any = {};
-      for (const [k, v] of Object.entries(val)) {
-        next[k] = replacePlaceholderUids(v);
-      }
-      return next;
-    }
-    return val;
-  };
-  parsedModel = replacePlaceholderUids(parsedModel);
-
-  // Set parent relation options
-  const configureRelations = (node: any, parentUid?: string, subKey?: string, subType?: string) => {
-    if (!node || typeof node !== 'object') return;
-    if (parentUid && subKey) {
-      node.parentId = parentUid;
-      node.subKey = subKey;
-      node.subType = subType || 'object';
-    }
-    if (node.subModels && typeof node.subModels === 'object') {
-      for (const [key, val] of Object.entries(node.subModels)) {
-        const isArray = Array.isArray(val);
-        const items = isArray ? val : [val];
-        items.forEach((item: any, idx: number) => {
-          configureRelations(item, node.uid, key, isArray ? 'array' : 'object');
-          if (isArray) {
-            item.sortIndex = idx + 1;
-          }
-        });
-      }
-    }
-  };
-  configureRelations(parsedModel);
-
-  // Save tree to database
-  const flowRepo = app.db.getRepository('flowModels') as any;
+  const flowRepo = app.db.getRepository('flowModels') as unknown as FlowModelRepositoryLike | undefined;
   if (!flowRepo || typeof flowRepo.insertModel !== 'function') {
     throw new Error('FlowModelRepository or insertModel is not available. Ensure plugin-flow-engine is enabled.');
   }
-
-  const savedModel = await flowRepo.insertModel(parsedModel);
-  const targetUid = savedModel?.uid || parsedModel.uid;
-
-  // Create UI template record
   const templateRepo = app.db.getRepository('flowModelTemplates');
+  if (!templateRepo) {
+    throw new Error('flowModelTemplates repository is not available. Ensure plugin-ui-templates is enabled.');
+  }
+
+  await assertRunStillActive(spaceRepo, run);
+
   const tplUid = uid();
-  await templateRepo.create({
-    values: {
-      uid: tplUid,
-      name: `${title || 'AI'} Template (${type})`,
-      description: `AI-generated template: ${promptRequirements?.slice(0, 100) || ''}`,
-      targetUid,
-      useModel: parsedModel.use || 'BlockModel',
-      type: type || 'block',
-      collectionName: targetCollection || undefined,
-    },
+  let targetUid = artifact.model.uid;
+
+  await app.db.sequelize.transaction(async (transaction: Transaction) => {
+    const savedModel = await flowRepo.insertModel(artifact.model, { transaction });
+    if (savedModel?.uid) {
+      targetUid = savedModel.uid;
+    }
+
+    await templateRepo.create({
+      values: {
+        uid: tplUid,
+        name: `${title || 'AI'} (${templateType === 'popup' ? 'Popup' : 'Block'})`,
+        description: promptRequirements ? `AI-generated template: ${promptRequirements.slice(0, 160)}` : undefined,
+        targetUid,
+        useModel: artifact.templateMeta.useModel,
+        type: artifact.templateMeta.type,
+        dataSourceKey: artifact.templateMeta.dataSourceKey,
+        collectionName: artifact.templateMeta.collectionName,
+        filterByTk: artifact.templateMeta.filterByTk,
+      },
+      transaction,
+    });
+
+    const [updatedCount] = await spaceRepo.model.update(
+      {
+        status: 'completed',
+        buildPhase: 'completed',
+        templateUid: tplUid,
+        buildHeartbeatAt: new Date(),
+        buildLog: `Template generated successfully! Template UID: ${tplUid} (Target FlowModel UID: ${targetUid})`,
+      },
+      {
+        where: {
+          id: run.spaceId,
+          status: 'building',
+          buildRunId: run.runId,
+        },
+        transaction,
+      },
+    );
+
+    if (!updatedCount || updatedCount <= 0) {
+      throw new StaleBuildRunError(run.spaceId, run.runId);
+    }
   });
 
-  await spaceRepo.update({
-    filterByTk: run.spaceId,
-    values: {
-      status: 'completed',
-      buildPhase: 'completed',
-      templateUid: tplUid,
-      buildLog: `Template generated successfully! Target root FlowModel UID: ${targetUid}`,
-    },
-  });
+  if (previousTemplateUid && previousTemplateUid !== tplUid) {
+    await cleanupUnusedGeneratedTemplate({ db: app.db, app }, previousTemplateUid);
+  }
 }
 
-async function updateSpace(app: Application, run: BuildRunContext, phase: string, log: string) {
+async function updateSpacePhase(app: Application, run: BuildRunContext, phase: string, log: string): Promise<void> {
   const spaceRepo = app.db.getRepository('aiBuildUiTemplateSpaces');
   await spaceRepo
     .update({
-      filter: { id: run.spaceId, buildRunId: run.runId },
+      filter: { id: run.spaceId, buildRunId: run.runId, status: 'building' },
       values: {
         buildPhase: phase,
+        buildHeartbeatAt: new Date(),
         buildLog: log,
       },
     })
     .catch(() => undefined);
 }
 
-function toPlainText(value: unknown) {
-  if (typeof value === 'string') return value;
+function toPlainText(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
   if (Array.isArray(value)) {
     return value
-      .map((item: any) => item?.text || item?.content || '')
+      .map((item) => {
+        if (typeof item === 'string') {
+          return item;
+        }
+        if (item && typeof item === 'object') {
+          const obj = item as { text?: unknown; content?: unknown };
+          if (typeof obj.text === 'string') return obj.text;
+          if (typeof obj.content === 'string') return obj.content;
+        }
+        return '';
+      })
       .filter(Boolean)
       .join('\n');
   }
   if (value && typeof value === 'object') {
-    return (value as any).text || (value as any).content || JSON.stringify(value);
+    const obj = value as { text?: unknown; content?: unknown };
+    if (typeof obj.text === 'string') return obj.text;
+    if (typeof obj.content === 'string') return obj.content;
+    return JSON.stringify(value);
   }
-  return String(value);
+  return String(value ?? '');
 }
 
-function stripThink(text: string) {
+function stripThink(text: string): string {
   return text.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '').trim();
 }
 
-function stripFence(text: string) {
+function stripFence(text: string): string {
   return text
     .replace(/^```(?:json|markdown|md)?\s*/i, '')
     .replace(/```\s*$/i, '')

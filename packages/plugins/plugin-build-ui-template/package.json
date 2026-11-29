@@ -5,7 +5,7 @@
   "displayName.zh-CN": "构建UI模板",
   "description": "Generate standard UI Block and Popup templates using AI, saving directly to plugin-ui-templates.",
   "description.vi-VN": "Tạo block và popup template bằng AI, lưu trực tiếp vào plugin-ui-templates.",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "license": "Apache-2.0",
   "keywords": [
     "AI",
@@ -25,18 +25,14 @@
     "client-v2.js",
     "client-v2.d.ts"
   ],
-  "dependencies": {},
-  "devDependencies": {},
   "peerDependencies": {
     "@nocobase/client": "2.x",
     "@nocobase/server": "2.x",
     "@nocobase/database": "2.x",
-    "@nocobase/test": "2.x",
     "@nocobase/plugin-ai": "2.x",
     "@nocobase/plugin-ui-templates": "2.x",
     "@nocobase/plugin-flow-engine": "2.x",
     "@langchain/core": "*",
-    "axios": "*",
     "@nocobase/client-v2": "2.x",
     "@nocobase/flow-engine": "2.x"
   },

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Plugin, Application } from '@nocobase/client-v2';
-import React from 'react';
 
 export class PluginBuildUiTemplateClient extends Plugin<Record<string, never>, Application> {
   async load() {

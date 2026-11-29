@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { defineCollection } from '@nocobase/database';
 
 export default defineCollection({
   name: 'aiBuildUiTemplateSpaces',
+  hidden: true,
   shared: true,
   dumpRules: 'required',
   migrationRules: ['overwrite', 'schema-only'],

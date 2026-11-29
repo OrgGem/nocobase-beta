@@ -1,46 +1,62 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { InstallOptions, Plugin } from '@nocobase/server';
+import type { Context, Next } from '@nocobase/actions';
 import { resolve } from 'path';
 import {
   build,
   recoverInterruptedBuilds,
   registerBuildTemplateQueue,
+  startBuildTemplateQueue,
   unregisterBuildTemplateQueue,
 } from './actions/build';
+import { guardBuildUiTemplateSpaces } from './guards';
+
+interface RawColumnAttribute {
+  field?: string;
+  Model?: unknown;
+  fieldName?: string;
+  [key: string]: unknown;
+}
 
 export class PluginBuildUITemplateServer extends Plugin {
   private readonly schemaCollections = ['aiBuildUiTemplateSpaces'];
 
   async load() {
-    // Import collection definitions
     await this.db.import({
       directory: resolve(__dirname, 'collections'),
     });
     await this.ensureSchema();
 
-    // Register resource actions
     this.app.resourceManager.registerActionHandlers({
-      'aiBuildUiTemplateSpaces:build': build,
+      'aiBuildUiTemplateSpaces:build': (ctx, next) => build(ctx as unknown as Context, next as Next),
     });
 
-    // ACL permissions
+    this.app.resourceManager.use((ctx, next) => guardBuildUiTemplateSpaces(ctx as unknown as Context, next as Next));
+
     this.app.acl.registerSnippet({
       name: 'pm.ai-build-ui-template',
-      actions: ['aiBuildUiTemplateSpaces:*'],
+      actions: [
+        'aiBuildUiTemplateSpaces:create',
+        'aiBuildUiTemplateSpaces:update',
+        'aiBuildUiTemplateSpaces:destroy',
+        'aiBuildUiTemplateSpaces:list',
+        'aiBuildUiTemplateSpaces:get',
+        'aiBuildUiTemplateSpaces:build',
+      ],
     });
 
-    // Initialize background queue
     registerBuildTemplateQueue(this.app);
 
-    // Resume interrupted worker runs on startup
     this.app.on('afterStart', async () => {
       try {
         await recoverInterruptedBuilds(this.app);
       } catch (err) {
         this.app.logger.warn('[plugin-build-ui-template] Failed to recover interrupted builds', err);
       }
+      startBuildTemplateQueue(this.app);
     });
 
-    // Event hooks for cleanup
     this.app.on('beforeStop', () => {
       unregisterBuildTemplateQueue(this.app);
     });
@@ -58,23 +74,23 @@ export class PluginBuildUITemplateServer extends Plugin {
 
     const queryInterface = this.db.sequelize.getQueryInterface();
     const tableName = collection.getTableNameWithSchema();
-    let columns: Record<string, any> | null = null;
+    let columns: Record<string, unknown>;
 
     try {
-      columns = await queryInterface.describeTable(tableName);
-    } catch (error) {
+      columns = (await queryInterface.describeTable(tableName)) as Record<string, unknown>;
+    } catch {
       await collection.model.sync();
-      columns = await queryInterface.describeTable(tableName);
+      columns = (await queryInterface.describeTable(tableName)) as Record<string, unknown>;
     }
 
-    const attributes = collection.model.rawAttributes as Record<string, any>;
+    const attributes = collection.model.rawAttributes as unknown as Record<string, RawColumnAttribute>;
     for (const [attributeName, attribute] of Object.entries(attributes)) {
       const columnName = attribute.field || attributeName;
       if (columns[columnName]) {
         continue;
       }
 
-      const columnDefinition = { ...attribute };
+      const columnDefinition: RawColumnAttribute = { ...attribute };
       delete columnDefinition.Model;
       delete columnDefinition.fieldName;
 
@@ -88,16 +104,18 @@ export class PluginBuildUITemplateServer extends Plugin {
     for (const collectionName of this.schemaCollections) {
       await this.ensureCollectionSchema(collectionName);
     }
-
-    const repo = this.db.getRepository<any>('collections');
-    if (repo) {
-      for (const collectionName of this.schemaCollections) {
-        await repo.db2cm(collectionName);
-      }
+    const collectionsRepo = this.db.getRepository('collections');
+    if (collectionsRepo) {
+      await collectionsRepo
+        .update({
+          filter: { name: 'aiBuildUiTemplateSpaces' },
+          values: { hidden: true },
+        })
+        .catch(() => undefined);
     }
   }
 
-  async install(options?: InstallOptions) {
+  async install(_options?: InstallOptions) {
     await this.ensureSchema();
   }
 
