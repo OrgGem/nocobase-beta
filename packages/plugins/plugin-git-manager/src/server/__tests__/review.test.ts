@@ -3,7 +3,12 @@
 import type { Application } from '@nocobase/server';
 import { vi } from 'vitest';
 
-import { resolveBackgroundReviewRoles, resolveImmutableReviewActorId, triggerReviewInternal } from '../actions/review';
+import {
+  branchMatches,
+  pickFlowMatchingBranch,
+  resolveBackgroundReviewRoles,
+  triggerReviewInternal,
+} from '../actions/review';
 
 function record(values: Record<string, unknown>) {
   return {
@@ -53,11 +58,6 @@ describe('Git Manager review admission adapter', () => {
     ).rejects.toThrow('Git review workflow service is unavailable');
   });
 
-  it('uses the immutable creator field instead of review metadata for worker identity', () => {
-    expect(resolveImmutableReviewActorId(record({ createdById: 7, metadata: { userId: 1 } }))).toBe(7);
-    expect(resolveImmutableReviewActorId(record({ createdById: null, metadata: { userId: 1 } }))).toBeNull();
-  });
-
   it('fails closed when a manual review actor has no resolvable roles', async () => {
     const db = {
       getRepository: vi.fn().mockReturnValue({ find: vi.fn().mockResolvedValue([]) }),
@@ -65,5 +65,16 @@ describe('Git Manager review admission adapter', () => {
 
     await expect(resolveBackgroundReviewRoles(db, 7)).rejects.toThrow('Unable to resolve roles for review actor');
     await expect(resolveBackgroundReviewRoles(db, null)).resolves.toEqual(['admin']);
+  });
+
+  it('matches flows by branch filter and fails closed on invalid regex', () => {
+    const releaseFlow = record({ id: 1, branchFilter: '^release/' });
+    const badRegexFlow = record({ id: 2, branchFilter: '[invalid' });
+    const catchAllFlow = record({ id: 3, branchFilter: null });
+
+    expect(branchMatches(releaseFlow, 'release/2.2')).toBe(true);
+    expect(branchMatches(releaseFlow, 'feature/x')).toBe(false);
+    expect(branchMatches(badRegexFlow, 'main')).toBe(false);
+    expect(pickFlowMatchingBranch([badRegexFlow, releaseFlow, catchAllFlow], 'main')).toBe(catchAllFlow);
   });
 });

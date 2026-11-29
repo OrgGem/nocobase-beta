@@ -108,6 +108,7 @@ export async function withRepoLock<T>(
   localPath: string,
   fn: () => Promise<T>,
   lockManager?: RepoLockManager,
+  ttlMs = REPO_LOCK_TTL_MS,
 ): Promise<T> {
   const runLocal = async () => {
     const lock = acquireLock(localPath);
@@ -120,7 +121,7 @@ export async function withRepoLock<T>(
   };
   if (lockManager?.runExclusive) {
     const lockKey = `git-repo:${createHash('sha256').update(localPath).digest('hex')}`;
-    return lockManager.runExclusive(lockKey, runLocal, REPO_LOCK_TTL_MS);
+    return lockManager.runExclusive(lockKey, runLocal, ttlMs);
   }
   return runLocal();
 }
@@ -174,12 +175,14 @@ export async function withAuth<T>(
   username?: string,
   remoteName = 'origin',
   lockManager?: RepoLockManager,
+  ttlMs = REPO_LOCK_TTL_MS,
 ): Promise<T> {
   validateRepoUrl(repoUrl);
   return withRepoLock(
     localPath,
     () => runAuthenticatedGitUnlocked(git, repoUrl, pat, fn, username, remoteName),
     lockManager,
+    ttlMs,
   );
 }
 

@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 export type WorkerProcessKind = 'event-queue' | 'redis-list' | 'pubsub' | 'db-poll';
 
 export type WorkerProcessDefinition = {
@@ -44,16 +53,6 @@ export const WORKER_PROCESS_DEFINITIONS: WorkerProcessDefinition[] = [
     kind: 'event-queue',
     aliases: ['knowledge-base:document-vectorize'],
     pluginName: 'plugin-knowledge-base',
-    common: true,
-  },
-  {
-    name: 'git-review:process',
-    label: 'Git Review',
-    description: 'AI code review jobs',
-    kind: 'redis-list',
-    aliases: ['plugin-git-manager.review'],
-    redisKeySuffixes: [':plugin-git-manager:review:queue'],
-    pluginName: 'plugin-git-manager',
     common: true,
   },
   {

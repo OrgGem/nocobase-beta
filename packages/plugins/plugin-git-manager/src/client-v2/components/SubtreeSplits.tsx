@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -18,15 +27,33 @@ import {
   Typography,
   message,
 } from 'antd';
-import { DeleteOutlined, EditOutlined, HistoryOutlined, PlayCircleOutlined, PlusOutlined } from '@ant-design/icons';
+import {
+  CheckOutlined,
+  CloseOutlined,
+  DeleteOutlined,
+  EditOutlined,
+  HistoryOutlined,
+  PlayCircleOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  StopOutlined,
+} from '@ant-design/icons';
 import { useFlowContext } from '@nocobase/flow-engine';
 import { useT } from '../locale';
 
 type SubtreePolicy = 'fastForward' | 'replace' | 'merge';
+type SubtreeApprovalMode = 'none' | 'replaceOnly' | 'always';
 
 interface RepositoryItem {
   id: number;
   name: string;
+}
+
+interface UserItem {
+  id: number;
+  nickname?: string;
+  username?: string;
+  email?: string;
 }
 
 interface SubtreeConfig {
@@ -40,6 +67,8 @@ interface SubtreeConfig {
   remoteName: string;
   defaultPolicy: SubtreePolicy;
   pushAfterRun: boolean;
+  approvalMode?: SubtreeApprovalMode;
+  approverIds?: number[];
   enabled: boolean;
   lastStatus?: string;
   lastRunAt?: string;
@@ -84,15 +113,36 @@ interface OptionsResult {
 interface SubtreeRun {
   id: number;
   policy: SubtreePolicy;
-  executionMode: 'app';
+  executionMode: 'workflow' | 'app';
+  push?: boolean;
   status: string;
+  approvalRequired?: boolean;
   sourceSha?: string;
   splitSha?: string;
   targetBeforeSha?: string;
+  candidateAfterSha?: string;
   targetAfterSha?: string;
-  startedAt: string;
+  createdAt?: string;
+  startedAt?: string;
   finishedAt?: string;
   error?: string;
+}
+
+interface PendingApprovalTask {
+  id: number;
+  runId: number;
+  candidateAfterSha: string;
+}
+
+const ACTIVE_RUN_STATUSES = new Set(['queued', 'running', 'prepared', 'awaiting_approval', 'publishing']);
+
+function statusTagColor(status: string): string {
+  if (status === 'success') return 'green';
+  if (status === 'queued' || status === 'running' || status === 'prepared' || status === 'publishing') return 'blue';
+  if (status === 'awaiting_approval') return 'gold';
+  if (status === 'conflict') return 'orange';
+  if (status === 'canceled') return 'default';
+  return 'red';
 }
 
 function errorMessage(error: unknown): string {
@@ -116,8 +166,10 @@ export default function SubtreeSplits() {
   const ctx = useFlowContext();
   const t = useT();
   const [form] = Form.useForm<ConfigFormValues>();
+  const watchedApprovalMode = Form.useWatch('approvalMode', form);
   const [configs, setConfigs] = useState<SubtreeConfig[]>([]);
   const [repositories, setRepositories] = useState<RepositoryItem[]>([]);
+  const [users, setUsers] = useState<UserItem[]>([]);
   const [branches, setBranches] = useState<string[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
@@ -133,11 +185,22 @@ export default function SubtreeSplits() {
   const [replaceConfirmation, setReplaceConfirmation] = useState('');
   const [historyConfig, setHistoryConfig] = useState<SubtreeConfig | null>(null);
   const [historyRuns, setHistoryRuns] = useState<SubtreeRun[]>([]);
+  const [pendingTasksByRunId, setPendingTasksByRunId] = useState<Map<string, PendingApprovalTask>>(new Map());
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [actingRunId, setActingRunId] = useState<number | null>(null);
 
   const repositoryName = useMemo(
     () => new Map(repositories.map((repository) => [repository.id, repository.name])),
     [repositories],
+  );
+
+  const userOptions = useMemo(
+    () =>
+      users.map((user) => ({
+        value: user.id,
+        label: user.nickname || user.username || user.email || `#${user.id}`,
+      })),
+    [users],
   );
 
   const loadData = useCallback(async () => {
@@ -156,9 +219,22 @@ export default function SubtreeSplits() {
     }
   }, [ctx.api]);
 
+  const loadUsers = useCallback(async () => {
+    try {
+      const response = await ctx.api.request({
+        url: 'users:list',
+        params: { pageSize: 200, fields: ['id', 'nickname', 'username', 'email'] },
+      });
+      setUsers((response.data?.data || []) as UserItem[]);
+    } catch {
+      // Roles without users:list can still view configs; approver options degrade gracefully.
+    }
+  }, [ctx.api]);
+
   useEffect(() => {
     loadData();
-  }, [loadData]);
+    loadUsers();
+  }, [loadData, loadUsers]);
 
   const loadOptions = async (repositoryId: number, sourceBranch?: string, remoteName = 'origin') => {
     const response = await ctx.api.request({
@@ -166,11 +242,30 @@ export default function SubtreeSplits() {
       method: 'post',
       params: { repositoryId, sourceBranch, remoteName },
     });
-    // v1 and v2 requesters can wrap the action payload differently.
-    // Normalize both `{ data: { branches } }` and `{ data: { data: { branches } } }`.
     const data = (response.data?.data?.data || response.data?.data) as OptionsResult;
     setBranches(data?.branches || []);
     setFolders(data?.folders || []);
+  };
+
+  const handleRepositoryChange = async (repositoryId: number) => {
+    form.setFieldsValue({ sourceBranch: undefined, sourcePrefix: undefined, sourcePrefixes: undefined });
+    setFolders([]);
+    try {
+      await loadOptions(repositoryId, undefined, form.getFieldValue('remoteName'));
+    } catch (error) {
+      message.error(errorMessage(error));
+    }
+  };
+
+  const handleSourceBranchChange = async (sourceBranch: string) => {
+    form.setFieldsValue({ sourcePrefix: undefined, sourcePrefixes: undefined });
+    const repositoryId = form.getFieldValue('repositoryId');
+    if (!repositoryId) return;
+    try {
+      await loadOptions(repositoryId, sourceBranch, form.getFieldValue('remoteName'));
+    } catch (error) {
+      message.error(errorMessage(error));
+    }
   };
 
   const openCreate = () => {
@@ -178,7 +273,14 @@ export default function SubtreeSplits() {
     setBranches([]);
     setFolders([]);
     form.resetFields();
-    form.setFieldsValue({ remoteName: 'origin', defaultPolicy: 'fastForward', pushAfterRun: true, enabled: true });
+    form.setFieldsValue({
+      remoteName: 'origin',
+      defaultPolicy: 'fastForward',
+      pushAfterRun: true,
+      approvalMode: 'none',
+      approverIds: [],
+      enabled: true,
+    });
     setConfigOpen(true);
   };
 
@@ -186,6 +288,8 @@ export default function SubtreeSplits() {
     setEditing(config);
     form.setFieldsValue({
       ...config,
+      approvalMode: config.approvalMode || 'none',
+      approverIds: config.approverIds || [],
       sourcePrefixes: config.sourcePrefixes?.length ? config.sourcePrefixes : [config.sourcePrefix],
     });
     setConfigOpen(true);
@@ -199,13 +303,20 @@ export default function SubtreeSplits() {
   const saveConfig = async () => {
     const values = await form.validateFields();
     const sourcePrefixes = values.sourcePrefixes || [];
+    const approvalMode = values.approvalMode || 'none';
     setSaving(true);
     try {
       await ctx.api.request({
         url: editing ? 'gitSubtreeConfigs:update' : 'gitSubtreeConfigs:create',
         method: 'post',
         params: editing ? { filterByTk: editing.id } : undefined,
-        data: { ...values, sourcePrefix: sourcePrefixes[0], sourcePrefixes },
+        data: {
+          ...values,
+          approvalMode,
+          approverIds: approvalMode === 'none' ? [] : values.approverIds || [],
+          sourcePrefix: sourcePrefixes[0],
+          sourcePrefixes,
+        },
       });
       message.success(t(editing ? 'Subtree configuration updated' : 'Subtree configuration created'));
       setConfigOpen(false);
@@ -235,21 +346,68 @@ export default function SubtreeSplits() {
     setReplaceConfirmation('');
   };
 
+  const loadHistory = useCallback(
+    async (config: SubtreeConfig, silent = false) => {
+      if (!silent) setHistoryLoading(true);
+      try {
+        const [runsResponse, approvalsResponse] = await Promise.all([
+          ctx.api.request({
+            url: 'gitSubtreeRuns:list',
+            params: { filter: { configId: config.id }, pageSize: 100, sort: ['-id'] },
+          }),
+          ctx.api
+            .request({
+              url: 'gitManager:subtreeApprovals',
+              params: { configId: config.id, status: 'pending' },
+            })
+            .catch(() => ({ data: { data: [] } })),
+        ]);
+        setHistoryRuns((runsResponse.data?.data || []) as SubtreeRun[]);
+        const approvalsPayload = approvalsResponse.data?.data;
+        const rawApprovals = (
+          Array.isArray(approvalsPayload)
+            ? approvalsPayload
+            : (approvalsPayload as { rows?: unknown[] } | undefined)?.rows ||
+              (approvalsResponse.data as { rows?: unknown[] } | undefined)?.rows ||
+              []
+        ) as Array<{
+          id: number;
+          runId: number;
+          candidateAfterSha: string;
+        }>;
+        const nextMap = new Map<string, PendingApprovalTask>();
+        for (const item of rawApprovals) {
+          nextMap.set(String(item.runId), {
+            id: item.id,
+            runId: item.runId,
+            candidateAfterSha: item.candidateAfterSha,
+          });
+        }
+        setPendingTasksByRunId(nextMap);
+      } catch (error) {
+        if (!silent) message.error(errorMessage(error));
+      } finally {
+        if (!silent) setHistoryLoading(false);
+      }
+    },
+    [ctx.api],
+  );
+
   const openHistory = async (config: SubtreeConfig) => {
     setHistoryConfig(config);
-    setHistoryLoading(true);
-    try {
-      const response = await ctx.api.request({
-        url: 'gitSubtreeRuns:list',
-        params: { filter: { configId: config.id }, pageSize: 100, sort: ['-startedAt'] },
-      });
-      setHistoryRuns((response.data?.data || []) as SubtreeRun[]);
-    } catch (error) {
-      message.error(errorMessage(error));
-    } finally {
-      setHistoryLoading(false);
-    }
+    await loadHistory(config);
   };
+
+  useEffect(() => {
+    if (!historyConfig) return undefined;
+    const hasActive = historyRuns.some((run) => ACTIVE_RUN_STATUSES.has(run.status));
+    if (!hasActive) return undefined;
+    const timer = setInterval(() => {
+      loadHistory(historyConfig, true);
+      loadData();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [historyConfig, historyRuns, loadHistory, loadData]);
 
   const previewRun = async () => {
     if (!runningConfig) return;
@@ -260,7 +418,7 @@ export default function SubtreeSplits() {
         method: 'post',
         data: { configId: runningConfig.id },
       });
-      const data = response.data?.data as PreviewResult;
+      const data = (response.data?.data?.data || response.data?.data) as PreviewResult;
       setPreview(data);
       setPolicy(data.recommendedPolicy);
     } catch (error) {
@@ -270,28 +428,82 @@ export default function SubtreeSplits() {
     }
   };
 
+  const runRequiresApproval = useMemo(() => {
+    const mode = runningConfig?.approvalMode || 'none';
+    return mode === 'always' || (mode === 'replaceOnly' && policy === 'replace');
+  }, [runningConfig, policy]);
+
   const runSubtree = async () => {
-    if (!runningConfig || !preview) return;
-    if (policy === 'replace' && replaceConfirmation !== runningConfig.targetBranch) return;
+    if (!runningConfig) return;
+    if (policy === 'replace' && (!preview || replaceConfirmation !== runningConfig.targetBranch)) return;
     setRunning(true);
     try {
-      await ctx.api.request({
+      const response = await ctx.api.request({
         url: policy === 'replace' ? 'gitManager:subtreeReplace' : 'gitManager:subtreeRun',
         method: 'post',
         data: {
           configId: runningConfig.id,
           policy,
           push: pushAfterRun,
-          expectedTargetSha: preview.targetSha,
+          expectedTargetSha: preview?.targetSha,
         },
       });
-      message.success(t('Subtree split completed'));
+      const queued = (response.data?.data?.data || response.data?.data) as { approvalRequired?: boolean } | undefined;
+      message.success(
+        t(queued?.approvalRequired ? 'Subtree sync queued and awaiting approval' : 'Subtree sync queued in workflow'),
+      );
+      const finishedConfig = runningConfig;
       setRunningConfig(null);
       await loadData();
+      await openHistory(finishedConfig);
     } catch (error) {
       message.error(errorMessage(error));
     } finally {
       setRunning(false);
+    }
+  };
+
+  const handleApprovalDecision = async (task: PendingApprovalTask, decision: 'approve' | 'reject') => {
+    if (!historyConfig) return;
+    setActingRunId(task.runId);
+    try {
+      await ctx.api.request({
+        url: 'workflowManualTasks:submit',
+        method: 'post',
+        params: { filterByTk: task.id },
+        data: {
+          result: {
+            subtree: { candidateAfterSha: task.candidateAfterSha },
+            _: decision,
+          },
+        },
+      });
+      message.success(t(decision === 'approve' ? 'Subtree sync approved' : 'Subtree sync rejected'));
+      await loadHistory(historyConfig);
+      await loadData();
+    } catch (error) {
+      message.error(errorMessage(error));
+    } finally {
+      setActingRunId(null);
+    }
+  };
+
+  const handleCancelRun = async (runId: number) => {
+    if (!historyConfig) return;
+    setActingRunId(runId);
+    try {
+      await ctx.api.request({
+        url: 'gitManager:subtreeCancelRun',
+        method: 'post',
+        data: { runId },
+      });
+      message.success(t('Subtree sync canceled'));
+      await loadHistory(historyConfig);
+      await loadData();
+    } catch (error) {
+      message.error(errorMessage(error));
+    } finally {
+      setActingRunId(null);
     }
   };
 
@@ -313,15 +525,20 @@ export default function SubtreeSplits() {
     },
     { title: t('Target branch'), dataIndex: 'targetBranch', key: 'targetBranch' },
     {
+      title: t('Approval'),
+      dataIndex: 'approvalMode',
+      key: 'approvalMode',
+      render: (mode?: SubtreeApprovalMode) => {
+        if (mode === 'always') return <Tag color="gold">{t('Always require approval')}</Tag>;
+        if (mode === 'replaceOnly') return <Tag color="orange">{t('Approval on replace')}</Tag>;
+        return <Tag>{t('Auto')}</Tag>;
+      },
+    },
+    {
       title: t('Last status'),
       dataIndex: 'lastStatus',
       key: 'lastStatus',
-      render: (status?: string) =>
-        status ? (
-          <Tag color={status === 'success' ? 'green' : status === 'conflict' ? 'orange' : 'red'}>{status}</Tag>
-        ) : (
-          '—'
-        ),
+      render: (status?: string) => (status ? <Tag color={statusTagColor(status)}>{t(status)}</Tag> : '—'),
     },
     {
       title: t('Actions'),
@@ -376,15 +593,7 @@ export default function SubtreeSplits() {
               filterOption={filterOption}
               filterSort={filterSort}
               options={repositories.map((repository) => ({ value: repository.id, label: repository.name }))}
-              onChange={async (repositoryId: number) => {
-                form.setFieldsValue({ sourceBranch: undefined, sourcePrefix: undefined, sourcePrefixes: undefined });
-                setFolders([]);
-                try {
-                  await loadOptions(repositoryId, undefined, form.getFieldValue('remoteName'));
-                } catch (error) {
-                  message.error(errorMessage(error));
-                }
-              }}
+              onChange={handleRepositoryChange}
             />
           </Form.Item>
           <Form.Item name="remoteName" label={t('Remote name')} rules={[{ required: true }]}>
@@ -396,16 +605,7 @@ export default function SubtreeSplits() {
               filterOption={filterOption}
               filterSort={filterSort}
               options={branches.map((branch) => ({ value: branch, label: branch }))}
-              onChange={async (sourceBranch: string) => {
-                form.setFieldsValue({ sourcePrefix: undefined, sourcePrefixes: undefined });
-                const repositoryId = form.getFieldValue('repositoryId');
-                if (!repositoryId) return;
-                try {
-                  await loadOptions(repositoryId, sourceBranch, form.getFieldValue('remoteName'));
-                } catch (error) {
-                  message.error(errorMessage(error));
-                }
-              }}
+              onChange={handleSourceBranchChange}
             />
           </Form.Item>
           <Form.Item name="sourcePrefixes" label={t('Source folder')} rules={[{ required: true }]}>
@@ -433,6 +633,33 @@ export default function SubtreeSplits() {
               ]}
             />
           </Form.Item>
+          <Form.Item name="approvalMode" label={t('Approval mode')} rules={[{ required: true }]}>
+            <Select
+              options={[
+                { value: 'none', label: t('No approval required') },
+                { value: 'replaceOnly', label: t('Require approval for Replace') },
+                { value: 'always', label: t('Always require approval') },
+              ]}
+            />
+          </Form.Item>
+          {watchedApprovalMode && watchedApprovalMode !== 'none' && (
+            <Form.Item
+              name="approverIds"
+              label={t('Approvers')}
+              rules={[
+                { required: true, message: t('At least one approver is required when subtree approval is enabled') },
+              ]}
+            >
+              <Select
+                mode="multiple"
+                showSearch
+                filterOption={filterOption}
+                filterSort={filterSort}
+                options={userOptions}
+                placeholder={t('Select approvers')}
+              />
+            </Form.Item>
+          )}
           <Form.Item name="pushAfterRun" label={t('Push after run')} valuePropName="checked">
             <Switch />
           </Form.Item>
@@ -447,9 +674,9 @@ export default function SubtreeSplits() {
         open={!!runningConfig}
         onCancel={() => setRunningConfig(null)}
         onOk={runSubtree}
-        okText={t('Run')}
+        okText={t('Queue run')}
         okButtonProps={{
-          disabled: !preview || (policy === 'replace' && replaceConfirmation !== runningConfig?.targetBranch),
+          disabled: policy === 'replace' && (!preview || replaceConfirmation !== runningConfig?.targetBranch),
         }}
         confirmLoading={running}
         width={720}
@@ -466,9 +693,14 @@ export default function SubtreeSplits() {
               </Descriptions.Item>
               <Descriptions.Item label={t('Target branch')}>{runningConfig.targetBranch}</Descriptions.Item>
             </Descriptions>
-            <Button onClick={previewRun} loading={previewing}>
-              {t('Preview')}
-            </Button>
+            <Space>
+              <Button onClick={previewRun} loading={previewing}>
+                {t('Preview')}
+              </Button>
+              <Typography.Text type="secondary">
+                {t('Execution runs asynchronously via NocoBase Workflow')}
+              </Typography.Text>
+            </Space>
             {preview && (
               <Alert
                 type={preview.relationship === 'diverged' ? 'warning' : 'info'}
@@ -484,6 +716,13 @@ export default function SubtreeSplits() {
                 <Radio value="merge">{t('Merge histories')}</Radio>
               </Space>
             </Radio.Group>
+            {runRequiresApproval && (
+              <Alert
+                type="info"
+                showIcon
+                message={t('This run will pause at a workflow approval task before updating the target branch')}
+              />
+            )}
             {policy === 'replace' && (
               <Alert
                 type="error"
@@ -491,6 +730,11 @@ export default function SubtreeSplits() {
                 message={t('Replace target may discard target-only commits')}
                 description={
                   <Space direction="vertical" style={{ width: '100%' }}>
+                    {!preview && (
+                      <Typography.Text type="danger">
+                        {t('Run Preview first to lock the expected target SHA before replacing')}
+                      </Typography.Text>
+                    )}
                     <Typography.Text>{t('Type the target branch name to confirm')}</Typography.Text>
                     <Input
                       value={replaceConfirmation}
@@ -509,14 +753,31 @@ export default function SubtreeSplits() {
       </Modal>
 
       <Modal
-        title={`${t('Run history')}: ${historyConfig?.name || ''}`}
+        title={
+          <Space>
+            <span>{`${t('Run history')}: ${historyConfig?.name || ''}`}</span>
+            {historyConfig && (
+              <Button
+                size="small"
+                icon={<ReloadOutlined />}
+                loading={historyLoading}
+                onClick={() => loadHistory(historyConfig)}
+                aria-label={t('Refresh')}
+              >
+                {t('Refresh')}
+              </Button>
+            )}
+          </Space>
+        }
         open={!!historyConfig}
         onCancel={() => setHistoryConfig(null)}
         footer={null}
-        width={1000}
+        width={1080}
       >
         <Table
           rowKey="id"
+          size="small"
+          scroll={{ x: 'max-content' }}
           loading={historyLoading}
           dataSource={historyRuns}
           pagination={{ pageSize: 10 }}
@@ -524,21 +785,85 @@ export default function SubtreeSplits() {
             {
               title: t('Started at'),
               dataIndex: 'startedAt',
-              render: (value: string) => new Date(value).toLocaleString(),
+              width: 165,
+              render: (value?: string, row?: SubtreeRun) => {
+                const timestamp = value || row?.createdAt;
+                return timestamp ? new Date(timestamp).toLocaleString() : '—';
+              },
             },
-            { title: t('Policy'), dataIndex: 'policy' },
-            { title: t('Execution mode'), dataIndex: 'executionMode', render: () => t('App process') },
+            { title: t('Policy'), dataIndex: 'policy', width: 100 },
+            {
+              title: t('Execution mode'),
+              dataIndex: 'executionMode',
+              width: 110,
+              render: (mode?: string) => (mode === 'app' ? t('App process') : t('Workflow')),
+            },
             {
               title: t('Status'),
               dataIndex: 'status',
-              render: (value: string) => (
-                <Tag color={value === 'success' ? 'green' : value === 'conflict' ? 'orange' : 'red'}>{value}</Tag>
-              ),
+              width: 130,
+              render: (value: string) => <Tag color={statusTagColor(value)}>{t(value)}</Tag>,
             },
-            { title: t('Split SHA'), dataIndex: 'splitSha', ellipsis: true },
-            { title: t('Target before'), dataIndex: 'targetBeforeSha', ellipsis: true },
-            { title: t('Target after'), dataIndex: 'targetAfterSha', ellipsis: true },
-            { title: t('Error'), dataIndex: 'error', ellipsis: true },
+            { title: t('Split SHA'), dataIndex: 'splitSha', width: 110, ellipsis: true },
+            { title: t('Target before'), dataIndex: 'targetBeforeSha', width: 110, ellipsis: true },
+            {
+              title: t('Target after'),
+              key: 'targetAfterSha',
+              width: 110,
+              ellipsis: true,
+              render: (_: unknown, row: SubtreeRun) => row.targetAfterSha || row.candidateAfterSha || '—',
+            },
+            { title: t('Error'), dataIndex: 'error', width: 180, ellipsis: true },
+            {
+              title: t('Actions'),
+              key: 'actions',
+              fixed: 'right',
+              width: 240,
+              render: (_: unknown, row: SubtreeRun) => {
+                const pendingTask = pendingTasksByRunId.get(String(row.id));
+                const canCancel = row.status === 'queued' || row.status === 'awaiting_approval';
+                return (
+                  <Space size="small">
+                    {pendingTask && row.status === 'awaiting_approval' && (
+                      <>
+                        <Popconfirm
+                          title={t('Approve and publish this subtree synchronization?')}
+                          onConfirm={() => handleApprovalDecision(pendingTask, 'approve')}
+                          okText={t('Approve')}
+                          cancelText={t('Cancel')}
+                        >
+                          <Button type="primary" size="small" icon={<CheckOutlined />} loading={actingRunId === row.id}>
+                            {t('Approve')}
+                          </Button>
+                        </Popconfirm>
+                        <Popconfirm
+                          title={t('Reject this subtree synchronization?')}
+                          onConfirm={() => handleApprovalDecision(pendingTask, 'reject')}
+                          okText={t('Reject')}
+                          cancelText={t('Cancel')}
+                        >
+                          <Button danger size="small" icon={<CloseOutlined />} loading={actingRunId === row.id}>
+                            {t('Reject')}
+                          </Button>
+                        </Popconfirm>
+                      </>
+                    )}
+                    {canCancel && (
+                      <Popconfirm
+                        title={t('Cancel this subtree synchronization run?')}
+                        onConfirm={() => handleCancelRun(row.id)}
+                        okText={t('Cancel')}
+                        cancelText={t('No')}
+                      >
+                        <Button size="small" icon={<StopOutlined />} loading={actingRunId === row.id}>
+                          {t('Cancel')}
+                        </Button>
+                      </Popconfirm>
+                    )}
+                  </Space>
+                );
+              },
+            },
           ]}
         />
       </Modal>

@@ -19,6 +19,8 @@ const READ_ACTIONS = new Set([
   'rolePermissions',
   'reviewCutoverStatus',
   'runtimeStatus',
+  'subtreeApprovals',
+  'subtreeApproval',
 ]);
 
 export async function enforceGitRequestMethod(ctx: Context, next: () => Promise<void>) {

@@ -634,7 +634,6 @@ describe('Git Manager repository collection access', () => {
   it.each([
     ['gitReviewFlows', { name: 'Flow 10' }],
     ['gitSubtreeConfigs', { name: 'Config 10' }],
-    ['gitSubtreeRuns', { status: 'queued' }],
   ])('allows a scoped %s metadata update without association changes', async (resourceName, values) => {
     const { context } = createCollectionContext({
       resourceName,
@@ -708,29 +707,20 @@ describe('Git Manager repository collection access', () => {
     });
   });
 
-  it('checks a subtree run config before allowing a scoped create', async () => {
-    const denied = createCollectionContext({
+  it.each([
+    ['create', { configId: 8, policy: 'replace', workflowKey: 'git-subtree-sync' }],
+    ['update', { status: 'queued' }],
+    ['destroy', {}],
+  ])('rejects generic gitSubtreeRuns %s mutations even for root', async (actionName, values) => {
+    const { context, mergeParams } = createCollectionContext({
       resourceName: 'gitSubtreeRuns',
-      actionName: 'create',
-      requestBody: { configId: 8 },
-      configRepositoryId: 20,
-      filter: { id: { $in: [10] } },
+      actionName,
+      requestBody: values,
+      roles: ['root'],
     });
-    const allowed = createCollectionContext({
-      resourceName: 'gitSubtreeRuns',
-      actionName: 'create',
-      requestBody: { configId: 8 },
-      configRepositoryId: 10,
-      filter: { id: { $in: [10] } },
-    });
-    const next = vi.fn().mockResolvedValue(undefined);
 
-    await expect(enforceRepositoryCollectionAccess(denied.context, vi.fn())).rejects.toMatchObject({ status: 403 });
-    await enforceRepositoryCollectionAccess(allowed.context, next);
-
-    expect(denied.configFindOne).toHaveBeenCalledWith({ filterByTk: 8 });
-    expect(allowed.configFindOne).toHaveBeenCalledWith({ filterByTk: 8 });
-    expect(next).toHaveBeenCalledOnce();
+    await expect(enforceRepositoryCollectionAccess(context, vi.fn())).rejects.toMatchObject({ status: 403 });
+    expect(mergeParams).not.toHaveBeenCalled();
   });
 
   it('fails closed for unsupported repository scopes and protects global credentials', async () => {

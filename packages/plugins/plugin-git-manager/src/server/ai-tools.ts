@@ -29,14 +29,6 @@ export function registerGitReviewAiTools(app: Application) {
    * caller's ACL.
    */
   const enforceAcl = async (ctx: any, resource: string, action: string, params: any) => {
-    if (ctx.isBackgroundReview) {
-      if (String(params.repositoryId) !== String(ctx.reviewTargetRepositoryId)) {
-        const err: any = new Error('Permission denied: AI cannot access other repositories');
-        err.status = 403;
-        throw err;
-      }
-      return; // Authorized for this specific repository in background context
-    }
     const user = ctx?.state?.currentUser;
     if (!user?.id) {
       const err: any = new Error('AI tool requires an authenticated user context');

@@ -36,6 +36,7 @@ export const GIT_WRITE_ACTIONS = [
   'reviewWorkflowRetryPost',
   'pollNow',
   'subtreeRun',
+  'subtreeCancelRun',
 ] as const;
 
 export type RepositoryPermissionScope = {

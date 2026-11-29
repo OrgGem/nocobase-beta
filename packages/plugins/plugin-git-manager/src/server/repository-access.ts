@@ -22,6 +22,8 @@ const REPOSITORY_ID_ACTIONS = new Set([
 
 const SUBTREE_CONFIG_ACTIONS = new Set(['subtreePreview', 'subtreeRun', 'subtreeReplace']);
 
+const SUBTREE_RUN_ACTIONS = new Set(['subtreeCancelRun']);
+
 const REVIEW_ID_ACTIONS = new Set([
   'reviewApprovePost',
   'reviewReject',
@@ -79,7 +81,7 @@ type RepositoryLookup = {
 };
 
 type RepositoryAccessDatabase = {
-  getRepository(name: 'gitSubtreeConfigs' | 'gitCodeReviews'): RepositoryLookup;
+  getRepository(name: 'gitSubtreeConfigs' | 'gitSubtreeRuns' | 'gitCodeReviews'): RepositoryLookup;
 };
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -637,7 +639,11 @@ export async function enforceRepositoryCollectionAccess(
   rejectTargetCollectionOverride(ctx, collectionName);
 
   const actionName = ctx.action?.actionName;
-  if (collectionName === 'gitCodeReviews' && actionName && ['create', 'update', 'destroy'].includes(actionName)) {
+  if (
+    (collectionName === 'gitCodeReviews' || collectionName === 'gitSubtreeRuns') &&
+    actionName &&
+    ['create', 'update', 'destroy'].includes(actionName)
+  ) {
     ctx.throw(403, 'Permission denied');
   }
   if (collectionName === 'gitReviewFlows' && actionName && ['create', 'update'].includes(actionName)) {
@@ -773,6 +779,15 @@ async function repositoryIdFromReview(ctx: RepositoryAccessContext, reviewId: Re
   return repositoryId;
 }
 
+async function repositoryIdFromSubtreeRun(ctx: RepositoryAccessContext, runId: RepositoryId): Promise<RepositoryId> {
+  if (!ctx.db) ctx.throw(403, 'Permission denied');
+  const run = await ctx.db.getRepository('gitSubtreeRuns').findOne({ filterByTk: runId });
+  if (!run) ctx.throw(404, 'Subtree run not found');
+  const configId = asRepositoryId(getRecordValue(run, 'configId'));
+  if (configId == null) ctx.throw(403, 'Permission denied');
+  return repositoryIdFromSubtreeConfig(ctx, configId);
+}
+
 export async function enforceRepositoryAccess(ctx: RepositoryAccessContext, next: () => Promise<void>) {
   const action = ctx.action;
   const actionName = action?.actionName;
@@ -797,6 +812,10 @@ export async function enforceRepositoryAccess(ctx: RepositoryAccessContext, next
     const configId = asRepositoryId(params.configId);
     if (configId == null) return ctx.throw(400, 'configId is required');
     repositoryId = await repositoryIdFromSubtreeConfig(ctx, configId);
+  } else if (SUBTREE_RUN_ACTIONS.has(actionName)) {
+    const runId = asRepositoryId(params.runId);
+    if (runId == null) return ctx.throw(400, 'runId is required');
+    repositoryId = await repositoryIdFromSubtreeRun(ctx, runId);
   } else if (REVIEW_ID_ACTIONS.has(actionName)) {
     const reviewId = asRepositoryId(params.reviewId);
     if (reviewId == null) return ctx.throw(400, 'reviewId is required');

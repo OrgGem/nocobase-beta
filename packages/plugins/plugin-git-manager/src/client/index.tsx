@@ -4,6 +4,8 @@ import { Plugin } from '@nocobase/client';
 import type PluginAIClientV2 from '@nocobase/plugin-ai/client-v2';
 import React from 'react';
 import { registerGitWorkContexts } from './ai-context';
+import { subtreeApprovalClientCollection, subtreeRunClientCollection } from '../client-v2/subtree-workflow';
+import { registerSubtreeWorkflowClientV1, type WorkflowClientV1Like } from './subtree-workflow';
 
 const GitManagerSettings = React.lazy(() =>
   import('./components/GitManagerSettings').then((m) => ({ default: m.GitManagerSettings })),
@@ -30,6 +32,21 @@ import { RepositoryPermissions } from './components/RepositoryPermissions';
 
 export class PluginGitManagerClient extends Plugin {
   async load() {
+    const dataSource = this.app.dataSourceManager?.getDataSource?.('main');
+    if (dataSource?.collectionManager) {
+      const registerCollections = () => {
+        const missing = [subtreeRunClientCollection, subtreeApprovalClientCollection].filter(
+          (collection) => !dataSource.collectionManager.getCollection(collection.name),
+        );
+        if (missing.length) {
+          dataSource.collectionManager.addCollections(missing);
+        }
+      };
+      registerCollections();
+      dataSource.addReloadCallback?.(registerCollections);
+    }
+    registerSubtreeWorkflowClientV1(this.app.pm.get<WorkflowClientV1Like>('workflow'));
+
     // Parent group with no direct component — acts as a category in settings
     this.app.pluginSettingsManager.add('git-manager', {
       title: (this as any).t('Git Manager'),

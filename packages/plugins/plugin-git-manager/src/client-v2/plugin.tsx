@@ -1,14 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Plugin, Application } from '@nocobase/client-v2';
+import { ExtendCollectionsProvider, Plugin, Application } from '@nocobase/client-v2';
 import type PluginAIClientV2 from '@nocobase/plugin-ai/client-v2';
 import type PluginAclClientV2 from '@nocobase/plugin-acl/client-v2';
 import type { PermissionTabProps } from '@nocobase/plugin-acl/client-v2';
 import React from 'react';
 import { registerGitWorkContexts } from './ai-context';
+import {
+  registerSubtreeWorkflowClient,
+  subtreeApprovalClientCollection,
+  subtreeRunClientCollection,
+  type WorkflowClientRegistryLike,
+} from './subtree-workflow';
 
 export class PluginGitManagerClient extends Plugin<Record<string, never>, Application> {
   async load() {
+    this.app.addProvider(ExtendCollectionsProvider, {
+      collections: [subtreeRunClientCollection, subtreeApprovalClientCollection],
+    });
+    registerSubtreeWorkflowClient(this.app.pm.get<WorkflowClientRegistryLike>('workflow'));
+
     const aiManager = this.app.pm.get<PluginAIClientV2>('ai')?.aiManager;
     if (aiManager) await registerGitWorkContexts(this.app, aiManager);
     this.app.pm.get<PluginAclClientV2>('acl')?.settingsUI.addPermissionsTab({

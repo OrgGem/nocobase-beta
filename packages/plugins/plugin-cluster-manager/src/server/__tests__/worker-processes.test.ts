@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import {
   getCommonWorkerProcesses,
   isWorkerOnlyMode,
@@ -9,15 +18,15 @@ import { getNodeRoleFrom } from '../utils/node';
 
 describe('worker process resolver', () => {
   it('normalizes process keys and queue aliases', () => {
-    expect(normalizeWorkerMode('workflow.pendingExecution, plugin-git-manager.review')).toBe(
-      'workflow:process,git-review:process',
+    expect(normalizeWorkerMode('workflow.pendingExecution, notification-manager.send')).toBe(
+      'workflow:process,notification:send',
     );
     expect(normalizeWorkerMode('main:plugin-build-guide-block:build:queue')).toBe('build-guide:process');
     expect(normalizeWorkerMode('file-preview-auth.ocr.queue')).toBe('file-preview-auth:ocr');
   });
 
   it('lets wildcard win when mixed with explicit processes', () => {
-    expect(normalizeWorkerMode('workflow:process,*,git-review:process')).toBe('*');
+    expect(normalizeWorkerMode('workflow:process,*,notification:send')).toBe('*');
     expect(workerModeServesProcess('*,workflow:process', 'notification-manager.send')).toBe(true);
   });
 
@@ -26,7 +35,7 @@ describe('worker process resolver', () => {
     expect(isWorkerOnlyMode('workflow:process')).toBe(true);
     expect(isWorkerOnlyMode('workflow.pendingExecution')).toBe(true);
     expect(workerModeServesProcess('workflow.pendingExecution', 'workflow:process')).toBe(true);
-    expect(workerModeServesProcess('workflow:process', 'plugin-git-manager.review')).toBe(false);
+    expect(workerModeServesProcess('workflow:process', 'notification-manager.send')).toBe(false);
     expect(workerModeServesProcess('file-preview-auth.ocr.queue', 'file-preview-auth:ocr')).toBe(true);
   });
 

@@ -14,13 +14,13 @@ import * as pollerActions from './actions/poller';
 import * as rolePermissionsActions from './actions/role-permissions';
 import * as subtreeActions from './actions/subtree';
 import * as chatContextActions from './actions/chat-context';
-import { unregisterReviewQueue } from './actions/review';
 import { registerGitReviewAiTools } from './ai-tools';
 import { enforceGitRequestMethod } from './request-method-policy';
 import { startPoller, stopPoller } from './poller';
 import { RegistryGitContentService, SkillHubGitContentService } from './services/registry-content-service';
 import { GitReviewService } from './services/review-service';
 import { LegacyPostService } from './services/legacy-post-service';
+import { GitSubtreeWorkflowService } from './services/subtree-workflow-service';
 import { enforceReviewControlAccess } from './review-control-access';
 import { enforceRepositoryAccess, enforceRepositoryCollectionAccess } from './repository-access';
 import { enforceGitChatAdmission, registerGitChatContextStrategies } from './chat-context-admission';
@@ -66,6 +66,7 @@ export class PluginGitManagerServer extends Plugin {
   skillHubContentService!: SkillHubGitContentService;
   reviewService!: GitReviewService;
   legacyPostService!: LegacyPostService;
+  subtreeWorkflowService!: GitSubtreeWorkflowService;
   private gitAutoRestoreTimer: NodeJS.Timeout | null = null;
 
   private stopGitAutoRestore() {
@@ -78,6 +79,7 @@ export class PluginGitManagerServer extends Plugin {
   async afterAdd() {
     this.reviewService = new GitReviewService(this.app);
     this.legacyPostService = new LegacyPostService(this.app);
+    this.subtreeWorkflowService = new GitSubtreeWorkflowService(this.app);
     this.registryContentService = new RegistryGitContentService(
       (this as unknown as { db: Database }).db,
       undefined,
@@ -149,8 +151,11 @@ export class PluginGitManagerServer extends Plugin {
         updateRolePermissions: rolePermissionsActions.updateRolePermissions,
         subtreePreview: subtreeActions.subtreePreview,
         subtreeOptions: subtreeActions.subtreeOptions,
-        subtreeRun: subtreeActions.subtreeRunOnAppProcess,
-        subtreeReplace: subtreeActions.subtreeRunOnAppProcess,
+        subtreeRun: subtreeActions.subtreeRun,
+        subtreeReplace: subtreeActions.subtreeRun,
+        subtreeCancelRun: subtreeActions.subtreeCancelRun,
+        subtreeApprovals: subtreeActions.subtreeApprovals,
+        subtreeApproval: subtreeActions.subtreeApproval,
         runtimeStatus: gitActions.runtimeStatus,
         installGit: gitActions.installGit,
       },
@@ -159,6 +164,7 @@ export class PluginGitManagerServer extends Plugin {
     // These actions perform their own checks against the caller's existing Git and collection permissions.
     this.app.acl.allow('gitManager', 'chatContextOptions', 'loggedIn');
     this.app.acl.allow('gitManager', 'chatContextContent', 'loggedIn');
+    this.app.acl.allow('gitManager', ['subtreeApprovals', 'subtreeApproval'], 'loggedIn');
 
     const legacyApprovalAction = this.app.acl.getAvailableAction('reviewApprovePost');
     const priorAliases = legacyApprovalAction?.options?.aliases;
@@ -186,6 +192,7 @@ export class PluginGitManagerServer extends Plugin {
           'reviewLegacyReleaseHold',
         ],
       ],
+      ['subtreeRun', ['subtreeCancelRun']],
     ] as const) {
       const registered = this.app.acl.getAvailableAction(action);
       const previous = registered?.options?.aliases;
@@ -236,6 +243,7 @@ export class PluginGitManagerServer extends Plugin {
     });
 
     registerGitReviewAiTools((this as any).app);
+    this.subtreeWorkflowService.register();
 
     this.app.on('afterLoad', () => registerGitChatContextStrategies(this.app));
 
@@ -247,6 +255,9 @@ export class PluginGitManagerServer extends Plugin {
         (error) => this.app.log?.error?.('plugin-git-manager: review schema error', error),
       );
       this.reviewService.start();
+      await this.subtreeWorkflowService
+        .start()
+        .catch((err) => (this as any).app.log?.error?.('plugin-git-manager: subtree workflow start error', err));
       subtreeActions
         .recoverStuckSubtreeRuns((this as any).app)
         .catch((err) => (this as any).app.log?.error?.('plugin-git-manager: recover subtree runs error', err));
@@ -266,16 +277,16 @@ export class PluginGitManagerServer extends Plugin {
       restoreTimer.unref?.();
       this.gitAutoRestoreTimer = restoreTimer;
     });
-    (this as any).app.on('beforeStop', () => {
+    (this as any).app.on('beforeStop', async () => {
       this.stopGitAutoRestore();
-      unregisterReviewQueue((this as any).app);
       this.reviewService.stop();
+      await this.subtreeWorkflowService.stop();
       stopPoller(this.app);
     });
-    (this as any).app.on('beforeDestroy', () => {
+    (this as any).app.on('beforeDestroy', async () => {
       this.stopGitAutoRestore();
-      unregisterReviewQueue((this as any).app);
       this.reviewService.stop();
+      await this.subtreeWorkflowService.stop();
       stopPoller(this.app);
     });
 
@@ -343,6 +354,7 @@ export class PluginGitManagerServer extends Plugin {
         'gitSubtreeConfigs:update',
         'gitSubtreeConfigs:destroy',
         'gitManager:subtreeRun',
+        'gitManager:subtreeCancelRun',
         'gitManager:reviewConfirmCutover',
         'gitManager:reviewCancelLegacy',
         'gitManager:reviewRecover',
@@ -589,7 +601,7 @@ export class PluginGitManagerServer extends Plugin {
   async ensureReviewSchema() {
     const lock = await this.app.lockManager.tryAcquire('git-manager-review-schema', 60_000);
     await lock.runExclusive(async () => {
-      for (const name of ['gitReviewFlows', 'gitCodeReviews']) {
+      for (const name of ['gitReviewFlows', 'gitCodeReviews', 'gitSubtreeConfigs', 'gitSubtreeRuns']) {
         const collection = this.db.getCollection(name);
         if (!collection) continue;
         for (let attempt = 0; ; attempt++) {
@@ -607,15 +619,15 @@ export class PluginGitManagerServer extends Plugin {
 
   async beforeDisable() {
     this.stopGitAutoRestore();
-    unregisterReviewQueue((this as any).app);
     this.reviewService.stop();
+    await this.subtreeWorkflowService.stop();
     stopPoller(this.app);
   }
 
   async beforeUnload() {
     this.stopGitAutoRestore();
-    unregisterReviewQueue((this as any).app);
     this.reviewService.stop();
+    await this.subtreeWorkflowService.stop();
     stopPoller(this.app);
   }
 }
