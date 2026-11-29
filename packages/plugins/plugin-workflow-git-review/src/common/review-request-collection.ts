@@ -2,6 +2,15 @@
 
 const namespace = 'plugin-workflow-git-review';
 
+const MUTATION_ACTIONS = new Set(['setup', 'repair']);
+const SDK_READ_ACTIONS = new Set(['approvals', 'approval']);
+
+export function allowedWorkflowGitReviewMethods(actionName: string): readonly string[] {
+  if (MUTATION_ACTIONS.has(actionName)) return ['POST'];
+  if (SDK_READ_ACTIONS.has(actionName)) return ['GET', 'HEAD', 'POST'];
+  return ['GET', 'HEAD'];
+}
+
 // This is client metadata for the internal Git Manager collection. It does not grant access to its records.
 export const reviewRequestCollection = {
   name: 'gitReviewRequests',

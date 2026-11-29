@@ -2,7 +2,7 @@
 
 import type { Context, Next } from '@nocobase/actions';
 import { isRecord, type ID, type PostMode } from './contracts';
-import { assignedReview } from './approvals';
+import { assignedReview, listManagedWorkflowRows } from './approvals';
 import { assertSafeWorkflow } from './safe-graph';
 import { findReviewFlowBinding, findReviewRequest, targetsReviewCollection } from './review-schema';
 
@@ -183,7 +183,16 @@ export async function guardReviewWorkflows(ctx: Context, next: Next) {
   }
 
   if (resource === 'workflowManualTasks' && ['submit', 'get', 'listMine'].includes(action)) {
-    if (action !== 'listMine' && ctx.action.params.filterByTk != null) {
+    if (action === 'listMine') {
+      const managedWorkflows = await listManagedWorkflowRows(ctx.db);
+      if (managedWorkflows.length) {
+        ctx.action.mergeParams({
+          filter: {
+            workflowId: { $notIn: managedWorkflows.map((item) => item.id) },
+          },
+        });
+      }
+    } else if (ctx.action.params.filterByTk != null) {
       const task = await ctx.db
         .getRepository('workflowManualTasks')
         .findOne({ filterByTk: ctx.action.params.filterByTk });

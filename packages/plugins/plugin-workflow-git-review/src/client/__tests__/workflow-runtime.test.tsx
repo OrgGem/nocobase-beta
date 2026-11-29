@@ -144,7 +144,10 @@ describe('Git Review workflow instruction runtime registration', () => {
     await PluginWorkflowGitReviewClientV2.prototype.load.call(context as unknown as PluginWorkflowGitReviewClientV2);
 
     expect(context.app.addProvider).toHaveBeenCalledWith(runtimes.ExtendCollectionsProvider, {
-      collections: [expect.objectContaining({ name: 'gitReviewRequests', hidden: true })],
+      collections: [
+        expect.objectContaining({ name: 'gitReviewRequests', hidden: true }),
+        expect.objectContaining({ name: 'workflowGitReview', hidden: true }),
+      ],
     });
 
     for (const type of ['git-review-llm', 'git-review-context', 'git-review-result', 'git-review-publish', 'manual']) {

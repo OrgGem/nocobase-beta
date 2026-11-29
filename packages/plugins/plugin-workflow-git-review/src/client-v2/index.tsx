@@ -4,12 +4,14 @@ import { ExtendCollectionsProvider, Plugin } from '@nocobase/client-v2';
 import type { Instruction, TaskTypeOptions } from '@nocobase/plugin-workflow/client-v2';
 import { NativeManualInstruction, registerInstructions, type ReviewWorkflowClient } from './instructions';
 import { reviewApprovalTaskType } from './Approvals';
-import { reviewRequestCollection } from '../common/review-request-collection';
+import { reviewApprovalCollection, reviewRequestCollection } from '../common/review-request-collection';
 import { installReviewTestFieldset } from './ReviewTestFieldset';
 
 export default class PluginWorkflowGitReviewClientV2 extends Plugin {
   async load() {
-    this.app.addProvider(ExtendCollectionsProvider, { collections: [reviewRequestCollection] });
+    this.app.addProvider(ExtendCollectionsProvider, {
+      collections: [reviewRequestCollection, reviewApprovalCollection],
+    });
     const workflow = this.app.pm.get<
       ReviewWorkflowClient & {
         getTriggerOptions?(type: string): Parameters<typeof installReviewTestFieldset>[0];

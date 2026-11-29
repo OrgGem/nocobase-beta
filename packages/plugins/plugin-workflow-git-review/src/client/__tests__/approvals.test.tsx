@@ -59,11 +59,13 @@ vi.mock('antd', () => ({
     ),
   Card: (props: {
     title?: React.ReactNode;
+    extra?: React.ReactNode;
     role?: string;
     tabIndex?: number;
     'aria-label'?: string;
     onClick?: React.MouseEventHandler<HTMLDivElement>;
     onKeyDown?: React.KeyboardEventHandler<HTMLDivElement>;
+    onKeyUp?: React.KeyboardEventHandler<HTMLDivElement>;
   }) =>
     React.createElement(
       'div',
@@ -73,8 +75,10 @@ vi.mock('antd', () => ({
         'aria-label': props['aria-label'],
         onClick: props.onClick,
         onKeyDown: props.onKeyDown,
+        onKeyUp: props.onKeyUp,
       },
       props.title,
+      props.extra,
     ),
   Drawer: (props: { open?: boolean; title?: React.ReactNode; children?: React.ReactNode }) =>
     props.open ? React.createElement('div', { 'data-testid': 'approval-drawer' }, props.title, props.children) : null,
@@ -91,6 +95,7 @@ vi.mock('antd', () => ({
   },
   Space: (props: { children?: React.ReactNode }) => React.createElement('div', null, props.children),
   Spin: (props: { children?: React.ReactNode }) => React.createElement('div', null, props.children),
+  Tag: (props: { children?: React.ReactNode }) => React.createElement('span', null, props.children),
   Typography: {
     Text: (props: { children?: React.ReactNode }) => React.createElement('span', null, props.children),
   },

@@ -11,15 +11,20 @@ import {
   type APIClient,
 } from '@nocobase/client';
 import { usePopupRecordContext, useTasksCountsContext } from '@nocobase/plugin-workflow/client';
-import { Alert, Button, Card, Drawer, Modal, Popconfirm, Space, Spin, Typography, message } from 'antd';
+import { Alert, Button, Card, Drawer, Modal, Popconfirm, Space, Spin, Tag, Typography, message } from 'antd';
 import { useNavigate } from 'react-router-dom';
 
 const NAMESPACE = 'plugin-workflow-git-review';
 const tExpr = (key: string) => `{{t("${key}", { ns: "${NAMESPACE}" })}}`;
 
+type ApprovalDecision = 'approve' | 'reject' | null;
+
 type ApprovalRecord = {
   id?: string | number;
   title?: string;
+  pending?: boolean;
+  decision?: ApprovalDecision;
+  status?: number;
   executionId?: string | number;
   reviewId?: string | number;
 };
@@ -27,6 +32,9 @@ type ApprovalRecord = {
 type ApprovalDetail = {
   id: string | number;
   title?: string;
+  pending?: boolean;
+  decision?: ApprovalDecision;
+  status?: number;
   markdown: string;
   fingerprint: string;
 };
@@ -49,8 +57,26 @@ function useT() {
   return useCallback((key: string) => app.i18n.t(key, { ns: [NAMESPACE, 'client'] }) as string, [app.i18n]);
 }
 
-function useApprovalActionParams(status: string): Record<string, unknown> {
-  return status === 'completed' ? { status: 'completed' } : {};
+function renderStatusTag(
+  item: { pending?: boolean; decision?: ApprovalDecision; status?: number } | undefined,
+  t: (key: string) => string,
+) {
+  if (!item) return null;
+  if (item.pending === false || (typeof item.status === 'number' && item.status !== 0)) {
+    const rejected = item.decision === 'reject' || item.status === -5;
+    return <Tag color={rejected ? 'error' : 'success'}>{t(rejected ? 'Rejected' : 'Approved')}</Tag>;
+  }
+  if (item.pending === true || item.status === 0) {
+    return <Tag color="processing">{t('Pending')}</Tag>;
+  }
+  return null;
+}
+
+function useApprovalActionParams(status: string, workflowKey?: string): Record<string, unknown> {
+  return {
+    ...(status === 'completed' || status === 'all' ? { status } : {}),
+    ...(workflowKey ? { workflowKey } : {}),
+  };
 }
 
 function ApprovalActions({ onlyIcon }: { onlyIcon?: boolean }) {
@@ -64,7 +90,7 @@ function ApprovalActions({ onlyIcon }: { onlyIcon?: boolean }) {
 
   return (
     <Button
-      icon={<ReloadOutlined />}
+      icon={<ReloadOutlined aria-hidden="true" />}
       loading={Boolean(listContext?.service?.loading)}
       onClick={handleRefresh}
       aria-label={t('Refresh')}
@@ -88,7 +114,19 @@ function ApprovalItem() {
 
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
-      if (event.key === 'Enter' || event.key === ' ') {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        openApproval();
+      } else if (event.key === ' ') {
+        event.preventDefault();
+      }
+    },
+    [openApproval],
+  );
+
+  const handleKeyUp = useCallback(
+    (event: React.KeyboardEvent<HTMLDivElement>) => {
+      if (event.key === ' ') {
         event.preventDefault();
         openApproval();
       }
@@ -105,8 +143,10 @@ function ApprovalItem() {
       tabIndex={0}
       aria-label={title}
       title={title}
+      extra={renderStatusTag(record, t)}
       onClick={openApproval}
       onKeyDown={handleKeyDown}
+      onKeyUp={handleKeyUp}
     />
   );
 }
@@ -160,7 +200,7 @@ function ApprovalDetailModal() {
         params: { filterByTk: detail.id },
         data: { result: { review: { fingerprint: detail.fingerprint }, _: decision } },
       });
-      setDetail(null);
+      setDetail((prev) => (prev ? { ...prev, pending: false, decision } : prev));
       setVisible(false);
       listContext?.service?.refresh?.();
       reloadCounts();
@@ -173,6 +213,7 @@ function ApprovalDetailModal() {
   };
 
   const title = String(detail?.title ?? record?.title ?? t('Review approval'));
+  const isPending = detail?.pending !== false;
   const content = loading ? (
     <Spin spinning>
       <div style={{ minHeight: 120 }} />
@@ -181,34 +222,39 @@ function ApprovalDetailModal() {
     <Alert type="info" message={t('Review task is unavailable')} />
   ) : (
     <Space direction="vertical" style={{ width: '100%' }}>
-      <Typography.Text>
-        {t('Review fingerprint')}: <Typography.Text code>{detail.fingerprint}</Typography.Text>
-      </Typography.Text>
+      <Space wrap>
+        {renderStatusTag(detail, t)}
+        <Typography.Text>
+          {t('Review fingerprint')}: <Typography.Text code>{detail.fingerprint}</Typography.Text>
+        </Typography.Text>
+      </Space>
       <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '55vh', overflow: 'auto' }}>
         {detail.markdown}
       </pre>
-      <Space>
-        <Popconfirm
-          title={t('Approve this exact review?')}
-          onConfirm={() => submit('approve')}
-          okText={t('Approve')}
-          cancelText={t('Cancel')}
-        >
-          <Button type="primary" loading={busy}>
-            {t('Approve')}
-          </Button>
-        </Popconfirm>
-        <Popconfirm
-          title={t('Reject this review?')}
-          onConfirm={() => submit('reject')}
-          okText={t('Reject')}
-          cancelText={t('Cancel')}
-        >
-          <Button danger loading={busy}>
-            {t('Reject')}
-          </Button>
-        </Popconfirm>
-      </Space>
+      {isPending ? (
+        <Space>
+          <Popconfirm
+            title={t('Approve this exact review?')}
+            onConfirm={() => submit('approve')}
+            okText={t('Approve')}
+            cancelText={t('Cancel')}
+          >
+            <Button type="primary" loading={busy}>
+              {t('Approve')}
+            </Button>
+          </Popconfirm>
+          <Popconfirm
+            title={t('Reject this review?')}
+            onConfirm={() => submit('reject')}
+            okText={t('Reject')}
+            cancelText={t('Cancel')}
+          >
+            <Button danger loading={busy}>
+              {t('Reject')}
+            </Button>
+          </Popconfirm>
+        </Space>
+      ) : null}
     </Space>
   );
 

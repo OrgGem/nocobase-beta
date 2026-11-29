@@ -7,7 +7,14 @@ import { isRecord, reviewService, type ID } from './contracts';
 import { ReviewContextInstruction, ReviewPublishInstruction, ReviewResultInstruction } from './instructions';
 import { getStatus, normalizeLegacyApprovalNodes, provision, restoreActiveBinding, type SetupInput } from './provision';
 import { reconcileRequests } from './reconcile';
-import { assertEligibleApprover, assignedReview, listApprovals } from './approvals';
+import {
+  assertEligibleApprover,
+  assignedReview,
+  collectApprovalTaskStats,
+  GIT_REVIEW_APPROVAL_TASK_TYPE,
+  listApprovals,
+  rewriteApprovalTaskStatsResponse,
+} from './approvals';
 import { guardReviewWorkflows } from './guards';
 import { assertLLMJobsSettled, assertNoInFlightAI, assertSafeWorkflow, verifyManualDecision } from './safe-graph';
 import type { PostMode } from './contracts';
@@ -17,8 +24,9 @@ import { GitReviewLLMInstruction } from './llm-instruction';
 import { guardReviewReads } from './read-guard';
 import { executeReviewTest } from './manual-test';
 
+import { allowedWorkflowGitReviewMethods } from '../common/review-request-collection';
+
 const NAMESPACE = 'plugin-workflow-git-review';
-const MUTATIONS = new Set(['setup', 'repair']);
 
 function scopeMatchesRepository(filter: unknown, repositoryId: unknown): boolean | undefined {
   if (filter == null) return true;
@@ -266,6 +274,11 @@ export default class PluginWorkflowGitReviewServer extends Plugin {
       workflow.registerInstruction('git-review-result', new ReviewResultInstruction(workflow));
       workflow.registerInstruction('git-review-publish', new ReviewPublishInstruction(workflow));
     }
+    if (workflow?.registerTaskStatsProvider) {
+      workflow.registerTaskStatsProvider(GIT_REVIEW_APPROVAL_TASK_TYPE, {
+        collectTaskStats: (options) => collectApprovalTaskStats(this.app, options),
+      });
+    }
     this.app.resourceManager.define({
       name: 'workflowGitReview',
       actions: {
@@ -321,7 +334,9 @@ export default class PluginWorkflowGitReviewServer extends Plugin {
         repair: async (ctx, next) => this.setupAction(ctx as unknown as Context, next, true),
         approvals: async (ctx, next) => {
           const status = String(ctx.action?.params?.status ?? '');
-          const allRows = status === 'completed' ? [] : await listApprovals(ctx as unknown as Context);
+          const workflowKey =
+            typeof ctx.action?.params?.workflowKey === 'string' ? ctx.action.params.workflowKey : undefined;
+          const allRows = await listApprovals(ctx as unknown as Context, { status, workflowKey });
           const page = Math.max(1, Number(ctx.action?.params?.page) || 1);
           const pageSize = Math.min(200, Math.max(1, Number(ctx.action?.params?.pageSize) || 20));
           const start = (page - 1) * pageSize;
@@ -337,13 +352,14 @@ export default class PluginWorkflowGitReviewServer extends Plugin {
         approval: async (ctx, next) => {
           const id = ctx.action?.params.filterByTk;
           if (!validId(id)) ctx.throw(400, ctx.t('Invalid task', { ns: NAMESPACE }));
-          const review = await assignedReview(ctx as unknown as Context, id);
+          const review = await assignedReview(ctx as unknown as Context, id, { includeCompleted: true });
           if (!review) ctx.throw(404, ctx.t('Review task is unavailable', { ns: NAMESPACE }));
           ctx.body = review;
           await next();
         },
       },
     });
+    this.app.resourceManager.use((ctx, next) => rewriteApprovalTaskStatsResponse(ctx as unknown as Context, next));
     this.app.resourceManager.use((ctx, next) => guardReviewReads(ctx as unknown as Context, next));
     this.app.resourceManager.use((ctx, next) => guardReviewWorkflows(ctx as unknown as Context, next));
     this.app.resourceManager.registerPreActionHandler('workflows:execute', (ctx, next) =>
@@ -353,7 +369,7 @@ export default class PluginWorkflowGitReviewServer extends Plugin {
     );
     this.app.resourceManager.use(async (ctx, next) => {
       if (ctx.action?.resourceName === 'workflowGitReview') {
-        const allowed = MUTATIONS.has(ctx.action.actionName) ? ['POST'] : ['GET', 'HEAD'];
+        const allowed = allowedWorkflowGitReviewMethods(ctx.action.actionName);
         if (!allowed.includes(ctx.method.toUpperCase())) {
           ctx.set('Allow', allowed.join(', '));
           ctx.throw(405, ctx.t('Method not allowed', { ns: NAMESPACE }));

@@ -4,12 +4,31 @@
   "displayName.zh-CN": "Git 代码审查工作流",
   "displayName.vi-VN": "Luồng đánh giá Git",
   "description": "Native Workflow integration for Git Manager code reviews.",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
-  "keywords": ["Git", "Workflow", "AI", "Code review"],
-  "files": ["dist", "src", "client.js", "server.js", "client.d.ts", "server.d.ts", "client-v2.js", "client-v2.d.ts"],
-  "nocobase": { "supportedVersions": [">=2.2.40 <3.0.0"], "editionLevel": 0 },
+  "keywords": [
+    "Git",
+    "Workflow",
+    "AI",
+    "Code review"
+  ],
+  "files": [
+    "dist",
+    "src",
+    "client.js",
+    "server.js",
+    "client.d.ts",
+    "server.d.ts",
+    "client-v2.js",
+    "client-v2.d.ts"
+  ],
+  "nocobase": {
+    "supportedVersions": [
+      ">=2.2.40 <3.0.0"
+    ],
+    "editionLevel": 0
+  },
   "peerDependencies": {
     "@langchain/core": "1.1.49",
     "@nocobase/actions": "2.x",
