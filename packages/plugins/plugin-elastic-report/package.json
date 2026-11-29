@@ -1,0 +1,53 @@
+{
+  "name": "plugin-elastic-report",
+  "displayName": "Elastic Report",
+  "displayName.vi-VN": "Báo cáo Elasticsearch",
+  "displayName.zh-CN": "Elasticsearch 报表",
+  "description": "Kibana-style Elasticsearch Discover & Visualization reports with reusable blocks and a dedicated MCP server for AI Employees.",
+  "description.vi-VN": "Tạo báo cáo bảng và biểu đồ từ dữ liệu Elasticsearch theo phong cách Kibana, gắn dưới dạng Block và cung cấp MCP riêng cho AI Employee.",
+  "description.zh-CN": "连接 Elasticsearch 构建类 Kibana 的检索、筛选、排序与基础图表报表区块，并提供专属 MCP 服务供 AI 员工调用。",
+  "version": "0.1.1",
+  "license": "Apache-2.0",
+  "main": "dist/server/index.js",
+  "keywords": [
+    "AI",
+    "Blocks",
+    "Charts",
+    "Data sources",
+    "Elasticsearch",
+    "MCP",
+    "Reports"
+  ],
+  "files": [
+    "dist",
+    "ai",
+    "src",
+    "client.js",
+    "client.d.ts",
+    "client-v2.js",
+    "client-v2.d.ts",
+    "server.js",
+    "server.d.ts"
+  ],
+  "nocobase": {
+    "supportedVersions": [
+      "2.x"
+    ],
+    "editionLevel": 0
+  },
+  "peerDependencies": {
+    "@elastic/elasticsearch": "^8.17.0",
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@nocobase/acl": "2.x",
+    "@nocobase/actions": "2.x",
+    "@nocobase/ai": "2.x",
+    "@nocobase/client": "2.x",
+    "@nocobase/client-v2": "2.x",
+    "@nocobase/data-source-manager": "2.x",
+    "@nocobase/database": "2.x",
+    "@nocobase/flow-engine": "2.x",
+    "@nocobase/plugin-ai": "2.x",
+    "@nocobase/plugin-data-source-manager": "2.x",
+    "@nocobase/server": "2.x"
+  }
+}
