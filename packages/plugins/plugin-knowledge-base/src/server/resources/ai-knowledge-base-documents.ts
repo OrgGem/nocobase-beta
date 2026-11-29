@@ -51,6 +51,56 @@ export default {
   // otherwise NocoBase's auto-registered collection CRUD overrides our custom handlers.
   name: 'aiKnowledgeBaseDoc',
   actions: {
+    async vectorization(ctx: Context, next: Function) {
+      const id = requireRecordId(ctx, ctx.action.params.filterByTk);
+      const doc = await ctx.db.getRepository('aiKnowledgeBaseDocuments').findOne({ filterByTk: id });
+      const access = await resolveAccessContext(ctx, ctx.db);
+      const kb = doc
+        ? await ctx.db.getRepository('aiKnowledgeBases').findOne({ filterByTk: doc.knowledgeBaseId })
+        : null;
+      if (!kb || !canReadKnowledgeBase(access, kb.toJSON())) return ctx.throw(404);
+      const run = await ctx.db.getRepository('aiKnowledgeBaseVectorizationRuns').findOne({
+        filter: { documentId: id },
+        sort: ['-createdAt'],
+        fields: [
+          'id',
+          'status',
+          'stage',
+          'attempt',
+          'workflowId',
+          'executionId',
+          'chunkCount',
+          'completedBatches',
+          'errorCode',
+          'activeKey',
+        ],
+      });
+      const workflow = ctx.app.pm.get('plugin-workflow-knowledge-base') as
+        | { activeRevision?: () => Promise<unknown> }
+        | undefined;
+      ctx.body = {
+        run: run ? { ...run.toJSON(), activeKey: undefined } : null,
+        available: Boolean(await workflow?.activeRevision?.()),
+        canCancel: Boolean(run?.activeKey && canManageKnowledgeBase(access, kb.toJSON())),
+      };
+      await next();
+    },
+
+    async cancelVectorization(ctx: Context, next: Function) {
+      const id = requireRecordId(ctx, ctx.action.params.filterByTk);
+      const doc = await ctx.db.getRepository('aiKnowledgeBaseDocuments').findOne({ filterByTk: id });
+      const access = await resolveAccessContext(ctx, ctx.db);
+      const kb = doc
+        ? await ctx.db.getRepository('aiKnowledgeBases').findOne({ filterByTk: doc.knowledgeBaseId })
+        : null;
+      if (!kb || !canManageKnowledgeBase(access, kb.toJSON())) return ctx.throw(403);
+      const run = await ctx.db.getRepository('aiKnowledgeBaseVectorizationRuns').findOne({ filter: { activeKey: id } });
+      const plugin = getPlugin(ctx);
+      if (run && plugin) await plugin.vectorizationWorkflow.cancel(String(run.id));
+      ctx.body = { cancelled: Boolean(run) };
+      await next();
+    },
+
     async list(ctx: Context, next: Function) {
       const { filter = {}, sort, page, pageSize } = ctx.action.params;
       const repo = ctx.db.getRepository('aiKnowledgeBaseDocuments');

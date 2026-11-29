@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { VectorizationProgress } from './VectorizationProgress';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useApp } from '@nocobase/client-v2';
 import { useTranslation } from 'react-i18next';
@@ -903,6 +904,7 @@ export const KnowledgeBases: React.FC = () => {
               <Tag color={cfg.color} style={{ margin: 0 }}>
                 {cfg.label}
               </Tag>
+              <VectorizationProgress documentId={String(doc.id)} />
               {doc.error && status === 'failed' && (
                 <Tooltip title={doc.error}>
                   <Text type="danger" style={{ fontSize: 12, maxWidth: 220 }} ellipsis>

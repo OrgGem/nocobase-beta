@@ -164,7 +164,11 @@ describe('knowledge base authorization and secret boundaries', () => {
     const docRecord = makeRecord({ id: 'doc-1', knowledgeBaseId: undefined, fileId: undefined });
     const documentCreate = vi.fn(async () => docRecord);
     const documentUpdate = vi.fn(async () => docRecord);
-    const plugin = { app: { eventQueue: { publish: vi.fn() } }, indexLifecycle: {} };
+    const plugin = {
+      app: { eventQueue: { publish: vi.fn() } },
+      vectorizationWorkflow: { request: vi.fn() },
+      indexLifecycle: {},
+    };
     const next = vi.fn();
     const ctx = createCtx({
       action: {
@@ -229,7 +233,8 @@ describe('knowledge base authorization and secret boundaries', () => {
       transaction,
     });
     expect(ctx.body).toBe(docRecord);
-    expect(plugin.app.eventQueue.publish).toHaveBeenCalledOnce();
+    expect(plugin.vectorizationWorkflow.request).toHaveBeenCalledOnce();
+    expect(plugin.app.eventQueue.publish).not.toHaveBeenCalled();
     expect(next).toHaveBeenCalledOnce();
   });
 

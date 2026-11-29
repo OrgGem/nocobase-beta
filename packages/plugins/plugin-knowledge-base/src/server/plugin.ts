@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 // @ts-nocheck
 // SPDX-License-Identifier: Apache-2.0
 
@@ -19,6 +28,7 @@ import {
   OPENAI_COMPATIBLE_RAG_PROVIDER,
 } from './providers/external-rag';
 import type { RagSearchStrategy } from './providers/external-rag';
+import { VectorizationWorkflowService } from './services/vectorization-workflow';
 import { VectorizationPipeline } from './pipeline/vectorization';
 import { DocPixieExtractor } from './services/docpixie-extractor';
 import { KnowledgeSearchService } from './services/knowledge-search';
@@ -35,9 +45,9 @@ import aiVectorStores from './resources/ai-vector-stores';
 import aiVectorDatabases from './resources/ai-vector-databases';
 import * as sessionContextAdminActions from './actions/session-context-admin';
 import requestContext, { runWithAgentUsername } from './request-context';
-import { getCurrentRoles } from './utils/access';
+import type { Context } from '@nocobase/actions';
+import { canReadKnowledgeBase, resolveAccessContext, getCurrentRoles } from './utils/access';
 import {
-  enqueueKnowledgeBaseDocument,
   registerKnowledgeBaseDocumentQueue,
   unregisterKnowledgeBaseDocumentQueue,
 } from './queue/document-vectorization';
@@ -49,6 +59,7 @@ export class PluginKnowledgeBaseServer extends Plugin {
   declare pm: any;
   declare log: any;
   vectorizationPipeline: VectorizationPipeline;
+  vectorizationWorkflow: VectorizationWorkflowService;
   docpixieExtractor: DocPixieExtractor;
   knowledgeBaseFeature: KnowledgeBaseFeatureImpl;
   knowledgeSearchService: KnowledgeSearchService;
@@ -65,7 +76,6 @@ export class PluginKnowledgeBaseServer extends Plugin {
   documentVersionService: DocumentVersionService;
   indexLifecycle: IndexLifecycleService;
 
-  private retryTimer: ReturnType<typeof setInterval> | null = null;
   private sessionPruneTimer: ReturnType<typeof setInterval> | null = null;
   private pgVectorProvider: PGVectorDatabaseProvider;
 
@@ -100,6 +110,11 @@ export class PluginKnowledgeBaseServer extends Plugin {
       this._aiPlugin = this.pm.get(PluginAIServer) as any;
     }
     return this._aiPlugin;
+  }
+
+  async canReadWorkflowKnowledgeBase(ctx: Context, id: string): Promise<boolean> {
+    const kb = await this.db.getRepository('aiKnowledgeBases').findOne({ filterByTk: id });
+    return Boolean(kb && canReadKnowledgeBase(await resolveAccessContext(ctx, this.db), kb.toJSON()));
   }
 
   runWithAgentContext<T>(agentUsername: string, fn: () => T): T {
@@ -194,6 +209,9 @@ export class PluginKnowledgeBaseServer extends Plugin {
     this.docpixieExtractor = new DocPixieExtractor(this.db, () => this.getDocpixiePlugin());
     this.indexLifecycle = new IndexLifecycleService(this);
     this.vectorizationPipeline = new VectorizationPipeline(this, this.docpixieExtractor);
+    this.vectorizationWorkflow = new VectorizationWorkflowService(this);
+    this.db.on('aiKnowledgeBaseDocuments.afterCreate', this.vectorizationWorkflow.onDocumentSaved);
+    this.db.on('aiKnowledgeBaseDocuments.afterUpdate', this.vectorizationWorkflow.onDocumentSaved);
     registerKnowledgeBaseDocumentQueue(this);
 
     // 4. Define resources
@@ -252,8 +270,7 @@ export class PluginKnowledgeBaseServer extends Plugin {
     // 8. Register work context strategy for per-chat KB selection
     this.registerKnowledgeBaseWorkContext();
 
-    // 9. Start background retry job for failed documents (every 5 minutes)
-    this.startRetryJob();
+    // Vectorization dispatch and recovery belong exclusively to plugin-workflow-knowledge-base.
 
     // 10. Initialize Session Context Service (Tier 1 — ephemeral cross-agent scratchpad)
     this.sessionContext = new SessionContextService(this.db);
@@ -280,17 +297,11 @@ export class PluginKnowledgeBaseServer extends Plugin {
   }
 
   async disable() {
-    this.clearRetryTimer();
     this.clearSessionPruneTimer();
     unregisterKnowledgeBaseDocumentQueue(this.app);
+    this.db.off('aiKnowledgeBaseDocuments.afterCreate', this.vectorizationWorkflow?.onDocumentSaved);
+    this.db.off('aiKnowledgeBaseDocuments.afterUpdate', this.vectorizationWorkflow?.onDocumentSaved);
     await this.pgVectorProvider?.close();
-  }
-
-  private clearRetryTimer() {
-    if (this.retryTimer) {
-      clearInterval(this.retryTimer);
-      this.retryTimer = null;
-    }
   }
 
   private clearSessionPruneTimer() {
@@ -298,80 +309,6 @@ export class PluginKnowledgeBaseServer extends Plugin {
       clearInterval(this.sessionPruneTimer);
       this.sessionPruneTimer = null;
     }
-  }
-
-  private startRetryJob() {
-    const RETRY_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
-    const MAX_RETRY_COUNT = 3;
-
-    this.retryTimer = runWithDistributedLock(
-      this.app,
-      'knowledge-base:retry-failed-docs',
-      async () => {
-        try {
-          const docRepo = this.db.getRepository('aiKnowledgeBaseDocuments');
-          await this.indexLifecycle.sweep();
-          const configured = await this.db.getRepository('aiKnowledgeBases').find({
-            filter: { vectorStoreId: { $ne: null }, type: { $ne: 'EXTERNAL_RAG' } },
-            fields: ['id'],
-          });
-          const configuredIds = configured.map((kb) => kb.get?.('id') ?? kb.id).filter(Boolean);
-          if (!configuredIds.length) return;
-          const cutoff = new Date(Date.now() - 60 * 60 * 1000);
-          const abandoned = await docRepo.find({
-            filter: {
-              knowledgeBaseId: { $in: configuredIds },
-              status: 'processing',
-              $or: [
-                { indexWorkerStartedAt: { $lt: cutoff } },
-                { indexWorkerStartedAt: { $eq: null }, updatedAt: { $lt: cutoff } },
-              ],
-              indexDeleted: { $isFalsy: true },
-            },
-            fields: ['id'],
-            limit: 10,
-          });
-          for (const doc of abandoned) {
-            if (await this.indexLifecycle.recoverAbandoned(String(doc.id), cutoff)) {
-              await enqueueKnowledgeBaseDocument(this, { documentId: String(doc.id), reason: 'abandoned-attempt' });
-            }
-          }
-          const pending = await docRepo.find({
-            filter: {
-              knowledgeBaseId: { $in: configuredIds },
-              status: { $in: ['pending', 'retrying'] },
-              indexDeleted: { $isFalsy: true },
-            },
-            fields: ['id'],
-            limit: 10,
-          });
-          for (const doc of pending) {
-            await enqueueKnowledgeBaseDocument(this, { documentId: String(doc.id), reason: 'pending-recovery' });
-          }
-          const failed = await docRepo.find({
-            filter: {
-              knowledgeBaseId: { $in: configuredIds },
-              status: 'failed',
-              retryCount: { $lt: MAX_RETRY_COUNT },
-              indexDeleted: { $isFalsy: true },
-            },
-            fields: ['id', 'uploadedById'],
-            limit: 10,
-          });
-          for (const doc of failed) {
-            await enqueueKnowledgeBaseDocument(this, {
-              documentId: String(doc.id),
-              reason: 'retry',
-              requestedById: doc.uploadedById ?? null,
-            });
-          }
-        } catch (err: any) {
-          this.app.logger.warn(`[KBRetry] Retry job error: ${err.message}`);
-        }
-      },
-      RETRY_INTERVAL_MS,
-      300_000,
-    );
   }
 
   /** Returns the plugin-docpixie instance if it is loaded and has an active service, else null */
@@ -598,6 +535,7 @@ export class PluginKnowledgeBaseServer extends Plugin {
 
     // Open the ACL gate for logged-in users; row-level handlers enforce the
     // three KB modes: personal owner, shared allowedRoles, and public admin-only writes.
+    this.app.acl.allow('aiKnowledgeBaseDoc', ['vectorization', 'cancelVectorization'], 'loggedIn');
     this.app.acl.allow('aiKnowledgeBaseDoc', 'list', 'loggedIn');
     this.app.acl.allow('aiKnowledgeBaseDoc', 'create', 'loggedIn');
     this.app.acl.allow('aiKnowledgeBaseDoc', 'destroy', 'loggedIn');
@@ -659,16 +597,18 @@ export class PluginKnowledgeBaseServer extends Plugin {
   async afterEnable() {}
 
   async afterDisable() {
-    this.clearRetryTimer();
     this.clearSessionPruneTimer();
     unregisterKnowledgeBaseDocumentQueue(this.app);
+    this.db.off('aiKnowledgeBaseDocuments.afterCreate', this.vectorizationWorkflow?.onDocumentSaved);
+    this.db.off('aiKnowledgeBaseDocuments.afterUpdate', this.vectorizationWorkflow?.onDocumentSaved);
     await this.pgVectorProvider?.close();
   }
 
   async remove() {
-    this.clearRetryTimer();
     this.clearSessionPruneTimer();
     unregisterKnowledgeBaseDocumentQueue(this.app);
+    this.db.off('aiKnowledgeBaseDocuments.afterCreate', this.vectorizationWorkflow?.onDocumentSaved);
+    this.db.off('aiKnowledgeBaseDocuments.afterUpdate', this.vectorizationWorkflow?.onDocumentSaved);
     await this.pgVectorProvider?.close();
   }
 }

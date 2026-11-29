@@ -166,6 +166,7 @@ export class IndexLifecycleService {
       state: IndexState,
       update: (values: Record<string, unknown>) => Promise<void>,
       store: VectorStoreSnapshot | null,
+      transaction: Transaction,
     ) => Promise<T>,
   ): Promise<T | null> {
     const docModel = this.plugin.db.getRepository('aiKnowledgeBaseDocuments').collection.model;
@@ -189,6 +190,7 @@ export class IndexLifecycleService {
           await row.update(values, { transaction });
         },
         store,
+        transaction,
       );
     });
   }
@@ -281,8 +283,11 @@ export class IndexLifecycleService {
     KnowledgeSearchService.invalidateKnowledgeBase(String(id));
   }
 
-  async begin(id: string): Promise<IndexAttempt | null> {
-    return this.withStoredDocument(String(id), async (state, update, store) => {
+  async begin(
+    id: string,
+    onBegin?: (attempt: IndexAttempt, transaction: Transaction) => Promise<void>,
+  ): Promise<IndexAttempt | null> {
+    return this.withStoredDocument(String(id), async (state, update, store, transaction) => {
       if (!store || state.indexDeleted || state.status === 'success' || state.status === 'processing') return null;
       const revision = state.indexRevision ?? randomUUID();
       const token = randomUUID();
@@ -292,7 +297,9 @@ export class IndexLifecycleService {
         indexWorkerStartedAt: new Date(),
         status: 'processing',
       });
-      return { revision, token, vectorStore: store };
+      const attempt = { revision, token, vectorStore: store };
+      if (onBegin) await onBegin(attempt, transaction);
+      return attempt;
     });
   }
 

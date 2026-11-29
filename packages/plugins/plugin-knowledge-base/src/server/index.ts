@@ -3,6 +3,13 @@
 // @ts-ignore
 import { name } from '../../package.json';
 export { default } from './plugin';
+export {
+  RUNS,
+  VectorizationWorkflowService,
+  StaleVectorization,
+  VectorizationBusy,
+} from './services/vectorization-workflow';
+export type { Stage, Summary, VectorizationRun } from './services/vectorization-workflow';
 export { PluginKnowledgeBaseServer } from './plugin';
 export const namespace = name;
 
@@ -19,3 +26,5 @@ export type { KnowledgeSearchOptions, KnowledgeSearchResult } from './services/k
 // Session Context API — cross-agent collaboration (Tier 1 ephemeral context)
 export { SessionContextService } from './services/session-context';
 export type { ContextScope, SetOptions, KeyInfo } from './services/session-context';
+
+export { canReadKnowledgeBase, resolveAccessContext } from './utils/access';

@@ -3,6 +3,8 @@
 import type { Context, Next } from '@nocobase/actions';
 
 const COLLECTIONS = new Set([
+  'aiKnowledgeBaseVectorizationRuns',
+  'aiKnowledgeBaseVectorizationRequests',
   'aiKnowledgeBases',
   'aiKnowledgeBaseDocuments',
   'aiKnowledgeBaseDocumentVersions',
