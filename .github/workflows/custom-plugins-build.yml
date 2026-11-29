@@ -166,6 +166,16 @@ jobs:
           if (!(Test-Path 'node_modules/plugin-git-manager/dist/server/index.js' -PathType Leaf)) {
             throw 'Git Manager prerequisite server build is missing'
           }
+      - name: Build Document Parser prerequisite
+        if: steps.release.outputs.build == 'true' && (matrix.plugin == 'plugin-file-preview-auth' || matrix.plugin == 'plugin-workflow-file-ocr')
+        shell: pwsh
+        run: |
+          # Build from this job's pinned checkout before File Preview Auth bundles its dependency.
+          yarn nocobase build plugin-document-parser --no-dts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path 'node_modules/plugin-document-parser/dist/server/index.js' -PathType Leaf)) {
+            throw 'Document Parser prerequisite server build is missing'
+          }
       - name: Build File Preview Auth prerequisite
         if: steps.release.outputs.build == 'true' && matrix.plugin == 'plugin-workflow-file-ocr'
         shell: pwsh
