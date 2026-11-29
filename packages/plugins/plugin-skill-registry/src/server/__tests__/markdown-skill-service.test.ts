@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { MarkdownSkillService } from '../services/markdown-skill-service';
 import type { RegistryModel } from '../services/model-values';
 import type { RegistryDatabase, RegistryRepository } from '../services/repository-types';
@@ -14,6 +23,7 @@ function repository(overrides: Partial<RegistryRepository> = {}): RegistryReposi
     create: vi.fn().mockResolvedValue(model({ id: 'created' })),
     update: vi.fn().mockResolvedValue(undefined),
     destroy: vi.fn().mockResolvedValue(undefined),
+    count: vi.fn().mockResolvedValue(0),
     ...overrides,
   };
 }
@@ -218,3 +228,124 @@ describe('MarkdownSkillService access control', () => {
     expect(detail.versions).toEqual([]);
   });
 });
+
+describe('MarkdownSkillService writes', () => {
+  it('publishes version-bound ZIPs that pass artifact and signature verification', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'registry-markdown-signing-'));
+    const keys = generateKeyPairSync('ed25519');
+    vi.stubEnv(
+      'SKILL_REGISTRY_SIGNING_PRIVATE_KEY',
+      keys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    );
+    vi.stubEnv('SKILL_REGISTRY_SIGNING_PUBLIC_KEY', keys.publicKey.export({ type: 'spki', format: 'pem' }).toString());
+    vi.stubEnv('SKILL_REGISTRY_SIGNING_KEY_ID', 'markdown-test');
+    try {
+      const skills = repository({
+        findOne: vi.fn().mockResolvedValue(
+          model({
+            id: 'skill-1',
+            ownerId: 'user-1',
+            namespace: 'acme',
+            slug: 'report',
+            displayName: 'Report',
+            content: '# Instructions\nSynthetic test.',
+            visibility: 'private',
+          }),
+        ),
+      });
+      const packages = repository({
+        findOne: vi.fn().mockResolvedValue(model({ id: 'package-1', ownerId: 'user-1' })),
+      });
+      const artifacts = repository({
+        create: vi.fn(async ({ values }: { values: Record<string, unknown> }) =>
+          model({ ...values, id: 'artifact-1' }),
+        ),
+      });
+      const versions = repository({
+        create: vi.fn(async ({ values }: { values: Record<string, unknown> }) => model({ ...values, id: 'version-1' })),
+      });
+      const repositories: Record<string, RegistryRepository> = {
+        skillRegistryMarkdownSkills: skills,
+        skillRegistryPackages: packages,
+        skillRegistryArtifacts: artifacts,
+        skillRegistryVersions: versions,
+      };
+      const database: RegistryDatabase = { getRepository: (name) => repositories[name] };
+      const store = new FilesystemArtifactStore(directory);
+      const signatures = new SignatureService();
+      const service = new MarkdownSkillService(database, store, signatures);
+      const digests: string[] = [];
+      for (const version of ['1.0.0', '1.1.0']) {
+        const published = await service.publish({ markdownSkillId: 'skill-1', version, publishedById: 'user-1' });
+        const artifactValues = vi.mocked(artifacts.create).mock.calls.at(-1)?.[0].values;
+        expect(artifactValues).toBeDefined();
+        const bytes = await store.read(String(artifactValues?.storageKey));
+        const envelope = {
+          packageName: 'acme/report',
+          version,
+          manifestDigest: String(published.get('manifestDigest')),
+          artifactDigest: String(published.get('artifactDigest')),
+        };
+        const checked = verifyArtifactBinding(bytes, {
+          ...envelope,
+          runtime: 'instruction',
+          entrypoint: 'skill.md',
+          manifest: published.get('manifest'),
+          artifactManifestDigest: String(artifactValues?.manifestDigest),
+        });
+        expect(checked.manifest.version).toBe(version);
+        expect(checked.files.get('skill.md')?.toString()).toContain('Synthetic test.');
+        expect(signatures.verifyEnvelope(envelope, String(published.get('registrySignature')), 'markdown-test')).toBe(
+          true,
+        );
+        expect(
+          signatures.verifyEnvelope(
+            { ...envelope, version: '9.0.0' },
+            String(published.get('registrySignature')),
+            'markdown-test',
+          ),
+        ).toBe(false);
+        digests.push(envelope.artifactDigest);
+      }
+      expect(new Set(digests).size).toBe(2);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('returns the saved model rather than the repository update result', async () => {
+    const before = model({ id: 'skill-1', ownerId: 'user-1', content: 'Before' });
+    const after = model({ id: 'skill-1', ownerId: 'user-1', content: 'After' });
+    const skills = repository({ findOne: vi.fn().mockResolvedValueOnce(before).mockResolvedValueOnce(after) });
+    const service = createService({ skillRegistryMarkdownSkills: skills });
+    expect(await service.updateSkill('skill-1', { content: 'After' }, 'user-1')).toBe(after);
+    expect(skills.update).toHaveBeenCalledWith({ filterByTk: 'skill-1', values: { content: 'After' } });
+  });
+
+  it('locks the complete package identity before publishing', async () => {
+    const skills = repository({
+      findOne: vi.fn().mockResolvedValue(
+        model({
+          id: 'skill-1',
+          namespace: 'acme',
+          slug: 'report',
+          content: 'Instructions',
+        }),
+      ),
+    });
+    const tryAcquire = vi.fn().mockRejectedValue(new Error('busy'));
+    const service = new MarkdownSkillService({ getRepository: () => skills }, {} as never, {} as never, { tryAcquire });
+    await expect(service.publish({ markdownSkillId: 'skill-1', version: '1.0.0' })).rejects.toMatchObject({
+      code: 'REGISTRY_OPERATION_BUSY',
+    });
+    expect(tryAcquire).toHaveBeenCalledWith('skill-registry:package-identity:acme/report', 0);
+  });
+});
+import { generateKeyPairSync } from 'crypto';
+import { mkdtemp, rm } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { verifyArtifactBinding } from '../services/artifact-verifier';
+import { FilesystemArtifactStore } from '../services/filesystem-artifact-store';
+import { SignatureService } from '../services/signature-service';

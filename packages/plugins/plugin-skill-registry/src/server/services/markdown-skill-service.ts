@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { buildArtifact } from './artifact-builder';
 import { candidateDigest } from './canonical-json';
 import { RegistryError } from '../contracts/errors';
@@ -5,7 +14,7 @@ import type { RegistrySkillManifestV1 } from '../contracts/types';
 import { getString, type RegistryModel } from './model-values';
 import {
   artifactOperationLockKey,
-  packageOperationLockKey,
+  packageIdentityLockKey,
   runRegistryOperation,
   tryRunRegistryOperation,
   type RegistryOperationLockManager,
@@ -194,10 +203,11 @@ export class MarkdownSkillService {
     if (input.visibility !== undefined) {
       values.visibility = input.visibility;
     }
-    return this.database.getRepository('skillRegistryMarkdownSkills').update({
+    await this.database.getRepository('skillRegistryMarkdownSkills').update({
       filterByTk: id,
       values,
     });
+    return this.getSkill(id, ownerId);
   }
 
   async deleteSkill(id: string | number, ownerId: string | number): Promise<void> {
@@ -268,7 +278,7 @@ export class MarkdownSkillService {
 
     const attempted = await tryRunRegistryOperation(
       this.lockManager,
-      packageOperationLockKey(namespace, slug),
+      packageIdentityLockKey(namespace, slug),
       publishLockTtlMs(),
       () => this.publishWithLock(skill, candidate, version, channel, input.changelog, input.publishedById),
     );
@@ -352,7 +362,8 @@ export class MarkdownSkillService {
             );
           }
 
-          const artifact = buildArtifact({ ...candidate, manifest: candidate.manifest });
+          const manifest = { ...candidate.manifest, name: packageName, version };
+          const artifact = buildArtifact({ ...candidate, manifest });
           const targetStorageKey = this.artifactStore.keyForDigestGeneration(artifact.digest);
           const storedArtifact = await this.artifactStore.putAt(targetStorageKey, artifact.digest, artifact.content);
 
@@ -394,7 +405,7 @@ export class MarkdownSkillService {
                 status: 'published',
                 sourceRevision: candidate.candidateDigest,
                 candidateDigest: candidate.candidateDigest,
-                manifest: candidate.manifest,
+                manifest,
                 manifestDigest: artifact.manifestDigest,
                 runtime: candidate.manifest.runtime.kind,
                 entrypoint: candidate.manifest.runtime.entrypoint,

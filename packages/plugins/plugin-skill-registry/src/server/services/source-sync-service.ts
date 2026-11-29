@@ -398,9 +398,10 @@ export class SourceSyncService {
             externalKey,
             candidate: await provider.getCandidate(descriptor, externalKey, access),
           });
+          const validatedCandidate = candidate;
           resolvedRevision ||= candidate.source.revision;
           const result = await this.withOwnedRun(runId, normalizedSourceId, fencingToken, (transaction) =>
-            this.upsertCandidate(source, candidate, transaction),
+            this.upsertCandidate(source, validatedCandidate, transaction),
           );
           if (result === 'changed') {
             counters.changedCount += 1;
@@ -514,6 +515,7 @@ export class SourceSyncService {
             externalKey,
             candidate: await provider.getCandidate(descriptor, externalKey, access),
           });
+          const validatedCandidate = candidate;
           resolvedRevision ||= candidate.source.revision;
           candidates.push({
             externalKey,

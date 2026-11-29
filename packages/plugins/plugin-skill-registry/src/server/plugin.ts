@@ -46,7 +46,7 @@ export class PluginSkillRegistryServer extends Plugin {
   private readonly database = this.db as unknown as RegistryDatabase;
   private readonly artifactStore = new FilesystemArtifactStore();
   private readonly signatureService = new SignatureService();
-  private readonly sourceProviders: Map<string, RegistrySourceProvider> = new Map([
+  private readonly sourceProviders: Map<string, RegistrySourceProvider> = new Map<string, RegistrySourceProvider>([
     ['skill-hub', new SkillHubSourceProvider(this.app.pm)],
     ['git-manager', new GitManagerSourceProvider(this.app.pm)],
   ]);
@@ -87,6 +87,8 @@ export class PluginSkillRegistryServer extends Plugin {
   );
   private publicRateLimiter?: PublicRateLimiter;
   private maintenanceJob: ReturnType<typeof this.app.cronJobManager.addJob> | null = null;
+  private maintenanceRun?: Promise<void>;
+  private stopping = true;
 
   private readonly initializeRateLimiter = async () => {
     this.publicRateLimiter = await PublicRateLimiter.create(this.app);
@@ -97,7 +99,16 @@ export class PluginSkillRegistryServer extends Plugin {
     }
   };
 
-  private readonly runMaintenance = async () => {
+  private readonly runMaintenance = () => {
+    if (this.stopping) return;
+    if (this.maintenanceRun) return this.maintenanceRun;
+    this.maintenanceRun = this.performMaintenance().finally(() => {
+      this.maintenanceRun = undefined;
+    });
+    return this.maintenanceRun;
+  };
+
+  private async performMaintenance() {
     try {
       if (!distributedTopologyReady(this.publicRateLimiter?.scope || 'unavailable')) {
         this.app.logger.warn(
@@ -117,8 +128,27 @@ export class PluginSkillRegistryServer extends Plugin {
         }
       });
     } catch (error) {
-      this.app.logger.error('[skill-registry] maintenance failed', error);
+      this.app.logger.error('[skill-registry] maintenance failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
+  }
+
+  private readonly startMaintenance = async () => {
+    this.stopping = false;
+    if (!this.maintenanceJob) {
+      this.maintenanceJob = this.app.cronJobManager.addJob({
+        cronTime: '0 * * * * *',
+        onTick: this.runMaintenance,
+      });
+    }
+    await this.runMaintenance();
+  };
+
+  private readonly stopMaintenance = async () => {
+    this.stopping = true;
+    this.removeMaintenanceJob();
+    await this.maintenanceRun;
   };
 
   private readonly removeMaintenanceJob = () => {
@@ -131,7 +161,9 @@ export class PluginSkillRegistryServer extends Plugin {
 
   async afterAdd() {
     this.app.on('afterLoad', this.initializeRateLimiter);
-    this.app.on('afterStart', this.runMaintenance);
+    this.app.on('afterStart', this.startMaintenance);
+    this.app.prependListener('beforeStop', this.stopMaintenance);
+    this.app.on('beforeDestroy', this.disposeMaintenance);
   }
 
   async beforeLoad() {
@@ -139,10 +171,6 @@ export class PluginSkillRegistryServer extends Plugin {
   }
 
   async load() {
-    this.maintenanceJob = this.app.cronJobManager.addJob({
-      cronTime: '0 * * * * *',
-      onTick: this.runMaintenance,
-    });
     this.app.resourceManager.define({
       name: 'skillRegistryPublic',
       actions: createPublicActions({
@@ -240,8 +268,8 @@ export class PluginSkillRegistryServer extends Plugin {
     this.app.resourceManager.use(createRequestMethodPolicy());
     this.app.resourceManager.use(async (ctx, next) => {
       if (
-        managementResourceNames.has(ctx.action.resourceName) ||
-        ctx.action.resourceName === 'skillRegistryPublic' ||
+        managementResourceNames.has(ctx.action?.resourceName || '') ||
+        ctx.action?.resourceName === 'skillRegistryPublic' ||
         resolveRegistryResourceName(ctx)
       ) {
         await this.registrySettingsService.withRuntimeOverrides(next);
@@ -256,8 +284,8 @@ export class PluginSkillRegistryServer extends Plugin {
       ),
     );
     this.app.resourceManager.use(async (ctx, next) => {
-      const resourceName = resolveRegistryResourceName(ctx) || ctx.action.resourceName;
-      const { actionName } = ctx.action;
+      const resourceName = resolveRegistryResourceName(ctx) || ctx.action?.resourceName || '';
+      const actionName = ctx.action?.actionName || '';
       if (!managementResourceNames.has(resourceName)) {
         await next();
         return;
@@ -274,7 +302,7 @@ export class PluginSkillRegistryServer extends Plugin {
         roles,
         resource: resourceName,
         action: actionName,
-        rawResourceName: ctx.action.resourceName,
+        rawResourceName: ctx.action?.resourceName || '',
       });
       if (!permission) {
         throw new RegistryError('FORBIDDEN', 403, 'Skill Registry management permission is required.');
@@ -293,17 +321,26 @@ export class PluginSkillRegistryServer extends Plugin {
 
   private readonly removeAppListeners = () => {
     this.app.off('afterLoad', this.initializeRateLimiter);
-    this.app.off('afterStart', this.runMaintenance);
+    this.app.off('afterStart', this.startMaintenance);
+    this.app.off('beforeStop', this.stopMaintenance);
+    this.app.off('beforeDestroy', this.disposeMaintenance);
+  };
+
+  private readonly disposeMaintenance = async () => {
+    this.removeAppListeners();
+    await this.stopMaintenance();
   };
 
   async beforeStop() {
-    this.removeAppListeners();
-    this.removeMaintenanceJob();
+    await this.stopMaintenance();
+  }
+
+  async beforeDisable() {
+    await this.disposeMaintenance();
   }
 
   async afterDisable() {
-    this.removeAppListeners();
-    this.removeMaintenanceJob();
+    await this.disposeMaintenance();
   }
 }
 

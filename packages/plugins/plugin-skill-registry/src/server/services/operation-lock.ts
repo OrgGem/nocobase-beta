@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 export interface RegistryOperationLock {
   runExclusive<T>(operation: () => Promise<T>, ttl: number): Promise<T>;
 }
@@ -29,7 +38,7 @@ export function artifactOperationLockKey(digest: string): string {
 
 async function runWithLocalLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
   const previous = localLockQueues.get(key) || Promise.resolve();
-  let release = () => undefined;
+  let release: () => void = () => undefined;
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });

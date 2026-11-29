@@ -3,6 +3,7 @@
 import type {
   JsonValue,
   RegistrySkillCandidateV1,
+  RegistrySkillManifestV1,
   RegistrySkillFile,
   RegistrySourceAccessContext,
   RegistrySourceDescriptor,
@@ -95,6 +96,7 @@ async function requireGitExport<T>(operation: Promise<T>): Promise<T> {
 function requireActorAwareGitService(service: GitManagerContentService): void {
   const capabilities = service.capabilities;
   if (
+    typeof service.contractVersion !== 'number' ||
     !Number.isSafeInteger(service.contractVersion) ||
     service.contractVersion < 2 ||
     !Array.isArray(capabilities) ||
@@ -585,7 +587,7 @@ export class GitManagerSourceProvider implements RegistrySourceProvider {
     const inputSchema = frontmatter.inputSchema || entry?.inputSchema || { type: 'object', properties: {} };
     const dependencies = frontmatter.dependencies || entry?.dependencies || [];
     const tags = Array.isArray(entry?.tags) ? entry.tags.filter((tag): tag is string => typeof tag === 'string') : [];
-    const registryManifest = {
+    const registryManifest: RegistrySkillManifestV1 = {
       schemaVersion: 'registry.skill.nocobase.io/v1' as const,
       name: `${namespace}/${slug}`,
       ...(suggestedVersion ? { version: suggestedVersion } : {}),

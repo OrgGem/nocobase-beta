@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { Context } from '@nocobase/actions';
+import type { ResourcerActionContext as Context } from '@nocobase/resourcer';
 
 import { RegistryError } from '../contracts/errors';
 import { resolveRegistryResourceName } from './resource-mutation-policy';
@@ -29,6 +29,7 @@ const ADMIN_READ_WITH_BODY = new Set([
 const ADMIN_READ_ACTIONS = new Set(['getSettings', 'installationStates', 'yankImpact']);
 
 function allowedMethods(ctx: Context): readonly string[] | null {
+  if (!ctx.action) return null;
   const { resourceName, actionName } = ctx.action;
   if (resourceName === 'skillRegistryPublic') {
     return PUBLIC_METHODS.get(actionName) || null;

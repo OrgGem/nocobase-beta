@@ -1,4 +1,13 @@
-import type { Context } from '@nocobase/actions';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import type { ResourcerActionContext as Context } from '@nocobase/resourcer';
 
 import { RegistryError } from '../contracts/errors';
 import {
@@ -40,7 +49,7 @@ function sourceMutationLockTtlMs(): number {
 }
 
 function actionParams(ctx: Context): Record<string, unknown> {
-  return isRecord(ctx.action.params) ? ctx.action.params : {};
+  return isRecord(ctx.action?.params) ? ctx.action?.params : {};
 }
 
 function mutationValues(ctx: Context): RegistrySourceValues {
@@ -70,9 +79,9 @@ function currentSourceValues(source: { get(attribute: string): unknown }): Regis
   return values;
 }
 
-function currentSourceAccess(ctx: Context): RegistrySourceAccessContext {
+function currentSourceAccess(ctx: Context): Extract<RegistrySourceAccessContext, { kind: 'user' }> {
   const roles = ctx.state && Array.isArray(ctx.state.currentRoles) ? ctx.state.currentRoles : [];
-  if (!roles.every((role): role is string => typeof role === 'string')) {
+  if (!roles.every((role: unknown): role is string => typeof role === 'string')) {
     throw new RegistryError('FORBIDDEN', 403, 'Source configuration requires a valid user role context.');
   }
   const user = (ctx.auth as unknown as { user?: { id?: string | number } } | undefined)?.user;
@@ -174,19 +183,19 @@ export function createSourceMutationPolicy(input: {
   providers?: Map<string, RegistrySourceProvider>;
 }) {
   return async (ctx: Context, next: () => Promise<void>): Promise<void> => {
-    if (ctx.action.resourceName !== 'skillRegistrySources') {
+    if (ctx.action?.resourceName !== 'skillRegistrySources') {
       await next();
       return;
     }
-    const actionName = ctx.action.actionName;
+    const actionName = ctx.action?.actionName;
     if (actionName === 'create') {
       const params = actionParams(ctx);
-      params.values = normalizeSourceCreateValues(mutationValues(ctx));
+      const normalizedValues = normalizeSourceCreateValues(mutationValues(ctx));
       params.values = {
-        ...params.values,
+        ...normalizedValues,
         ...(await authorizeSourceConfiguration({
           providers: input.providers,
-          values: params.values,
+          values: normalizedValues,
           sourceId: 'new-source',
           ctx,
         })),

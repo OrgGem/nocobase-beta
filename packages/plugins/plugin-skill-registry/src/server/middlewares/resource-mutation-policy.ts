@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import actions, { type Context } from '@nocobase/actions';
+import actions from '@nocobase/actions';
+import type { ResourcerActionContext as Context } from '@nocobase/resourcer';
 
 import { RegistryError } from '../contracts/errors';
 import { isRecord } from '../contracts/types';
@@ -33,13 +34,14 @@ type RepositoryAwareContext = Context & {
 };
 
 export function resolveRegistryResourceName(ctx: Context): string | null {
+  if (!ctx.action) return null;
   const { resourceName, params } = ctx.action;
   // These core repository actions actually forward targetCollection to the database.
   const target = params?.targetCollection;
   if (
     typeof target === 'string' &&
     REGISTRY_COLLECTION_RESOURCES.has(target) &&
-    TARGET_COLLECTION_HANDLERS.has(ctx.action.getHandler())
+    TARGET_COLLECTION_HANDLERS.has(ctx.action?.getHandler())
   ) {
     return target;
   }
@@ -61,20 +63,20 @@ export function resolveRegistryResourceName(ctx: Context): string | null {
 }
 
 function isDirectSourceMutation(ctx: Context, resourceName: string): boolean {
-  const filterByTk = isRecord(ctx.action.params) ? ctx.action.params.filterByTk : undefined;
+  const filterByTk = isRecord(ctx.action?.params) ? ctx.action?.params.filterByTk : undefined;
   const hasSingleTarget = (typeof filterByTk === 'string' && filterByTk.length > 0) || typeof filterByTk === 'number';
   return (
     resourceName === 'skillRegistrySources' &&
-    ctx.action.resourceName === 'skillRegistrySources' &&
-    (!ctx.action.params?.targetCollection || ctx.action.params.targetCollection === resourceName) &&
-    DIRECT_SOURCE_MUTATIONS.has(ctx.action.actionName) &&
-    (ctx.action.actionName === 'create' || hasSingleTarget)
+    ctx.action?.resourceName === 'skillRegistrySources' &&
+    (!ctx.action?.params?.targetCollection || ctx.action?.params.targetCollection === resourceName) &&
+    DIRECT_SOURCE_MUTATIONS.has(ctx.action?.actionName) &&
+    (ctx.action?.actionName === 'create' || hasSingleTarget)
   );
 }
 
 export function isProtectedGenericMutation(ctx: Context): boolean {
   const resourceName = resolveRegistryResourceName(ctx);
-  if (!resourceName || READ_ONLY_ACTIONS.has(ctx.action.actionName)) {
+  if (!resourceName || READ_ONLY_ACTIONS.has(ctx.action?.actionName || '')) {
     return false;
   }
   return !isDirectSourceMutation(ctx, resourceName);
