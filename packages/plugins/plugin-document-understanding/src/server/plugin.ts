@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Plugin } from '@nocobase/server';
+import { DU_RUNTIME_ACTIONS } from './services/DuAccessService';
 import type WorkflowPlugin from '@nocobase/plugin-workflow';
 import { resolve } from 'path';
 import { DocumentUnderstandingService } from './services/DocumentUnderstandingService';
@@ -31,7 +32,11 @@ const isAiManagerLike = (manager: unknown): manager is AiManagerLike => {
 export class PluginDocumentUnderstandingServer extends Plugin {
   public service!: DocumentUnderstandingService;
   private aiToolsRegistered = false;
-  private readonly registerAIToolsAfterStart = () => this.registerAITools();
+  private startupCompleted = false;
+  private readonly handleAfterStart = async () => {
+    this.registerAITools();
+    await this.afterStart();
+  };
 
   async afterAdd() {}
 
@@ -46,7 +51,7 @@ export class PluginDocumentUnderstandingServer extends Plugin {
     const runtimeState = this.app as typeof this.app & DocumentToolRuntimeState;
     runtimeState.documentUnderstandingService = this.service;
 
-    // 1. Mount `du-rework` compatible Public Gateway (/api/du/v1/* & /api/v1/*) before resourcer
+    // 1. Mount `du-rework` compatible Public Gateway (/api/du/v1/* & /api/v1/*) before dataSource
     this.app.use(createDuDisableBodyParserMiddleware(), {
       tag: 'docUnderstandingDisableBodyParser',
       before: 'bodyParser',
@@ -62,13 +67,46 @@ export class PluginDocumentUnderstandingServer extends Plugin {
 
     // 2. Register NocoBase Admin/Operator REST actions
     this.registerActions();
+    for (const action of DU_RUNTIME_ACTIONS) {
+      this.app.acl.registerSnippet({
+        name: `pm.document-understanding.runtime.${action}`,
+        actions: [`docUnderstandingRuntime:${action}`],
+      });
+    }
+    this.app.acl.allow(
+      'docUnderstanding',
+      [
+        'getMyRoles',
+        'listOperations',
+        'getOperation',
+        'submitOperation',
+        'cancelOperation',
+        'resumeOperation',
+        'getUsageSummary',
+        'executePipeline',
+        'getJobStatus',
+        'listJobs',
+        'cancelJob',
+        'resumeJob',
+      ],
+      'loggedIn',
+    );
+    this.app.resourceManager.use(
+      async (ctx, next) => {
+        if (ctx.action.resourceName.startsWith('doc_understanding_')) {
+          this.service.access.fail(403, 'Use the Document Understanding actions to access this resource.');
+        }
+        await next();
+      },
+      { tag: 'duPrivateCollections', after: 'auth', before: 'acl' },
+    );
 
     // 3. Register NocoBase Workflow Instruction node (graceful when plugin-workflow is present)
     this.registerWorkflowInstruction();
 
-    // 4. Register Dynamic AI tools (graceful when plugin-ai is present)
+    // 4. Register Dynamic AI tools & startup catalog migration on app `afterStart`
     this.registerAITools();
-    this.app.on('afterStart', this.registerAIToolsAfterStart);
+    this.app.on('afterStart', this.handleAfterStart);
 
     // 5. ACL snippet for admin settings & operations
     this.app.acl.registerSnippet({
@@ -86,12 +124,16 @@ export class PluginDocumentUnderstandingServer extends Plugin {
         getConfig: actions.getConfig,
         updateConfig: actions.updateConfig,
         getHealth: actions.getHealth,
+        getWorkflowQueueStatus: actions.getWorkflowQueueStatus,
+        setupWorkflowQueue: actions.setupWorkflowQueue,
         listLlmServices: actions.listLlmServices,
         listCatalog: actions.listCatalog,
         syncCatalog: actions.syncCatalog,
-        listApiKeys: actions.listApiKeys,
-        issueApiKey: actions.issueApiKey,
-        revokeApiKey: actions.revokeApiKey,
+        getRolePolicy: actions.getRolePolicy,
+        saveRolePolicy: actions.saveRolePolicy,
+        listLegacyProfiles: actions.listLegacyProfiles,
+        importLegacyProfile: actions.importLegacyProfile,
+        getMyRoles: actions.getMyRoles,
         listOperations: actions.listOperations,
         getOperation: actions.getOperation,
         submitOperation: actions.submitOperation,
@@ -134,8 +176,8 @@ export class PluginDocumentUnderstandingServer extends Plugin {
     try {
       const aiManager =
         (this.app as typeof this.app & { aiManager?: unknown }).aiManager ||
-        this.app.pm?.get?.('@nocobase/plugin-ai')?.aiManager ||
-        this.app.pm?.get?.('ai')?.aiManager;
+        (this.app.pm?.get?.('@nocobase/plugin-ai') as { aiManager?: unknown } | undefined)?.aiManager ||
+        (this.app.pm?.get?.('ai') as { aiManager?: unknown } | undefined)?.aiManager;
       if (!isAiManagerLike(aiManager)) {
         return;
       }
@@ -156,11 +198,16 @@ export class PluginDocumentUnderstandingServer extends Plugin {
   }
 
   async afterStart() {
+    if (this.startupCompleted) return;
+    this.startupCompleted = true;
     try {
-      await this.service.initialize({ recoverJobs: true });
+      await this.service.initialize();
       // Automatically migrate/seed canonical `du-rework` v1 endpoints & pipelines on startup
       await seedDugateEndpoints(this.db);
+      // Backfill any historical operations not yet mirrored into unified Jobs history
+      await this.service.orchestrator.historyLedger.backfillMissingOperations();
     } catch (err) {
+      this.startupCompleted = false;
       this.app.logger.warn('Document Understanding startup initialization / catalog sync warning:', err);
     }
   }
@@ -173,15 +220,18 @@ export class PluginDocumentUnderstandingServer extends Plugin {
     }
   }
 
-  async afterEnable() {}
+  async afterEnable() {
+    await this.afterStart();
+  }
 
   async afterDisable() {}
 
   async remove() {}
 
   async beforeStop() {
-    this.app.off?.('afterStart', this.registerAIToolsAfterStart);
-    this.app.removeListener?.('afterStart', this.registerAIToolsAfterStart);
+    this.app.off?.('afterStart', this.handleAfterStart);
+    this.app.removeListener?.('afterStart', this.handleAfterStart);
+    this.startupCompleted = false;
     this.service?.destroy();
     const runtimeState = this.app as typeof this.app & DocumentToolRuntimeState;
     if (runtimeState.documentUnderstandingService === this.service) {

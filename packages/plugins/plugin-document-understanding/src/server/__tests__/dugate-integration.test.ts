@@ -47,35 +47,46 @@ function pipelineWithStep(stepEndpoint: EndpointDef): PipelineDef {
   return { id: 1, name: 'dugate-pipeline', enabled: true, steps: [step] };
 }
 
-describe('Legacy DUGate sync-202 fallback compatibility', () => {
-  it('starts polling when a sync request returns 202 with an operation id', async () => {
+describe('Legacy DUGate sync-202 fallback compatibility inside Workflow Queue step runner', () => {
+  it('polls within the step domain runner when a sync request returns 202 with an operation id', async () => {
     const jobsRepo = {
-      create: vi.fn().mockResolvedValue({ id: 42, externalTaskIds: {} }),
-      findOne: vi.fn().mockResolvedValue({ id: 42 }),
+      findOne: vi.fn().mockResolvedValue({ id: 42, pipelineId: 1, input: {}, stepResults: {}, externalTaskIds: {} }),
       update: vi.fn().mockResolvedValue([]),
     };
-    const pipelinesRepo = { findOne: vi.fn().mockResolvedValue(pipelineWithStep(endpoint())) };
+    const checkpointsRepo = {
+      findOne: vi.fn().mockResolvedValue(null),
+      find: vi.fn().mockResolvedValue([]),
+    };
+    const pipelinesRepo = {
+      findOne: vi.fn().mockResolvedValue(pipelineWithStep(endpoint({ pollInterval: 250 }))),
+    };
     const db = {
-      getRepository: vi.fn((name: string) => (name === 'doc_understanding_pipelines' ? pipelinesRepo : jobsRepo)),
+      getRepository: vi.fn((name: string) => {
+        if (name === 'doc_understanding_pipelines') return pipelinesRepo;
+        if (name === 'doc_understanding_checkpoints') return checkpointsRepo;
+        return jobsRepo;
+      }),
     };
     const apiClient = {
       call: vi.fn().mockResolvedValue({
         status: 202,
         data: { name: 'operations/op_123', done: false, metadata: { state: 'RUNNING' } },
       }),
+      get: vi.fn().mockResolvedValue({
+        metadata: { state: 'SUCCEEDED' },
+        result: { content: 'polled-content' },
+      }),
     } as unknown as ExternalApiClient;
-    const jobManager = { startPolling: vi.fn().mockResolvedValue(undefined) };
-    const executor = new PipelineExecutor(db as never, apiClient, jobManager as never, { error: vi.fn() }, 'node-a');
+    const executor = new PipelineExecutor(db as never, apiClient, { error: vi.fn() }, 'node-a');
 
-    const job = await executor.execute(1, { file_url: 'uploads/du-test/sample.txt' });
-    expect(job.id).toBe(42);
-    await vi.waitFor(() => expect(jobManager.startPolling).toHaveBeenCalled());
-
-    expect(jobManager.startPolling).toHaveBeenCalledWith(
-      42,
-      expect.objectContaining({ name: 'dugate-test' }),
-      'op_123',
-    );
+    const outcome = await executor.executePipelineStepDomain({ jobId: 42, stepKey: '1' });
+    expect(outcome).toEqual({
+      kind: 'completed',
+      stepKey: '1',
+      outputAlias: 'result',
+      responsePayload: { content: 'polled-content' },
+    });
+    expect(apiClient.get).toHaveBeenCalledWith('/api/v1/operations/op_123', undefined, undefined);
     expect(jobsRepo.update).toHaveBeenCalledWith(
       expect.objectContaining({
         values: expect.objectContaining({
@@ -86,37 +97,40 @@ describe('Legacy DUGate sync-202 fallback compatibility', () => {
     );
   });
 
-  it('stores a 200 sync response directly as step result', async () => {
+  it('stores a 200 sync response directly as step result without polling', async () => {
     const jobsRepo = {
-      create: vi.fn().mockResolvedValue({ id: 43, externalTaskIds: {} }),
-      findOne: vi.fn().mockResolvedValue({ id: 43 }),
+      findOne: vi.fn().mockResolvedValue({ id: 43, pipelineId: 1, input: {}, stepResults: {}, externalTaskIds: {} }),
       update: vi.fn().mockResolvedValue([]),
+    };
+    const checkpointsRepo = {
+      findOne: vi.fn().mockResolvedValue(null),
+      find: vi.fn().mockResolvedValue([]),
     };
     const pipelinesRepo = { findOne: vi.fn().mockResolvedValue(pipelineWithStep(endpoint())) };
     const db = {
-      getRepository: vi.fn((name: string) => (name === 'doc_understanding_pipelines' ? pipelinesRepo : jobsRepo)),
+      getRepository: vi.fn((name: string) => {
+        if (name === 'doc_understanding_pipelines') return pipelinesRepo;
+        if (name === 'doc_understanding_checkpoints') return checkpointsRepo;
+        return jobsRepo;
+      }),
     };
     const apiClient = {
       call: vi.fn().mockResolvedValue({
         status: 200,
         data: { done: true, result: { content: 'parsed', extracted_data: null } },
       }),
+      get: vi.fn(),
     } as unknown as ExternalApiClient;
-    const jobManager = { startPolling: vi.fn() };
-    const executor = new PipelineExecutor(db as never, apiClient, jobManager as never, { error: vi.fn() }, 'node-a');
+    const executor = new PipelineExecutor(db as never, apiClient, { error: vi.fn() }, 'node-a');
 
-    await executor.execute(1, { file_url: 'uploads/du-test/sample.txt' });
-    await vi.waitFor(() => expect(apiClient.call).toHaveBeenCalled());
-
-    expect(jobManager.startPolling).not.toHaveBeenCalled();
-    expect(jobsRepo.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        values: expect.objectContaining({
-          status: 'completed',
-          stepResults: { result: { done: true, result: { content: 'parsed', extracted_data: null } } },
-        }),
-      }),
-    );
+    const outcome = await executor.executePipelineStepDomain({ jobId: 43, stepKey: '1' });
+    expect(apiClient.get).not.toHaveBeenCalled();
+    expect(outcome).toEqual({
+      kind: 'completed',
+      stepKey: '1',
+      outputAlias: 'result',
+      responsePayload: { done: true, result: { content: 'parsed', extracted_data: null } },
+    });
   });
 
   it('passes the discriminator into the request body', async () => {

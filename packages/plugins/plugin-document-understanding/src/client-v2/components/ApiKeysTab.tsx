@@ -1,198 +1,126 @@
 // SPDX-License-Identifier: Apache-2.0
-
-import React, { useCallback, useEffect, useState } from 'react';
-import { Alert, Button, Form, Input, Modal, Popconfirm, Select, Space, Table, Tag, Typography, message } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
-import { KeyOutlined, PlusOutlined, StopOutlined } from '@ant-design/icons';
+import React, { useEffect, useState } from 'react';
+import { Alert, Button, Card, Input, message, Select, Space, Table, Typography } from 'antd';
 import { useFlowContext } from '@nocobase/flow-engine';
 import { useT } from '../locale';
-import { DuApiKeySummary, IssuedDuApiKey, errorMessage, formatDateTime, unwrapData } from '../types';
+import { errorMessage, unwrapData } from '../types';
+import { RolePolicyEditor } from './RolePermissionsTab';
 
-export const ApiKeysTab: React.FC = () => {
-  const ctx = useFlowContext();
-  const api = ctx.api;
+interface LegacyProfile {
+  id: number;
+  name: string;
+  tenantId: string;
+  status: string;
+  legacyStatus?: string;
+}
+
+export const ApiKeysTab = () => {
+  const { api } = useFlowContext();
   const t = useT();
-  const [keys, setKeys] = useState<DuApiKeySummary[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [modalOpen, setModalOpen] = useState(false);
-  const [issuing, setIssuing] = useState(false);
-  const [newlyIssued, setNewlyIssued] = useState<IssuedDuApiKey | null>(null);
-  const [form] = Form.useForm();
-
-  const fetchKeys = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await api.request({ url: 'docUnderstanding:listApiKeys' });
-      setKeys(unwrapData<DuApiKeySummary[]>(res, []));
-    } finally {
-      setLoading(false);
-    }
-  }, [api]);
-
+  const [roleName, setRoleName] = useState<string>();
+  const [roleInput, setRoleInput] = useState('');
+  const [profiles, setProfiles] = useState<LegacyProfile[]>([]);
+  const [profileId, setProfileId] = useState<number>();
+  const [preview, setPreview] = useState<Record<string, unknown>>();
+  const [busy, setBusy] = useState(false);
+  const [revision, setRevision] = useState(0);
   useEffect(() => {
-    fetchKeys();
-  }, [fetchKeys]);
-
-  const handleIssue = async () => {
-    setIssuing(true);
-    try {
-      const values = await form.validateFields();
-      const res = await api.request({
-        url: 'docUnderstanding:issueApiKey',
-        method: 'POST',
-        data: {
-          name: values.name,
-          tenantId: values.tenantId || 'default',
-          allowedBusinesses: values.allowedBusinesses?.length ? values.allowedBusinesses : ['*'],
-          allowedActions: values.allowedActions?.length ? values.allowedActions : ['*'],
-        },
+    let cancelled = false;
+    api
+      .request({ url: 'docUnderstanding:listLegacyProfiles' })
+      .then((response) => {
+        if (!cancelled) setProfiles(unwrapData<LegacyProfile[]>(response, []));
+      })
+      .catch((error) => {
+        if (!cancelled) message.error(errorMessage(error));
       });
-      const created = unwrapData<IssuedDuApiKey | null>(res, null);
-      setNewlyIssued(created);
-      setModalOpen(false);
-      fetchKeys();
-      message.success(t('API key issued'));
-    } catch (err) {
-      message.error(errorMessage(err));
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+  const importProfile = async (dryRun: boolean) => {
+    setBusy(true);
+    try {
+      const response = await api.request({
+        url: 'docUnderstanding:importLegacyProfile',
+        method: 'POST',
+        data: { id: profileId, roleName, dryRun },
+      });
+      setPreview(unwrapData<Record<string, unknown>>(response, {}));
+      if (!dryRun) {
+        setRevision((value) => value + 1);
+        message.success(t('Legacy profile imported as disabled policy.'));
+      }
+    } catch (error) {
+      message.error(errorMessage(error));
     } finally {
-      setIssuing(false);
+      setBusy(false);
     }
   };
-
-  const handleRevoke = async (id: number) => {
-    await api.request({
-      url: 'docUnderstanding:revokeApiKey',
-      method: 'POST',
-      params: { filterByTk: id },
-    });
-    message.success(t('API key revoked'));
-    fetchKeys();
-  };
-
-  const columns: ColumnsType<DuApiKeySummary> = [
-    { title: t('Name'), dataIndex: 'name', width: 180 },
-    {
-      title: t('Key Prefix'),
-      dataIndex: 'keyPrefix',
-      width: 160,
-      render: (v: string) => <code>{v}...</code>,
-    },
-    {
-      title: t('Tenant'),
-      dataIndex: 'tenantId',
-      width: 120,
-      render: (v: string) => <Tag>{v}</Tag>,
-    },
-    {
-      title: t('Allowed Businesses'),
-      dataIndex: 'allowedBusinesses',
-      width: 220,
-      render: (list: string[]) => (list || ['*']).map((b) => <Tag key={b}>{b}</Tag>),
-    },
-    {
-      title: t('Status'),
-      dataIndex: 'status',
-      width: 100,
-      render: (s: string) => <Tag color={s === 'active' ? 'success' : 'error'}>{s}</Tag>,
-    },
-    {
-      title: t('Last Used'),
-      dataIndex: 'lastUsedAt',
-      width: 165,
-      render: (v: string) => formatDateTime(v),
-    },
-    {
-      title: t('Action'),
-      width: 110,
-      render: (_: unknown, record) =>
-        record.status === 'active' ? (
-          <Popconfirm title={t('Revoke this API key?')} onConfirm={() => handleRevoke(record.id)}>
-            <Button size="small" danger icon={<StopOutlined />} aria-label={`${t('Revoke')} ${record.name}`}>
-              {t('Revoke')}
-            </Button>
-          </Popconfirm>
-        ) : null,
-    },
-  ];
-
   return (
-    <div>
+    <Space direction="vertical" size="large" style={{ width: '100%' }}>
       <Alert
         type="info"
         showIcon
-        icon={<KeyOutlined />}
-        message={t('Gateway API Keys (x-api-key)')}
-        description={t(
-          'External integrations pass x-api-key to call /api/du/v1/* or /api/v1/{uploads,businesses,operations,artifacts,usage}. Keys are stored as one-way SHA-256 hashes and isolated by Tenant ID.',
-        )}
-        style={{ marginBottom: 16 }}
+        message={t('DU uses NocoBase API keys')}
+        description={t('NocoBase API keys setup guide')}
       />
-
-      {newlyIssued && (
+      <Typography.Paragraph copyable code>
+        {'Authorization: Bearer <NocoBase API key>'}
+      </Typography.Paragraph>
+      <Card title={t('DU role policy')}>
+        <Space style={{ marginBottom: 16 }}>
+          <Input
+            aria-label={t('Role name')}
+            placeholder={t('Role name')}
+            value={roleInput}
+            onChange={(event) => setRoleInput(event.target.value)}
+          />
+          <Button
+            onClick={() => {
+              setRoleName(roleInput.trim());
+              setPreview(undefined);
+            }}
+          >
+            {t('Load role')}
+          </Button>
+        </Space>
+        <RolePolicyEditor key={`${roleName}-${revision}`} roleName={roleName} api={api} />
+      </Card>
+      <Card title={t('Legacy DU profiles')}>
         <Alert
-          type="success"
-          showIcon
-          closable
-          onClose={() => setNewlyIssued(null)}
-          message={t('Copy your new x-api-key now — it will never be shown again')}
-          description={
-            <Typography.Paragraph copyable style={{ margin: '8px 0 0', fontFamily: 'monospace' }}>
-              {newlyIssued.rawKey}
-            </Typography.Paragraph>
-          }
+          type="warning"
+          message={t('Legacy DU keys are retired. Only profile metadata can be imported.')}
           style={{ marginBottom: 16 }}
         />
-      )}
-
-      <Space style={{ marginBottom: 16 }}>
-        <Button
-          type="primary"
-          icon={<PlusOutlined />}
-          onClick={() => {
-            form.resetFields();
-            setModalOpen(true);
-          }}
-        >
-          {t('Issue API Key')}
-        </Button>
-      </Space>
-
-      <Table rowKey="id" columns={columns} dataSource={keys} loading={loading} size="small" />
-
-      <Modal
-        title={t('Issue Gateway API Key')}
-        open={modalOpen}
-        onOk={handleIssue}
-        onCancel={() => setModalOpen(false)}
-        confirmLoading={issuing}
-        okText={t('Issue Key')}
-        cancelText={t('Cancel')}
-        destroyOnClose
-      >
-        <Form form={form} layout="vertical" initialValues={{ tenantId: 'default', allowedBusinesses: ['*'] }}>
-          <Form.Item name="name" label={t('Key Name')} rules={[{ required: true }]}>
-            <Input placeholder="ERP Invoice Integration" />
-          </Form.Item>
-          <Form.Item
-            name="tenantId"
-            label={t('Tenant ID')}
-            help={t('Operations and artifacts are isolated per Tenant ID (cross-tenant lookups return 404)')}
-          >
-            <Input placeholder="default" />
-          </Form.Item>
-          <Form.Item name="allowedBusinesses" label={t('Allowed Businesses')}>
-            <Select
-              mode="multiple"
-              options={[
-                { value: '*', label: t('All Businesses (*)') },
-                { value: 'document-core', label: 'document-core' },
-                { value: 'lc-checker', label: 'lc-checker' },
-                { value: 'example-review', label: 'example-review' },
-              ]}
-            />
-          </Form.Item>
-        </Form>
-      </Modal>
-    </div>
+        <Table
+          rowKey="id"
+          dataSource={profiles}
+          columns={['id', 'name', 'tenantId', 'status', 'legacyStatus'].map((dataIndex) => ({
+            dataIndex,
+            title: t(`Legacy profile ${dataIndex}`),
+          }))}
+        />
+        <Space wrap>
+          <Select
+            aria-label={t('Legacy DU profiles')}
+            style={{ minWidth: 220 }}
+            value={profileId}
+            onChange={(value) => {
+              setProfileId(value);
+              setPreview(undefined);
+            }}
+            options={profiles.map((profile) => ({ value: profile.id, label: `${profile.name} (#${profile.id})` }))}
+          />
+          <Button disabled={!roleName || !profileId} loading={busy} onClick={() => importProfile(true)}>
+            {t('Preview import')}
+          </Button>
+          <Button disabled={!preview || !roleName || !profileId} loading={busy} onClick={() => importProfile(false)}>
+            {t('Import disabled policy')}
+          </Button>
+        </Space>
+        {preview && <pre>{JSON.stringify(preview, null, 2)}</pre>}
+      </Card>
+    </Space>
   );
 };

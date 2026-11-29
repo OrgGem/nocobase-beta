@@ -161,6 +161,9 @@ export interface OperationView {
   stateVersion: number;
   correlationId?: string;
   clientReference?: string;
+  workflowKey?: string;
+  workflowRevisionId?: string;
+  executionId?: string;
   createdAt: string;
   updatedAt: string;
   deadlineAt?: string;
@@ -168,6 +171,7 @@ export interface OperationView {
   wait?: WaitState;
   documentInputCoverage?: DocumentInputCoverage;
   usage?: UsageMetrics;
+  warnings?: string[];
   error?: ProblemDetails;
   links: {
     self: string;

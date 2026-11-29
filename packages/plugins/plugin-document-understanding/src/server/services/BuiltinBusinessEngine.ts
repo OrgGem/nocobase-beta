@@ -1,3 +1,13 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import type { DuPrincipal } from './DuAccessService';
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Application } from '@nocobase/server';
@@ -48,7 +58,7 @@ interface AiManagerRuntime {
   }>;
   getLLMService: (options: { llmService: string; model: string }) => Promise<{
     provider: {
-      invoke: (context: { messages: LlmMessage[] }) => Promise<LlmResponseLike>;
+      invoke: (context: { messages: LlmMessage[]; signal?: AbortSignal }) => Promise<LlmResponseLike>;
     };
     model: string;
   }>;
@@ -74,6 +84,8 @@ export interface EngineExecutionContext {
   resumedInput?: Record<string, unknown>;
   checkpointData?: Record<string, unknown>;
   userId?: number;
+  principal?: DuPrincipal;
+  signal?: AbortSignal;
   onProgress?: (percent: number, message: string) => Promise<void>;
 }
 
@@ -277,6 +289,17 @@ class UsageAccumulator {
   private model = 'local-deterministic';
   private provider = 'builtin';
   private measured = false;
+  private readonly warnings?: string[];
+
+  constructor(warnings?: string[]) {
+    this.warnings = warnings;
+  }
+
+  addWarning(message: string) {
+    if (this.warnings && !this.warnings.includes(message)) {
+      this.warnings.push(message);
+    }
+  }
 
   add(params: { inputTokens: number; outputTokens: number; model: string; provider?: string; measured: boolean }) {
     this.inputTokens += params.inputTokens;
@@ -309,6 +332,7 @@ export class BuiltinBusinessEngine {
     pipelineRef: { pipelineId?: number; pipelineName?: string },
     input: Record<string, unknown>,
     userId?: number,
+    principal?: DuPrincipal,
   ) => Promise<Record<string, unknown>>;
 
   constructor(
@@ -318,6 +342,7 @@ export class BuiltinBusinessEngine {
       pipelineRef: { pipelineId?: number; pipelineName?: string },
       input: Record<string, unknown>,
       userId?: number,
+      principal?: DuPrincipal,
     ) => Promise<Record<string, unknown>>,
   ) {
     this.app = app;
@@ -329,8 +354,8 @@ export class BuiltinBusinessEngine {
     const appWithAi = this.app as Application & { aiManager?: unknown };
     const candidates: unknown[] = [
       appWithAi.aiManager,
-      this.app.pm?.get?.('@nocobase/plugin-ai')?.aiManager,
-      this.app.pm?.get?.('ai')?.aiManager,
+      (this.app.pm?.get?.('@nocobase/plugin-ai') as { aiManager?: unknown } | undefined)?.aiManager,
+      (this.app.pm?.get?.('ai') as { aiManager?: unknown } | undefined)?.aiManager,
     ];
     for (const candidate of candidates) {
       if (candidate && typeof (candidate as AiManagerRuntime).getLLMService === 'function') {
@@ -357,6 +382,47 @@ export class BuiltinBusinessEngine {
     }
   }
 
+  private async resolveServiceModelPair(
+    aiManager: AiManagerRuntime,
+    preferredService?: string,
+    preferredModel?: string,
+  ): Promise<{ llmService: string; model: string }> {
+    if (preferredService && preferredModel) {
+      return { llmService: preferredService, model: preferredModel };
+    }
+    if (preferredService || preferredModel) {
+      const availableServices = await this.listAvailableLlmServices();
+      if (preferredService) {
+        const matchedService = availableServices.find((s) => s.llmService === preferredService);
+        const firstModel = matchedService?.enabledModels?.[0]?.value;
+        if (firstModel) {
+          return { llmService: preferredService, model: firstModel };
+        }
+      } else if (preferredModel) {
+        const matchedService = availableServices.find((s) => s.enabledModels?.some((m) => m.value === preferredModel));
+        if (matchedService) {
+          return { llmService: matchedService.llmService, model: preferredModel };
+        }
+      }
+    }
+    if (aiManager.resolveModel) {
+      try {
+        return await aiManager.resolveModel(null);
+      } catch (err) {
+        throw new DuHttpError(
+          createProblem(
+            503,
+            'TEMPORARY_UNAVAILABLE',
+            err instanceof Error ? err.message : 'No enabled LLM service found in NocoBase AI settings',
+          ),
+        );
+      }
+    }
+    throw new DuHttpError(
+      createProblem(503, 'TEMPORARY_UNAVAILABLE', 'Please configure an active LLM service and model in NocoBase'),
+    );
+  }
+
   private async invokeLlm(params: {
     config: ServiceConfig;
     systemPrompt: string;
@@ -375,44 +441,75 @@ export class BuiltinBusinessEngine {
       );
     }
 
-    const preferredService = params.vision
-      ? params.config.visionLlmService || params.config.llmService
-      : params.config.llmService;
-    const preferredModel = params.vision
-      ? params.config.visionLlmModel || params.config.llmModel
-      : params.config.llmModel;
+    const hasDistinctVisionService = Boolean(
+      params.vision && params.config.visionLlmService && params.config.visionLlmService !== params.config.llmService,
+    );
+    const preferredService =
+      (params.vision ? params.config.visionLlmService || params.config.llmService : params.config.llmService) ||
+      undefined;
+    const preferredModel =
+      (params.vision
+        ? hasDistinctVisionService
+          ? params.config.visionLlmModel
+          : params.config.visionLlmModel || params.config.llmModel
+        : params.config.llmModel) || undefined;
 
-    let resolved: { llmService: string; model: string };
-    if (preferredService && preferredModel) {
-      resolved = { llmService: preferredService, model: preferredModel };
-    } else if (aiManager.resolveModel) {
-      try {
-        resolved = await aiManager.resolveModel(
-          preferredService && preferredModel ? { llmService: preferredService, model: preferredModel } : null,
+    let activeTarget = await this.resolveServiceModelPair(aiManager, preferredService, preferredModel);
+    const invokeTarget = async (target: { llmService: string; model: string }) => {
+      const { provider, model } = await aiManager.getLLMService(target);
+      const res = await provider.invoke({
+        messages: [
+          { role: 'system', content: params.systemPrompt },
+          { role: 'user', content: params.userContent },
+        ],
+      });
+      return { res, model: model || target.model };
+    };
+
+    let invocation: Awaited<ReturnType<typeof invokeTarget>> | undefined;
+    try {
+      invocation = await invokeTarget(activeTarget);
+    } catch (primaryErr) {
+      const hasVisionOverride = Boolean(
+        params.vision && (params.config.visionLlmService || params.config.visionLlmModel),
+      );
+      if (hasVisionOverride) {
+        const fallbackTarget = await this.resolveServiceModelPair(
+          aiManager,
+          params.config.llmService || undefined,
+          params.config.llmModel || undefined,
         );
-      } catch (err) {
+        if (fallbackTarget.llmService !== activeTarget.llmService || fallbackTarget.model !== activeTarget.model) {
+          try {
+            invocation = await invokeTarget(fallbackTarget);
+            const reason = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+            params.usage.addWarning(
+              `Vision/OCR model "${activeTarget.model}" (${activeTarget.llmService}) failed (${reason.slice(
+                0,
+                140,
+              )}); fell back to "${fallbackTarget.model}" (${fallbackTarget.llmService}).`,
+            );
+            activeTarget = fallbackTarget;
+          } catch {
+            // Preserve primaryErr below if fallback also fails
+          }
+        }
+      }
+      if (!invocation) {
+        if (primaryErr instanceof DuHttpError) {
+          throw primaryErr;
+        }
         throw new DuHttpError(
           createProblem(
-            503,
-            'TEMPORARY_UNAVAILABLE',
-            err instanceof Error ? err.message : 'No enabled LLM service found in NocoBase AI settings',
+            502,
+            'UPSTREAM_PROVIDER_ERROR',
+            primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
           ),
         );
       }
-    } else {
-      throw new DuHttpError(
-        createProblem(503, 'TEMPORARY_UNAVAILABLE', 'Please configure an active LLM service and model in NocoBase'),
-      );
     }
 
-    const { provider, model } = await aiManager.getLLMService(resolved);
-    const response = await provider.invoke({
-      messages: [
-        { role: 'system', content: params.systemPrompt },
-        { role: 'user', content: params.userContent },
-      ],
-    });
-
+    const { res: response, model: actualModel } = invocation;
     const text = extractMessageText(response.content);
     const metaIn = response.usage_metadata?.input_tokens ?? response.response_metadata?.tokenUsage?.promptTokens;
     const metaOut = response.usage_metadata?.output_tokens ?? response.response_metadata?.tokenUsage?.completionTokens;
@@ -424,8 +521,8 @@ export class BuiltinBusinessEngine {
       inputTokens:
         typeof metaIn === 'number' ? metaIn : Math.ceil((params.systemPrompt.length + serializedUser.length) / 4),
       outputTokens: typeof metaOut === 'number' ? metaOut : Math.ceil(text.length / 4),
-      model: model || resolved.model,
-      provider: resolved.llmService,
+      model: actualModel,
+      provider: activeTarget.llmService,
       measured,
     });
 
@@ -490,6 +587,7 @@ export class BuiltinBusinessEngine {
             vision: true,
             usage,
             userContent: [
+              { type: 'text', text: prompt },
               {
                 type: 'image_url',
                 image_url: { url: `data:${artifact.mimeType};base64,${buffer.toString('base64')}` },
@@ -527,40 +625,71 @@ export class BuiltinBusinessEngine {
   }
 
   async execute(ctx: EngineExecutionContext): Promise<EngineExecutionOutcome> {
-    const usage = new UsageAccumulator();
-    const warnings: string[] = [];
-
-    if (ctx.businessId === 'lc-checker') {
-      return this.executeLcChecker(ctx, usage, warnings);
-    }
-    if (ctx.businessId === 'example-review') {
-      return this.executeExampleReview(ctx, usage, warnings);
-    }
-    if (ctx.businessId !== 'document-core') {
-      throw new DuHttpError(createProblem(404, 'NOT_FOUND', `Unknown businessId "${ctx.businessId}"`));
+    if (ctx.signal?.aborted) {
+      throw new DuHttpError(createProblem(499, 'CANCELLED', 'Operation execution aborted'));
     }
 
-    switch (ctx.action) {
-      case 'ingest':
-        return this.executeIngest(ctx, usage, warnings);
-      case 'extract':
-        return this.executeExtract(ctx, usage, warnings);
-      case 'analyze':
-        return this.executeAnalyze(ctx, usage, warnings);
-      case 'transform':
-        return this.executeTransform(ctx, usage, warnings);
-      case 'generate':
-        return this.executeGenerate(ctx, usage, warnings);
-      case 'compare':
-        return this.executeCompare(ctx, usage, warnings);
-      case 'disbursement':
-        return this.executeDisbursementWorkflow(ctx, usage, warnings);
-      case 'doc-compare':
-        return this.executeDocCompareWorkflow(ctx, usage, warnings);
-      case 'schema-workflow':
-        return this.executeSchemaWorkflow(ctx, usage, warnings);
-      default:
-        throw new DuHttpError(createProblem(422, 'INVALID_SCHEMA', `Unsupported document-core action "${ctx.action}"`));
+    const runCore = async (): Promise<EngineExecutionOutcome> => {
+      const warnings: string[] = [];
+      const usage = new UsageAccumulator(warnings);
+
+      if (ctx.businessId === 'lc-checker') {
+        return this.executeLcChecker(ctx, usage, warnings);
+      }
+      if (ctx.businessId === 'example-review') {
+        return this.executeExampleReview(ctx, usage, warnings);
+      }
+      if (ctx.businessId !== 'document-core') {
+        throw new DuHttpError(createProblem(404, 'NOT_FOUND', `Unknown businessId "${ctx.businessId}"`));
+      }
+
+      switch (ctx.action) {
+        case 'ingest':
+          return this.executeIngest(ctx, usage, warnings);
+        case 'extract':
+          return this.executeExtract(ctx, usage, warnings);
+        case 'analyze':
+          return this.executeAnalyze(ctx, usage, warnings);
+        case 'transform':
+          return this.executeTransform(ctx, usage, warnings);
+        case 'generate':
+          return this.executeGenerate(ctx, usage, warnings);
+        case 'compare':
+          return this.executeCompare(ctx, usage, warnings);
+        case 'disbursement':
+          return this.executeDisbursementWorkflow(ctx, usage, warnings);
+        case 'doc-compare':
+          return this.executeDocCompareWorkflow(ctx, usage, warnings);
+        case 'schema-workflow':
+          return this.executeSchemaWorkflow(ctx, usage, warnings);
+        default:
+          throw new DuHttpError(
+            createProblem(422, 'INVALID_SCHEMA', `Unsupported document-core action "${ctx.action}"`),
+          );
+      }
+    };
+
+    const signal = ctx.signal;
+    if (!signal) {
+      return runCore();
+    }
+
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(new DuHttpError(createProblem(499, 'CANCELLED', 'Operation execution aborted')));
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+
+    try {
+      return await Promise.race([runCore(), abortPromise]);
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
     }
   }
 
@@ -1235,7 +1364,7 @@ export class BuiltinBusinessEngine {
     const pipelineId = typeof ctx.input.pipelineId === 'number' ? ctx.input.pipelineId : undefined;
     const pipelineName = typeof ctx.input.pipelineName === 'string' ? ctx.input.pipelineName : undefined;
     const params = isRecord(ctx.input.parameters) ? ctx.input.parameters : ctx.input;
-    const result = await this.runSchemaPipeline({ pipelineId, pipelineName }, params, ctx.userId);
+    const result = await this.runSchemaPipeline({ pipelineId, pipelineName }, params, ctx.userId, ctx.principal);
     return {
       kind: 'completed',
       outputPayload: {

@@ -1,0 +1,21 @@
+{
+  "Permission denied": "Permission denied",
+  "Use Document Understanding settings to manage this workflow": "Use Document Understanding settings to manage this workflow",
+  "Document Understanding Queue": "Document Understanding Queue",
+  "Claim & Prepare Operation": "Claim & Prepare Operation",
+  "Claim the Document Understanding operation and bind it to the active workflow execution.": "Claim the Document Understanding operation and bind it to the active workflow execution.",
+  "Execute Document Understanding": "Execute Document Understanding",
+  "Run the configured built-in AI/parser engine or external du-rework gateway with checkpointed replay.": "Run the configured built-in AI/parser engine or external du-rework gateway with checkpointed replay.",
+  "Human-in-the-Loop Gate": "Human-in-the-Loop Gate",
+  "Pause execution on WAITING_INPUT until an authorized reviewer approves or resumes the operation.": "Pause execution on WAITING_INPUT until an authorized reviewer approves or resumes the operation.",
+  "Finalize Envelope & Webhook": "Finalize Envelope & Webhook",
+  "Persist output artifacts, ResultEnvelope, unified history, and signed outbound webhooks.": "Finalize Envelope & Webhook",
+  "Claim & Prepare Pipeline": "Claim & Prepare Pipeline",
+  "Claim the pipeline job and resolve ordered step keys.": "Claim the pipeline job and resolve ordered step keys.",
+  "Pipeline step keys": "Pipeline step keys",
+  "Execute Pipeline Step": "Execute Pipeline Step",
+  "Execute one pipeline step with retry, conditional routing, and external webhook resume.": "Execute one pipeline step with retry, conditional routing, and external webhook resume.",
+  "Finalize Pipeline Output": "Finalize Pipeline Output",
+  "Aggregate step checkpoints and apply pipeline outputMapping.": "Aggregate step checkpoints and apply pipeline outputMapping.",
+  "Managed internally by Document Understanding Workflow Queue.": "Managed internally by Document Understanding Workflow Queue."
+}

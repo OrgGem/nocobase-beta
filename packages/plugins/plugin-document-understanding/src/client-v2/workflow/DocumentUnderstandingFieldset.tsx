@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React, { useEffect, useState } from 'react';
-import { Checkbox, Form, Select } from 'antd';
+import { Alert, Checkbox, Form, Select, Typography } from 'antd';
 import { useFlowContext } from '@nocobase/flow-engine';
 import { WorkflowVariableInput, WorkflowVariableJsonTextArea } from '@nocobase/plugin-workflow/client-v2';
 import { DU_BUSINESS_CATALOG } from '../../server/contracts/du-contracts';
@@ -22,6 +22,25 @@ export const DocumentUnderstandingFieldset: React.FC = () => {
   const businessId = Form.useWatch(['config', 'businessId'], form) || 'document-core';
   const action = Form.useWatch(['config', 'action'], form) || 'extract';
   const [pipelines, setPipelines] = useState<PipelineDef[]>([]);
+  const [currentWorkflowKey, setCurrentWorkflowKey] = useState<string>();
+
+  useEffect(() => {
+    if (!ctx?.api || typeof window === 'undefined') return;
+    const match = /\/workflows?\/(\d+)/.exec(window.location.pathname);
+    if (!match) return;
+    let cancelled = false;
+    ctx.api
+      .request({ url: 'workflows:get', params: { filterByTk: match[1] } })
+      .then((res: unknown) => {
+        if (cancelled) return;
+        const wf = unwrapData<{ key?: string } | null>(res, null);
+        if (wf?.key) setCurrentWorkflowKey(wf.key);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [ctx?.api]);
 
   useEffect(() => {
     if (mode !== 'pipeline' || !ctx?.api) return;
@@ -48,6 +67,29 @@ export const DocumentUnderstandingFieldset: React.FC = () => {
 
   return (
     <div>
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 12 }}
+        message={t('Workflow role identity required')}
+        description={
+          <div>
+            <div>
+              {t(
+                'Bind this workflow key to a Service user ID and enabled DU Role under Document Understanding > Service Config > DU workflow service identities.',
+              )}
+            </div>
+            {currentWorkflowKey && (
+              <div style={{ marginTop: 4 }}>
+                {`${t('Workflow key')}: `}
+                <Typography.Text copyable code>
+                  {currentWorkflowKey}
+                </Typography.Text>
+              </div>
+            )}
+          </div>
+        }
+      />
       <Form.Item name={['config', 'mode']} label={t('Execution Mode')} initialValue="business_action">
         <Select
           options={[
@@ -63,7 +105,10 @@ export const DocumentUnderstandingFieldset: React.FC = () => {
           label={t('Pipeline')}
           rules={[{ required: true, message: t('Select a pipeline') }]}
         >
-          <Select placeholder={t('Select pipeline')} options={pipelines.map((p) => ({ value: p.id, label: p.name }))} />
+          <Select
+            placeholder={t('Select pipeline')}
+            options={pipelines.map((p) => ({ value: p.id, label: `#${p.id} — ${p.name}` }))}
+          />
         </Form.Item>
       ) : (
         <>

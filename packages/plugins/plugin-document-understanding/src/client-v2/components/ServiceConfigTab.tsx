@@ -2,10 +2,10 @@
 
 import React, { useEffect, useState } from 'react';
 import { Form, Input, Select, Button, message, InputNumber, Spin, Alert, Switch, Space, Card, Tag } from 'antd';
-import { SaveOutlined, LinkOutlined, CheckCircleOutlined, SyncOutlined } from '@ant-design/icons';
+import { SaveOutlined, LinkOutlined, CheckCircleOutlined, SyncOutlined, ApartmentOutlined } from '@ant-design/icons';
 import { useFlowContext } from '@nocobase/flow-engine';
 import { useT } from '../locale';
-import { ClientServiceConfig, ServiceConfig, errorMessage, unwrapData } from '../types';
+import { ClientServiceConfig, ServiceConfig, WorkflowQueueStatus, errorMessage, unwrapData } from '../types';
 
 interface LlmServiceOption {
   llmService: string;
@@ -23,31 +23,46 @@ export const ServiceConfigTab = () => {
   const [saving, setSaving] = useState(false);
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [syncingCatalog, setSyncingCatalog] = useState(false);
+  const [settingUpQueue, setSettingUpQueue] = useState(false);
   const [loadError, setLoadError] = useState<string>();
   const [llmServices, setLlmServices] = useState<LlmServiceOption[]>([]);
   const [healthInfo, setHealthInfo] = useState<Record<string, unknown> | null>(null);
+  const [queueStatus, setQueueStatus] = useState<WorkflowQueueStatus | null>(null);
 
   const watchedEngineMode = Form.useWatch('engineMode', form) || 'builtin';
   const watchedLlmService = Form.useWatch('llmService', form);
+  const watchedVisionLlmService = Form.useWatch('visionLlmService', form);
 
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
       try {
-        const [configRes, llmRes] = await Promise.all([
+        const [configRes, llmRes, queueRes] = await Promise.all([
           api.request({ url: 'docUnderstanding:getConfig' }),
           api.request({ url: 'docUnderstanding:listLlmServices' }).catch(() => null),
+          api.request({ url: 'docUnderstanding:getWorkflowQueueStatus' }).catch(() => null),
         ]);
         if (cancelled) return;
+        const loadedConfig = unwrapData<Partial<ClientServiceConfig>>(configRes, {});
         form.setFieldsValue({
           engineMode: 'builtin',
           publicGatewayEnabled: true,
           maxFileSizeBytes: 10485760,
           maxFilesPerRequest: 20,
-          ...unwrapData<Partial<ClientServiceConfig>>(configRes, {}),
+          ...loadedConfig,
+          llmService: loadedConfig.llmService || undefined,
+          llmModel: loadedConfig.llmModel || undefined,
+          visionLlmService: loadedConfig.visionLlmService || undefined,
+          visionLlmModel: loadedConfig.visionLlmModel || undefined,
         });
         if (llmRes) {
           setLlmServices(unwrapData<LlmServiceOption[]>(llmRes, []));
+        }
+        if (queueRes) {
+          const parsedQueue = unwrapData<Partial<WorkflowQueueStatus>>(queueRes, {});
+          if (typeof parsedQueue.available === 'boolean') {
+            setQueueStatus(parsedQueue as WorkflowQueueStatus);
+          }
         }
       } catch (error) {
         if (!cancelled) setLoadError(errorMessage(error));
@@ -64,10 +79,16 @@ export const ServiceConfigTab = () => {
   const onFinish = async (values: Partial<ServiceConfig>) => {
     setSaving(true);
     try {
+      const payload: Partial<ServiceConfig> = { ...values };
+      for (const key of ['llmService', 'llmModel', 'visionLlmService', 'visionLlmModel'] as const) {
+        if (key in values) {
+          payload[key] = values[key] || null;
+        }
+      }
       await api.request({
         url: 'docUnderstanding:updateConfig',
         method: 'POST',
-        data: values,
+        data: payload,
       });
       message.success(t('Configuration saved successfully'));
     } catch (error) {
@@ -106,9 +127,50 @@ export const ServiceConfigTab = () => {
     }
   };
 
+  const handleSetupWorkflowQueue = async () => {
+    setSettingUpQueue(true);
+    try {
+      const res = await api.request({ url: 'docUnderstanding:setupWorkflowQueue', method: 'POST' });
+      const nextStatus = unwrapData<WorkflowQueueStatus | null>(res, null);
+      if (nextStatus) {
+        setQueueStatus(nextStatus);
+      }
+      message.success(t('Managed NocoBase Workflows provisioned successfully'));
+    } catch (error) {
+      message.error(errorMessage(error));
+    } finally {
+      setSettingUpQueue(false);
+    }
+  };
+
   if (loading) return <Spin style={{ marginTop: 40 }} />;
 
   const selectedServiceMeta = llmServices.find((s) => s.llmService === watchedLlmService);
+  const effectiveVisionService = watchedVisionLlmService || watchedLlmService;
+  const selectedVisionServiceMeta = llmServices.find((s) => s.llmService === effectiveVisionService);
+
+  const handleLlmServiceChange = (nextService?: string) => {
+    const nextMeta = llmServices.find((s) => s.llmService === nextService);
+    const currentModel = form.getFieldValue('llmModel');
+    if (currentModel && (!nextMeta || !nextMeta.enabledModels.some((m) => m.value === currentModel))) {
+      form.setFieldValue('llmModel', undefined);
+    }
+    if (!form.getFieldValue('visionLlmService')) {
+      const currentVisionModel = form.getFieldValue('visionLlmModel');
+      if (currentVisionModel && (!nextMeta || !nextMeta.enabledModels.some((m) => m.value === currentVisionModel))) {
+        form.setFieldValue('visionLlmModel', undefined);
+      }
+    }
+  };
+
+  const handleVisionLlmServiceChange = (nextVisionService?: string) => {
+    const resolvedService = nextVisionService || form.getFieldValue('llmService');
+    const nextMeta = llmServices.find((s) => s.llmService === resolvedService);
+    const currentVisionModel = form.getFieldValue('visionLlmModel');
+    if (currentVisionModel && (!nextMeta || !nextMeta.enabledModels.some((m) => m.value === currentVisionModel))) {
+      form.setFieldValue('visionLlmModel', undefined);
+    }
+  };
 
   return (
     <Form form={form} layout="vertical" onFinish={onFinish} style={{ maxWidth: 760 }}>
@@ -124,6 +186,7 @@ export const ServiceConfigTab = () => {
               )}
             </div>
             <Space style={{ marginTop: 8 }} wrap>
+              <Tag color="purple">{'Authorization: Bearer <NocoBase API key>'}</Tag>
               <Tag color="blue">POST /api/du/v1/uploads</Tag>
               <Tag color="blue">POST /api/du/v1/businesses/:id/actions/:action</Tag>
               <Tag color="blue">GET /api/du/v1/operations/:id</Tag>
@@ -143,7 +206,30 @@ export const ServiceConfigTab = () => {
         <Button icon={<SyncOutlined />} onClick={handleSyncCatalog} loading={syncingCatalog}>
           {t('Sync du-rework Catalog (36 profiles)')}
         </Button>
+        <Button icon={<ApartmentOutlined />} onClick={handleSetupWorkflowQueue} loading={settingUpQueue}>
+          {t('Provision / Repair Managed Workflows')}
+        </Button>
       </Space>
+
+      {queueStatus && (
+        <Card size="small" style={{ marginBottom: 16 }} title={t('NocoBase Workflow Queue (Default Orchestrator)')}>
+          <Space wrap>
+            <Tag color={queueStatus.available ? 'success' : 'warning'}>
+              {queueStatus.available ? t('Active') : t('Needs Provisioning')}
+            </Tag>
+            <Tag color="geekblue">
+              {`Operation Queue: ${
+                queueStatus.operationWorkflow ? `#${queueStatus.operationWorkflow.id}` : t('Inactive')
+              }`}
+            </Tag>
+            <Tag color="purple">
+              {`Pipeline Queue: ${
+                queueStatus.pipelineWorkflow ? `#${queueStatus.pipelineWorkflow.id}` : t('Inactive')
+              }`}
+            </Tag>
+          </Space>
+        </Card>
+      )}
 
       {healthInfo && (
         <Card size="small" style={{ marginBottom: 16 }} title={t('Runtime Health')}>
@@ -181,7 +267,11 @@ export const ServiceConfigTab = () => {
             >
               <Select
                 allowClear
+                showSearch
+                optionFilterProp="label"
+                aria-label={t('Reasoning LLM Service (@nocobase/plugin-ai)')}
                 placeholder={t('Auto-select active LLM service')}
+                onChange={handleLlmServiceChange}
                 options={llmServices.map((s) => ({
                   value: s.llmService,
                   label: `${s.llmServiceTitle || s.llmService} (${s.provider})`,
@@ -192,17 +282,24 @@ export const ServiceConfigTab = () => {
               {selectedServiceMeta ? (
                 <Select
                   allowClear
+                  showSearch
+                  optionFilterProp="label"
+                  aria-label={t('Reasoning Model')}
                   placeholder={t('Auto-select default model')}
                   options={selectedServiceMeta.enabledModels}
                 />
               ) : (
-                <Input placeholder="gpt-4o / gemini-2.5-pro" />
+                <Input aria-label={t('Reasoning Model')} placeholder="gpt-4o / gemini-2.5-pro" />
               )}
             </Form.Item>
             <Form.Item name="visionLlmService" label={t('Vision / OCR LLM Service (Optional)')}>
               <Select
                 allowClear
+                showSearch
+                optionFilterProp="label"
+                aria-label={t('Vision / OCR LLM Service (Optional)')}
                 placeholder={t('Same as Reasoning LLM Service')}
+                onChange={handleVisionLlmServiceChange}
                 options={llmServices.map((s) => ({
                   value: s.llmService,
                   label: `${s.llmServiceTitle || s.llmService} (${s.provider})`,
@@ -210,7 +307,18 @@ export const ServiceConfigTab = () => {
               />
             </Form.Item>
             <Form.Item name="visionLlmModel" label={t('Vision / OCR Model (Optional)')}>
-              <Input placeholder="gemini-2.5-flash / gpt-4o" />
+              {selectedVisionServiceMeta ? (
+                <Select
+                  allowClear
+                  showSearch
+                  optionFilterProp="label"
+                  aria-label={t('Vision / OCR Model (Optional)')}
+                  placeholder={t('Auto-select default model')}
+                  options={selectedVisionServiceMeta.enabledModels}
+                />
+              ) : (
+                <Input aria-label={t('Vision / OCR Model (Optional)')} placeholder="gemini-2.5-flash / gpt-4o" />
+              )}
             </Form.Item>
           </div>
         )}
@@ -235,7 +343,14 @@ export const ServiceConfigTab = () => {
           <Input prefix={<LinkOutlined />} placeholder="http://du-orchestrator:3000" />
         </Form.Item>
 
-        <Form.Item name="authType" label={t('Authentication Type')} initialValue="none">
+        <Form.Item
+          name="authType"
+          label={t('Authentication Type')}
+          initialValue="none"
+          help={t(
+            'Outbound credentials used only when calling an external gateway (inbound requests always use NocoBase Bearer API keys)',
+          )}
+        >
           <Select
             options={[
               { value: 'none', label: t('None') },
@@ -289,6 +404,30 @@ export const ServiceConfigTab = () => {
         </Form.Item>
       </Card>
 
+      <Card size="small" title={t('DU workflow service identities')} style={{ marginBottom: 16 }}>
+        <Alert type="info" message={t('DU workflow identity guidance')} style={{ marginBottom: 12 }} />
+        <Form.List name="workflowActors">
+          {(fields, { add, remove }) => (
+            <>
+              {fields.map((field) => (
+                <Space key={field.key} wrap align="baseline">
+                  <Form.Item name={[field.name, 'workflowKey']} label={t('Workflow key')} rules={[{ required: true }]}>
+                    <Input />
+                  </Form.Item>
+                  <Form.Item name={[field.name, 'userId']} label={t('Service user ID')} rules={[{ required: true }]}>
+                    <InputNumber min={1} precision={0} />
+                  </Form.Item>
+                  <Form.Item name={[field.name, 'roleName']} label={t('Role name')} rules={[{ required: true }]}>
+                    <Input />
+                  </Form.Item>
+                  <Button onClick={() => remove(field.name)}>{t('Remove')}</Button>
+                </Space>
+              ))}
+              <Button onClick={() => add()}>{t('Add workflow identity')}</Button>
+            </>
+          )}
+        </Form.List>
+      </Card>
       <Form.Item>
         <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>
           {t('Save Configuration')}

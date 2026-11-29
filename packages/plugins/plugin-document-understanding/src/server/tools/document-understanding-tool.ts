@@ -1,3 +1,13 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import type { Context } from '@nocobase/actions';
 // SPDX-License-Identifier: Apache-2.0
 
 import { DocumentUnderstandingService } from '../services/DocumentUnderstandingService';
@@ -115,8 +125,9 @@ function createToolForPipeline(service: DocumentUnderstandingService, pipeline: 
       schema: buildSchema(pipeline),
     },
 
-    invoke: async (_ctx: unknown, rawArgs: Record<string, unknown>) => {
+    invoke: async (ctx: Context, rawArgs: Record<string, unknown>) => {
       try {
+        const principal = await service.access.fromContext(ctx, 'ai_tool');
         const args = isRecord(rawArgs) ? rawArgs : {};
         const config = await service.getConfig();
         const pollInterval = Math.max(config.pollInterval || 2000, 500);
@@ -145,7 +156,13 @@ function createToolForPipeline(service: DocumentUnderstandingService, pipeline: 
           inputValue = applySchemaDefaults(inputValue, pipeline.inputSchema);
         }
 
-        const { jobId } = await service.executePipeline(pipeline.id, isRecord(inputValue) ? inputValue : {}, files);
+        const { jobId } = await service.executePipeline(
+          pipeline.id,
+          isRecord(inputValue) ? inputValue : {},
+          files,
+          undefined,
+          { source: 'ai_tool', principal },
+        );
         const start = Date.now();
 
         while (Date.now() - start < maxWait) {

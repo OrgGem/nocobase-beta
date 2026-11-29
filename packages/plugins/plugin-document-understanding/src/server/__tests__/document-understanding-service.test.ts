@@ -1,3 +1,26 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { DU_RUNTIME_ACTIONS, type DuPrincipal } from '../services/DuAccessService';
+const principal: DuPrincipal = {
+  roleName: 'tester',
+  enabled: true,
+  kind: 'nocobase_user',
+  userId: 1,
+  tenantId: 'default',
+  allowedBusinesses: ['*'],
+  allowedActions: ['*'],
+  allowedPipelineIds: [1],
+  requestDefaults: {},
+  lockedFields: [],
+  runtimeActions: [...DU_RUNTIME_ACTIONS],
+};
 import { DocumentUnderstandingService } from '../services/DocumentUnderstandingService';
 
 // Repository.findOne() resolves to a Sequelize model whose attributes are prototype
@@ -74,9 +97,25 @@ describe('Pipeline execution guards', () => {
   it('rejects a disabled pipeline before creating a job', async () => {
     const { db, jobsRepo } = createExecutor({ id: 1, enabled: false, steps: [] });
     const { PipelineExecutor } = await import('../services/PipelineExecutor');
-    const executor = new PipelineExecutor(db as never, {} as never, {} as never, { error: vi.fn() });
+    const executor = new PipelineExecutor(db as never, {} as never, { error: vi.fn() });
 
-    await expect(executor.execute(1, {})).rejects.toThrow('disabled');
+    await expect(executor.execute(1, {}, [], 1, { principal })).rejects.toThrow('disabled');
+    expect(jobsRepo.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects execution when NocoBase Workflow Queue adapter is not active', async () => {
+    const { db, jobsRepo } = createExecutor({ id: 1, name: 'enabled-pipe', enabled: true, steps: [] });
+    const { PipelineExecutor } = await import('../services/PipelineExecutor');
+    const executor = new PipelineExecutor(
+      db as never,
+      {} as never,
+      { error: vi.fn() },
+      'node-a',
+      undefined,
+      () => undefined,
+    );
+
+    await expect(executor.execute(1, {}, [], 1, { principal })).rejects.toThrow('Workflow Queue');
     expect(jobsRepo.create).not.toHaveBeenCalled();
   });
 });

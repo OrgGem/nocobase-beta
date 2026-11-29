@@ -1,0 +1,46 @@
+{
+  "name": "plugin-workflow-document-understanding",
+  "displayName": "Document Understanding Workflows",
+  "displayName.vi-VN": "Luồng xử lý tài liệu (Workflow Queue)",
+  "displayName.zh-CN": "文档理解工作流队列",
+  "description": "Managed native NocoBase Workflow Queue orchestration for Document Understanding operations and multi-step pipelines.",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "main": "dist/server/index.js",
+  "keywords": [
+    "NocoBase",
+    "Workflow",
+    "AI",
+    "Document Understanding",
+    "Queue"
+  ],
+  "files": [
+    "dist",
+    "src",
+    "client.js",
+    "client-v2.js",
+    "server.js",
+    "client.d.ts",
+    "client-v2.d.ts",
+    "server.d.ts"
+  ],
+  "nocobase": {
+    "supportedVersions": [
+      ">=2.2.40 <3.0.0"
+    ],
+    "editionLevel": 0
+  },
+  "peerDependencies": {
+    "@nocobase/acl": "2.x",
+    "@nocobase/actions": "2.x",
+    "@nocobase/client": "2.x",
+    "@nocobase/client-v2": "2.x",
+    "@nocobase/database": "2.x",
+    "@nocobase/flow-engine": "2.x",
+    "@nocobase/server": "2.x",
+    "@nocobase/plugin-ai": ">=2.2.40 <3.0.0",
+    "@nocobase/plugin-workflow": ">=2.2.40 <3.0.0",
+    "@nocobase/plugin-workflow-loop": ">=2.2.40 <3.0.0",
+    "plugin-document-understanding": "^2.1.0"
+  }
+}

@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   Table,
@@ -41,12 +50,14 @@ const STATUS_COLORS: Record<string, string> = {
   pending: 'default',
   running: 'processing',
   polling: 'processing',
+  waiting_input: 'warning',
   completed: 'success',
+  cancelled: 'default',
   failed: 'error',
   timeout: 'error',
 };
 
-const TERMINAL_STATUSES = ['completed', 'failed', 'timeout'];
+const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled', 'timeout', 'waiting_input'];
 
 interface JsonSchemaNode {
   type?: string;
@@ -411,7 +422,7 @@ interface PipelineFormValues {
   outputMapping?: Record<string, unknown> | null;
 }
 
-export const PipelinesTab = () => {
+export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
   const ctx = useFlowContext();
   const api = ctx.api;
   const t = useT();
@@ -443,15 +454,21 @@ export const PipelinesTab = () => {
     setLoading(true);
     try {
       const [pRes, eRes] = await Promise.all([
-        api.request({ url: 'docUnderstanding:listPipelines' }),
-        api.request({ url: 'docUnderstanding:listEndpoints' }),
+        api.request({
+          headers: roleName ? { 'X-DU-Role': roleName } : undefined,
+          url: 'docUnderstanding:listPipelines',
+        }),
+        api.request({
+          headers: roleName ? { 'X-DU-Role': roleName } : undefined,
+          url: 'docUnderstanding:listEndpoints',
+        }),
       ]);
       setPipelines(unwrapData<PipelineDef[]>(pRes, []));
       setEndpoints(unwrapData<EndpointDef[]>(eRes, []));
     } finally {
       setLoading(false);
     }
-  }, [api]);
+  }, [api, roleName]);
 
   useEffect(() => {
     fetchData();
@@ -502,6 +519,7 @@ export const PipelinesTab = () => {
 
   const handleDelete = async (id: number) => {
     await api.request({
+      headers: roleName ? { 'X-DU-Role': roleName } : undefined,
       url: 'docUnderstanding:deletePipeline',
       method: 'POST',
       params: { filterByTk: id },
@@ -520,6 +538,7 @@ export const PipelinesTab = () => {
   const fetchPlaygroundJob = useCallback(
     async (jobId: number) => {
       const res = await api.request({
+        headers: roleName ? { 'X-DU-Role': roleName } : undefined,
         url: 'docUnderstanding:getJobStatus',
         params: { filterByTk: jobId },
       });
@@ -532,7 +551,7 @@ export const PipelinesTab = () => {
       }
       return job;
     },
-    [api, stopPlaygroundPolling],
+    [api, roleName, stopPlaygroundPolling],
   );
 
   const startPlaygroundPolling = useCallback(
@@ -586,6 +605,7 @@ export const PipelinesTab = () => {
 
     try {
       const res = await api.request({
+        headers: roleName ? { 'X-DU-Role': roleName } : undefined,
         url: 'docUnderstanding:executePipeline',
         method: 'POST',
         data: {
@@ -649,6 +669,7 @@ export const PipelinesTab = () => {
 
       if (editingId) {
         await api.request({
+          headers: roleName ? { 'X-DU-Role': roleName } : undefined,
           url: 'docUnderstanding:updatePipeline',
           method: 'POST',
           params: { filterByTk: editingId },
@@ -656,6 +677,7 @@ export const PipelinesTab = () => {
         });
       } else {
         await api.request({
+          headers: roleName ? { 'X-DU-Role': roleName } : undefined,
           url: 'docUnderstanding:createPipeline',
           method: 'POST',
           data: payload,
@@ -670,6 +692,7 @@ export const PipelinesTab = () => {
   };
 
   const columns: ColumnsType<PipelineDef> = [
+    { title: t('ID'), dataIndex: 'id', width: 64, render: (id: number) => `#${id}` },
     { title: t('Name'), dataIndex: 'name', width: 200 },
     {
       title: t('Steps'),
@@ -843,12 +866,21 @@ export const PipelinesTab = () => {
             type="primary"
             icon={<PlayCircleOutlined />}
             loading={playgroundRunning}
+            disabled={!roleName}
             onClick={runPlayground}
           >
             {t('Run test')}
           </Button>,
         ].filter(Boolean)}
       >
+        {!roleName && (
+          <Alert
+            type="warning"
+            showIcon
+            message={t('Select one DU role before running Document Understanding.')}
+            style={{ marginBottom: 12 }}
+          />
+        )}
         <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 16 }}>
           <div>
             <label htmlFor="playground-input" style={{ fontWeight: 500, marginBottom: 6, display: 'block' }}>

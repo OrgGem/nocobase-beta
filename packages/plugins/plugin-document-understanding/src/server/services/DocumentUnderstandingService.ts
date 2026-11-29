@@ -1,51 +1,86 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import * as crypto from 'crypto';
+import { DuAccessService, type DuPrincipal } from './DuAccessService';
 import type { Application } from '@nocobase/server';
 import type { Database } from '@nocobase/database';
 import { ExternalApiClient, FileInput } from './ExternalApiClient';
-import { AsyncJobManager } from './AsyncJobManager';
 import { PipelineExecutor } from './PipelineExecutor';
 import { ArtifactStorageService } from './ArtifactStorageService';
 import { BuiltinBusinessEngine } from './BuiltinBusinessEngine';
 import { ExternalDuReworkClient } from './ExternalDuReworkClient';
 import { OperationOrchestrator } from './OperationOrchestrator';
 import { seedDugateEndpoints } from '../dugate-seed';
-import { ClientServiceConfig, ServiceConfig, EndpointDef, PipelineDef, JobState } from '../types';
+import {
+  ClientServiceConfig,
+  EndpointDef,
+  JobRunSource,
+  JobState,
+  PipelineDef,
+  ServiceConfig,
+  WorkflowQueueAdapter,
+  WorkflowQueueStatus,
+} from '../types';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export class DocumentUnderstandingService {
-  private app: Application;
-  private db: Database;
-  private apiClient!: ExternalApiClient;
-  private pipelineExecutor!: PipelineExecutor;
-  private jobManager!: AsyncJobManager;
+  public readonly access: DuAccessService;
+  private readonly app: Application;
+  private readonly db: Database;
+  public apiClient!: ExternalApiClient;
+  public pipelineExecutor!: PipelineExecutor;
   public orchestrator!: OperationOrchestrator;
+  private workflowAdapter?: WorkflowQueueAdapter;
   private initialized = false;
-  private startupRecoveryCompleted = false;
   private initializationPromise?: Promise<void>;
-  private maintenanceTimer?: NodeJS.Timeout;
   private processedWebhookDeliveries = new Set<string>();
   private readonly nodeId: string;
   private static readonly HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
-  private static readonly MAINTENANCE_INTERVAL_MS = 30_000;
 
   constructor(app: Application, db: Database) {
     this.app = app;
+    this.access = new DuAccessService(app);
     this.db = db;
     this.nodeId = `${app?.name || 'app'}:${process.pid}:${crypto.randomUUID()}`;
   }
 
-  async initialize(options: { recoverJobs?: boolean } = {}): Promise<void> {
+  registerWorkflowAdapter(adapter?: WorkflowQueueAdapter): void {
+    this.workflowAdapter = adapter;
+  }
+
+  getWorkflowAdapter(): WorkflowQueueAdapter | undefined {
+    return this.workflowAdapter;
+  }
+
+  async getWorkflowQueueStatus(): Promise<WorkflowQueueStatus> {
+    if (!this.workflowAdapter) {
+      return {
+        available: false,
+        pluginEnabled: false,
+        operationWorkflow: null,
+        pipelineWorkflow: null,
+      };
+    }
+    return this.workflowAdapter.getStatus();
+  }
+
+  async setupWorkflowQueue(): Promise<WorkflowQueueStatus> {
+    if (!this.workflowAdapter) {
+      throw new Error('plugin-workflow-document-understanding is not loaded or enabled');
+    }
+    return this.workflowAdapter.setup();
+  }
+
+  async initialize(): Promise<void> {
     if (this.initializationPromise) {
       await this.initializationPromise;
       return;
     }
 
-    this.initializationPromise = this.doInitialize(options.recoverJobs ?? false).finally(() => {
+    this.initializationPromise = this.doInitialize().finally(() => {
       this.initializationPromise = undefined;
     });
     await this.initializationPromise;
@@ -56,35 +91,36 @@ export class DocumentUnderstandingService {
     await this.initialize();
   }
 
-  private async doInitialize(recoverJobs: boolean): Promise<void> {
+  private async doInitialize(): Promise<void> {
     const config = await this.ensureConfig();
 
-    this.jobManager?.destroy();
-    this.stopMaintenance();
-
     const artifactStorage = new ArtifactStorageService(this.db);
-    const builtinEngine = new BuiltinBusinessEngine(this.app, artifactStorage, async (pipelineRef, input, userId) => {
-      const pipelines = await this.listPipelines();
-      const target = pipelineRef.pipelineId
-        ? pipelines.find((p) => p.id === pipelineRef.pipelineId)
-        : pipelines.find((p) => p.name === pipelineRef.pipelineName);
-      if (!target) {
-        throw new Error(`Referenced pipeline ${pipelineRef.pipelineName || pipelineRef.pipelineId} not found`);
-      }
-      const { jobId } = await this.executePipeline(target.id, input, [], userId);
-      const deadline = Date.now() + (config.pollTimeout || 120_000);
-      while (Date.now() < deadline) {
-        const j = await this.getJobStatus(jobId);
-        if (j.status === 'completed') {
-          return isRecord(j.finalResult) ? j.finalResult : { result: j.finalResult };
+    const builtinEngine = new BuiltinBusinessEngine(
+      this.app,
+      artifactStorage,
+      async (pipelineRef, input, userId, principal) => {
+        const pipelines = await this.listPipelines();
+        const target = pipelineRef.pipelineId
+          ? pipelines.find((p) => p.id === pipelineRef.pipelineId)
+          : pipelines.find((p) => p.name === pipelineRef.pipelineName);
+        if (!target) {
+          throw new Error(`Referenced pipeline ${pipelineRef.pipelineName || pipelineRef.pipelineId} not found`);
         }
-        if (['failed', 'cancelled', 'timeout'].includes(j.status)) {
-          throw new Error(j.error || `Pipeline job #${jobId} ended with ${j.status}`);
+        const { jobId } = await this.executePipeline(target.id, input, [], userId, { principal });
+        const deadline = Date.now() + (config.pollTimeout || 120_000);
+        while (Date.now() < deadline) {
+          const j = await this.getJobStatus(jobId);
+          if (j.status === 'completed') {
+            return isRecord(j.finalResult) ? j.finalResult : { result: j.finalResult };
+          }
+          if (['failed', 'cancelled', 'timeout'].includes(j.status)) {
+            throw new Error(j.error || `Pipeline job #${jobId} ended with ${j.status}`);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 300));
         }
-        await new Promise((resolve) => setTimeout(resolve, 300));
-      }
-      throw new Error(`Schema workflow pipeline #${target.id} timed out`);
-    });
+        throw new Error(`Schema workflow pipeline #${target.id} timed out`);
+      },
+    );
 
     this.orchestrator = new OperationOrchestrator({
       app: this.app,
@@ -92,70 +128,21 @@ export class DocumentUnderstandingService {
       artifactStorage,
       builtinEngine,
       getConfig: () => this.getConfig(),
+      getWorkflowAdapter: () => this.workflowAdapter,
       nodeId: this.nodeId,
     });
 
     this.apiClient = new ExternalApiClient(config);
-    this.jobManager = new AsyncJobManager(
-      this.db,
-      this.apiClient,
-      {
-        onJobComplete: async (jobId, result) => {
-          await this.pipelineExecutor.resumeFromStep(jobId, result);
-        },
-        onJobError: async (jobId, error) => {
-          const jobsRepo = this.db.getRepository('doc_understanding_jobs');
-          await jobsRepo.update({
-            filterByTk: jobId,
-            values: { status: 'failed', error, completedAt: new Date() },
-          });
-        },
-      },
-      this.app.logger,
-      this.nodeId,
-    );
-
     this.pipelineExecutor = new PipelineExecutor(
       this.db,
       this.apiClient,
-      this.jobManager,
       this.app.logger,
       this.nodeId,
       this.orchestrator,
+      () => this.workflowAdapter,
     );
 
-    if (recoverJobs && !this.startupRecoveryCompleted) {
-      await this.maintainJobs();
-      this.startupRecoveryCompleted = true;
-    }
-    this.startMaintenance();
-
     this.initialized = true;
-  }
-
-  async maintainJobs(): Promise<void> {
-    if (!this.jobManager) return;
-    try {
-      await this.jobManager.failOrphanedActiveJobs();
-      await this.jobManager.adoptOrphanedPollingJobs();
-    } catch (err) {
-      this.app.logger.warn('Document Understanding: job maintenance sweep failed.', err);
-    }
-  }
-
-  private startMaintenance(): void {
-    this.stopMaintenance();
-    this.maintenanceTimer = setInterval(() => {
-      this.maintainJobs();
-    }, DocumentUnderstandingService.MAINTENANCE_INTERVAL_MS);
-    this.maintenanceTimer.unref?.();
-  }
-
-  private stopMaintenance(): void {
-    if (this.maintenanceTimer) {
-      clearInterval(this.maintenanceTimer);
-      this.maintenanceTimer = undefined;
-    }
   }
 
   private async ensureConfig(): Promise<ServiceConfig> {
@@ -200,29 +187,62 @@ export class DocumentUnderstandingService {
   }
 
   async updateConfig(data: Partial<ServiceConfig>): Promise<void> {
+    if (data.workflowActors !== undefined) {
+      const managedQueueKeys = new Set(['workflow-du-operation-managed', 'workflow-du-pipeline-managed']);
+      if (
+        !Array.isArray(data.workflowActors) ||
+        data.workflowActors.some(
+          (actor) =>
+            !actor ||
+            typeof actor.workflowKey !== 'string' ||
+            !actor.workflowKey.trim() ||
+            managedQueueKeys.has(actor.workflowKey.trim()) ||
+            !Number.isSafeInteger(actor.userId) ||
+            actor.userId <= 0 ||
+            typeof actor.roleName !== 'string' ||
+            !actor.roleName.trim(),
+        ) ||
+        new Set(data.workflowActors.map((actor) => actor.workflowKey)).size !== data.workflowActors.length
+      ) {
+        this.access.fail(403, 'Invalid DU workflow identities.');
+      }
+      for (const actor of data.workflowActors) await this.access.forIdentity(actor.userId, actor.roleName, 'workflow');
+    }
     const configRepo = this.db.getRepository('doc_understanding_config');
     const conf = await configRepo.findOne();
     if (conf) {
       const values = { ...data };
       if (!values.authKey) delete values.authKey;
+      if (!values.authKey && 'authKey' in values) delete values.authKey;
       if (!values.webhookSecret) delete values.webhookSecret;
       await configRepo.update({ filterByTk: conf.id, values });
     }
     await this.initialize();
   }
 
+  async workflowPrincipal(workflowId: number | string): Promise<DuPrincipal> {
+    const workflow = await this.db.getRepository('workflows').findOne({ filterByTk: workflowId });
+    const config = await this.getConfig();
+    const actor = workflow && config.workflowActors?.find((entry) => entry.workflowKey === workflow.get('key'));
+    if (!actor) this.access.fail(403, 'Configure a DU service identity for this workflow.');
+    return this.access.forIdentity(actor.userId, actor.roleName, 'workflow');
+  }
+
   async getGatewayHealth(): Promise<Record<string, unknown>> {
     await this.ensureInitialized();
     const config = await this.getConfig();
     const llmServices = await this.orchestrator.builtinEngine.listAvailableLlmServices();
+    const workflowQueue = await this.getWorkflowQueueStatus();
     let externalStatus: Record<string, unknown> | undefined;
     if (config.engineMode === 'du_rework' || config.engineMode === 'hybrid') {
       const extClient = new ExternalDuReworkClient(config);
       externalStatus = await extClient.checkHealth();
     }
     return {
-      status: 'ok',
+      status: workflowQueue.available ? 'ok' : 'degraded',
       engineMode: config.engineMode || 'builtin',
+      orchestrationQueue: 'nocobase-workflow',
+      workflowQueue,
       publicGatewayEnabled: config.publicGatewayEnabled !== false,
       builtinAiAvailable: llmServices.length > 0 || Boolean(this.orchestrator.builtinEngine.resolveAiManager()),
       llmServiceCount: llmServices.length,
@@ -240,10 +260,7 @@ export class DocumentUnderstandingService {
   }
 
   destroy(): void {
-    this.stopMaintenance();
-    this.jobManager?.destroy();
     this.initialized = false;
-    this.startupRecoveryCompleted = false;
   }
 
   async listEndpoints(): Promise<EndpointDef[]> {
@@ -335,9 +352,21 @@ export class DocumentUnderstandingService {
     input: Record<string, unknown>,
     files: FileInput[] = [],
     userId?: number,
+    options?: { source?: JobRunSource; principal?: DuPrincipal },
   ): Promise<{ jobId: number }> {
     await this.ensureInitialized();
-    const job = await this.pipelineExecutor.execute(pipelineId, input, files, userId);
+    const principal = options?.principal;
+    if (!principal) this.access.fail(401, 'DU authentication is required.');
+    this.access.require(principal, 'executePipeline');
+    if (!principal.allowedPipelineIds.includes(pipelineId))
+      this.access.fail(403, 'The DU role does not permit this pipeline.');
+    const job = await this.pipelineExecutor.execute(
+      pipelineId,
+      this.access.applyDefaults(principal, input),
+      files,
+      principal.userId,
+      options,
+    );
     return { jobId: job.id };
   }
 
@@ -345,57 +374,58 @@ export class DocumentUnderstandingService {
     const filter = userId ? { id: jobId, createdById: userId } : { id: jobId };
     const job = await this.db.getRepository('doc_understanding_jobs').findOne({ filter });
     if (!job) throw new Error('Job not found');
-    return job as unknown as JobState;
+    const plain =
+      typeof (job as { toJSON?: () => JobState }).toJSON === 'function'
+        ? (job as { toJSON: () => JobState }).toJSON()
+        : (job as unknown as JobState);
+    return plain;
   }
 
   async listJobs(filters?: Record<string, unknown>, userId?: number): Promise<JobState[]> {
     const filter = userId ? { ...(filters || {}), createdById: userId } : filters;
     const rows = await this.db.getRepository('doc_understanding_jobs').find({
       filter,
-      sort: ['-createdAt'],
+      sort: ['-startedAt', '-id'],
     });
-    return rows as unknown as JobState[];
+    return rows.map((row: unknown) =>
+      typeof (row as { toJSON?: () => JobState }).toJSON === 'function'
+        ? (row as { toJSON: () => JobState }).toJSON()
+        : (row as JobState),
+    );
   }
 
   async cancelJob(jobId: number): Promise<JobState> {
     await this.ensureInitialized();
     const job = await this.getJobStatus(jobId);
-    this.jobManager.stopPolling(jobId);
     if (job.operationId) {
       await this.orchestrator.cancelOperation('*', job.operationId).catch(() => undefined);
     }
-    await this.db.getRepository('doc_understanding_jobs').update({
-      filterByTk: jobId,
-      values: {
-        status: 'cancelled',
-        completedAt: new Date(),
-        leaseExpiresAt: null,
-      },
-    });
+    if (this.workflowAdapter) {
+      await this.workflowAdapter.cancelPipelineExecution(jobId, job.executionId).catch(() => undefined);
+    }
+    await this.pipelineExecutor.failPipelineJob(jobId, 'Cancelled by user', true);
     return this.getJobStatus(jobId);
   }
 
-  async resumeJob(jobId: number, input: Record<string, unknown>, resumedBy?: string): Promise<JobState> {
+  async resumeJob(
+    jobId: number,
+    input: Record<string, unknown>,
+    resumedBy?: string,
+    principal?: DuPrincipal,
+  ): Promise<JobState> {
     await this.ensureInitialized();
     const job = await this.getJobStatus(jobId);
     if (job.status !== 'waiting_input' || !job.operationId) {
       throw new Error(`Job #${jobId} is not waiting for human input`);
     }
     await this.orchestrator.resumeOperation({
-      tenantId: '*',
+      tenantId: principal?.tenantId || job.tenantId || '',
+      principal,
       operationId: job.operationId,
       input,
       resumedBy,
     });
-    const opView = await this.orchestrator.waitForOperation('*', job.operationId, 30);
-    if (opView.state === 'SUCCEEDED') {
-      const opRecord = await this.orchestrator.getOperationRecordOrThrow('*', job.operationId);
-      await this.pipelineExecutor.resumeFromStep(jobId, {
-        ...(opRecord.outputPayload || {}),
-        usage: opRecord.usage,
-        operationId: opRecord.operationId,
-      });
-    }
+    await this.orchestrator.waitForOperation('*', job.operationId, 15);
     return this.getJobStatus(jobId);
   }
 
@@ -434,39 +464,12 @@ export class DocumentUnderstandingService {
       this.processedWebhookDeliveries.add(duHeaders.deliveryId);
     }
 
-    const jobsRepo = this.db.getRepository('doc_understanding_jobs');
-    const PAGE_SIZE = 100;
-    let offset = 0;
-    let hasMoreJobs = true;
-
-    while (hasMoreJobs) {
-      const jobs = await jobsRepo.find({
-        filter: { status: { $in: ['polling', 'waiting_input'] } },
-        limit: PAGE_SIZE,
-        offset,
+    if (this.workflowAdapter) {
+      const handled = await this.workflowAdapter.resumeExternalWebhook({
+        taskId,
+        payload,
       });
-
-      if (jobs.length === 0) break;
-
-      for (const job of jobs) {
-        const extIds = Object.values((job.externalTaskIds as Record<string, string>) || {});
-        if (extIds.includes(taskId) || job.operationId === taskId) {
-          if (payload.state === 'WAITING_INPUT' && isRecord(payload.wait)) {
-            await jobsRepo.update({
-              filterByTk: job.id,
-              values: { status: 'waiting_input', waitState: payload.wait, leaseExpiresAt: null },
-            });
-            return;
-          }
-          await this.pipelineExecutor.resumeFromStep(job.id, payload.result || payload);
-          return;
-        }
-      }
-
-      hasMoreJobs = jobs.length >= PAGE_SIZE;
-      if (hasMoreJobs) {
-        offset += PAGE_SIZE;
-      }
+      if (handled) return;
     }
 
     throw new Error(`Job not found for webhook task ${taskId}`);

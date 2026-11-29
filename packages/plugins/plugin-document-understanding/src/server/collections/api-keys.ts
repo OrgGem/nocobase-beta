@@ -21,6 +21,7 @@ export default {
     { type: 'json', name: 'allowedActions' },
     { type: 'json', name: 'requestDefaults' },
     { type: 'json', name: 'lockedFields' },
+    { type: 'string', name: 'legacyStatus' },
     { type: 'string', name: 'status', length: 20, defaultValue: 'active' },
     { type: 'date', name: 'expiresAt' },
     { type: 'date', name: 'lastUsedAt' },

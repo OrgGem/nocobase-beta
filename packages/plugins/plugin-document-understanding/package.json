@@ -3,8 +3,8 @@
   "displayName": "Document Understanding",
   "displayName.vi-VN": "Hiểu Tài Liệu",
   "displayName.zh-CN": "文档理解",
-  "description": "Asynchronous Document Understanding service & gateway (du-rework compatible) with built-in AI/parser engine, external gateway connector, pipeline orchestration, NocoBase workflow nodes, and AI tools.",
-  "version": "2.0.0",
+  "description": "Asynchronous Document Understanding service & gateway (du-rework compatible) with built-in AI/parser engine, external gateway connector, pipeline orchestration on NocoBase Workflow Queue, workflow nodes, and AI tools.",
+  "version": "2.1.1",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "files": [
@@ -16,7 +16,8 @@
     "server.js",
     "server.d.ts",
     "README.md",
-    "src"
+    "src",
+    "docs"
   ],
   "nocobase": {
     "supportedVersions": [
@@ -38,7 +39,9 @@
     "@nocobase/plugin-ai": "2.x",
     "@nocobase/plugin-workflow": "2.x",
     "@nocobase/server": "2.x",
-    "@nocobase/utils": "2.x"
+    "@nocobase/utils": "2.x",
+    "@nocobase/plugin-acl": "2.x",
+    "@nocobase/plugin-api-keys": "2.x"
   },
   "keywords": [
     "AI",

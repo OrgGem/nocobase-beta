@@ -2,8 +2,10 @@
 
 import React, { useEffect, useState, useCallback } from 'react';
 import {
+  Alert,
   Table,
   Tag,
+  Timeline,
   Button,
   Drawer,
   Select,
@@ -20,7 +22,15 @@ import type { ColumnsType } from 'antd/es/table';
 import { EyeOutlined, ReloadOutlined, StopOutlined, CheckOutlined } from '@ant-design/icons';
 import { useFlowContext } from '@nocobase/flow-engine';
 import { useT } from '../locale';
-import { JobState, PipelineDef, errorMessage, formatDateTime, unwrapData } from '../types';
+import {
+  JobRunSource,
+  JobState,
+  JobTimelineEvent,
+  PipelineDef,
+  errorMessage,
+  formatDateTime,
+  unwrapData,
+} from '../types';
 
 const STATUS_COLORS: Record<string, string> = {
   pending: 'default',
@@ -33,12 +43,29 @@ const STATUS_COLORS: Record<string, string> = {
   timeout: 'error',
 };
 
+const SOURCE_COLORS: Record<string, string> = {
+  public_api: 'blue',
+  legacy_api: 'cyan',
+  pipeline: 'purple',
+  workflow: 'geekblue',
+  ai_tool: 'magenta',
+  admin_ui: 'green',
+};
+
+const TIMELINE_COLORS: Record<JobTimelineEvent['status'], string> = {
+  info: 'blue',
+  success: 'green',
+  warning: 'orange',
+  error: 'red',
+};
+
 interface JobFilter {
   status?: string;
+  source?: string;
   pipelineId?: number;
 }
 
-export const JobsTab = () => {
+export const JobsTab = ({ roleName }: { roleName?: string }) => {
   const ctx = useFlowContext();
   const api = ctx.api;
   const t = useT();
@@ -48,6 +75,7 @@ export const JobsTab = () => {
   const [drawerVisible, setDrawerVisible] = useState(false);
   const [activeJob, setActiveJob] = useState<JobState | null>(null);
   const [filterStatus, setFilterStatus] = useState<string | undefined>(undefined);
+  const [filterSource, setFilterSource] = useState<JobRunSource | undefined>(undefined);
   const [filterPipeline, setFilterPipeline] = useState<number | undefined>(undefined);
   const [resumeOpen, setResumeOpen] = useState(false);
   const [resuming, setResuming] = useState(false);
@@ -64,14 +92,25 @@ export const JobsTab = () => {
     timeout: t('Timeout'),
   };
 
+  const sourceLabels: Record<JobRunSource, string> = {
+    public_api: t('Public API'),
+    legacy_api: t('Legacy API'),
+    pipeline: t('Pipeline'),
+    workflow: t('Workflow'),
+    ai_tool: t('AI Tool'),
+    admin_ui: t('Admin UI'),
+  };
+
   const fetchJobs = useCallback(async () => {
     setLoading(true);
     try {
       const filter: JobFilter = {};
       if (filterStatus) filter.status = filterStatus;
+      if (filterSource) filter.source = filterSource;
       if (filterPipeline) filter.pipelineId = filterPipeline;
 
       const res = await api.request({
+        headers: roleName ? { 'X-DU-Role': roleName } : undefined,
         url: 'docUnderstanding:listJobs',
         params: { filter: Object.keys(filter).length > 0 ? filter : undefined },
       });
@@ -79,16 +118,19 @@ export const JobsTab = () => {
     } finally {
       setLoading(false);
     }
-  }, [api, filterStatus, filterPipeline]);
+  }, [api, roleName, filterStatus, filterSource, filterPipeline]);
 
   const fetchPipelines = useCallback(async () => {
     try {
-      const res = await api.request({ url: 'docUnderstanding:listPipelines' });
+      const res = await api.request({
+        headers: roleName ? { 'X-DU-Role': roleName } : undefined,
+        url: 'docUnderstanding:listPipelines',
+      });
       setPipelines(unwrapData<PipelineDef[]>(res, []));
     } catch {
       // Pipeline names are only used to label rows
     }
-  }, [api]);
+  }, [api, roleName]);
 
   useEffect(() => {
     fetchPipelines();
@@ -102,9 +144,23 @@ export const JobsTab = () => {
 
   const pipelineMap = new Map(pipelines.map((p) => [p.id, p.name]));
 
+  const formatTargetLabel = (record: JobState): string => {
+    if (record.pipelineId && pipelineMap.has(record.pipelineId)) {
+      return pipelineMap.get(record.pipelineId) || `#${record.pipelineId}`;
+    }
+    if (record.businessId && record.action) {
+      return `${record.businessId}/${record.action}${record.variant ? ` (${record.variant})` : ''}`;
+    }
+    if (record.action) {
+      return record.action;
+    }
+    return record.pipelineId ? `#${record.pipelineId}` : t('Direct Action');
+  };
+
   const viewDetails = async (record: JobState) => {
     try {
       const res = await api.request({
+        headers: roleName ? { 'X-DU-Role': roleName } : undefined,
         url: 'docUnderstanding:getJobStatus',
         params: { filterByTk: record.id },
       });
@@ -118,6 +174,7 @@ export const JobsTab = () => {
   const handleCancelJob = async (jobId: number) => {
     try {
       await api.request({
+        headers: roleName ? { 'X-DU-Role': roleName } : undefined,
         url: 'docUnderstanding:cancelJob',
         method: 'POST',
         params: { filterByTk: jobId },
@@ -135,6 +192,7 @@ export const JobsTab = () => {
     try {
       const values = await resumeForm.validateFields();
       await api.request({
+        headers: roleName ? { 'X-DU-Role': roleName } : undefined,
         url: 'docUnderstanding:resumeJob',
         method: 'POST',
         params: { filterByTk: activeJob.id },
@@ -152,48 +210,96 @@ export const JobsTab = () => {
   };
 
   const columns: ColumnsType<JobState> = [
-    { title: t('ID'), dataIndex: 'id', width: 60 },
+    { title: t('ID'), dataIndex: 'id', width: 64 },
     {
-      title: t('Pipeline'),
+      title: t('Source'),
+      dataIndex: 'source',
+      width: 150,
+      render: (src: JobRunSource | undefined, record) => {
+        const effective = src || 'pipeline';
+        return (
+          <div>
+            <Tag color={SOURCE_COLORS[effective] || 'default'}>{sourceLabels[effective] || effective}</Tag>
+            {(record.roleName || (record.tenantId && record.tenantId !== 'default')) && (
+              <div style={{ fontSize: 11, color: '#666', marginTop: 2 }}>
+                {[record.roleName, record.tenantId].filter(Boolean).join(' · ')}
+              </div>
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      title: t('Pipeline / Action'),
       dataIndex: 'pipelineId',
-      width: 180,
-      render: (id: number) => pipelineMap.get(id) || `#${id}`,
+      width: 210,
+      render: (_id: number | null | undefined, record) => {
+        const main = formatTargetLabel(record);
+        const sub =
+          record.pipelineId && record.businessId && record.action
+            ? `${record.businessId}/${record.action}${record.variant ? ` · ${record.variant}` : ''}`
+            : undefined;
+        return (
+          <div>
+            <div style={{ fontWeight: 500 }}>{main}</div>
+            {sub && <div style={{ fontSize: 11, color: '#888' }}>{sub}</div>}
+          </div>
+        );
+      },
     },
     {
       title: t('Status'),
       dataIndex: 'status',
-      width: 120,
-      render: (status: string) => (
-        <Tag color={STATUS_COLORS[status] || 'default'}>{statusLabels[status] || status}</Tag>
+      width: 130,
+      render: (status: string, record) => (
+        <Space size={4} wrap>
+          <Tag color={STATUS_COLORS[status] || 'default'}>{statusLabels[status] || status}</Tag>
+          {record.warnings && record.warnings.length > 0 && <Tag color="orange">{`! ${record.warnings.length}`}</Tag>}
+        </Space>
       ),
     },
     {
       title: t('Current Step'),
       dataIndex: 'currentStep',
-      width: 100,
+      width: 115,
       render: (v: number, record) => {
         if (record.status === 'completed') return <Tag color="success">{t('Done')}</Tag>;
+        if (record.currentStep === 0 && record.status === 'failed') return <Tag color="error">{t('Rejected')}</Tag>;
         if (record.status === 'failed' || record.status === 'cancelled') {
-          return <Tag color="error">{`${t('Step')} ${v}`}</Tag>;
+          return <Tag color="error">{`${t('Step')} ${v || 1}`}</Tag>;
         }
-        return <Badge status="processing" text={`${t('Step')} ${v}`} />;
+        return <Badge status="processing" text={`${t('Step')} ${v || 1}`} />;
+      },
+    },
+    {
+      title: t('Model / Tokens'),
+      width: 165,
+      render: (_: unknown, record) => {
+        if (!record.usage) return <span style={{ color: '#999' }}>-</span>;
+        const total = (record.usage.inputTokens || 0) + (record.usage.outputTokens || 0);
+        return (
+          <div style={{ fontSize: 12 }}>
+            <div>{record.usage.model}</div>
+            {total > 0 && <div style={{ color: '#888', fontSize: 11 }}>{`${total.toLocaleString()} tok`}</div>}
+          </div>
+        );
       },
     },
     {
       title: t('Started'),
       dataIndex: 'startedAt',
-      width: 160,
-      render: (val: Date) => formatDateTime(val),
+      width: 155,
+      render: (val: Date | string) => formatDateTime(val),
     },
     {
       title: t('Completed'),
       dataIndex: 'completedAt',
-      width: 160,
-      render: (val: Date) => formatDateTime(val),
+      width: 155,
+      render: (val: Date | string | null | undefined) => formatDateTime(val),
     },
     {
       title: t('Action'),
-      width: 190,
+      width: 180,
       render: (_: unknown, record) => {
         const isTerminal = ['completed', 'failed', 'cancelled', 'timeout'].includes(record.status);
         return (
@@ -237,6 +343,18 @@ export const JobsTab = () => {
       <Space style={{ marginBottom: 16 }} wrap>
         <Select
           allowClear
+          placeholder={t('Filter by source')}
+          aria-label={t('Filter by source')}
+          value={filterSource}
+          onChange={setFilterSource}
+          style={{ width: 170 }}
+          options={(Object.keys(sourceLabels) as JobRunSource[]).map((key) => ({
+            value: key,
+            label: sourceLabels[key],
+          }))}
+        />
+        <Select
+          allowClear
           placeholder={t('Filter by status')}
           aria-label={t('Filter by status')}
           value={filterStatus}
@@ -250,7 +368,7 @@ export const JobsTab = () => {
           aria-label={t('Filter by pipeline')}
           value={filterPipeline}
           onChange={setFilterPipeline}
-          style={{ width: 200 }}
+          style={{ width: 210 }}
           options={pipelines.map((p) => ({ value: p.id, label: p.name }))}
         />
         <Button icon={<ReloadOutlined />} onClick={fetchJobs}>
@@ -288,12 +406,8 @@ export const JobsTab = () => {
       </Modal>
 
       <Drawer
-        title={
-          activeJob
-            ? `${t('Job')} #${activeJob.id} — ${pipelineMap.get(activeJob.pipelineId) || t('Unknown')}`
-            : t('Job Details')
-        }
-        width={640}
+        title={activeJob ? `${t('Job')} #${activeJob.id} — ${formatTargetLabel(activeJob)}` : t('Job Details')}
+        width={720}
         open={drawerVisible}
         onClose={() => setDrawerVisible(false)}
       >
@@ -304,8 +418,31 @@ export const JobsTab = () => {
                 <Tag color={STATUS_COLORS[activeJob.status] || 'default'}>
                   {statusLabels[activeJob.status] || activeJob.status}
                 </Tag>
+                {activeJob.source && (
+                  <Tag color={SOURCE_COLORS[activeJob.source] || 'default'}>
+                    {sourceLabels[activeJob.source] || activeJob.source}
+                  </Tag>
+                )}
+                {activeJob.engineMode && <Tag>{`Engine: ${activeJob.engineMode}`}</Tag>}
+                {activeJob.tenantId && <Tag>{`Tenant: ${activeJob.tenantId}`}</Tag>}
+                {activeJob.roleName && <Tag>{activeJob.roleName}</Tag>}
+                {activeJob.authType && <Tag>{activeJob.authType}</Tag>}
+                {activeJob.credentialFingerprint && <Tag>{activeJob.credentialFingerprint}</Tag>}
+                {activeJob.apiKeyPrefix && <Tag>{`Key: ${activeJob.apiKeyPrefix}...`}</Tag>}
+                {activeJob.operationId && <Tag color="geekblue">{`Op: ${activeJob.operationId}`}</Tag>}
+                {activeJob.executionId && (
+                  <a
+                    href={`/admin/settings/workflow/executions/${encodeURIComponent(activeJob.executionId)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    <Tag color="purple">{`${t('Workflow Execution')} #${activeJob.executionId}`}</Tag>
+                  </a>
+                )}
+              </Space>
+              <div style={{ marginTop: 8, fontSize: 12, color: '#666' }}>
                 {activeJob.startedAt && (
-                  <span>
+                  <span style={{ marginRight: 16 }}>
                     {t('Started')}: {formatDateTime(activeJob.startedAt)}
                   </span>
                 )}
@@ -314,21 +451,72 @@ export const JobsTab = () => {
                     {t('Completed')}: {formatDateTime(activeJob.completedAt)}
                   </span>
                 )}
-              </Space>
+              </div>
             </div>
 
+            {activeJob.warnings && activeJob.warnings.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 16 }}
+                message={t('Warnings')}
+                description={
+                  <ul style={{ margin: 0, paddingLeft: 18 }}>
+                    {activeJob.warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                }
+              />
+            )}
+
             {activeJob.error && (
-              <div
-                style={{
-                  background: '#fff2f0',
-                  border: '1px solid #ffccc7',
-                  borderRadius: 6,
-                  padding: 12,
-                  marginBottom: 16,
-                }}
-              >
-                <strong style={{ color: '#cf1322' }}>{t('Error')}:</strong>
-                <pre style={{ margin: '4px 0 0', whiteSpace: 'pre-wrap', color: '#cf1322' }}>{activeJob.error}</pre>
+              <Alert
+                type="error"
+                showIcon
+                style={{ marginBottom: 16 }}
+                message={t('Error')}
+                description={<pre style={{ margin: 0, whiteSpace: 'pre-wrap' }}>{activeJob.error}</pre>}
+              />
+            )}
+
+            {activeJob.timeline && activeJob.timeline.length > 0 && (
+              <div style={{ marginBottom: 16 }}>
+                <h4>{t('Execution Flow Timeline')}</h4>
+                <Timeline
+                  style={{ marginTop: 12 }}
+                  items={activeJob.timeline.map((ev) => ({
+                    color: TIMELINE_COLORS[ev.status] || 'blue',
+                    children: (
+                      <div>
+                        <Space size={6} wrap>
+                          <Tag style={{ marginRight: 0 }}>{ev.stage}</Tag>
+                          <span style={{ fontSize: 11, color: '#888' }}>{formatDateTime(ev.at)}</span>
+                          {typeof ev.durationMs === 'number' && (
+                            <Tag color="default" style={{ marginRight: 0 }}>{`${ev.durationMs} ms`}</Tag>
+                          )}
+                        </Space>
+                        <div style={{ marginTop: 4 }}>{ev.message}</div>
+                        {ev.meta && Object.keys(ev.meta).length > 0 && (
+                          <pre
+                            style={{
+                              background: '#fafafa',
+                              border: '1px solid #f0f0f0',
+                              padding: 6,
+                              borderRadius: 4,
+                              fontSize: 11,
+                              marginTop: 4,
+                              maxHeight: 120,
+                              overflow: 'auto',
+                            }}
+                          >
+                            {JSON.stringify(ev.meta, null, 2)}
+                          </pre>
+                        )}
+                      </div>
+                    ),
+                  }))}
+                />
               </div>
             )}
 

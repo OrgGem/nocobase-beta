@@ -1,13 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import * as crypto from 'crypto';
 import { existsSync, realpathSync, readFileSync, statSync } from 'fs';
 import { basename, resolve, sep } from 'path';
 import type { Database } from '@nocobase/database';
 import mime from 'mime-types';
+import { TERMINAL_OPERATION_STATES } from '../contracts/du-contracts';
 import { ExternalApiClient, FileInput } from './ExternalApiClient';
-import { AsyncJobManager, JOB_RUN_LEASE_MS, pollLeaseMs } from './AsyncJobManager';
+import type { DuPrincipal } from './DuAccessService';
 import type { OperationOrchestrator } from './OperationOrchestrator';
-import { PipelineDef, PipelineStepDef, JobState, EndpointDef } from '../types';
+import {
+  EndpointDef,
+  JobRunSource,
+  JobState,
+  JobTimelineEvent,
+  PipelineDef,
+  PipelineStepDef,
+  PipelineStepDomainOutcome,
+  WorkflowQueueAdapter,
+} from '../types';
+
+const JOBS_COLLECTION = 'doc_understanding_jobs';
+const PIPELINES_COLLECTION = 'doc_understanding_pipelines';
+const CHECKPOINTS_COLLECTION = 'doc_understanding_checkpoints';
+const DEFAULT_JOB_LEASE_MS = 10 * 60 * 1000;
 
 interface LoggerLike {
   error: (...args: unknown[]) => void;
@@ -20,6 +36,13 @@ interface FileReferenceInput {
   fieldName?: string;
 }
 
+interface PipelineInputCheckpoint {
+  principal: DuPrincipal;
+  input: Record<string, unknown>;
+  artifactIds: string[];
+  userId?: number;
+}
+
 const UPLOAD_ROOTS = [resolve(process.cwd(), 'storage', 'uploads')];
 
 const isInsidePath = (basePath: string, targetPath: string) =>
@@ -29,15 +52,35 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Extract a task/operation ID from a 202 Accepted response.
- * Priority:
- * 1. `taskIdExtractPath` + optional `taskIdExtractRegex` (e.g. path="operationId" or path="name", regex="operations/([^/]+)")
- * 2. `pollTaskIdField` (default "task_id")
- * 3. `operationId` field fallback
- * 4. Raw response body as string fallback
- */
-function extractTaskId(responseData: unknown, endpoint: EndpointDef): string | null {
+function toPlain<T>(row: unknown): T {
+  if (row && typeof row === 'object' && typeof (row as { toJSON?: () => T }).toJSON === 'function') {
+    return (row as { toJSON: () => T }).toJSON();
+  }
+  return row as T;
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Pipeline step execution aborted'));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export function extractTaskId(responseData: unknown, endpoint: EndpointDef): string | null {
   const extractPath = endpoint.taskIdExtractPath?.trim();
   if (extractPath && isRecord(responseData)) {
     const raw = extractPath.split('.').reduce<unknown>((acc, k) => (isRecord(acc) ? acc[k] : undefined), responseData);
@@ -109,39 +152,50 @@ export function resolveUploadFilePath(urlOrPath: string): string | null {
 }
 
 export interface ExecutionContext {
+  principal?: DuPrincipal;
   input: Record<string, unknown>;
   files: FileInput[];
-  artifactIds?: string[];
+  artifactIds: string[];
   stepResults: Record<string, unknown>;
   jobId: number;
   userId?: number;
 }
 
 export class PipelineExecutor {
-  private db: Database;
-  private apiClient: ExternalApiClient;
-  private jobManager: AsyncJobManager;
-  private logger: LoggerLike;
-  private nodeId: string;
-  private orchestrator?: OperationOrchestrator;
+  private readonly db: Database;
+  private readonly apiClient: ExternalApiClient;
+  private readonly logger: LoggerLike;
+  private readonly nodeId: string;
+  private readonly orchestrator?: OperationOrchestrator;
+  private readonly getWorkflowAdapter: () => WorkflowQueueAdapter | undefined;
 
   constructor(
     db: Database,
     apiClient: ExternalApiClient,
-    jobManager: AsyncJobManager,
     logger: LoggerLike,
     nodeId = '',
     orchestrator?: OperationOrchestrator,
+    getWorkflowAdapter: () => WorkflowQueueAdapter | undefined = () => undefined,
   ) {
     this.db = db;
     this.apiClient = apiClient;
-    this.jobManager = jobManager;
     this.logger = logger;
     this.nodeId = nodeId;
     this.orchestrator = orchestrator;
+    this.getWorkflowAdapter = getWorkflowAdapter;
   }
 
-  private async resolveFile(urlOrPath: string, fieldName = 'file'): Promise<FileInput | null> {
+  private requireWorkflowAdapter(): WorkflowQueueAdapter {
+    const adapter = this.getWorkflowAdapter();
+    if (!adapter) {
+      throw new Error(
+        'NocoBase Workflow Queue plugin (plugin-workflow-document-understanding) is not active or provisioned',
+      );
+    }
+    return adapter;
+  }
+
+  async resolveFile(urlOrPath: string, fieldName = 'file'): Promise<FileInput | null> {
     if (!urlOrPath || typeof urlOrPath !== 'string') return null;
 
     try {
@@ -171,40 +225,52 @@ export class PipelineExecutor {
     return null;
   }
 
+  async appendJobTimeline(jobId: number, events: JobTimelineEvent[]): Promise<void> {
+    try {
+      const jobsRepo = this.db.getRepository(JOBS_COLLECTION);
+      const row = await jobsRepo.findOne({ filterByTk: jobId });
+      if (!row) return;
+      const plain = toPlain<JobState>(row);
+      const existing = Array.isArray(plain.timeline) ? plain.timeline : [];
+      await jobsRepo.update({
+        filterByTk: jobId,
+        values: { timeline: [...existing, ...events] },
+      });
+    } catch {
+      // Non-fatal timeline update
+    }
+  }
+
   async execute(
     pipelineId: number,
     input: Record<string, unknown>,
     files: FileInput[] = [],
     userId?: number,
+    options?: { source?: JobRunSource; principal?: DuPrincipal },
   ): Promise<JobState> {
-    const pipelineRepo = this.db.getRepository('doc_understanding_pipelines');
-    const jobsRepo = this.db.getRepository('doc_understanding_jobs');
+    const principal = options?.principal;
+    if (!principal) throw new Error('DU authentication is required.');
+    this.orchestrator?.access.require(principal, 'executePipeline');
+    if (!principal.allowedPipelineIds.includes(pipelineId))
+      throw new Error('The DU role does not permit this pipeline.');
+    userId = principal.userId;
+    if (files.length) this.orchestrator?.access.require(principal, 'upload');
+    const pipelineRepo = this.db.getRepository(PIPELINES_COLLECTION);
+    const jobsRepo = this.db.getRepository(JOBS_COLLECTION);
 
-    const pipeline = await pipelineRepo.findOne({
+    const pipelineRow = await pipelineRepo.findOne({
       filter: { id: pipelineId },
       appends: ['steps', 'steps.endpoint'],
     });
+    const pipeline = pipelineRow ? toPlain<PipelineDef>(pipelineRow) : null;
 
     if (!pipeline) throw new Error(`Pipeline ${pipelineId} not found`);
     if (!pipeline.enabled) throw new Error(`Pipeline ${pipelineId} is disabled`);
 
-    const job = (await jobsRepo.create({
-      values: {
-        pipelineId,
-        status: 'pending',
-        input,
-        currentStep: 1,
-        stepResults: {},
-        externalTaskIds: {},
-        startedAt: new Date(),
-        createdById: userId,
-        ownedBy: this.nodeId,
-        leaseExpiresAt: new Date(Date.now() + JOB_RUN_LEASE_MS),
-      },
-    })) as unknown as JobState;
+    const adapter = this.requireWorkflowAdapter();
+    const dispatch = await adapter.preparePipelineDispatch();
 
     const resolvedFiles: FileInput[] = [];
-
     const tryAddFile = async (urlOrPath: string, fieldName = 'file') => {
       const resolved = await this.resolveFile(urlOrPath, fieldName);
       if (resolved) {
@@ -274,54 +340,232 @@ export class PipelineExecutor {
       }
     }
 
-    if (resolvedFiles.length === 0 && files && files.length > 0) {
-      for (const f of files) {
-        if ((f as FileReferenceInput).buffer) {
-          resolvedFiles.push(f);
+    const artifactIds: string[] = [];
+    if (Array.isArray(input.artifactIds)) {
+      for (const id of input.artifactIds) {
+        if (typeof id === 'string' && id.trim()) {
+          await this.orchestrator?.access.assertArtifact(principal, id.trim());
+          artifactIds.push(id.trim());
+        }
+      }
+    }
+    if (this.orchestrator && resolvedFiles.length > 0) {
+      this.orchestrator.access.require(principal, 'upload');
+      for (const file of resolvedFiles) {
+        const created = await this.orchestrator.artifactStorage.createReadyArtifactFromBuffer({
+          tenantId: principal.tenantId,
+          fileName: file.filename,
+          mimeType: file.mimeType,
+          buffer: file.buffer,
+          userId,
+        });
+        artifactIds.push(created.artifactId);
+      }
+    }
+
+    const correlationId = crypto.randomUUID();
+    const source: JobRunSource = options?.source || 'pipeline';
+    const startedAt = new Date();
+    const nowIso = startedAt.toISOString();
+
+    const initialTimeline: JobTimelineEvent[] = [
+      {
+        at: nowIso,
+        stage: 'ingress',
+        status: 'info',
+        message: `Started pipeline "${pipeline.name}" via ${source}`,
+        meta: {
+          pipelineId,
+          source,
+          tenantId: principal.tenantId,
+          roleName: principal.roleName,
+          authType: principal.kind,
+          credentialFingerprint: principal.credentialFingerprint,
+          userId,
+          correlationId,
+        },
+      },
+      {
+        at: nowIso,
+        stage: 'workflow_queue',
+        status: 'info',
+        message: `Enqueued on NocoBase Workflow Queue (${dispatch.workflowKey} #${dispatch.workflowRevisionId})`,
+        meta: { workflowKey: dispatch.workflowKey, workflowRevisionId: dispatch.workflowRevisionId },
+      },
+    ];
+
+    if (resolvedFiles.length > 0) {
+      initialTimeline.push({
+        at: nowIso,
+        stage: 'input_artifacts',
+        status: 'info',
+        message: `Prepared ${resolvedFiles.length} input file(s) for pipeline`,
+        meta: {
+          files: resolvedFiles.map((f) => ({
+            fileName: f.filename,
+            mimeType: f.mimeType,
+            sizeBytes: f.buffer?.length ?? 0,
+          })),
+        },
+      });
+    }
+
+    // Store private pipeline input snapshot BEFORE creating the trigger row so `executions.context.data` stays minimal.
+    await this.db.getRepository(CHECKPOINTS_COLLECTION).create({
+      values: {
+        scopeType: 'pipeline_input',
+        scopeId: correlationId,
+        stepKey: 'input',
+        status: 'completed',
+        payload: {
+          principal,
+          input,
+          artifactIds,
+          userId,
+        } satisfies PipelineInputCheckpoint,
+      },
+    });
+
+    const jobRow = await jobsRepo.create({
+      values: {
+        pipelineId,
+        source,
+        tenantId: principal.tenantId,
+        roleName: principal.roleName,
+        authType: principal.kind,
+        credentialFingerprint: principal.credentialFingerprint ?? null,
+        correlationId,
+        workflowKey: dispatch.workflowKey,
+        workflowRevisionId: dispatch.workflowRevisionId,
+        status: 'pending',
+        input: {
+          inputKeys: Object.keys(input),
+          fileCount: resolvedFiles.length,
+        },
+        currentStep: 1,
+        stepResults: {},
+        externalTaskIds: {},
+        timeline: initialTimeline,
+        startedAt,
+        createdById: userId,
+        ownedBy: this.nodeId,
+        leaseExpiresAt: new Date(Date.now() + DEFAULT_JOB_LEASE_MS),
+      },
+    });
+
+    return toPlain<JobState>(jobRow);
+  }
+
+  /* ─── Domain Pipeline Methods Called by `plugin-workflow-document-understanding` ─── */
+
+  async preparePipelineJob(jobId: number, executionId: string): Promise<{ stepKeys: string[]; pipelineName: string }> {
+    const jobsRepo = this.db.getRepository(JOBS_COLLECTION);
+    const pipelineRepo = this.db.getRepository(PIPELINES_COLLECTION);
+
+    const jobRow = await jobsRepo.findOne({ filterByTk: jobId });
+    if (!jobRow) throw new Error(`Pipeline job #${jobId} not found`);
+    const job = toPlain<JobState>(jobRow);
+
+    const pipelineRow = await pipelineRepo.findOne({
+      filter: { id: job.pipelineId },
+      appends: ['steps', 'steps.endpoint'],
+    });
+    const pipeline = pipelineRow ? toPlain<PipelineDef>(pipelineRow) : null;
+    if (!pipeline) throw new Error(`Pipeline ${String(job.pipelineId)} not found`);
+
+    const sortedSteps = [...(pipeline.steps || [])].sort((a, b) => a.stepOrder - b.stepOrder);
+    const stepKeys = sortedSteps.map((s) => String(s.stepOrder));
+
+    await jobsRepo.update({
+      filterByTk: jobId,
+      values: {
+        status: 'running',
+        executionId,
+        ownedBy: this.nodeId,
+        leaseExpiresAt: new Date(Date.now() + DEFAULT_JOB_LEASE_MS),
+      },
+    });
+    await this.appendJobTimeline(jobId, [
+      {
+        at: new Date().toISOString(),
+        stage: 'workflow_queue',
+        status: 'info',
+        message: `Claimed by NocoBase Workflow execution #${executionId} (${stepKeys.length} step(s))`,
+        meta: { executionId, stepKeys },
+      },
+    ]);
+
+    return { stepKeys, pipelineName: pipeline.name };
+  }
+
+  async loadPipelineContext(jobId: number): Promise<ExecutionContext> {
+    const jobRow = await this.db.getRepository(JOBS_COLLECTION).findOne({ filterByTk: jobId });
+    if (!jobRow) throw new Error(`Pipeline job #${jobId} not found`);
+    const job = toPlain<JobState>(jobRow);
+
+    let fullInput: Record<string, unknown> = isRecord(job.input) ? job.input : {};
+    let artifactIds: string[] = [];
+    let userId: number | undefined;
+    let principal: DuPrincipal | undefined;
+
+    if (job.correlationId) {
+      const inputCpRow = await this.db.getRepository(CHECKPOINTS_COLLECTION).findOne({
+        filter: { scopeType: 'pipeline_input', scopeId: job.correlationId, stepKey: 'input' },
+      });
+      if (inputCpRow) {
+        const plainCp = toPlain<{ payload?: unknown }>(inputCpRow);
+        if (isRecord(plainCp.payload)) {
+          if (isRecord(plainCp.payload.principal)) principal = plainCp.payload.principal as unknown as DuPrincipal;
+          if (isRecord(plainCp.payload.input)) fullInput = plainCp.payload.input;
+          if (Array.isArray(plainCp.payload.artifactIds)) {
+            artifactIds = plainCp.payload.artifactIds.filter((id): id is string => typeof id === 'string');
+          }
+          if (typeof plainCp.payload.userId === 'number') {
+            userId = plainCp.payload.userId;
+          }
         }
       }
     }
 
-    const context: ExecutionContext = {
-      input,
-      files: resolvedFiles,
-      stepResults: {},
-      jobId: job.id,
-      userId,
-    };
+    const files: FileInput[] = [];
+    if (this.orchestrator && artifactIds.length > 0) {
+      for (const artifactId of artifactIds) {
+        try {
+          const art = await this.orchestrator.artifactStorage.getArtifactOrThrow(job.tenantId || '', artifactId);
+          const buffer = this.orchestrator.artifactStorage.readArtifactBuffer(art);
+          files.push({
+            fieldName: 'file',
+            buffer,
+            filename: art.fileName,
+            mimeType: art.mimeType,
+          });
+        } catch {
+          // Non-fatal if an external artifact was already cleaned up
+        }
+      }
+    }
 
-    const rawSteps = (pipeline as unknown as PipelineDef).steps || [];
-    const steps = [...rawSteps].sort((a, b) => a.stepOrder - b.stepOrder);
-
-    this.runSteps(job, steps, context).catch((err) => {
-      this.logger.error(`Background pipeline error for job ${job.id}`, err);
+    const stepResults: Record<string, unknown> = isRecord(job.stepResults) ? { ...job.stepResults } : {};
+    const stepCheckpoints = await this.db.getRepository(CHECKPOINTS_COLLECTION).find({
+      filter: { scopeType: 'pipeline_job', scopeId: String(jobId), status: 'completed' },
+      sort: ['id'],
     });
-
-    return job;
-  }
-
-  private async ensureArtifactsForContext(context: ExecutionContext): Promise<string[]> {
-    if (context.artifactIds) return context.artifactIds;
-    const ids: string[] = [];
-    if (Array.isArray(context.input.artifactIds)) {
-      for (const id of context.input.artifactIds) {
-        if (typeof id === 'string' && id.trim()) ids.push(id.trim());
+    for (const cpRow of stepCheckpoints) {
+      const cp = toPlain<{ payload?: unknown }>(cpRow);
+      if (isRecord(cp.payload) && typeof cp.payload.outputAlias === 'string' && cp.payload.skipped !== true) {
+        stepResults[cp.payload.outputAlias] = cp.payload.responsePayload;
       }
     }
-    if (this.orchestrator && context.files.length > 0) {
-      for (const file of context.files) {
-        const created = await this.orchestrator.artifactStorage.createReadyArtifactFromBuffer({
-          tenantId: 'default',
-          fileName: file.filename,
-          mimeType: file.mimeType,
-          buffer: file.buffer,
-          userId: context.userId,
-        });
-        ids.push(created.artifactId);
-      }
-    }
-    context.artifactIds = ids;
-    return ids;
+
+    return {
+      input: fullInput,
+      files,
+      artifactIds,
+      stepResults,
+      jobId,
+      userId,
+      principal,
+    };
   }
 
   private isCanonicalEndpoint(endpoint: EndpointDef): boolean {
@@ -333,16 +577,226 @@ export class PipelineExecutor {
     );
   }
 
-  private async executeCanonicalStep(
+  private async pollCustomRestEndpoint(endpoint: EndpointDef, taskId: string, signal?: AbortSignal): Promise<unknown> {
+    const intervalMs = Math.max(250, endpoint.pollInterval || 2_000);
+    const timeoutMs = endpoint.pollTimeout || 120_000;
+    const statusField = endpoint.pollStatusField || 'status';
+    const completedVal = endpoint.pollCompletedValue || 'completed';
+    const resultSubpath = (endpoint.pollResultSubpath || `/tasks/${taskId}`)
+      .replace('{taskId}', taskId)
+      .replace('{operationId}', taskId);
+
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < timeoutMs) {
+      if (signal?.aborted) {
+        throw new Error('Pipeline step execution aborted');
+      }
+      const res = await this.apiClient.get(resultSubpath, endpoint.customHeaders, signal);
+      const status = this.getNestedValue(res, statusField);
+      const isDoneBoolean = isRecord(res) && res.done === true && status === undefined;
+
+      if (status === completedVal || isDoneBoolean) {
+        if (isRecord(res) && isRecord(res.error)) {
+          const detail = res.error.detail || res.error.title || res.error.message || JSON.stringify(res.error);
+          throw new Error(`Remote operation failed: ${String(detail)}`);
+        }
+        return endpoint.pollResultField ? this.getNestedValue(res, endpoint.pollResultField) : res;
+      }
+
+      const normStatus = typeof status === 'string' ? status.toLowerCase() : '';
+      if (['failed', 'error', 'cancelled', 'timed_out', 'timeout'].includes(normStatus)) {
+        const errObj = isRecord(res) ? res.error : undefined;
+        const msg =
+          isRecord(errObj) && (errObj.detail || errObj.title || errObj.message)
+            ? String(errObj.detail || errObj.title || errObj.message)
+            : typeof errObj === 'string'
+              ? errObj
+              : `Remote task ended in status ${String(status)}`;
+        throw new Error(msg);
+      }
+
+      await sleepWithSignal(intervalMs, signal);
+    }
+
+    throw new Error(`Polling timeout exceeded (${timeoutMs} ms) for task ${taskId}`);
+  }
+
+  async executePipelineStepDomain(params: {
+    jobId: number;
+    stepKey: string;
+    signal?: AbortSignal;
+  }): Promise<PipelineStepDomainOutcome> {
+    const jobsRepo = this.db.getRepository(JOBS_COLLECTION);
+    const pipelineRepo = this.db.getRepository(PIPELINES_COLLECTION);
+
+    const jobRow = await jobsRepo.findOne({ filterByTk: params.jobId });
+    if (!jobRow) throw new Error(`Pipeline job #${params.jobId} not found`);
+    const job = toPlain<JobState>(jobRow);
+
+    const pipelineRow = await pipelineRepo.findOne({
+      filter: { id: job.pipelineId },
+      appends: ['steps', 'steps.endpoint'],
+    });
+    const pipeline = pipelineRow ? toPlain<PipelineDef>(pipelineRow) : null;
+    if (!pipeline) throw new Error(`Pipeline ${String(job.pipelineId)} not found`);
+
+    const step = (pipeline.steps || []).find((s) => String(s.stepOrder) === String(params.stepKey));
+    if (!step) {
+      throw new Error(`Pipeline step "${params.stepKey}" not found in pipeline "${pipeline.name}"`);
+    }
+
+    const outputAlias = step.outputAlias || String(step.stepOrder);
+    const context = await this.loadPipelineContext(params.jobId);
+
+    await jobsRepo.update({
+      filterByTk: params.jobId,
+      values: {
+        status: 'running',
+        currentStep: step.stepOrder,
+        leaseExpiresAt: new Date(Date.now() + DEFAULT_JOB_LEASE_MS),
+      },
+    });
+
+    if (!this.evaluateCondition(step.condition, context)) {
+      await this.appendJobTimeline(params.jobId, [
+        {
+          at: new Date().toISOString(),
+          stage: 'pipeline_step',
+          status: 'info',
+          message: `Step ${step.stepOrder} "${step.name}" skipped by condition`,
+        },
+      ]);
+      return { kind: 'skipped', stepKey: params.stepKey, outputAlias };
+    }
+
+    if (!step.endpoint?.enabled) {
+      throw new Error(`Endpoint for step ${step.name} is disabled`);
+    }
+
+    const mappedBody =
+      step.inputMapping && Object.keys(step.inputMapping).length > 0
+        ? this.resolveMapping(step.inputMapping, context)
+        : context.input;
+
+    let retries = step.onError === 'retry' ? step.retryCount || 0 : 0;
+    let lastError: Error | null = null;
+
+    while (retries >= 0) {
+      if (params.signal?.aborted) {
+        throw new Error('Pipeline step execution aborted');
+      }
+      try {
+        if (this.isCanonicalEndpoint(step.endpoint) && this.orchestrator) {
+          return await this.executeCanonicalStepDomain(job, step, outputAlias, mappedBody, context, params.signal);
+        }
+
+        const fileFieldName = step.endpoint.fileFieldName || 'file';
+        const mappedFiles = context.files.map((f) => ({
+          ...f,
+          fieldName: fileFieldName,
+        }));
+
+        const result = await this.apiClient.call({
+          endpoint: step.endpoint,
+          body: mappedBody,
+          files: mappedFiles,
+          signal: params.signal,
+        });
+
+        if (step.endpoint.executionMode === 'webhook') {
+          const taskId = extractTaskId(result.data, step.endpoint);
+          if (!taskId) throw new Error('Webhook taskId not found in response');
+          const externalTaskIds = { ...(job.externalTaskIds || {}), [String(step.stepOrder)]: taskId };
+          await jobsRepo.update({
+            filterByTk: params.jobId,
+            values: { status: 'polling', externalTaskIds, leaseExpiresAt: null },
+          });
+          return { kind: 'waiting_webhook', stepKey: params.stepKey, outputAlias, taskId };
+        }
+
+        const isAsyncAccepted =
+          step.endpoint.executionMode === 'polling' ||
+          result.status === 202 ||
+          (isRecord(result.data) && result.data.done === false);
+
+        if (isAsyncAccepted) {
+          const taskId = extractTaskId(result.data, step.endpoint);
+          if (taskId) {
+            const externalTaskIds = { ...(job.externalTaskIds || {}), [String(step.stepOrder)]: taskId };
+            await jobsRepo.update({
+              filterByTk: params.jobId,
+              values: {
+                status: 'polling',
+                externalTaskIds,
+                leaseExpiresAt: new Date(Date.now() + DEFAULT_JOB_LEASE_MS),
+              },
+            });
+            const polledPayload = await this.pollCustomRestEndpoint(step.endpoint, taskId, params.signal);
+            await jobsRepo.update({
+              filterByTk: params.jobId,
+              values: {
+                status: 'running',
+                stepResults: { ...context.stepResults, [outputAlias]: polledPayload },
+              },
+            });
+            return {
+              kind: 'completed',
+              stepKey: params.stepKey,
+              outputAlias,
+              responsePayload: polledPayload,
+            };
+          }
+          if (step.endpoint.executionMode === 'polling') {
+            throw new Error('Polling taskId not found in response');
+          }
+        }
+
+        await jobsRepo.update({
+          filterByTk: params.jobId,
+          values: {
+            stepResults: { ...context.stepResults, [outputAlias]: result.data },
+          },
+        });
+        return {
+          kind: 'completed',
+          stepKey: params.stepKey,
+          outputAlias,
+          responsePayload: result.data,
+        };
+      } catch (err: unknown) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (params.signal?.aborted) throw lastError;
+        retries -= 1;
+      }
+    }
+
+    if (step.onError === 'skip') {
+      await this.appendJobTimeline(params.jobId, [
+        {
+          at: new Date().toISOString(),
+          stage: 'pipeline_step',
+          status: 'warning',
+          message: `Step ${step.stepOrder} "${step.name}" skipped after error: ${lastError?.message || 'unknown'}`,
+        },
+      ]);
+      return { kind: 'skipped', stepKey: params.stepKey, outputAlias };
+    }
+
+    throw lastError || new Error(`Step ${step.name} failed`);
+  }
+
+  private async executeCanonicalStepDomain(
     job: JobState,
     step: PipelineStepDef,
+    outputAlias: string,
     mappedBody: Record<string, unknown>,
     context: ExecutionContext,
-  ): Promise<{ halted: boolean; responsePayload?: Record<string, unknown> }> {
+    signal?: AbortSignal,
+  ): Promise<PipelineStepDomainOutcome> {
     if (!this.orchestrator) {
       throw new Error('OperationOrchestrator is not attached');
     }
-
+    if (!context.principal) this.orchestrator.access.fail(403, 'The job has no DU authorization snapshot.');
     const endpoint = step.endpoint;
     const businessId = endpoint.businessId || 'document-core';
     const action = endpoint.actionName || 'ingest';
@@ -354,44 +808,53 @@ export class PipelineExecutor {
       stepInput[endpoint.discriminatorField] = endpoint.discriminatorValue;
     }
 
-    const artifactIds = await this.ensureArtifactsForContext(context);
     const submitted = await this.orchestrator.submitOperation({
-      principal: {
-        kind: 'nocobase_user',
-        tenantId: 'default',
-        userId: context.userId,
-        allowedBusinesses: ['*'],
-        allowedActions: ['*'],
-      },
+      principal: context.principal,
       businessId,
       action,
       submission: {
         input: stepInput,
-        artifacts: artifactIds.map((artifactId) => ({ artifactId, role: 'input' })),
+        artifacts: context.artifactIds.map((artifactId) => ({ artifactId, role: 'input' })),
         documentSelection: isRecord(context.input.documentSelection)
           ? (context.input.documentSelection as never)
           : undefined,
       },
-      waitCompletionMs: endpoint.pollTimeout || 120_000,
+      waitCompletionMs: Math.min(endpoint.pollTimeout || 30_000, 15_000),
+      source: job.source || 'pipeline',
+      parentJobId: job.id,
+      stepLabel: `Step ${step.stepOrder}: ${step.name}`,
     });
 
-    const opRecord = await this.orchestrator.getOperationRecordOrThrow('default', submitted.operationId);
-    const jobsRepo = this.db.getRepository('doc_understanding_jobs');
+    if (signal?.aborted) {
+      await this.orchestrator.cancelOperation(context.principal.tenantId, submitted.operationId).catch(() => undefined);
+      throw new Error('Pipeline step execution aborted');
+    }
 
-    if (opRecord.state === 'WAITING_INPUT') {
+    const opRecord = await this.orchestrator.getOperationRecordOrThrow(
+      context.principal.tenantId,
+      submitted.operationId,
+    );
+    const jobsRepo = this.db.getRepository(JOBS_COLLECTION);
+
+    if (opRecord.state === 'WAITING_INPUT' || !TERMINAL_OPERATION_STATES.has(opRecord.state)) {
       const externalTaskIds = { ...(job.externalTaskIds || {}), [String(step.stepOrder)]: opRecord.operationId };
       await jobsRepo.update({
         filterByTk: job.id,
         values: {
-          status: 'waiting_input',
+          status: opRecord.state === 'WAITING_INPUT' ? 'waiting_input' : 'running',
           operationId: opRecord.operationId,
-          waitState: opRecord.waitState,
-          usage: opRecord.usage,
+          waitState: opRecord.waitState ?? null,
+          usage: opRecord.usage ?? null,
           externalTaskIds,
           leaseExpiresAt: null,
         },
       });
-      return { halted: true };
+      return {
+        kind: 'waiting_child_op',
+        stepKey: String(step.stepOrder),
+        outputAlias,
+        childOperationId: opRecord.operationId,
+      };
     }
 
     if (opRecord.state !== 'SUCCEEDED') {
@@ -400,246 +863,42 @@ export class PipelineExecutor {
       );
     }
 
+    const responsePayload = {
+      ...(opRecord.outputPayload || {}),
+      usage: opRecord.usage,
+      operationId: opRecord.operationId,
+    };
+
     await jobsRepo.update({
       filterByTk: job.id,
       values: {
         operationId: opRecord.operationId,
         usage: opRecord.usage ?? null,
+        stepResults: { ...context.stepResults, [outputAlias]: responsePayload },
       },
     });
 
     return {
-      halted: false,
-      responsePayload: {
-        ...(opRecord.outputPayload || {}),
-        usage: opRecord.usage,
-        operationId: opRecord.operationId,
-      },
+      kind: 'completed',
+      stepKey: String(step.stepOrder),
+      outputAlias,
+      operationId: opRecord.operationId,
+      responsePayload,
     };
   }
 
-  private async runSteps(job: JobState, steps: PipelineStepDef[], context: ExecutionContext, startFromOrder = 1) {
-    const jobsRepo = this.db.getRepository('doc_understanding_jobs');
-    let currentOrder = startFromOrder;
+  async finalizePipelineJob(jobId: number): Promise<Record<string, unknown>> {
+    const jobsRepo = this.db.getRepository(JOBS_COLLECTION);
+    const pipelineRepo = this.db.getRepository(PIPELINES_COLLECTION);
+    const jobRow = await jobsRepo.findOne({ filterByTk: jobId });
+    if (!jobRow) throw new Error(`Pipeline job #${jobId} not found`);
+    const job = toPlain<JobState>(jobRow);
 
-    try {
-      await jobsRepo.update({
-        filterByTk: job.id,
-        values: { status: 'running', ownedBy: this.nodeId, leaseExpiresAt: new Date(Date.now() + JOB_RUN_LEASE_MS) },
-      });
+    const pipelineRow = await pipelineRepo.findOne({ filter: { id: job.pipelineId } });
+    const pipeline = pipelineRow ? toPlain<PipelineDef>(pipelineRow) : null;
+    if (!pipeline) throw new Error(`Pipeline ${String(job.pipelineId)} not found`);
 
-      for (const step of steps) {
-        if (step.stepOrder < startFromOrder) continue;
-
-        context.jobId = job.id;
-        currentOrder = step.stepOrder;
-
-        await jobsRepo.update({
-          filterByTk: job.id,
-          values: { currentStep: currentOrder, leaseExpiresAt: new Date(Date.now() + JOB_RUN_LEASE_MS) },
-        });
-
-        if (!this.evaluateCondition(step.condition, context)) {
-          continue;
-        }
-
-        if (!step.endpoint?.enabled) {
-          throw new Error(`Endpoint for step ${step.name} is disabled`);
-        }
-
-        const mappedBody =
-          step.inputMapping && Object.keys(step.inputMapping).length > 0
-            ? this.resolveMapping(step.inputMapping, context)
-            : context.input;
-        let retries = step.onError === 'retry' ? step.retryCount || 0 : 0;
-        let success = false;
-        let lastError: Error | null = null;
-
-        while (retries >= 0 && !success) {
-          try {
-            if (this.isCanonicalEndpoint(step.endpoint)) {
-              const canonicalOutcome = await this.executeCanonicalStep(job, step, mappedBody, context);
-              if (canonicalOutcome.halted) {
-                return;
-              }
-              context.stepResults[step.outputAlias || step.stepOrder.toString()] = canonicalOutcome.responsePayload;
-              success = true;
-              continue;
-            }
-
-            const fileFieldName = step.endpoint.fileFieldName || 'file';
-            const mappedFiles = context.files
-              ? context.files.map((f) => ({
-                  ...f,
-                  fieldName: fileFieldName,
-                }))
-              : [];
-
-            const result = await this.apiClient.call({
-              endpoint: step.endpoint,
-              body: mappedBody,
-              files: mappedFiles,
-            });
-
-            if (step.endpoint.executionMode === 'sync') {
-              const responseData = result.data;
-              const isAsyncAccepted = result.status === 202 || (isRecord(responseData) && responseData.done === false);
-              if (isAsyncAccepted) {
-                const taskId = extractTaskId(responseData, step.endpoint);
-                if (taskId) {
-                  const externalTaskIds = { ...(job.externalTaskIds || {}) };
-                  externalTaskIds[step.stepOrder.toString()] = taskId;
-
-                  await jobsRepo.update({
-                    filterByTk: job.id,
-                    values: {
-                      status: 'polling',
-                      externalTaskIds,
-                      leaseExpiresAt: new Date(Date.now() + pollLeaseMs(step.endpoint.pollInterval)),
-                    },
-                  });
-
-                  await this.jobManager.startPolling(job.id, step.endpoint, taskId);
-                  return;
-                }
-              }
-              context.stepResults[step.outputAlias || step.stepOrder.toString()] = responseData;
-              success = true;
-            } else if (step.endpoint.executionMode === 'polling') {
-              const taskId = extractTaskId(result.data, step.endpoint);
-              if (!taskId) throw new Error('Polling taskId not found in response');
-
-              const externalTaskIds = job.externalTaskIds || {};
-              externalTaskIds[step.stepOrder.toString()] = taskId;
-
-              await jobsRepo.update({
-                filterByTk: job.id,
-                values: {
-                  status: 'polling',
-                  externalTaskIds,
-                  leaseExpiresAt: new Date(Date.now() + pollLeaseMs(step.endpoint.pollInterval)),
-                },
-              });
-
-              await this.jobManager.startPolling(job.id, step.endpoint, taskId);
-              return;
-            } else if (step.endpoint.executionMode === 'webhook') {
-              const taskId = extractTaskId(result.data, step.endpoint);
-              if (!taskId) throw new Error('Webhook taskId not found in response');
-              const externalTaskIds = job.externalTaskIds || {};
-              externalTaskIds[step.stepOrder.toString()] = taskId;
-
-              await jobsRepo.update({
-                filterByTk: job.id,
-                values: {
-                  status: 'polling',
-                  externalTaskIds,
-                  leaseExpiresAt: null,
-                },
-              });
-              return;
-            }
-          } catch (err: unknown) {
-            lastError = err instanceof Error ? err : new Error(String(err));
-            retries -= 1;
-          }
-        }
-
-        if (!success) {
-          if (step.onError === 'fail') {
-            throw lastError || new Error(`Step ${step.name} failed`);
-          }
-        }
-      }
-
-      await this.finishJob(job.id, context);
-    } catch (err: unknown) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      await jobsRepo.update({
-        filterByTk: job.id,
-        values: { status: 'failed', error: errorMessage, completedAt: new Date() },
-      });
-    }
-  }
-
-  async resumeFromStep(jobId: number, asyncResult: unknown) {
-    const jobsRepo = this.db.getRepository('doc_understanding_jobs');
-    const pipelineRepo = this.db.getRepository('doc_understanding_pipelines');
-
-    interface LockedJobRow {
-      id: number;
-      get: (name: string) => unknown;
-    }
-
-    type ResumeClaim = {
-      job: LockedJobRow;
-      steps: PipelineStepDef[];
-      stepResults: Record<string, unknown>;
-      currentStep: number;
-    };
-    const resume: ResumeClaim | undefined = await this.db.sequelize.transaction(
-      async (transaction: { LOCK: { UPDATE: string } }): Promise<ResumeClaim | undefined> => {
-        const locked = (await jobsRepo.findOne({
-          filterByTk: jobId,
-          transaction,
-          lock: transaction.LOCK.UPDATE,
-        })) as LockedJobRow | null;
-        const lockedStatus = locked ? String(locked.get('status')) : '';
-        if (!locked || (lockedStatus !== 'polling' && lockedStatus !== 'waiting_input')) return undefined;
-
-        const pipeline = await pipelineRepo.findOne({
-          filter: { id: locked.get('pipelineId') },
-          appends: ['steps', 'steps.endpoint'],
-          transaction,
-        });
-        if (!pipeline) return undefined;
-
-        const rawSteps = (pipeline as unknown as PipelineDef).steps || [];
-        const steps = [...rawSteps].sort((a, b) => a.stepOrder - b.stepOrder);
-        const currentStep = Number(locked.get('currentStep'));
-        const step = steps.find((s) => s.stepOrder === currentStep);
-        const stepResults = { ...((locked.get('stepResults') as Record<string, unknown>) || {}) };
-        if (step) {
-          stepResults[step.outputAlias || step.stepOrder.toString()] = asyncResult;
-        }
-
-        await jobsRepo.update({
-          filterByTk: jobId,
-          values: {
-            status: 'running',
-            waitState: null,
-            ownedBy: this.nodeId,
-            leaseExpiresAt: new Date(Date.now() + JOB_RUN_LEASE_MS),
-            stepResults,
-          },
-          transaction,
-        });
-        return { job: locked, steps, stepResults, currentStep };
-      },
-    );
-
-    if (!resume) return;
-
-    const context: ExecutionContext = {
-      input: (resume.job.get('input') as Record<string, unknown>) || {},
-      files: [],
-      stepResults: resume.stepResults,
-      jobId: resume.job.id,
-    };
-
-    this.runSteps(resume.job as unknown as JobState, resume.steps, context, resume.currentStep + 1).catch((err) => {
-      this.logger.error(`Failed executing step ${resume.currentStep + 1} for job ${resume.job.id}`, err);
-    });
-  }
-
-  private async finishJob(jobId: number, context: ExecutionContext) {
-    const jobsRepo = this.db.getRepository('doc_understanding_jobs');
-    const pipelineRepo = this.db.getRepository('doc_understanding_pipelines');
-    const job = await jobsRepo.findOne({ filterByTk: jobId });
-    if (!job) return;
-
-    const pipeline = (await pipelineRepo.findOne({ filter: { id: job.pipelineId } })) as unknown as PipelineDef | null;
-    if (!pipeline) return;
+    const context = await this.loadPipelineContext(jobId);
 
     let finalResult: unknown = context.stepResults;
     if (pipeline.outputMapping && Object.keys(pipeline.outputMapping).length > 0) {
@@ -648,18 +907,65 @@ export class PipelineExecutor {
       finalResult = Object.keys(compact).length > 0 ? compact : context.stepResults;
     }
 
+    const completedAt = new Date();
+    await this.appendJobTimeline(jobId, [
+      {
+        at: completedAt.toISOString(),
+        stage: 'output_and_webhook',
+        status: 'success',
+        message: `Pipeline "${pipeline.name}" completed all steps via NocoBase Workflow Queue`,
+      },
+    ]);
+
     await jobsRepo.update({
       filterByTk: jobId,
       values: {
         status: 'completed',
+        input: context.input,
         stepResults: context.stepResults,
         finalResult,
-        completedAt: new Date(),
+        waitState: null,
+        completedAt,
+        leaseExpiresAt: null,
+      },
+    });
+
+    return {
+      jobId,
+      status: 'completed',
+      stepCount: Object.keys(context.stepResults).length,
+    };
+  }
+
+  async failPipelineJob(jobId: number, errorMessage: string, cancelled = false): Promise<void> {
+    const jobsRepo = this.db.getRepository(JOBS_COLLECTION);
+    const row = await jobsRepo.findOne({ filterByTk: jobId });
+    if (!row) return;
+    const current = toPlain<JobState>(row);
+    if (['completed', 'failed', 'cancelled', 'timeout'].includes(current.status)) return;
+
+    const endedAt = new Date();
+    await this.appendJobTimeline(jobId, [
+      {
+        at: endedAt.toISOString(),
+        stage: 'output_and_webhook',
+        status: cancelled ? 'warning' : 'error',
+        message: cancelled ? 'Pipeline cancelled via NocoBase Workflow Queue' : errorMessage,
+      },
+    ]);
+
+    await jobsRepo.update({
+      filterByTk: jobId,
+      values: {
+        status: cancelled ? 'cancelled' : 'failed',
+        ...(cancelled ? {} : { error: errorMessage }),
+        completedAt: endedAt,
+        leaseExpiresAt: null,
       },
     });
   }
 
-  private resolveMapping(mapping: Record<string, unknown>, context: ExecutionContext): Record<string, unknown> {
+  resolveMapping(mapping: Record<string, unknown>, context: ExecutionContext): Record<string, unknown> {
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(mapping)) {
       if (typeof value === 'string') {
@@ -687,7 +993,7 @@ export class PipelineExecutor {
     return result;
   }
 
-  private evaluateCondition(condition: unknown, context: ExecutionContext): boolean {
+  evaluateCondition(condition: unknown, context: ExecutionContext): boolean {
     if (!condition || !isRecord(condition)) return true;
 
     const resolveValue = (v: unknown): unknown => {
@@ -708,18 +1014,12 @@ export class PipelineExecutor {
         return fieldVal !== val;
       case 'gt':
         return Number(fieldVal) > Number(val);
-      case 'gte':
-        return Number(fieldVal) >= Number(val);
       case 'lt':
         return Number(fieldVal) < Number(val);
-      case 'lte':
-        return Number(fieldVal) <= Number(val);
-      case 'in':
-        return Array.isArray(val) && val.includes(fieldVal);
-      case 'contains':
-        return typeof fieldVal === 'string' && fieldVal.includes(String(val));
+      case 'exists':
+        return fieldVal !== undefined && fieldVal !== null;
       default:
-        return false;
+        return true;
     }
   }
 

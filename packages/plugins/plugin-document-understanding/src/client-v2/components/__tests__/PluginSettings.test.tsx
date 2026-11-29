@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { PluginSettings } from '../PluginSettings';
 
+const api = { request: vi.fn().mockResolvedValue({ data: { data: [] } }) };
+vi.mock('@nocobase/flow-engine', () => ({ useFlowContext: () => ({ api }) }));
 vi.mock('../../locale', () => ({ useT: () => (key: string) => key }));
 vi.mock('../ServiceConfigTab', () => ({ ServiceConfigTab: () => <div>Service configuration content</div> }));
 vi.mock('../OperationsTab', () => ({ OperationsTab: () => <div>Operations content</div> }));
@@ -14,8 +16,9 @@ vi.mock('../PipelinesTab', () => ({ PipelinesTab: () => <div>Pipeline content</d
 vi.mock('../JobsTab', () => ({ JobsTab: () => <div>Job content</div> }));
 
 describe('Document Understanding plugin settings layout', () => {
-  it('omits the standalone page heading and full-page height when embedded while keeping the settings tabs', () => {
+  it('omits the standalone page heading and full-page height when embedded while keeping the settings tabs', async () => {
     const view = render(<PluginSettings embedded />);
+    await waitFor(() => expect(api.request).toHaveBeenCalled());
     const root = view.container.firstElementChild as HTMLElement;
     const content = root.firstElementChild as HTMLElement;
 
@@ -30,8 +33,9 @@ describe('Document Understanding plugin settings layout', () => {
     expect(screen.getByRole('tab', { name: 'Jobs history' })).toBeTruthy();
   });
 
-  it('keeps the heading, full-page height, and padding in standalone settings', () => {
+  it('keeps the heading, full-page height, and padding in standalone settings', async () => {
     const view = render(<PluginSettings />);
+    await waitFor(() => expect(api.request).toHaveBeenCalled());
     const root = view.container.firstElementChild as HTMLElement;
     const headingWrapper = root.firstElementChild as HTMLElement;
     const content = headingWrapper.nextElementSibling as HTMLElement;

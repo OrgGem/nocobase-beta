@@ -1,0 +1,21 @@
+{
+  "Permission denied": "Không có quyền truy cập",
+  "Use Document Understanding settings to manage this workflow": "Vui lòng dùng trang cấu hình Document Understanding để quản lý workflow này",
+  "Document Understanding Queue": "Hàng đợi Document Understanding",
+  "Claim & Prepare Operation": "Nhận & chuẩn bị tác vụ",
+  "Claim the Document Understanding operation and bind it to the active workflow execution.": "Nhận tác vụ Document Understanding và gắn với lượt thực thi workflow hiện tại.",
+  "Execute Document Understanding": "Thực thi Document Understanding",
+  "Run the configured built-in AI/parser engine or external du-rework gateway with checkpointed replay.": "Chạy engine AI/parser tích hợp hoặc cổng du-rework ngoài kèm lưu checkpoint.",
+  "Human-in-the-Loop Gate": "Cổng phê duyệt con người (HITL)",
+  "Pause execution on WAITING_INPUT until an authorized reviewer approves or resumes the operation.": "Tạm dừng tại WAITING_INPUT tới khi người duyệt xác nhận tiếp tục.",
+  "Finalize Envelope & Webhook": "Hoàn tất kết quả & Webhook",
+  "Persist output artifacts, ResultEnvelope, unified history, and signed outbound webhooks.": "Lưu tệp kết quả, ResultEnvelope, lịch sử hợp nhất và gửi webhook chữ ký số.",
+  "Claim & Prepare Pipeline": "Nhận & chuẩn bị Pipeline",
+  "Claim the pipeline job and resolve ordered step keys.": "Nhận job pipeline và trích xuất danh sách bước theo thứ tự.",
+  "Pipeline step keys": "Danh sách mã bước pipeline",
+  "Execute Pipeline Step": "Thực thi bước Pipeline",
+  "Execute one pipeline step with retry, conditional routing, and external webhook resume.": "Thực thi một bước pipeline hỗ trợ thử lại, điều kiện và tiếp tục qua webhook.",
+  "Finalize Pipeline Output": "Hoàn tất kết quả Pipeline",
+  "Aggregate step checkpoints and apply pipeline outputMapping.": "Tổng hợp checkpoint các bước và ánh xạ đầu ra pipeline.",
+  "Managed internally by Document Understanding Workflow Queue.": "Được quản lý tự động bởi hàng đợi Workflow của Document Understanding."
+}

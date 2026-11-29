@@ -53,11 +53,15 @@ const STATE_COLORS: Record<string, string> = {
 };
 
 interface DetailedOperation extends OperationView {
+  tenantId?: string | null;
+  roleName?: string | null;
+  authType?: string | null;
+  credentialFingerprint?: string | null;
   outputPayload?: Record<string, unknown> | null;
   resultEnvelope?: Record<string, unknown> | null;
 }
 
-export const OperationsTab: React.FC = () => {
+export const OperationsTab = ({ roleName }: { roleName?: string }) => {
   const ctx = useFlowContext();
   const api = ctx.api;
   const t = useT();
@@ -92,10 +96,16 @@ export const OperationsTab: React.FC = () => {
 
       const [opsRes, usageRes] = await Promise.all([
         api.request({
+          headers: roleName ? { 'X-DU-Role': roleName } : undefined,
           url: 'docUnderstanding:listOperations',
           params: { filter: Object.keys(filter).length > 0 ? filter : undefined },
         }),
-        api.request({ url: 'docUnderstanding:getUsageSummary' }).catch(() => null),
+        api
+          .request({
+            headers: roleName ? { 'X-DU-Role': roleName } : undefined,
+            url: 'docUnderstanding:getUsageSummary',
+          })
+          .catch(() => null),
       ]);
       setOperations(unwrapData<OperationView[]>(opsRes, []));
       if (usageRes) {
@@ -104,7 +114,7 @@ export const OperationsTab: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [api, filterState, filterBusiness]);
+  }, [api, roleName, filterState, filterBusiness]);
 
   useEffect(() => {
     fetchOperations();
@@ -115,6 +125,7 @@ export const OperationsTab: React.FC = () => {
   const openOperationDetails = async (operationId: string) => {
     try {
       const res = await api.request({
+        headers: roleName ? { 'X-DU-Role': roleName } : undefined,
         url: 'docUnderstanding:getOperation',
         params: { filterByTk: operationId },
       });
@@ -128,6 +139,7 @@ export const OperationsTab: React.FC = () => {
   const handleCancelOperation = async (operationId: string) => {
     try {
       await api.request({
+        headers: roleName ? { 'X-DU-Role': roleName } : undefined,
         url: 'docUnderstanding:cancelOperation',
         method: 'POST',
         params: { filterByTk: operationId },
@@ -157,6 +169,7 @@ export const OperationsTab: React.FC = () => {
     try {
       const values = await resumeForm.validateFields();
       await api.request({
+        headers: roleName ? { 'X-DU-Role': roleName } : undefined,
         url: 'docUnderstanding:resumeOperation',
         method: 'POST',
         params: { filterByTk: activeOp.id },
@@ -208,6 +221,7 @@ export const OperationsTab: React.FC = () => {
       }
 
       const res = await api.request({
+        headers: roleName ? { 'X-DU-Role': roleName } : undefined,
         url: 'docUnderstanding:submitOperation',
         method: 'POST',
         data: formData,
@@ -511,6 +525,19 @@ export const OperationsTab: React.FC = () => {
                 {activeOp.businessId}@{activeOp.businessVersion} / {activeOp.action}
               </Tag>
               <span>v{activeOp.stateVersion}</span>
+              {activeOp.tenantId && <Tag>{`Tenant: ${activeOp.tenantId}`}</Tag>}
+              {activeOp.roleName && <Tag>{activeOp.roleName}</Tag>}
+              {activeOp.authType && <Tag>{activeOp.authType}</Tag>}
+              {activeOp.credentialFingerprint && <Tag>{activeOp.credentialFingerprint}</Tag>}
+              {activeOp.executionId && (
+                <a
+                  href={`/admin/settings/workflow/executions/${encodeURIComponent(activeOp.executionId)}`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <Tag color="purple">{`${t('Workflow Execution')} #${activeOp.executionId}`}</Tag>
+                </a>
+              )}
               {activeOp.state === 'WAITING_INPUT' && (
                 <Button size="small" type="primary" onClick={() => openResumeModal(activeOp)}>
                   {t('Approve / Resume')}

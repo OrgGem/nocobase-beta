@@ -8,16 +8,19 @@ export type {
   PipelineDef,
   JobState,
   JobStatus,
+  JobRunSource,
+  JobTimelineStage,
+  JobTimelineEvent,
   EngineMode,
   ProtocolMode,
-  DuApiKeySummary,
-  IssuedDuApiKey,
   OperationView,
   UsageSummaryView,
   UsageMetrics,
   WaitState,
   DocumentInputCoverage,
   DuOperationState,
+  WorkflowQueueStatus,
+  ManagedWorkflowRevisionInfo,
 } from '../server/types';
 
 export interface ApiEnvelope<T> {

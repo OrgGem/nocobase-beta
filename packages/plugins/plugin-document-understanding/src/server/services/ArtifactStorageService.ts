@@ -210,6 +210,9 @@ export class ArtifactStorageService {
       });
       if (existingRow) {
         const existing = toPlainRecord<ArtifactRecord>(existingRow);
+        if (userId !== undefined && (Number(existing.createdById) !== userId || existing.operationId)) {
+          throw new DuHttpError(createProblem(404, 'NOT_FOUND', 'Upload not found'));
+        }
         if (existing.fileName !== fileName || existing.mimeType !== resolvedMime) {
           throw new DuHttpError(
             createProblem(
@@ -386,7 +389,17 @@ export class ArtifactStorageService {
     role?: DuArtifactRole;
     operationId?: string;
     userId?: number;
+    maxFileSizeBytes?: number;
   }): Promise<ArtifactRecord> {
+    if (params.maxFileSizeBytes !== undefined && params.buffer.length > params.maxFileSizeBytes) {
+      throw new DuHttpError(
+        createProblem(
+          413,
+          'PAYLOAD_TOO_LARGE',
+          `Payload size ${params.buffer.length} exceeds limit ${params.maxFileSizeBytes} bytes`,
+        ),
+      );
+    }
     const artifactId = crypto.randomUUID();
     const resolvedMime = (params.mimeType || mime.lookup(params.fileName) || 'application/octet-stream').toString();
     const storagePath = this.buildArtifactPath(params.tenantId, artifactId, params.fileName);

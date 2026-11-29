@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Context, Next } from '@nocobase/actions';
+import type { Database } from '@nocobase/database';
 import { koaMulter } from '@nocobase/utils';
 import { DocumentUnderstandingService } from './services/DocumentUnderstandingService';
 import { FileInput } from './services/ExternalApiClient';
@@ -13,6 +14,7 @@ interface LoggerLike {
 interface DocumentUnderstandingPluginLike {
   service: DocumentUnderstandingService;
   app: {
+    db: Database;
     logger: LoggerLike;
   };
 }
@@ -44,12 +46,24 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
     async updateConfig(ctx: Context, next: Next) {
       const { values } = ctx.action.params;
       await service.updateConfig(values);
-      ctx.body = await service.getConfig();
+      ctx.body = await service.getConfigForClient();
       await next();
     },
 
     async getHealth(ctx: Context, next: Next) {
       ctx.body = await service.getGatewayHealth();
+      await next();
+    },
+
+    async getWorkflowQueueStatus(ctx: Context, next: Next) {
+      await service.ensureInitialized();
+      ctx.body = await service.getWorkflowQueueStatus();
+      await next();
+    },
+
+    async setupWorkflowQueue(ctx: Context, next: Next) {
+      await service.ensureInitialized();
+      ctx.body = await service.setupWorkflowQueue();
       await next();
     },
 
@@ -69,46 +83,52 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
       await next();
     },
 
-    async listApiKeys(ctx: Context, next: Next) {
-      await service.ensureInitialized();
-      ctx.body = await service.orchestrator.listApiKeys();
+    async getRolePolicy(ctx: Context, next: Next) {
+      ctx.body = await service.access.getPolicy(String(ctx.action.params.roleName || ''));
+      await next();
+    },
+    async saveRolePolicy(ctx: Context, next: Next) {
+      ctx.body = await service.access.savePolicy(ctx.action.params.values);
+      await next();
+    },
+    async listLegacyProfiles(ctx: Context, next: Next) {
+      ctx.body = await service.access.legacyProfiles();
+      await next();
+    },
+    async importLegacyProfile(ctx: Context, next: Next) {
+      const values = ctx.action.params.values || {};
+      ctx.body = await service.access.importLegacyProfile(
+        Number(values.id),
+        String(values.roleName || ''),
+        values.dryRun !== false,
+      );
       await next();
     },
 
-    async issueApiKey(ctx: Context, next: Next) {
-      await service.ensureInitialized();
-      const { values } = ctx.action.params;
-      if (!isRecord(values)) {
-        ctx.throw(400, ctx.t('Invalid API key payload.', { ns: 'plugin-document-understanding' }));
-      }
-      ctx.set('Cache-Control', 'no-store');
-      ctx.body = await service.orchestrator.issueApiKey({
-        name: String(values.name || ''),
-        tenantId: typeof values.tenantId === 'string' ? values.tenantId : 'default',
-        allowedBusinesses: Array.isArray(values.allowedBusinesses) ? values.allowedBusinesses.map(String) : ['*'],
-        allowedActions: Array.isArray(values.allowedActions) ? values.allowedActions.map(String) : ['*'],
-        requestDefaults: isRecord(values.requestDefaults) ? values.requestDefaults : null,
-        lockedFields: Array.isArray(values.lockedFields) ? values.lockedFields.map(String) : null,
-        expiresAt: typeof values.expiresAt === 'string' ? values.expiresAt : null,
-        userId: ctx.state?.currentUser?.id,
+    async getMyRoles(ctx: Context, next: Next) {
+      const userId = Number(ctx.state.currentUser?.id);
+      if (!userId) service.access.fail(401, 'DU authentication is required.');
+      const roles = await plugin.app.db.getRepository('users.roles', userId).find({ fields: ['name', 'title'] });
+      const boundRole = ctx.state.authTokenRole;
+      const names = roles.map((role) => String(role.get('name'))).filter((name) => !boundRole || name === boundRole);
+      const policies = await plugin.app.db.getRepository('doc_understanding_role_policies').find({
+        filter: { roleName: { $in: names }, enabled: true },
+        fields: ['roleName', 'tenantId'],
       });
-      await next();
-    },
-
-    async revokeApiKey(ctx: Context, next: Next) {
-      await service.ensureInitialized();
-      const { filterByTk } = ctx.action.params;
-      await service.orchestrator.revokeApiKey(Number(filterByTk));
-      ctx.body = { message: 'ok' };
+      ctx.body = policies.map((row) => ({ roleName: row.get('roleName'), tenantId: row.get('tenantId') }));
       await next();
     },
 
     async listOperations(ctx: Context, next: Next) {
+      const principal = await service.access.fromContext(ctx);
+      service.access.require(principal, 'read');
       await service.ensureInitialized();
       const { filter } = ctx.action.params;
       const filterObj = isRecord(filter) ? filter : {};
+      service.access.assertTenant(principal, filterObj.tenantId);
       const res = await service.orchestrator.listOperations({
-        tenantId: typeof filterObj.tenantId === 'string' ? filterObj.tenantId : '*',
+        tenantId: principal.tenantId,
+        accessFilter: service.access.operationFilter(principal),
         state: typeof filterObj.state === 'string' ? filterObj.state : undefined,
         businessId: typeof filterObj.businessId === 'string' ? filterObj.businessId : undefined,
         action: typeof filterObj.action === 'string' ? filterObj.action : undefined,
@@ -119,11 +139,18 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
     },
 
     async getOperation(ctx: Context, next: Next) {
+      const principal = await service.access.fromContext(ctx);
+      service.access.require(principal, 'read');
       await service.ensureInitialized();
       const { filterByTk } = ctx.action.params;
-      const op = await service.orchestrator.getOperationRecordOrThrow('*', String(filterByTk));
+      await service.access.assertOperation(principal, String(filterByTk));
+      const op = await service.orchestrator.getOperationRecordOrThrow(principal.tenantId, String(filterByTk));
       ctx.body = {
         ...service.orchestrator.toOperationView(op),
+        tenantId: op.tenantId,
+        roleName: op.roleName ?? null,
+        authType: op.authType ?? null,
+        credentialFingerprint: op.credentialFingerprint ?? null,
         outputPayload: op.outputPayload ?? null,
         resultEnvelope: op.resultEnvelope ?? null,
       };
@@ -131,19 +158,30 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
     },
 
     async submitOperation(ctx: Context, next: Next) {
+      const principal = await service.access.fromContext(ctx);
+      service.access.require(principal, 'submit');
       await service.ensureInitialized();
       let payload: unknown = ctx.action.params.values;
       const uploadedArtifactIds: string[] = [];
 
       if (ctx.request.is('multipart/form-data')) {
+        service.access.require(principal, 'upload');
         await uploadOperationDocuments(ctx, async () => undefined);
         payload = ctx.request.body;
+        if (isRecord(payload)) {
+          service.access.assertTenant(principal, payload.tenantId);
+          service.access.assertBusiness(
+            principal,
+            String(payload.businessId || 'document-core'),
+            String(payload.action || 'ingest'),
+          );
+        }
         const files: unknown = (ctx.request as typeof ctx.request & { files?: unknown }).files;
         if (Array.isArray(files)) {
           for (const file of files) {
             if (isRecord(file) && Buffer.isBuffer(file.buffer)) {
               const art = await service.orchestrator.artifactStorage.createReadyArtifactFromBuffer({
-                tenantId: 'default',
+                tenantId: principal.tenantId,
                 fileName: String(file.originalname || 'document.bin'),
                 mimeType: String(file.mimetype || 'application/octet-stream'),
                 buffer: file.buffer,
@@ -158,6 +196,7 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
       if (!isRecord(payload)) {
         ctx.throw(400, ctx.t('Invalid operation payload.', { ns: 'plugin-document-understanding' }));
       }
+      service.access.assertTenant(principal, payload.tenantId);
       const businessId = String(payload.businessId || 'document-core');
       const action = String(payload.action || 'ingest');
       let inputObj: unknown = payload.input ?? {};
@@ -186,13 +225,7 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
       ];
 
       ctx.body = await service.orchestrator.submitOperation({
-        principal: {
-          kind: 'nocobase_user',
-          tenantId: typeof payload.tenantId === 'string' ? payload.tenantId : 'default',
-          userId: ctx.state?.currentUser?.id,
-          allowedBusinesses: ['*'],
-          allowedActions: ['*'],
-        },
+        principal,
         businessId,
         action,
         submission: {
@@ -200,18 +233,25 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
           artifacts: mergedArtifacts,
           documentSelection: isRecord(docSel) ? (docSel as never) : undefined,
         },
+        source: 'admin_ui',
+        ingressPath: 'docUnderstanding:submitOperation',
       });
       await next();
     },
 
     async cancelOperation(ctx: Context, next: Next) {
+      const principal = await service.access.fromContext(ctx);
+      service.access.require(principal, 'cancel');
       await service.ensureInitialized();
       const { filterByTk } = ctx.action.params;
-      ctx.body = await service.orchestrator.cancelOperation('*', String(filterByTk));
+      await service.access.assertOperation(principal, String(filterByTk), 'cancel');
+      ctx.body = await service.orchestrator.cancelOperation(principal.tenantId, String(filterByTk));
       await next();
     },
 
     async resumeOperation(ctx: Context, next: Next) {
+      const principal = await service.access.fromContext(ctx);
+      service.access.require(principal, 'resume');
       await service.ensureInitialized();
       const { filterByTk, values } = ctx.action.params;
       const body = isRecord(values) ? values : {};
@@ -220,18 +260,22 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
         | { email?: string; username?: string; nickname?: string }
         | undefined;
       const resumedBy = currentUser?.email || currentUser?.username || currentUser?.nickname;
+      await service.access.assertOperation(principal, String(filterByTk), 'resume');
       ctx.body = await service.orchestrator.resumeOperation({
-        tenantId: '*',
+        tenantId: principal.tenantId,
+        principal,
         operationId: String(filterByTk),
         waitId: typeof body.waitId === 'string' ? body.waitId : undefined,
         expectedStateVersion: body.expectedStateVersion !== undefined ? Number(body.expectedStateVersion) : undefined,
-        input,
+        input: service.access.applyDefaults(principal, input),
         resumedBy,
       });
       await next();
     },
 
     async getUsageSummary(ctx: Context, next: Next) {
+      const principal = await service.access.fromContext(ctx);
+      service.access.require(principal, 'usage');
       await service.ensureInitialized();
       const now = new Date();
       const defaultFrom = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -241,7 +285,8 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
           ? ctx.action.params.to
           : new Date(now.getTime() + 60_000).toISOString();
       ctx.body = await service.orchestrator.getUsageSummary({
-        tenantId: '*',
+        accessFilter: service.access.operationFilter(principal),
+        tenantId: principal.tenantId,
         from,
         to,
       });
@@ -299,9 +344,12 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
     },
 
     async executePipeline(ctx: Context, next: Next) {
+      const principal = await service.access.fromContext(ctx);
+      service.access.require(principal, 'executePipeline');
       let values: unknown = ctx.action.params.values;
       const multipartFiles: FileInput[] = [];
       if (ctx.request.is('multipart/form-data')) {
+        service.access.require(principal, 'upload');
         try {
           await uploadDocuments(ctx, async () => undefined);
         } catch (error: unknown) {
@@ -339,33 +387,49 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
       if (!Number.isSafeInteger(pipelineId) || pipelineId <= 0 || !isRecord(input)) {
         ctx.throw(400, ctx.t('Invalid pipeline input.', { ns: 'plugin-document-understanding' }));
       }
-      ctx.body = await service.executePipeline(pipelineId, input, multipartFiles, ctx.state?.currentUser?.id);
+      ctx.body = await service.executePipeline(pipelineId, input, multipartFiles, principal.userId, { principal });
       await next();
     },
 
     async getJobStatus(ctx: Context, next: Next) {
+      const principal = await service.access.fromContext(ctx);
+      service.access.require(principal, 'read');
       const { filterByTk } = ctx.action.params;
+      await service.access.assertJob(principal, Number(filterByTk), 'read');
       ctx.body = await service.getJobStatus(Number(filterByTk));
       await next();
     },
 
     async listJobs(ctx: Context, next: Next) {
+      const principal = await service.access.fromContext(ctx);
+      service.access.require(principal, 'read');
       const { filter } = ctx.action.params;
-      ctx.body = await service.listJobs(filter);
+      ctx.body = await service.listJobs({ $and: [filter || {}, service.access.jobFilter(principal)] });
       await next();
     },
 
     async cancelJob(ctx: Context, next: Next) {
+      const principal = await service.access.fromContext(ctx);
+      service.access.require(principal, 'cancel');
       const { filterByTk } = ctx.action.params;
+      await service.access.assertJob(principal, Number(filterByTk), 'cancel');
       ctx.body = await service.cancelJob(Number(filterByTk));
       await next();
     },
 
     async resumeJob(ctx: Context, next: Next) {
+      const principal = await service.access.fromContext(ctx);
+      service.access.require(principal, 'resume');
       const { filterByTk, values } = ctx.action.params;
       const body = isRecord(values) ? values : {};
       const currentUser = ctx.state?.currentUser as { email?: string; username?: string } | undefined;
-      ctx.body = await service.resumeJob(Number(filterByTk), body, currentUser?.email || currentUser?.username);
+      await service.access.assertJob(principal, Number(filterByTk), 'resume');
+      ctx.body = await service.resumeJob(
+        Number(filterByTk),
+        service.access.applyDefaults(principal, body),
+        currentUser?.email || currentUser?.username,
+        principal,
+      );
       await next();
     },
 

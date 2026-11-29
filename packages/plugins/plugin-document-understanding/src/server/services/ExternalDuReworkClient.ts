@@ -28,9 +28,11 @@ function sleep(ms: number): Promise<void> {
 export class ExternalDuReworkClient {
   private readonly config: ServiceConfig;
   private readonly http: AxiosInstance;
+  private readonly signal?: AbortSignal;
 
-  constructor(config: ServiceConfig) {
+  constructor(config: ServiceConfig, signal?: AbortSignal) {
     this.config = config;
+    this.signal = signal;
     this.http = axios.create({
       baseURL: config.baseUrl.replace(/\/+$/, ''),
       timeout: config.defaultTimeout || 30_000,
@@ -60,6 +62,7 @@ export class ExternalDuReworkClient {
       try {
         const res = await this.http.request<T>({
           ...reqConfig,
+          signal: reqConfig.signal ?? this.signal,
           headers: {
             ...this.buildAuthHeaders(),
             ...(reqConfig.headers || {}),

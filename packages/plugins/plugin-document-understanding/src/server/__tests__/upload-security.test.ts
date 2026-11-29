@@ -26,16 +26,30 @@ beforeAll(async () => {
   plugin = new Plugin(app, { name: 'plugin-document-understanding' });
   await plugin.beforeLoad();
   await plugin.load();
+  await app.db.sync();
   plugin.service.executePipeline = execute;
   await app.db.getRepository('roles').create({ values: { name: 'pipeline-runner', title: 'Runner' } });
   const user = await app.db
     .getRepository('users')
     .create({ values: { username: 'pipeline-runner', roles: ['pipeline-runner'] } });
+  await plugin.service.access.savePolicy({
+    roleName: 'pipeline-runner',
+    enabled: true,
+    tenantId: 'default',
+    allowedBusinesses: ['*'],
+    allowedActions: ['*'],
+    allowedPipelineIds: [1, 2],
+    requestDefaults: {},
+    lockedFields: [],
+  });
   reader = await app.agent().login(user, 'pipeline-runner');
 }, 120000);
 beforeEach(() => {
   execute.mockClear();
-  app.acl.define({ role: 'pipeline-runner', actions: { 'docUnderstanding:executePipeline': {} } });
+  app.acl.define({
+    role: 'pipeline-runner',
+    actions: { 'docUnderstandingRuntime:executePipeline': {}, 'docUnderstandingRuntime:upload': {} },
+  });
 });
 afterAll(async () => {
   await app?.destroy();
@@ -54,7 +68,13 @@ it('preserves JSON pipeline execution without files', async () => {
     .post('/docUnderstanding:executePipeline')
     .send({ pipelineId: 1, input: { text: 'Document' } });
   expect(response.status).toBe(200);
-  expect(execute).toHaveBeenCalledWith(1, { text: 'Document' }, [], expect.any(Number));
+  expect(execute).toHaveBeenCalledWith(
+    1,
+    { text: 'Document' },
+    [],
+    expect.any(Number),
+    expect.objectContaining({ principal: expect.objectContaining({ roleName: 'pipeline-runner' }) }),
+  );
 });
 
 it('accepts bytes from the actual multipart parser and parses input JSON', async () => {
@@ -79,6 +99,7 @@ it('accepts bytes from the actual multipart parser and parses input JSON', async
       },
     ],
     expect.any(Number),
+    expect.objectContaining({ principal: expect.objectContaining({ roleName: 'pipeline-runner' }) }),
   );
 });
 

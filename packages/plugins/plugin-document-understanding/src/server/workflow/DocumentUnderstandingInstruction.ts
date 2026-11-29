@@ -14,6 +14,7 @@ import {
 } from '@nocobase/plugin-workflow';
 import { parsePageRangeString, type DocumentSelection } from '../contracts/du-contracts';
 import type { DocumentUnderstandingService } from '../services/DocumentUnderstandingService';
+import type { DuPrincipal } from '../services/DuAccessService';
 import { resolveUploadFilePath } from '../services/PipelineExecutor';
 
 export interface DocumentUnderstandingNodeConfig {
@@ -85,6 +86,7 @@ export class DocumentUnderstandingWorkflowInstruction extends Instruction {
 
   private async executeConfig(
     config: DocumentUnderstandingNodeConfig,
+    principal: DuPrincipal,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const service = this.getService();
@@ -116,7 +118,10 @@ export class DocumentUnderstandingWorkflowInstruction extends Instruction {
         mimeType: '',
       }));
 
-      const { jobId } = await service.executePipeline(pipelineId, parsedInput, fileRefs);
+      const { jobId } = await service.executePipeline(pipelineId, parsedInput, fileRefs, undefined, {
+        source: 'workflow',
+        principal,
+      });
       const serviceConf = await service.getConfig();
       const deadline = Date.now() + (serviceConf.pollTimeout || 300_000);
 
@@ -147,6 +152,9 @@ export class DocumentUnderstandingWorkflowInstruction extends Instruction {
     // Default: Canonical `du-rework` Business Action execution
     const businessId = config.businessId || 'document-core';
     const action = config.action || 'extract';
+    service.access.require(principal, 'submit');
+    service.access.assertBusiness(principal, businessId, action);
+    if (fileUrls.length) service.access.require(principal, 'upload');
     applyVariantToInput(action, config.variant, parsedInput);
 
     const artifactIds: string[] = [];
@@ -157,7 +165,8 @@ export class DocumentUnderstandingWorkflowInstruction extends Instruction {
       const fileName = basename(localPath);
       const mimeType = String(mime.lookup(localPath) || 'application/octet-stream');
       const created = await service.orchestrator.artifactStorage.createReadyArtifactFromBuffer({
-        tenantId: 'default',
+        tenantId: principal.tenantId,
+        userId: principal.userId,
         fileName,
         mimeType,
         buffer: bytes,
@@ -183,12 +192,7 @@ export class DocumentUnderstandingWorkflowInstruction extends Instruction {
     }
 
     const submitted = await service.orchestrator.submitOperation({
-      principal: {
-        kind: 'nocobase_user',
-        tenantId: 'default',
-        allowedBusinesses: ['*'],
-        allowedActions: ['*'],
-      },
+      principal,
       businessId,
       action,
       submission: {
@@ -196,6 +200,8 @@ export class DocumentUnderstandingWorkflowInstruction extends Instruction {
         artifacts: artifactIds.map((artifactId) => ({ artifactId, role: 'input' })),
         documentSelection,
       },
+      source: 'workflow',
+      ingressPath: 'workflow:document-understanding',
     });
 
     const serviceConf = await service.getConfig();
@@ -203,12 +209,15 @@ export class DocumentUnderstandingWorkflowInstruction extends Instruction {
 
     while (Date.now() < deadline) {
       if (signal?.aborted) {
-        await service.orchestrator.cancelOperation('default', submitted.operationId).catch(() => undefined);
+        await service.orchestrator.cancelOperation(principal.tenantId, submitted.operationId).catch(() => undefined);
         throw new Error('Workflow execution aborted');
       }
-      const view = await service.orchestrator.waitForOperation('default', submitted.operationId, 5);
+      const view = await service.orchestrator.waitForOperation(principal.tenantId, submitted.operationId, 5);
       if (view.state === 'SUCCEEDED') {
-        const opRecord = await service.orchestrator.getOperationRecordOrThrow('default', submitted.operationId);
+        const opRecord = await service.orchestrator.getOperationRecordOrThrow(
+          principal.tenantId,
+          submitted.operationId,
+        );
         const payload = opRecord.outputPayload || {};
         return {
           operationId: submitted.operationId,
@@ -240,7 +249,8 @@ export class DocumentUnderstandingWorkflowInstruction extends Instruction {
 
     if (sync) {
       try {
-        const result = await this.executeConfig(config, options?.signal);
+        const principal = await this.getService().workflowPrincipal(node.workflowId);
+        const result = await this.executeConfig(config, principal, options?.signal);
         return { status: JOB_STATUS.RESOLVED, result };
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
@@ -264,7 +274,8 @@ export class DocumentUnderstandingWorkflowInstruction extends Instruction {
 
     const settle = async () => {
       try {
-        const result = await this.executeConfig(config, abortHandle.signal);
+        const principal = await this.getService().workflowPrincipal(node.workflowId);
+        const result = await this.executeConfig(config, principal, abortHandle.signal);
         jobDone.status = JOB_STATUS.RESOLVED;
         jobDone.result = result;
       } catch (err: unknown) {

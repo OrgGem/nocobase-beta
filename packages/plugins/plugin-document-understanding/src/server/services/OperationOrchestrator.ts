@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import * as crypto from 'crypto';
+import { DuAccessService, type DuPrincipal } from './DuAccessService';
 import { EventEmitter } from 'events';
 import { isIP } from 'net';
 import axios from 'axios';
@@ -23,20 +24,43 @@ import {
   type UsageMetrics,
   type WaitState,
 } from '../contracts/du-contracts';
-import type { DuApiKeySummary, IssuedDuApiKey, ServiceConfig, UsageSummaryView } from '../types';
+import type {
+  CompletedDomainOutcome,
+  DomainExecutionOutcome,
+  JobRunSource,
+  JobTimelineEvent,
+  ServiceConfig,
+  UsageSummaryView,
+  WaitingInputDomainOutcome,
+  WorkflowQueueAdapter,
+} from '../types';
 import { ArtifactStorageService, DuHttpError, type ArtifactRecord } from './ArtifactStorageService';
 import { BuiltinBusinessEngine } from './BuiltinBusinessEngine';
 import { ExternalDuReworkClient } from './ExternalDuReworkClient';
+import { RunHistoryLedger } from './RunHistoryLedger';
 
 const OPERATIONS_COLLECTION = 'doc_understanding_operations';
-const API_KEYS_COLLECTION = 'doc_understanding_api_keys';
 const ARTIFACTS_COLLECTION = 'doc_understanding_artifacts';
+const CHECKPOINTS_COLLECTION = 'doc_understanding_checkpoints';
 const MAX_INLINE_WEBHOOK_RESULT_BYTES = 256 * 1024; // 256 KiB per BRD Section 4.4
+const DEFAULT_OPERATION_LEASE_MS = 10 * 60 * 1000;
+const CROSS_NODE_POLL_MS = 250;
+
+export interface PrivateOperationSubmission extends SubmissionPayload {
+  _principal?: DuPrincipal;
+  _checkpoint?: Record<string, unknown>;
+  _parentJobId?: number;
+  _source?: JobRunSource;
+  _urlPrefix?: string;
+}
 
 export interface OperationRecord {
   id?: number;
   operationId: string;
   tenantId: string;
+  roleName?: string;
+  authType?: string;
+  credentialFingerprint?: string;
   businessId: string;
   businessVersion: string;
   action: string;
@@ -47,7 +71,7 @@ export interface OperationRecord {
   clientReference?: string | null;
   idempotencyKey?: string | null;
   requestFingerprint?: string | null;
-  submission: SubmissionPayload & { _checkpoint?: Record<string, unknown> };
+  submission: Partial<PrivateOperationSubmission> & Record<string, unknown>;
   progress?: OperationProgress | null;
   waitState?: WaitState | null;
   documentInputPlan?: DocumentInputPlan | null;
@@ -58,6 +82,9 @@ export interface OperationRecord {
   warnings?: string[] | null;
   errorProblem?: ProblemDetails | null;
   externalOperationId?: string | null;
+  workflowKey?: string | null;
+  workflowRevisionId?: string | null;
+  executionId?: string | null;
   deadlineAt?: Date | string | null;
   completedAt?: Date | string | null;
   createdAt?: Date | string;
@@ -65,17 +92,6 @@ export interface OperationRecord {
   ownedBy?: string | null;
   leaseExpiresAt?: Date | string | null;
   createdById?: number | null;
-}
-
-export interface ApiKeyAuthPrincipal {
-  kind: 'du_api_key' | 'nocobase_user';
-  tenantId: string;
-  userId?: number;
-  apiKeyId?: number;
-  allowedBusinesses: string[];
-  allowedActions: string[];
-  requestDefaults?: Record<string, unknown> | null;
-  lockedFields?: string[] | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -91,6 +107,27 @@ function toPlain<T>(row: unknown): T {
 
 function sha256String(input: string): string {
   return crypto.createHash('sha256').update(input, 'utf8').digest('hex');
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DuHttpError(createProblem(499, 'CANCELLED', 'Operation execution aborted')));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function isPrivateOrBlockedHost(hostname: string): boolean {
@@ -161,11 +198,14 @@ function resolveVariantFromInput(action: string, input: Record<string, unknown>)
 }
 
 export class OperationOrchestrator {
+  public readonly access: DuAccessService;
   private readonly app: Application;
   private readonly db: Database;
   public readonly artifactStorage: ArtifactStorageService;
   public readonly builtinEngine: BuiltinBusinessEngine;
+  public readonly historyLedger: RunHistoryLedger;
   private readonly getConfig: () => Promise<ServiceConfig>;
+  private readonly getWorkflowAdapter: () => WorkflowQueueAdapter | undefined;
   private readonly nodeId: string;
   private readonly stateEvents = new EventEmitter();
 
@@ -175,194 +215,40 @@ export class OperationOrchestrator {
     artifactStorage: ArtifactStorageService;
     builtinEngine: BuiltinBusinessEngine;
     getConfig: () => Promise<ServiceConfig>;
+    getWorkflowAdapter: () => WorkflowQueueAdapter | undefined;
     nodeId: string;
   }) {
     this.app = params.app;
+    this.access = new DuAccessService(params.app);
     this.db = params.db;
     this.artifactStorage = params.artifactStorage;
     this.builtinEngine = params.builtinEngine;
     this.getConfig = params.getConfig;
+    this.getWorkflowAdapter = params.getWorkflowAdapter;
     this.nodeId = params.nodeId;
+    this.historyLedger = new RunHistoryLedger(params.db, params.nodeId, params.app?.logger);
     this.stateEvents.setMaxListeners(200);
   }
 
-  /* ─── Gateway API Key Management (Profile-scoped, SHA-256 hashed) ─── */
-
-  async issueApiKey(params: {
-    name: string;
-    tenantId?: string;
-    allowedBusinesses?: string[];
-    allowedActions?: string[];
-    requestDefaults?: Record<string, unknown> | null;
-    lockedFields?: string[] | null;
-    expiresAt?: string | Date | null;
-    userId?: number;
-  }): Promise<IssuedDuApiKey> {
-    if (!params.name || !params.name.trim()) {
-      throw new DuHttpError(createProblem(422, 'INVALID_SCHEMA', 'API key name is required'));
-    }
-    const rawRandom = crypto.randomBytes(24).toString('hex');
-    const rawKey = `du_live_${rawRandom}`;
-    const keyPrefix = rawKey.slice(0, 16);
-    const keyHash = sha256String(rawKey);
-    const tenantId = (params.tenantId || 'default').trim() || 'default';
-    const allowedBusinesses =
-      Array.isArray(params.allowedBusinesses) && params.allowedBusinesses.length > 0
-        ? params.allowedBusinesses.map(String)
-        : ['*'];
-    const allowedActions =
-      Array.isArray(params.allowedActions) && params.allowedActions.length > 0
-        ? params.allowedActions.map(String)
-        : ['*'];
-
-    const created = await this.db.getRepository(API_KEYS_COLLECTION).create({
-      values: {
-        name: params.name.trim(),
-        keyPrefix,
-        keyHash,
-        tenantId,
-        allowedBusinesses,
-        allowedActions,
-        requestDefaults: params.requestDefaults ?? null,
-        lockedFields: params.lockedFields ?? null,
-        status: 'active',
-        expiresAt: params.expiresAt ?? null,
-        createdById: params.userId ?? null,
-      },
-    });
-    const record = toPlain<DuApiKeySummary & { id: number }>(created);
-    return {
-      id: record.id,
-      name: record.name,
-      keyPrefix,
-      tenantId,
-      allowedBusinesses,
-      allowedActions,
-      requestDefaults: record.requestDefaults ?? null,
-      lockedFields: record.lockedFields ?? null,
-      status: 'active',
-      expiresAt: record.expiresAt ?? null,
-      lastUsedAt: null,
-      createdAt: record.createdAt,
-      rawKey,
-    };
-  }
-
-  async listApiKeys(): Promise<DuApiKeySummary[]> {
-    const rows = await this.db.getRepository(API_KEYS_COLLECTION).find({
-      sort: ['-createdAt'],
-    });
-    return rows.map((row: unknown) => {
-      const plain = toPlain<DuApiKeySummary & { keyHash?: string }>(row);
-      const { keyHash: _omitted, ...safe } = plain;
-      return safe;
-    });
-  }
-
-  async revokeApiKey(id: number): Promise<void> {
-    await this.db.getRepository(API_KEYS_COLLECTION).update({
-      filterByTk: id,
-      values: { status: 'revoked' },
-    });
-  }
-
-  async authenticateRawApiKey(rawKey: string): Promise<ApiKeyAuthPrincipal> {
-    const trimmed = rawKey.trim();
-    if (!trimmed) {
-      throw new DuHttpError(createProblem(401, 'UNAUTHENTICATED', 'Missing x-api-key header'));
-    }
-    const keyHash = sha256String(trimmed);
-    const repo = this.db.getRepository(API_KEYS_COLLECTION);
-    const row = await repo.findOne({ filter: { keyHash } });
-    if (!row) {
-      throw new DuHttpError(createProblem(401, 'UNAUTHENTICATED', 'Invalid API key'));
-    }
-    const record = toPlain<{
-      id: number;
-      tenantId: string;
-      status: string;
-      expiresAt?: string | Date | null;
-      allowedBusinesses?: string[];
-      allowedActions?: string[];
-      requestDefaults?: Record<string, unknown> | null;
-      lockedFields?: string[] | null;
-      createdById?: number | null;
-    }>(row);
-
-    if (record.status !== 'active') {
-      throw new DuHttpError(createProblem(401, 'UNAUTHENTICATED', 'API key has been revoked'));
-    }
-    if (record.expiresAt && new Date(record.expiresAt).getTime() <= Date.now()) {
-      throw new DuHttpError(createProblem(401, 'UNAUTHENTICATED', 'API key has expired'));
-    }
-
-    try {
-      await repo.update({
-        filterByTk: record.id,
-        values: { lastUsedAt: new Date() },
-      });
-    } catch {
-      // Non-fatal metadata update
-    }
-
-    return {
-      kind: 'du_api_key',
-      apiKeyId: record.id,
-      tenantId: record.tenantId || 'default',
-      userId: record.createdById ?? undefined,
-      allowedBusinesses: Array.isArray(record.allowedBusinesses) ? record.allowedBusinesses : ['*'],
-      allowedActions: Array.isArray(record.allowedActions) ? record.allowedActions : ['*'],
-      requestDefaults: record.requestDefaults ?? null,
-      lockedFields: record.lockedFields ?? null,
-    };
-  }
-
-  private assertActionPermitted(principal: ApiKeyAuthPrincipal, businessId: string, action: string): void {
-    const bizOk = principal.allowedBusinesses.includes('*') || principal.allowedBusinesses.includes(businessId);
-    const actOk =
-      principal.allowedActions.includes('*') ||
-      principal.allowedActions.includes(action) ||
-      principal.allowedActions.includes(`${businessId}:${action}`);
-    if (!bizOk || !actOk) {
+  private requireWorkflowAdapter(correlationId?: string): WorkflowQueueAdapter {
+    const adapter = this.getWorkflowAdapter();
+    if (!adapter) {
       throw new DuHttpError(
         createProblem(
-          403,
-          'PERMISSION_DENIED',
-          `API key profile does not grant permission for ${businessId}/${action}`,
+          503,
+          'WORKFLOW_QUEUE_UNAVAILABLE',
+          'NocoBase Workflow Queue plugin (plugin-workflow-document-understanding) is not active or provisioned',
+          { correlationId },
         ),
       );
     }
+    return adapter;
   }
 
-  private applyProfilePolicyToInput(
-    principal: ApiKeyAuthPrincipal,
-    callerInput: Record<string, unknown>,
-  ): Record<string, unknown> {
-    const defaults = isRecord(principal.requestDefaults) ? principal.requestDefaults : {};
-    const locked = Array.isArray(principal.lockedFields) ? principal.lockedFields : [];
-
-    for (const lockedKey of locked) {
-      if (
-        Object.prototype.hasOwnProperty.call(callerInput, lockedKey) &&
-        Object.prototype.hasOwnProperty.call(defaults, lockedKey) &&
-        JSON.stringify(callerInput[lockedKey]) !== JSON.stringify(defaults[lockedKey])
-      ) {
-        throw new DuHttpError(
-          createProblem(403, 'PERMISSION_DENIED', `Parameter "${lockedKey}" is locked by profile policy`),
-        );
-      }
-    }
-
-    return {
-      ...defaults,
-      ...callerInput,
-    };
-  }
-
-  /* ─── Canonical Operation Submission & Execution ─────────────────── */
+  /* ─── Canonical Operation Submission & NocoBase Workflow Queue Dispatch ─── */
 
   async submitOperation(params: {
-    principal: ApiKeyAuthPrincipal;
+    principal: DuPrincipal;
     businessId: string;
     action: string;
     submission: SubmissionPayload;
@@ -370,6 +256,10 @@ export class OperationOrchestrator {
     correlationId?: string;
     urlPrefix?: string;
     waitCompletionMs?: number;
+    source?: JobRunSource;
+    ingressPath?: string;
+    parentJobId?: number;
+    stepLabel?: string;
   }): Promise<{
     httpStatus: 200 | 202;
     operationId: string;
@@ -381,7 +271,8 @@ export class OperationOrchestrator {
   }> {
     const { principal, businessId, action, submission, idempotencyKey, urlPrefix = '/api/du/v1' } = params;
     const businessVersion = resolveBusinessVersion(businessId);
-    this.assertActionPermitted(principal, businessId, action);
+    this.access.require(principal, 'submit');
+    this.access.assertBusiness(principal, businessId, action);
 
     if (!isRecord(submission) || !isRecord(submission.input)) {
       throw new DuHttpError(
@@ -395,7 +286,7 @@ export class OperationOrchestrator {
       assertSafeOutboundCallbackUrl(submission.callback.url);
     }
 
-    const effectiveInput = this.applyProfilePolicyToInput(principal, submission.input);
+    const effectiveInput = this.access.applyDefaults(principal, submission.input);
     const correlationId = (params.correlationId || crypto.randomUUID()).trim();
     const fingerprint = sha256String(
       JSON.stringify({
@@ -415,6 +306,7 @@ export class OperationOrchestrator {
       });
       if (existingRow) {
         const existing = toPlain<OperationRecord>(existingRow);
+        this.access.assertBusiness(principal, existing.businessId, existing.action);
         if (existing.requestFingerprint && existing.requestFingerprint !== fingerprint) {
           throw new DuHttpError(
             createProblem(
@@ -453,7 +345,6 @@ export class OperationOrchestrator {
       );
     }
 
-    // Validate all input artifacts belong to tenant & are READY, and build DI-06 DocumentInputPlan
     const resolvedArtifacts: ArtifactRecord[] = [];
     for (const ref of artifactRefs) {
       if (!ref || typeof ref.artifactId !== 'string') {
@@ -461,6 +352,7 @@ export class OperationOrchestrator {
           createProblem(422, 'INVALID_SCHEMA', 'Each artifact reference must specify artifactId', { correlationId }),
         );
       }
+      await this.access.assertArtifact(principal, ref.artifactId);
       const record = await this.artifactStorage.getArtifactOrThrow(principal.tenantId, ref.artifactId);
       if (record.state !== 'READY') {
         throw new DuHttpError(
@@ -482,39 +374,70 @@ export class OperationOrchestrator {
       resolvedArtifacts.push(record);
     }
 
+    const adapter = this.requireWorkflowAdapter(correlationId);
+    const dispatch = await adapter.prepareOperationDispatch().catch((err: unknown) => {
+      if (err instanceof DuHttpError) throw err;
+      throw new DuHttpError(
+        createProblem(
+          503,
+          'WORKFLOW_QUEUE_UNAVAILABLE',
+          err instanceof Error ? err.message : 'Managed operation workflow is unavailable',
+          { correlationId },
+        ),
+      );
+    });
+
     const documentInputPlan = this.buildDocumentInputPlan(resolvedArtifacts, submission);
     const operationId = crypto.randomUUID();
     const deadlineMs = config.pollTimeout || 300_000;
     const deadlineAt = new Date(Date.now() + deadlineMs);
+    const variant = resolveVariantFromInput(action, effectiveInput) ?? null;
+    const runSource: JobRunSource =
+      params.source || (principal.kind === 'nocobase_api_key' ? 'public_api' : 'admin_ui');
 
-    await opsRepo.create({
+    const privateSubmission: PrivateOperationSubmission = {
+      input: effectiveInput,
+      artifacts: submission.artifacts,
+      documentSelection: submission.documentSelection,
+      sourceUrl: submission.sourceUrl,
+      callback: submission.callback,
+      clientReference: submission.clientReference,
+      _principal: principal,
+      _parentJobId: params.parentJobId,
+      _source: runSource,
+      _urlPrefix: urlPrefix,
+    };
+
+    // Persist private submission checkpoint & unified history row BEFORE creating the trigger row
+    // so `executions.context.data` never stores sensitive document inputs/callbacks and history exists before worker claim.
+    await this.db.getRepository(CHECKPOINTS_COLLECTION).create({
       values: {
-        operationId,
-        tenantId: principal.tenantId,
-        businessId,
-        businessVersion,
-        action,
-        variant: resolveVariantFromInput(action, effectiveInput) ?? null,
-        state: 'ACCEPTED',
-        stateVersion: 1,
-        correlationId,
-        clientReference: submission.clientReference ?? null,
-        idempotencyKey: idempotencyKey?.trim() || null,
-        requestFingerprint: fingerprint,
-        submission: {
-          ...submission,
-          input: effectiveInput,
-        },
-        progress: { percent: 0, message: 'ACCEPTED' },
-        documentInputPlan,
-        deadlineAt,
-        ownedBy: this.nodeId,
-        leaseExpiresAt: new Date(Date.now() + 10 * 60 * 1000),
-        createdById: principal.userId ?? null,
+        scopeType: 'operation',
+        scopeId: operationId,
+        stepKey: 'input',
+        status: 'completed',
+        payload: privateSubmission,
       },
     });
 
-    // Attach operationId to input artifacts that don't have one yet
+    await this.historyLedger.recordOperationStart({
+      operationId,
+      principal,
+      source: runSource,
+      ingressPath: params.ingressPath,
+      parentJobId: params.parentJobId,
+      stepLabel: params.stepLabel,
+      businessId,
+      action,
+      variant,
+      engineMode: config.engineMode || 'builtin',
+      correlationId,
+      workflowKey: dispatch.workflowKey,
+      workflowRevisionId: dispatch.workflowRevisionId,
+      input: effectiveInput,
+      artifacts: resolvedArtifacts,
+    });
+
     if (resolvedArtifacts.length > 0) {
       await this.db.getRepository(ARTIFACTS_COLLECTION).update({
         filter: {
@@ -526,9 +449,40 @@ export class OperationOrchestrator {
       });
     }
 
-    const executionPromise = this.runOperationInBackground(operationId, resolvedArtifacts, urlPrefix);
-    executionPromise.catch((err) => {
-      this.app.logger?.error?.(`Document Understanding operation ${operationId} background failure`, err);
+    // Creating this row triggers NocoBase's managed `workflow-du-operation-managed` Collection Trigger!
+    await opsRepo.create({
+      values: {
+        operationId,
+        tenantId: principal.tenantId,
+        roleName: principal.roleName,
+        authType: principal.kind,
+        credentialFingerprint: principal.credentialFingerprint,
+        businessId,
+        businessVersion,
+        action,
+        variant,
+        state: 'ACCEPTED',
+        stateVersion: 1,
+        correlationId,
+        clientReference: submission.clientReference ?? null,
+        idempotencyKey: idempotencyKey?.trim() || null,
+        requestFingerprint: fingerprint,
+        workflowKey: dispatch.workflowKey,
+        workflowRevisionId: dispatch.workflowRevisionId,
+        submission: {
+          artifactCount: resolvedArtifacts.length,
+          inputKeys: Object.keys(effectiveInput),
+          hasCallback: Boolean(submission.callback?.url),
+          ...(params.parentJobId ? { _parentJobId: params.parentJobId } : {}),
+          _source: runSource,
+        },
+        progress: { percent: 0, message: 'ACCEPTED' },
+        documentInputPlan,
+        deadlineAt,
+        ownedBy: this.nodeId,
+        leaseExpiresAt: new Date(Date.now() + DEFAULT_OPERATION_LEASE_MS),
+        createdById: principal.userId ?? null,
+      },
     });
 
     if (params.waitCompletionMs && params.waitCompletionMs > 0) {
@@ -593,214 +547,165 @@ export class OperationOrchestrator {
     };
   }
 
-  private async runOperationInBackground(
-    operationId: string,
-    preloadedArtifacts?: ArtifactRecord[],
-    urlPrefix = '/api/du/v1',
-    resumedInput?: Record<string, unknown>,
-  ): Promise<void> {
-    const opsRepo = this.db.getRepository(OPERATIONS_COLLECTION);
-    const row = await opsRepo.findOne({ filter: { operationId } });
-    if (!row) return;
-    const op = toPlain<OperationRecord>(row);
+  async getPrivateSubmission(operationId: string): Promise<PrivateOperationSubmission> {
+    const cpRow = await this.db.getRepository(CHECKPOINTS_COLLECTION).findOne({
+      filter: { scopeType: 'operation', scopeId: operationId, stepKey: 'input' },
+    });
+    if (cpRow) {
+      const plain = toPlain<{ payload?: unknown }>(cpRow);
+      if (isRecord(plain.payload)) {
+        return {
+          input: isRecord(plain.payload.input) ? plain.payload.input : {},
+          ...(plain.payload as Partial<PrivateOperationSubmission>),
+        };
+      }
+    }
+    const op = await this.getOperationRecordOrThrow('*', operationId);
+    return {
+      input: isRecord(op.submission?.input) ? op.submission.input : {},
+      ...(op.submission as Partial<PrivateOperationSubmission>),
+    };
+  }
 
-    if (TERMINAL_OPERATION_STATES.has(op.state)) return;
-    if (op.state === 'CANCEL_REQUESTED') {
-      await this.transitionOperation(operationId, {
-        state: 'CANCELLED',
-        progress: { percent: 100, message: 'CANCELLED' },
-        completedAt: new Date(),
-      });
+  private async syncJobForOperation(
+    op: OperationRecord,
+    privateSub: PrivateOperationSubmission,
+    events: JobTimelineEvent[],
+    standalonePatch: Record<string, unknown> = {},
+  ): Promise<void> {
+    const parentJobId = privateSub._parentJobId ?? op.submission?._parentJobId;
+    if (parentJobId) {
+      await this.historyLedger.appendTimelineByJobId(
+        parentJobId,
+        events,
+        standalonePatch.warnings ? { warnings: standalonePatch.warnings } : {},
+      );
       return;
     }
+    await this.historyLedger.appendTimelineByOperationId(op.operationId, events, standalonePatch);
+  }
+
+  /* ─── Domain Execution Methods Called by `plugin-workflow-document-understanding` ─── */
+
+  async markOperationRunning(operationId: string, executionId: string): Promise<void> {
+    const op = await this.getOperationRecordOrThrow('*', operationId);
+    if (TERMINAL_OPERATION_STATES.has(op.state)) return;
+    const privateSub = await this.getPrivateSubmission(operationId);
+    const nowIso = new Date().toISOString();
+
+    await this.syncJobForOperation(
+      op,
+      privateSub,
+      [
+        {
+          at: nowIso,
+          stage: 'workflow_queue',
+          status: 'info',
+          message: `Claimed by NocoBase Workflow execution #${executionId}`,
+          meta: { executionId, workflowRevisionId: op.workflowRevisionId },
+        },
+      ],
+      {
+        status: 'running',
+        executionId,
+        ownedBy: this.nodeId,
+        leaseExpiresAt: new Date(Date.now() + DEFAULT_OPERATION_LEASE_MS),
+      },
+    );
 
     await this.transitionOperation(operationId, {
       state: 'RUNNING',
+      executionId,
       progress: { percent: 10, message: 'RUNNING' },
       ownedBy: this.nodeId,
-      leaseExpiresAt: new Date(Date.now() + 10 * 60 * 1000),
+      leaseExpiresAt: new Date(Date.now() + DEFAULT_OPERATION_LEASE_MS),
     });
-
-    const config = await this.getConfig();
-    const artifacts =
-      preloadedArtifacts ??
-      (await Promise.all(
-        (op.submission.artifacts || []).map((ref) =>
-          this.artifactStorage.getArtifactOrThrow(op.tenantId, ref.artifactId),
-        ),
-      ));
-
-    try {
-      const shouldUseExternalGateway =
-        config.engineMode === 'du_rework' ||
-        (config.engineMode === 'hybrid' &&
-          !this.builtinEngine.resolveAiManager() &&
-          Boolean(config.baseUrl) &&
-          config.baseUrl !== 'http://localhost:8000');
-
-      if (shouldUseExternalGateway) {
-        await this.executeViaExternalGateway(op, artifacts, config, urlPrefix, resumedInput);
-        return;
-      }
-
-      const planItems = op.documentInputPlan?.items || [];
-      const outcome = await this.builtinEngine.execute({
-        operationId,
-        tenantId: op.tenantId,
-        businessId: op.businessId,
-        action: op.action,
-        input: op.submission.input,
-        artifacts,
-        planItems,
-        config,
-        resumedInput,
-        checkpointData: op.submission._checkpoint,
-        userId: op.createdById ?? undefined,
-        onProgress: async (percent, message) => {
-          await opsRepo.update({
-            filter: { operationId },
-            values: { progress: { percent, message } },
-          });
-        },
-      });
-
-      // Re-read to check if cancel was requested mid-flight
-      const refreshedRow = await opsRepo.findOne({ filter: { operationId } });
-      const refreshed = refreshedRow ? toPlain<OperationRecord>(refreshedRow) : op;
-      if (refreshed.state === 'CANCEL_REQUESTED') {
-        await this.transitionOperation(operationId, {
-          state: 'CANCELLED',
-          progress: { percent: 100, message: 'CANCELLED' },
-          completedAt: new Date(),
-        });
-        await this.dispatchCallbackIfConfigured(operationId, urlPrefix);
-        return;
-      }
-
-      if (outcome.kind === 'waiting_input') {
-        await this.transitionOperation(operationId, {
-          state: 'WAITING_INPUT',
-          progress: { percent: 50, message: 'WAITING_INPUT' },
-          waitState: outcome.waitState,
-          usage: outcome.usage,
-          submission: {
-            ...op.submission,
-            _checkpoint: outcome.checkpointData,
-          },
-          leaseExpiresAt: null,
-        });
-        await this.dispatchCallbackIfConfigured(operationId, urlPrefix);
-        return;
-      }
-
-      const outputArtifact = await this.artifactStorage.createJsonOutputArtifact({
-        tenantId: op.tenantId,
-        operationId,
-        payload: outcome.outputPayload,
-        userId: op.createdById ?? undefined,
-      });
-
-      const planDigest = `sha256:${sha256String(JSON.stringify(op.documentInputPlan || {}))}`;
-      const coverageOutcomes = outcome.coverageOutcomes.map((item) => ({
-        ...item,
-        outputRefs: item.outputRefs.length > 0 ? item.outputRefs : [outputArtifact.artifactId],
-      }));
-      const coverageStatus = coverageOutcomes.some((c) => c.status === 'failed') ? 'failed' : 'complete';
-      const documentInputCoverage: DocumentInputCoverage = {
-        kind: 'coverageReport',
-        schemaVersion: 1,
-        planDigest,
-        status: coverageStatus,
-        outcomes: coverageOutcomes,
-      };
-
-      // DI-06 strict invariant: partial coverage failure fails the operation
-      if (coverageStatus === 'failed') {
-        throw new DuHttpError(
-          createProblem(422, 'INCOMPLETE_DOCUMENT_COVERAGE', 'One or more selected document pages failed processing'),
-        );
-      }
-
-      const envelopeArtifacts: ArtifactEnvelopeItem[] = [
-        ...artifacts.map((a) => ({
-          artifactId: a.artifactId,
-          role: a.role,
-          fileName: a.fileName,
-          mimeType: a.mimeType,
-          sizeBytes: a.sizeBytes,
-          hashSha256: a.hashSha256 || '',
-          download: `${urlPrefix}/artifacts/${a.artifactId}/download`,
-        })),
-        {
-          artifactId: outputArtifact.artifactId,
-          role: 'output',
-          fileName: outputArtifact.fileName,
-          mimeType: outputArtifact.mimeType,
-          sizeBytes: outputArtifact.sizeBytes,
-          hashSha256: outputArtifact.hashSha256 || '',
-          download: `${urlPrefix}/artifacts/${outputArtifact.artifactId}/download`,
-        },
-        ...outcome.extraOutputArtifacts.map((extra) => ({
-          artifactId: extra.artifactId,
-          role: 'output' as const,
-          fileName: extra.fileName,
-          mimeType: extra.mimeType,
-          sizeBytes: extra.sizeBytes,
-          hashSha256: extra.hashSha256 || '',
-          download: `${urlPrefix}/artifacts/${extra.artifactId}/download`,
-        })),
-      ];
-
-      const resultEnvelope: ResultEnvelope = {
-        schemaVersion: '1',
-        data: {
-          resultRef: `artifact://${outputArtifact.artifactId}`,
-        },
-        artifacts: envelopeArtifacts,
-        usage: outcome.usage,
-        warnings: outcome.warnings,
-      };
-
-      await this.transitionOperation(operationId, {
-        state: 'SUCCEEDED',
-        progress: { percent: 100, message: 'SUCCEEDED' },
-        documentInputCoverage,
-        resultEnvelope,
-        outputPayload: outcome.outputPayload,
-        usage: outcome.usage,
-        warnings: outcome.warnings,
-        waitState: null,
-        completedAt: new Date(),
-        leaseExpiresAt: null,
-      });
-
-      await this.dispatchCallbackIfConfigured(operationId, urlPrefix);
-    } catch (err: unknown) {
-      const problem =
-        err instanceof DuHttpError
-          ? err.problem
-          : createProblem(500, 'INTERNAL_ERROR', err instanceof Error ? err.message : String(err), {
-              correlationId: op.correlationId ?? undefined,
-            });
-      await this.transitionOperation(operationId, {
-        state: 'FAILED',
-        progress: { percent: 100, message: problem.title },
-        errorProblem: problem,
-        completedAt: new Date(),
-        leaseExpiresAt: null,
-      });
-      await this.dispatchCallbackIfConfigured(operationId, urlPrefix);
-    }
   }
 
-  private async executeViaExternalGateway(
+  async executeOperationDomain(params: {
+    operationId: string;
+    resumedInput?: Record<string, unknown>;
+    checkpointData?: Record<string, unknown>;
+    signal?: AbortSignal;
+  }): Promise<DomainExecutionOutcome> {
+    const stepStartMs = Date.now();
+    const op = await this.getOperationRecordOrThrow('*', params.operationId);
+    const privateSub = await this.getPrivateSubmission(params.operationId);
+    const config = await this.getConfig();
+    const opsRepo = this.db.getRepository(OPERATIONS_COLLECTION);
+
+    const artifacts = await Promise.all(
+      (privateSub.artifacts || []).map((ref) => this.artifactStorage.getArtifactOrThrow(op.tenantId, ref.artifactId)),
+    );
+
+    const shouldUseExternalGateway =
+      config.engineMode === 'du_rework' ||
+      (config.engineMode === 'hybrid' &&
+        !this.builtinEngine.resolveAiManager() &&
+        Boolean(config.baseUrl) &&
+        config.baseUrl !== 'http://localhost:8000');
+
+    if (shouldUseExternalGateway) {
+      return this.executeExternalDomainStep(op, privateSub, artifacts, config, stepStartMs, params);
+    }
+
+    const planItems = op.documentInputPlan?.items || [];
+    const outcome = await this.builtinEngine.execute({
+      operationId: params.operationId,
+      tenantId: op.tenantId,
+      businessId: op.businessId,
+      action: op.action,
+      input: privateSub.input,
+      artifacts,
+      planItems,
+      config,
+      resumedInput: params.resumedInput,
+      checkpointData: params.checkpointData,
+      principal: privateSub._principal,
+      userId: op.createdById ?? undefined,
+      signal: params.signal,
+      onProgress: async (percent, message) => {
+        await opsRepo.update({
+          filter: { operationId: params.operationId },
+          values: { progress: { percent, message } },
+        });
+      },
+    });
+
+    const durationMs = Math.max(0, Date.now() - stepStartMs);
+    if (outcome.kind === 'waiting_input') {
+      return {
+        kind: 'waiting_input',
+        waitState: outcome.waitState,
+        checkpointData: outcome.checkpointData,
+        usage: outcome.usage,
+        durationMs,
+      };
+    }
+
+    return {
+      kind: 'completed',
+      outputPayload: outcome.outputPayload,
+      extraOutputArtifactIds: outcome.extraOutputArtifacts.map((a) => a.artifactId),
+      coverageOutcomes: outcome.coverageOutcomes,
+      usage: outcome.usage,
+      warnings: outcome.warnings,
+      durationMs,
+    };
+  }
+
+  private async executeExternalDomainStep(
     op: OperationRecord,
+    privateSub: PrivateOperationSubmission,
     artifacts: ArtifactRecord[],
     config: ServiceConfig,
-    urlPrefix: string,
-    resumedInput?: Record<string, unknown>,
-  ): Promise<void> {
-    const client = new ExternalDuReworkClient(config);
+    stepStartMs: number,
+    params: {
+      resumedInput?: Record<string, unknown>;
+      signal?: AbortSignal;
+    },
+  ): Promise<DomainExecutionOutcome> {
+    const client = new ExternalDuReworkClient(config, params.signal);
     let remoteOpId = op.externalOperationId || undefined;
 
     if (!remoteOpId) {
@@ -813,10 +718,10 @@ export class OperationOrchestrator {
       const submitted = await client.submitAction({
         businessId: op.businessId,
         action: op.action,
-        input: op.submission.input,
+        input: privateSub.input,
         artifacts: remoteRefs,
-        documentSelection: op.submission.documentSelection,
-        sourceUrl: op.submission.sourceUrl,
+        documentSelection: privateSub.documentSelection,
+        sourceUrl: privateSub.sourceUrl,
         clientReference: op.clientReference ?? undefined,
         correlationId: op.correlationId ?? undefined,
         idempotencyKey: `proxy-${op.operationId}`,
@@ -826,90 +731,354 @@ export class OperationOrchestrator {
         filter: { operationId: op.operationId },
         values: { externalOperationId: remoteOpId },
       });
-    } else if (resumedInput && op.waitState) {
+    } else if (params.resumedInput && op.waitState) {
       await client.resumeOperation(remoteOpId, {
         waitId: op.waitState.waitId,
         expectedStateVersion: op.stateVersion,
-        input: resumedInput,
+        input: params.resumedInput,
       });
     }
 
-    const startTime = Date.now();
     const timeoutMs = config.pollTimeout || 300_000;
     const pollIntervalMs = config.pollInterval || 3_000;
 
-    while (Date.now() - startTime < timeoutMs) {
+    while (Date.now() - stepStartMs < timeoutMs) {
+      if (params.signal?.aborted) {
+        throw new DuHttpError(createProblem(499, 'CANCELLED', 'Operation execution aborted'));
+      }
       const remoteView = await client.getOperation(remoteOpId);
       if (remoteView.state === 'WAITING_INPUT') {
-        await this.transitionOperation(op.operationId, {
-          state: 'WAITING_INPUT',
-          progress: remoteView.progress || { percent: 50, message: 'WAITING_INPUT' },
+        return {
+          kind: 'waiting_input',
           waitState: remoteView.wait || { waitId: 'external-wait' },
-          leaseExpiresAt: null,
-        });
-        await this.dispatchCallbackIfConfigured(op.operationId, urlPrefix);
-        return;
+          checkpointData: { remoteOperationId: remoteOpId },
+          usage: remoteView.usage || {
+            inputTokens: 0,
+            outputTokens: 0,
+            costMicrousd: 0,
+            costStatus: 'final',
+            model: 'external-du-rework',
+            provider: config.baseUrl,
+            measurement: 'measured',
+          },
+          durationMs: Math.max(0, Date.now() - stepStartMs),
+          externalOperationId: remoteOpId,
+        };
       }
       if (remoteView.state === 'SUCCEEDED') {
         const { envelope, outputPayload } = await client.fetchResultAndPayload(remoteOpId);
-        const localOutputArtifact = await this.artifactStorage.createJsonOutputArtifact({
-          tenantId: op.tenantId,
-          operationId: op.operationId,
-          payload: outputPayload,
-          userId: op.createdById ?? undefined,
-        });
-        const localEnvelope: ResultEnvelope = {
-          schemaVersion: '1',
-          data: { resultRef: `artifact://${localOutputArtifact.artifactId}` },
-          artifacts: [
-            {
-              artifactId: localOutputArtifact.artifactId,
-              role: 'output',
-              fileName: localOutputArtifact.fileName,
-              mimeType: localOutputArtifact.mimeType,
-              sizeBytes: localOutputArtifact.sizeBytes,
-              hashSha256: localOutputArtifact.hashSha256 || '',
-              download: `${urlPrefix}/artifacts/${localOutputArtifact.artifactId}/download`,
-            },
-          ],
-          usage: envelope.usage,
-          warnings: envelope.warnings || [],
-        };
-        await this.transitionOperation(op.operationId, {
-          state: 'SUCCEEDED',
-          progress: { percent: 100, message: 'SUCCEEDED' },
-          documentInputCoverage: remoteView.documentInputCoverage ?? null,
-          resultEnvelope: localEnvelope,
+        return {
+          kind: 'completed',
           outputPayload,
+          extraOutputArtifactIds: [],
+          coverageOutcomes: remoteView.documentInputCoverage?.outcomes || [],
           usage: envelope.usage,
           warnings: envelope.warnings || [],
-          completedAt: new Date(),
-          leaseExpiresAt: null,
-        });
-        await this.dispatchCallbackIfConfigured(op.operationId, urlPrefix);
-        return;
+          durationMs: Math.max(0, Date.now() - stepStartMs),
+          externalOperationId: remoteOpId,
+        };
       }
       if (['FAILED', 'CANCELLED', 'TIMED_OUT'].includes(remoteView.state)) {
-        await this.transitionOperation(op.operationId, {
-          state: remoteView.state,
-          progress: { percent: 100, message: remoteView.state },
-          errorProblem:
-            remoteView.error || createProblem(500, remoteView.state, `Remote operation ended as ${remoteView.state}`),
-          completedAt: new Date(),
-          leaseExpiresAt: null,
-        });
-        await this.dispatchCallbackIfConfigured(op.operationId, urlPrefix);
-        return;
+        const errProb =
+          remoteView.error || createProblem(500, remoteView.state, `Remote operation ended as ${remoteView.state}`);
+        throw new DuHttpError(errProb);
       }
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      await sleepWithSignal(pollIntervalMs, params.signal);
     }
 
-    await this.transitionOperation(op.operationId, {
-      state: 'TIMED_OUT',
-      progress: { percent: 100, message: 'TIMED_OUT' },
-      errorProblem: createProblem(504, 'TIMED_OUT', 'External gateway polling timed out'),
-      completedAt: new Date(),
+    throw new DuHttpError(createProblem(504, 'TIMED_OUT', 'External gateway polling timed out'));
+  }
+
+  async markOperationWaitingInput(params: {
+    operationId: string;
+    outcome: WaitingInputDomainOutcome;
+    urlPrefix?: string;
+  }): Promise<void> {
+    const op = await this.getOperationRecordOrThrow('*', params.operationId);
+    if (TERMINAL_OPERATION_STATES.has(op.state)) return;
+    const privateSub = await this.getPrivateSubmission(params.operationId);
+    const urlPrefix = params.urlPrefix || privateSub._urlPrefix || '/api/du/v1';
+    const nowIso = new Date().toISOString();
+
+    await this.syncJobForOperation(
+      op,
+      privateSub,
+      [
+        {
+          at: nowIso,
+          stage: 'ai_or_gateway_execution',
+          status: 'success',
+          message: `Executed via ${params.outcome.usage.provider || 'builtin'} / ${params.outcome.usage.model}`,
+          durationMs: params.outcome.durationMs,
+          meta: { usage: params.outcome.usage },
+        },
+        {
+          at: nowIso,
+          stage: 'human_in_the_loop',
+          status: 'warning',
+          message: params.outcome.waitState.prompt || `Waiting for human approval (${params.outcome.waitState.waitId})`,
+          meta: { waitId: params.outcome.waitState.waitId },
+        },
+      ],
+      {
+        status: 'waiting_input',
+        waitState: params.outcome.waitState,
+        usage: params.outcome.usage,
+        leaseExpiresAt: null,
+      },
+    );
+
+    await this.transitionOperation(params.operationId, {
+      state: 'WAITING_INPUT',
+      progress: { percent: 50, message: 'WAITING_INPUT' },
+      waitState: params.outcome.waitState,
+      usage: params.outcome.usage,
       leaseExpiresAt: null,
+    });
+
+    await this.dispatchCallbackIfConfigured(params.operationId, privateSub, urlPrefix);
+    await this.getWorkflowAdapter()?.onOperationSettled({
+      operationId: params.operationId,
+      parentJobId: privateSub._parentJobId,
+      state: 'WAITING_INPUT',
+    });
+  }
+
+  async finalizeOperationCompleted(params: {
+    operationId: string;
+    outcome: CompletedDomainOutcome;
+    urlPrefix?: string;
+  }): Promise<void> {
+    const op = await this.getOperationRecordOrThrow('*', params.operationId);
+    if (TERMINAL_OPERATION_STATES.has(op.state)) return;
+    const privateSub = await this.getPrivateSubmission(params.operationId);
+    const urlPrefix = params.urlPrefix || privateSub._urlPrefix || '/api/du/v1';
+    const config = await this.getConfig();
+
+    const inputArtifacts = await Promise.all(
+      (privateSub.artifacts || []).map((ref) => this.artifactStorage.getArtifactOrThrow(op.tenantId, ref.artifactId)),
+    );
+    const extraOutputArtifacts = await Promise.all(
+      (params.outcome.extraOutputArtifactIds || []).map((artifactId) =>
+        this.artifactStorage.getArtifactOrThrow(op.tenantId, artifactId),
+      ),
+    );
+
+    const outputArtifact = await this.artifactStorage.createJsonOutputArtifact({
+      tenantId: op.tenantId,
+      operationId: params.operationId,
+      payload: params.outcome.outputPayload,
+      userId: op.createdById ?? undefined,
+    });
+
+    const planDigest = `sha256:${sha256String(JSON.stringify(op.documentInputPlan || {}))}`;
+    const coverageOutcomes = params.outcome.coverageOutcomes.map((item) => ({
+      ...item,
+      outputRefs: item.outputRefs.length > 0 ? item.outputRefs : [outputArtifact.artifactId],
+    }));
+    const coverageStatus = coverageOutcomes.some((c) => c.status === 'failed') ? 'failed' : 'complete';
+    const documentInputCoverage: DocumentInputCoverage = {
+      kind: 'coverageReport',
+      schemaVersion: 1,
+      planDigest,
+      status: coverageStatus,
+      outcomes: coverageOutcomes,
+    };
+
+    if (coverageStatus === 'failed') {
+      throw new DuHttpError(
+        createProblem(422, 'INCOMPLETE_DOCUMENT_COVERAGE', 'One or more selected document pages failed processing'),
+      );
+    }
+
+    const envelopeArtifacts: ArtifactEnvelopeItem[] = [
+      ...inputArtifacts.map((a) => ({
+        artifactId: a.artifactId,
+        role: a.role,
+        fileName: a.fileName,
+        mimeType: a.mimeType,
+        sizeBytes: a.sizeBytes,
+        hashSha256: a.hashSha256 || '',
+        download: `${urlPrefix}/artifacts/${a.artifactId}/download`,
+      })),
+      {
+        artifactId: outputArtifact.artifactId,
+        role: 'output',
+        fileName: outputArtifact.fileName,
+        mimeType: outputArtifact.mimeType,
+        sizeBytes: outputArtifact.sizeBytes,
+        hashSha256: outputArtifact.hashSha256 || '',
+        download: `${urlPrefix}/artifacts/${outputArtifact.artifactId}/download`,
+      },
+      ...extraOutputArtifacts.map((extra) => ({
+        artifactId: extra.artifactId,
+        role: 'output' as const,
+        fileName: extra.fileName,
+        mimeType: extra.mimeType,
+        sizeBytes: extra.sizeBytes,
+        hashSha256: extra.hashSha256 || '',
+        download: `${urlPrefix}/artifacts/${extra.artifactId}/download`,
+      })),
+    ];
+
+    const resultEnvelope: ResultEnvelope = {
+      schemaVersion: '1',
+      data: {
+        resultRef: `artifact://${outputArtifact.artifactId}`,
+      },
+      artifacts: envelopeArtifacts,
+      usage: params.outcome.usage,
+      warnings: params.outcome.warnings,
+    };
+
+    const completedAt = new Date();
+    const nowIso = completedAt.toISOString();
+    const execEvents: JobTimelineEvent[] = [];
+
+    if (params.outcome.coverageOutcomes.length > 0) {
+      execEvents.push({
+        at: nowIso,
+        stage: 'document_parse',
+        status: 'success',
+        message: `Parsed ${params.outcome.coverageOutcomes.length} document(s)`,
+        meta: {
+          outcomes: params.outcome.coverageOutcomes.map((c) => ({
+            artifactId: c.artifactId,
+            pagesProcessed: c.pagesProcessed,
+            status: c.status,
+          })),
+        },
+      });
+    }
+
+    const warnList = params.outcome.warnings || [];
+    execEvents.push({
+      at: nowIso,
+      stage: 'ai_or_gateway_execution',
+      status: warnList.length > 0 ? 'warning' : 'success',
+      message: params.outcome.externalOperationId
+        ? `External gateway (${config.baseUrl}) completed remote operation ${params.outcome.externalOperationId}`
+        : `Built-in engine executed via ${params.outcome.usage.provider || 'builtin'} / ${
+            params.outcome.usage.model
+          } (${params.outcome.usage.inputTokens} in, ${params.outcome.usage.outputTokens} out tokens)`,
+      durationMs: params.outcome.durationMs,
+      meta: {
+        engineMode: config.engineMode || 'builtin',
+        provider: params.outcome.usage.provider,
+        model: params.outcome.usage.model,
+        inputTokens: params.outcome.usage.inputTokens,
+        outputTokens: params.outcome.usage.outputTokens,
+        costMicrousd: params.outcome.usage.costMicrousd,
+        ...(warnList.length > 0 ? { warnings: warnList } : {}),
+      },
+    });
+
+    execEvents.push({
+      at: nowIso,
+      stage: 'output_and_webhook',
+      status: 'success',
+      message: `Completed with ${1 + extraOutputArtifacts.length} output artifact(s)`,
+      durationMs: params.outcome.durationMs,
+      meta: {
+        outputArtifactIds: [outputArtifact.artifactId, ...extraOutputArtifacts.map((e) => e.artifactId)],
+      },
+    });
+
+    await this.syncJobForOperation(op, privateSub, execEvents, {
+      status: 'completed',
+      stepResults: { [op.action]: params.outcome.outputPayload },
+      finalResult: params.outcome.outputPayload,
+      usage: params.outcome.usage,
+      warnings: params.outcome.warnings,
+      waitState: null,
+      completedAt,
+      leaseExpiresAt: null,
+    });
+
+    await this.transitionOperation(params.operationId, {
+      state: 'SUCCEEDED',
+      progress: { percent: 100, message: 'SUCCEEDED' },
+      documentInputCoverage,
+      resultEnvelope,
+      outputPayload: params.outcome.outputPayload,
+      usage: params.outcome.usage,
+      warnings: params.outcome.warnings,
+      waitState: null,
+      completedAt,
+      leaseExpiresAt: null,
+    });
+
+    await this.dispatchCallbackIfConfigured(params.operationId, privateSub, urlPrefix);
+    await this.getWorkflowAdapter()?.onOperationSettled({
+      operationId: params.operationId,
+      parentJobId: privateSub._parentJobId,
+      state: 'SUCCEEDED',
+    });
+  }
+
+  async finalizeOperationFailed(params: {
+    operationId: string;
+    error: unknown;
+    durationMs?: number;
+    urlPrefix?: string;
+  }): Promise<void> {
+    const op = await this.getOperationRecordOrThrow('*', params.operationId);
+    if (TERMINAL_OPERATION_STATES.has(op.state)) return;
+    const privateSub = await this.getPrivateSubmission(params.operationId);
+    const urlPrefix = params.urlPrefix || privateSub._urlPrefix || '/api/du/v1';
+    const endedAt = new Date();
+
+    const problem =
+      params.error instanceof DuHttpError
+        ? params.error.problem
+        : createProblem(
+            500,
+            'INTERNAL_ERROR',
+            params.error instanceof Error ? params.error.message : String(params.error),
+            {
+              correlationId: op.correlationId ?? undefined,
+            },
+          );
+
+    const isCancelled = op.state === 'CANCEL_REQUESTED' || problem.code === 'CANCELLED';
+    const isTimedOut = problem.code === 'TIMED_OUT';
+    const targetState: DuOperationState = isCancelled ? 'CANCELLED' : isTimedOut ? 'TIMED_OUT' : 'FAILED';
+    const jobStatus = isCancelled ? 'cancelled' : isTimedOut ? 'timeout' : 'failed';
+
+    await this.syncJobForOperation(
+      op,
+      privateSub,
+      [
+        {
+          at: endedAt.toISOString(),
+          stage: isCancelled ? 'output_and_webhook' : 'ai_or_gateway_execution',
+          status: isCancelled ? 'warning' : 'error',
+          message: isCancelled ? 'Operation cancelled' : `[${problem.status} ${problem.code}] ${problem.title}`,
+          durationMs: params.durationMs,
+          meta: isCancelled ? undefined : { status: problem.status, code: problem.code, detail: problem.detail },
+        },
+      ],
+      {
+        status: jobStatus,
+        ...(isCancelled ? {} : { error: `[${problem.status} ${problem.code}] ${problem.title}` }),
+        completedAt: endedAt,
+        leaseExpiresAt: null,
+      },
+    );
+
+    await this.transitionOperation(params.operationId, {
+      state: targetState,
+      progress: { percent: 100, message: isCancelled ? 'CANCELLED' : problem.title },
+      ...(isCancelled ? {} : { errorProblem: problem }),
+      completedAt: endedAt,
+      leaseExpiresAt: null,
+    });
+
+    await this.dispatchCallbackIfConfigured(params.operationId, privateSub, urlPrefix);
+    await this.getWorkflowAdapter()?.onOperationSettled({
+      operationId: params.operationId,
+      parentJobId: privateSub._parentJobId,
+      state: targetState,
     });
   }
 
@@ -931,19 +1100,23 @@ export class OperationOrchestrator {
     this.stateEvents.emit(`op:${operationId}`, patch.state || current.state);
   }
 
-  private async dispatchCallbackIfConfigured(operationId: string, urlPrefix: string): Promise<void> {
+  private async dispatchCallbackIfConfigured(
+    operationId: string,
+    privateSub: PrivateOperationSubmission,
+    urlPrefix: string,
+  ): Promise<void> {
+    const callbackUrl = privateSub.callback?.url;
+    if (!callbackUrl) return;
     const row = await this.db.getRepository(OPERATIONS_COLLECTION).findOne({ filter: { operationId } });
     if (!row) return;
     const op = toPlain<OperationRecord>(row);
-    const callbackUrl = op.submission?.callback?.url;
-    if (!callbackUrl) return;
 
     try {
       const safeUrl = assertSafeOutboundCallbackUrl(callbackUrl);
       const config = await this.getConfig();
       const deliveryId = crypto.randomUUID();
       const timestamp = Math.floor(Date.now() / 1000).toString();
-      const mode = op.submission.callback?.mode || 'notification_only';
+      const mode = privateSub.callback?.mode || 'notification_only';
 
       const payload: Record<string, unknown> = {
         deliveryId,
@@ -985,20 +1158,36 @@ export class OperationOrchestrator {
       await axios.post(safeUrl, rawBody, {
         headers,
         timeout: 10_000,
-        maxRedirects: 0, // CALLBACK_REDIRECTS_ALLOWED = false per BRD Section 4.4
+        maxRedirects: 0,
       });
+      await this.syncJobForOperation(op, privateSub, [
+        {
+          at: new Date().toISOString(),
+          stage: 'output_and_webhook',
+          status: 'success',
+          message: `Outbound webhook delivered to ${safeUrl}`,
+          meta: { deliveryId, mode },
+        },
+      ]);
     } catch (err) {
       this.app.logger?.warn?.(`Outbound webhook delivery failed for operation ${operationId}`, err);
+      await this.syncJobForOperation(op, privateSub, [
+        {
+          at: new Date().toISOString(),
+          stage: 'output_and_webhook',
+          status: 'warning',
+          message: `Outbound webhook delivery failed: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      ]);
     }
   }
 
-  /* ─── Query, Wait, Resume, Cancel, Result & Usage APIs ──────────── */
+  /* ─── Query, Cross-Node Wait, Resume, Cancel, Result & Usage APIs ─── */
 
   async getOperationRecordOrThrow(tenantId: string, operationId: string): Promise<OperationRecord> {
     const filter = tenantId === '*' ? { operationId } : { tenantId, operationId };
     const row = await this.db.getRepository(OPERATIONS_COLLECTION).findOne({ filter });
     if (!row) {
-      // Fail-closed 404 prevents cross-tenant ID enumeration per BRD Section 1.3
       throw new DuHttpError(createProblem(404, 'NOT_FOUND', `Operation ${operationId} not found`));
     }
     return toPlain<OperationRecord>(row);
@@ -1015,6 +1204,9 @@ export class OperationOrchestrator {
       stateVersion: op.stateVersion,
       ...(op.correlationId ? { correlationId: op.correlationId } : {}),
       ...(op.clientReference ? { clientReference: op.clientReference } : {}),
+      ...(op.workflowKey ? { workflowKey: op.workflowKey } : {}),
+      ...(op.workflowRevisionId ? { workflowRevisionId: op.workflowRevisionId } : {}),
+      ...(op.executionId ? { executionId: op.executionId } : {}),
       createdAt: op.createdAt ? new Date(op.createdAt).toISOString() : new Date().toISOString(),
       updatedAt: op.updatedAt ? new Date(op.updatedAt).toISOString() : new Date().toISOString(),
       ...(op.deadlineAt ? { deadlineAt: new Date(op.deadlineAt).toISOString() } : {}),
@@ -1022,6 +1214,7 @@ export class OperationOrchestrator {
       ...(op.state === 'WAITING_INPUT' && op.waitState ? { wait: op.waitState } : {}),
       ...(op.documentInputCoverage ? { documentInputCoverage: op.documentInputCoverage } : {}),
       ...(op.usage ? { usage: op.usage } : {}),
+      ...(op.warnings && op.warnings.length > 0 ? { warnings: op.warnings } : {}),
       ...(op.errorProblem ? { error: op.errorProblem } : {}),
       links: {
         self: `${urlPrefix}/operations/${op.operationId}`,
@@ -1043,18 +1236,36 @@ export class OperationOrchestrator {
     }
 
     await new Promise<void>((resolve) => {
+      let settled = false;
       const channel = `op:${operationId}`;
-      const timer = setTimeout(() => {
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        clearInterval(pollTimer);
         this.stateEvents.removeListener(channel, onState);
         resolve();
-      }, boundedSeconds * 1000);
+      };
 
-      function onState(nextState: DuOperationState) {
+      const onState = (nextState: DuOperationState) => {
         if (TERMINAL_OPERATION_STATES.has(nextState) || nextState === 'WAITING_INPUT') {
-          clearTimeout(timer);
-          resolve();
+          finish();
         }
-      }
+      };
+
+      const timeoutTimer = setTimeout(finish, boundedSeconds * 1000);
+      const pollTimer = setInterval(async () => {
+        try {
+          const polled = await this.getOperationRecordOrThrow(tenantId, operationId);
+          if (TERMINAL_OPERATION_STATES.has(polled.state) || polled.state === 'WAITING_INPUT') {
+            finish();
+          }
+        } catch {
+          finish();
+        }
+      }, CROSS_NODE_POLL_MS);
+      pollTimer.unref?.();
 
       this.stateEvents.on(channel, onState);
     });
@@ -1073,6 +1284,7 @@ export class OperationOrchestrator {
     limit?: number;
     cursor?: string;
     urlPrefix?: string;
+    accessFilter?: Record<string, unknown>;
   }): Promise<{ items: OperationView[]; nextCursor: string | null }> {
     const filter: Record<string, unknown> = {};
     if (params.tenantId !== '*') filter.tenantId = params.tenantId;
@@ -1091,7 +1303,7 @@ export class OperationOrchestrator {
 
     const limit = Math.max(1, Math.min(100, Number(params.limit) || 20));
     const rows = await this.db.getRepository(OPERATIONS_COLLECTION).find({
-      filter,
+      filter: params.accessFilter ? { $and: [filter, params.accessFilter] } : filter,
       sort: ['-id'],
       limit: limit + 1,
     });
@@ -1139,16 +1351,38 @@ export class OperationOrchestrator {
       ext.cancelOperation(op.externalOperationId).catch(() => undefined);
     }
 
-    const nextState: DuOperationState =
-      op.state === 'WAITING_INPUT' || op.state === 'ACCEPTED' || op.state === 'QUEUED'
-        ? 'CANCELLED'
-        : 'CANCEL_REQUESTED';
+    const privateSub = await this.getPrivateSubmission(operationId);
+    const cancelNow = new Date();
+    await this.syncJobForOperation(
+      op,
+      privateSub,
+      [
+        {
+          at: cancelNow.toISOString(),
+          stage: 'output_and_webhook',
+          status: 'warning',
+          message: 'Operation cancelled via NocoBase Workflow Queue',
+        },
+      ],
+      { status: 'cancelled', completedAt: cancelNow, leaseExpiresAt: null },
+    );
 
     await this.transitionOperation(operationId, {
-      state: nextState,
-      progress: { percent: 100, message: nextState },
-      ...(nextState === 'CANCELLED' ? { completedAt: new Date(), leaseExpiresAt: null } : {}),
+      state: 'CANCELLED',
+      progress: { percent: 100, message: 'CANCELLED' },
+      completedAt: cancelNow,
+      leaseExpiresAt: null,
     });
+
+    const adapter = this.getWorkflowAdapter();
+    if (adapter) {
+      await adapter.cancelOperationExecution(operationId, op.executionId).catch(() => undefined);
+      await adapter.onOperationSettled({
+        operationId,
+        parentJobId: privateSub._parentJobId,
+        state: 'CANCELLED',
+      });
+    }
 
     const updated = await this.getOperationRecordOrThrow(tenantId, operationId);
     return {
@@ -1167,6 +1401,7 @@ export class OperationOrchestrator {
     expectedStateVersion?: number;
     input: Record<string, unknown>;
     resumedBy?: string;
+    principal?: DuPrincipal;
     urlPrefix?: string;
   }): Promise<{
     httpStatus: 202;
@@ -1204,28 +1439,85 @@ export class OperationOrchestrator {
       );
     }
 
+    const adapter = this.requireWorkflowAdapter(op.correlationId ?? undefined);
+    if (params.principal) {
+      await this.access.assertOperation(params.principal, params.operationId, 'resume');
+    }
     const enrichedInput = {
-      ...params.input,
+      ...(params.principal ? this.access.applyDefaults(params.principal, params.input) : params.input),
       ...(params.resumedBy && !params.input.approver ? { approver: params.resumedBy } : {}),
     };
+
+    const privateSub = await this.getPrivateSubmission(params.operationId);
+    const resumedAtIso = new Date().toISOString();
+    if (params.principal) {
+      this.access.applyDefaults(params.principal, privateSub.input);
+      if (privateSub._parentJobId) {
+        await this.access.assertJob(params.principal, privateSub._parentJobId, 'resume');
+        const parent = await this.db
+          .getRepository('doc_understanding_jobs')
+          .findOne({ filterByTk: privateSub._parentJobId });
+        const checkpoint = await this.db.getRepository(CHECKPOINTS_COLLECTION).findOne({
+          filter: { scopeType: 'pipeline_input', scopeId: parent.get('correlationId'), stepKey: 'input' },
+        });
+        const payload = checkpoint?.get('payload');
+        if (!isRecord(payload)) this.access.fail(403, 'The job has no DU authorization snapshot.');
+        this.access.applyDefaults(params.principal, isRecord(payload.input) ? payload.input : {});
+        await this.db.getRepository(CHECKPOINTS_COLLECTION).update({
+          filterByTk: checkpoint.get('id'),
+          values: { payload: { ...payload, userId: params.principal.userId, principal: params.principal } },
+        });
+      }
+      privateSub._principal = params.principal;
+      await this.db.getRepository(CHECKPOINTS_COLLECTION).update({
+        filter: { scopeType: 'operation', scopeId: params.operationId, stepKey: 'input' },
+        values: { payload: privateSub },
+      });
+    }
+    await this.syncJobForOperation(
+      op,
+      privateSub,
+      [
+        {
+          at: resumedAtIso,
+          stage: 'human_in_the_loop',
+          status: 'info',
+          message: `Resumed by ${params.resumedBy || 'reviewer'}`,
+          meta: {
+            input: enrichedInput,
+            actor: params.principal
+              ? {
+                  userId: params.principal.userId,
+                  roleName: params.principal.roleName,
+                  authType: params.principal.kind,
+                }
+              : undefined,
+          },
+        },
+      ],
+      { status: 'running', leaseExpiresAt: new Date(Date.now() + DEFAULT_OPERATION_LEASE_MS) },
+    );
 
     await this.transitionOperation(params.operationId, {
       state: 'QUEUED',
       progress: { percent: 60, message: 'RESUMED' },
       waitState: {
         ...op.waitState,
-        resumedAt: new Date().toISOString(),
+        resumedAt: resumedAtIso,
         resumedBy: params.resumedBy,
         resumedInput: enrichedInput,
       },
     });
 
     const refreshed = await this.getOperationRecordOrThrow(params.tenantId, params.operationId);
-    this.runOperationInBackground(params.operationId, undefined, params.urlPrefix || '/api/du/v1', enrichedInput).catch(
-      (err) => {
-        this.app.logger?.error?.(`Failed resuming operation ${params.operationId}`, err);
-      },
-    );
+
+    await adapter.resumeOperationHitl({
+      operationId: params.operationId,
+      executionId: op.executionId,
+      resumedInput: enrichedInput,
+      resumedBy: params.resumedBy,
+      urlPrefix: params.urlPrefix || privateSub._urlPrefix || '/api/du/v1',
+    });
 
     return {
       httpStatus: 202,
@@ -1249,7 +1541,36 @@ export class OperationOrchestrator {
     return op.resultEnvelope;
   }
 
-  async getUsageSummary(params: { tenantId: string; from: string; to: string }): Promise<UsageSummaryView> {
+  async listUsageEvents(params: {
+    tenantId: string;
+    accessFilter?: Record<string, unknown>;
+    operationId?: string;
+    provider?: string;
+    model?: string;
+    action?: string;
+    limit?: number;
+  }): Promise<{ items: Record<string, unknown>[] }> {
+    const filter: Record<string, unknown> = { tenantId: params.tenantId, usage: { $ne: null } };
+    if (params.operationId) filter.operationId = params.operationId;
+    if (params.action) filter.action = params.action;
+    if (params.provider) filter['usage.provider'] = params.provider;
+    if (params.model) filter['usage.model'] = params.model;
+    const limit = Number.isFinite(params.limit) ? Math.max(1, Math.min(200, Math.floor(params.limit))) : 50;
+    const rows = await this.db.getRepository(OPERATIONS_COLLECTION).find({
+      filter: { $and: [filter, params.accessFilter || {}] },
+      sort: ['-id'],
+      limit,
+      fields: ['operationId', 'businessId', 'action', 'createdAt', 'usage'],
+    });
+    return { items: rows.map((row) => row.toJSON()) };
+  }
+
+  async getUsageSummary(params: {
+    tenantId: string;
+    from: string;
+    to: string;
+    accessFilter?: Record<string, unknown>;
+  }): Promise<UsageSummaryView> {
     const fromDate = new Date(params.from);
     const toDate = new Date(params.to);
     if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime()) || fromDate >= toDate) {
@@ -1263,7 +1584,9 @@ export class OperationOrchestrator {
     };
     if (params.tenantId !== '*') filter.tenantId = params.tenantId;
 
-    const rows = await this.db.getRepository(OPERATIONS_COLLECTION).find({ filter });
+    const rows = await this.db
+      .getRepository(OPERATIONS_COLLECTION)
+      .find({ filter: params.accessFilter ? { $and: [filter, params.accessFilter] } : filter });
     const plains = rows.map((r: unknown) => toPlain<OperationRecord>(r));
 
     let totalInput = 0;
@@ -1291,19 +1614,22 @@ export class OperationOrchestrator {
       totalCost += cost;
 
       const key = `${op.businessId}:${op.action}`;
-      const bucket = grouped.get(key) || {
-        businessId: op.businessId,
-        action: op.action,
-        operations: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        costMicrousd: 0,
-      };
-      bucket.operations += 1;
-      bucket.inputTokens += inTok;
-      bucket.outputTokens += outTok;
-      bucket.costMicrousd += cost;
-      grouped.set(key, bucket);
+      const existing = grouped.get(key);
+      if (existing) {
+        existing.operations += 1;
+        existing.inputTokens += inTok;
+        existing.outputTokens += outTok;
+        existing.costMicrousd += cost;
+      } else {
+        grouped.set(key, {
+          businessId: op.businessId,
+          action: op.action,
+          operations: 1,
+          inputTokens: inTok,
+          outputTokens: outTok,
+          costMicrousd: cost,
+        });
+      }
     }
 
     return {
@@ -1313,47 +1639,7 @@ export class OperationOrchestrator {
       inputTokens: totalInput,
       outputTokens: totalOutput,
       costMicrousd: totalCost,
-      byBusiness: Array.from(grouped.values()),
+      byBusiness: Array.from(grouped.values()).sort((a, b) => b.operations - a.operations),
     };
-  }
-
-  async listUsageEvents(params: {
-    tenantId: string;
-    operationId?: string;
-    provider?: string;
-    model?: string;
-    action?: string;
-    limit?: number;
-  }): Promise<{ items: Array<Record<string, unknown>> }> {
-    const filter: Record<string, unknown> = {};
-    if (params.tenantId !== '*') filter.tenantId = params.tenantId;
-    if (params.operationId) filter.operationId = params.operationId;
-    if (params.action) filter.action = params.action;
-
-    const limit = Math.max(1, Math.min(200, Number(params.limit) || 50));
-    const rows = await this.db.getRepository(OPERATIONS_COLLECTION).find({
-      filter,
-      sort: ['-createdAt'],
-      limit,
-    });
-
-    const items = rows
-      .map((r: unknown) => toPlain<OperationRecord>(r))
-      .filter((op: OperationRecord) => {
-        if (!op.usage) return false;
-        if (params.model && op.usage.model !== params.model) return false;
-        if (params.provider && op.usage.provider !== params.provider) return false;
-        return true;
-      })
-      .map((op: OperationRecord) => ({
-        operationId: op.operationId,
-        businessId: op.businessId,
-        action: op.action,
-        state: op.state,
-        createdAt: op.createdAt,
-        ...op.usage,
-      }));
-
-    return { items };
   }
 }

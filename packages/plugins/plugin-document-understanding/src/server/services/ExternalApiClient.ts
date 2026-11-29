@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import axios, { AxiosInstance, AxiosResponse } from 'axios';
-import { ServiceConfig, EndpointDef } from '../types';
 import FormData from 'form-data';
+import { ServiceConfig, EndpointDef } from '../types';
 
 export interface FileInput {
   fieldName: string;
@@ -11,9 +13,10 @@ export interface FileInput {
 
 export interface ApiCallOptions {
   endpoint: EndpointDef;
-  body?: Record<string, any>;
+  body?: Record<string, unknown>;
   files?: FileInput[];
   overrideHeaders?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 export class ExternalApiClient {
@@ -38,8 +41,6 @@ export class ExternalApiClient {
     if (this.config.authType === 'bearer' && this.config.authKey) {
       headers['Authorization'] = `Bearer ${this.config.authKey}`;
     } else if (this.config.authType === 'api_key' && this.config.authKey) {
-      // Assuming api_key is sent in Authorization header or x-api-key based on common patterns.
-      // Usually authHeaderName handles custom API keys, but we'll default to x-api-key if not provided.
       const name = this.config.authHeaderName || 'x-api-key';
       headers[name] = this.config.authKey;
     } else if (this.config.authType === 'custom_header' && this.config.authHeaderName && this.config.authKey) {
@@ -49,7 +50,7 @@ export class ExternalApiClient {
     return headers;
   }
 
-  private sanitizeHeaders(headers?: Record<string, any>): Record<string, string> {
+  private sanitizeHeaders(headers?: Record<string, unknown>): Record<string, string> {
     const normalized: Record<string, string> = {};
     if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
       return normalized;
@@ -67,43 +68,39 @@ export class ExternalApiClient {
     return normalized;
   }
 
-  /**
-   * Appends the endpoint discriminator (if configured) to the request body so
-   * DUGate-style gateways can route to the correct sub-case/profile.
-   */
-  private withDiscriminator(endpoint: EndpointDef, body?: Record<string, any>): Record<string, any> | undefined {
+  private withDiscriminator(
+    endpoint: EndpointDef,
+    body?: Record<string, unknown>,
+  ): Record<string, unknown> | undefined {
     const field = endpoint.discriminatorField?.trim();
     if (!field || !endpoint.discriminatorValue) {
       return body;
     }
-    const merged: Record<string, any> = { ...(body || {}) };
+    const merged: Record<string, unknown> = { ...(body || {}) };
     if (merged[field] !== undefined && merged[field] !== endpoint.discriminatorValue) {
       throw new Error(
-        `Discriminator field '${field}' is locked by endpoint configuration (expected '${endpoint.discriminatorValue}', got '${merged[field]}').`,
+        `Discriminator field '${field}' is locked by endpoint configuration (expected '${
+          endpoint.discriminatorValue
+        }', got '${String(merged[field])}').`,
       );
     }
     merged[field] = endpoint.discriminatorValue;
     return merged;
   }
 
-  /**
-   * Appends the DUGate sync flag (?sync=true) for endpoints configured with
-   * `syncQueryParam`. Kept separate from other query parameters so GET/DELETE
-   * params in `body` are not polluted by the discriminator logic.
-   */
   private syncQueryParams(endpoint: EndpointDef): Record<string, string> {
     const param = endpoint.syncQueryParam?.trim();
     if (!param) return {};
     return { [param]: 'true' };
   }
 
-  async call(options: ApiCallOptions): Promise<{ status: number; data: any; headers: any }> {
-    const { endpoint, body, files, overrideHeaders } = options;
+  async call(options: ApiCallOptions): Promise<{ status: number; data: unknown; headers: Record<string, unknown> }> {
+    const { endpoint, body, files, overrideHeaders, signal } = options;
 
     const url = endpoint.subpath;
     const method = endpoint.method.toLowerCase();
 
-    let requestData: any = body;
+    let requestData: unknown = body;
     let headers: Record<string, string> = {
       ...this.sanitizeHeaders(this.buildAuthHeaders()),
       ...this.sanitizeHeaders(endpoint.customHeaders),
@@ -127,9 +124,6 @@ export class ExternalApiClient {
       requestData = formData;
       headers = { ...headers, ...formData.getHeaders() };
     } else if (endpoint.fileInputMode === 'base64' && files && files.length > 0) {
-      // Place base64 files under their fieldName keys within the body.
-      // PipelineExecutor's inputMapping should map $files[n].base64 to the correct body path.
-      // Here we nest them under a `_files` key to avoid overwriting body fields.
       const base64Files: Record<string, { data: string; filename: string; mimeType: string }> = {};
       for (const f of files) {
         base64Files[f.fieldName] = {
@@ -147,32 +141,34 @@ export class ExternalApiClient {
 
     try {
       const isBodyless = ['get', 'delete'].includes(method);
-      const response: AxiosResponse = await this.client.request({
+      const response: AxiosResponse<unknown> = await this.client.request({
         url,
         method,
         data: isBodyless ? undefined : requestData,
         params: isBodyless
-          ? { ...(requestData || {}), ...this.syncQueryParams(endpoint) }
+          ? { ...((requestData as Record<string, unknown>) || {}), ...this.syncQueryParams(endpoint) }
           : this.syncQueryParams(endpoint),
         headers,
+        signal,
       });
 
       return {
         status: response.status,
         data: response.data,
-        headers: response.headers,
+        headers: (response.headers || {}) as Record<string, unknown>,
       };
-    } catch (error: any) {
-      if (error.response) {
-        throw new Error(`API Error [${error.response.status}]: ${JSON.stringify(error.response.data)}`);
+    } catch (error: unknown) {
+      const axiosErr = error as { response?: { status: number; data?: unknown } };
+      if (axiosErr?.response) {
+        throw new Error(`API Error [${axiosErr.response.status}]: ${JSON.stringify(axiosErr.response.data)}`);
       }
       throw error;
     }
   }
 
-  async get(url: string, overrideHeaders?: Record<string, string>): Promise<any> {
+  async get(url: string, overrideHeaders?: Record<string, string>, signal?: AbortSignal): Promise<unknown> {
     const headers = { ...this.buildAuthHeaders(), ...(overrideHeaders || {}) };
-    const response = await this.client.get(url, { headers });
+    const response = await this.client.get(url, { headers, signal });
     return response.data;
   }
 }

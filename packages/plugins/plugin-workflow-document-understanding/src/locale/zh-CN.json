@@ -1,0 +1,21 @@
+{
+  "Permission denied": "权限不足",
+  "Use Document Understanding settings to manage this workflow": "请在文档理解设置页面管理此托管工作流",
+  "Document Understanding Queue": "文档理解工作流队列",
+  "Claim & Prepare Operation": "认领并准备文档操作",
+  "Claim the Document Understanding operation and bind it to the active workflow execution.": "认领文档理解操作并绑定到当前工作流执行记录。",
+  "Execute Document Understanding": "执行文档理解引擎",
+  "Run the configured built-in AI/parser engine or external du-rework gateway with checkpointed replay.": "运行内置 AI/解析引擎或外部 du-rework 网关并持久化检查点。",
+  "Human-in-the-Loop Gate": "人工审核门禁 (HITL)",
+  "Pause execution on WAITING_INPUT until an authorized reviewer approves or resumes the operation.": "在 WAITING_INPUT 状态暂停执行，直到审核员批准或恢复操作。",
+  "Finalize Envelope & Webhook": "生成结果信封与回调",
+  "Persist output artifacts, ResultEnvelope, unified history, and signed outbound webhooks.": "保存输出产物、ResultEnvelope、统一运行历史及签名回调。",
+  "Claim & Prepare Pipeline": "认领并准备流水线",
+  "Claim the pipeline job and resolve ordered step keys.": "认领流水线任务并解析有序步骤键。",
+  "Pipeline step keys": "流水线步骤键列表",
+  "Execute Pipeline Step": "执行流水线步骤",
+  "Execute one pipeline step with retry, conditional routing, and external webhook resume.": "执行单个流水线步骤，支持重试、条件路由与外部 Webhook 恢复。",
+  "Finalize Pipeline Output": "汇总流水线输出",
+  "Aggregate step checkpoints and apply pipeline outputMapping.": "汇总各步骤检查点并应用流水线输出映射。",
+  "Managed internally by Document Understanding Workflow Queue.": "由文档理解工作流队列自动托管。"
+}

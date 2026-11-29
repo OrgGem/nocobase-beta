@@ -13,6 +13,7 @@ export default {
   name: 'doc_understanding_config',
   title: 'Document Understanding Config',
   fields: [
+    { type: 'json', name: 'workflowActors', defaultValue: [] },
     { type: 'string', name: 'baseUrl', length: 500 },
     { type: 'string', name: 'authType', length: 20 },
     { type: 'string', name: 'authKey', length: 500 },

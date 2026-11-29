@@ -13,6 +13,9 @@ export default {
   name: 'doc_understanding_operations',
   title: 'Document Understanding Operations',
   fields: [
+    { type: 'string', name: 'roleName' },
+    { type: 'string', name: 'authType' },
+    { type: 'string', name: 'credentialFingerprint', length: 24 },
     { type: 'string', name: 'operationId', unique: true, length: 64 },
     { type: 'string', name: 'tenantId', length: 100, defaultValue: 'default' },
     { type: 'string', name: 'businessId', length: 100 },
@@ -36,6 +39,9 @@ export default {
     { type: 'json', name: 'warnings' },
     { type: 'json', name: 'errorProblem' },
     { type: 'string', name: 'externalOperationId', length: 128 },
+    { type: 'string', name: 'workflowKey', length: 100 },
+    { type: 'string', name: 'workflowRevisionId', length: 64 },
+    { type: 'string', name: 'executionId', length: 64 },
     { type: 'date', name: 'deadlineAt' },
     { type: 'date', name: 'completedAt' },
     { type: 'string', name: 'ownedBy', length: 255 },
@@ -52,5 +58,6 @@ export default {
     { fields: ['tenantId', 'businessId', 'action'] },
     { fields: ['tenantId', 'idempotencyKey'] },
     { fields: ['leaseExpiresAt'] },
+    { fields: ['executionId'] },
   ],
 } as CollectionOptions;

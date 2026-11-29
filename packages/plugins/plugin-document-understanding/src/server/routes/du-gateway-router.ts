@@ -6,7 +6,7 @@ import { koaMulter } from '@nocobase/utils';
 import { createProblem, type SubmissionPayload } from '../contracts/du-contracts';
 import type { DocumentUnderstandingService } from '../services/DocumentUnderstandingService';
 import { DuHttpError } from '../services/ArtifactStorageService';
-import type { ApiKeyAuthPrincipal } from '../services/OperationOrchestrator';
+import type { DuPrincipal } from '../services/DuAccessService';
 
 type DataWrappingContext = Context & { withoutDataWrapping?: boolean; disableBodyParser?: boolean };
 
@@ -73,61 +73,6 @@ async function readJsonBody(ctx: Context, maxBytes = 2 * 1024 * 1024): Promise<R
   }
 }
 
-async function resolveGatewayPrincipal(
-  ctx: Context,
-  service: DocumentUnderstandingService,
-): Promise<ApiKeyAuthPrincipal> {
-  const rawApiKey = ctx.get('x-api-key');
-  if (rawApiKey) {
-    return service.orchestrator.authenticateRawApiKey(rawApiKey);
-  }
-
-  // Also support NocoBase session / Bearer JWT API keys (matching plugin-ai-api conventions)
-  if (ctx.state?.currentUser?.id) {
-    return {
-      kind: 'nocobase_user',
-      tenantId: ctx.get('x-tenant-id')?.trim() || 'default',
-      userId: Number(ctx.state.currentUser.id),
-      allowedBusinesses: ['*'],
-      allowedActions: ['*'],
-    };
-  }
-
-  const authHeader = ctx.get('Authorization') || '';
-  if (authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    if (token.startsWith('du_live_')) {
-      return service.orchestrator.authenticateRawApiKey(token);
-    }
-    const jwt = (
-      ctx.app as unknown as { authManager?: { jwt?: { decode: (t: string) => Promise<{ userId?: number }> } } }
-    ).authManager?.jwt;
-    if (jwt && token) {
-      try {
-        const decoded = await jwt.decode(token);
-        if (decoded?.userId) {
-          const user = await ctx.db.getRepository('users').findOne({ filterByTk: decoded.userId });
-          if (user) {
-            return {
-              kind: 'nocobase_user',
-              tenantId: ctx.get('x-tenant-id')?.trim() || 'default',
-              userId: Number(user.id),
-              allowedBusinesses: ['*'],
-              allowedActions: ['*'],
-            };
-          }
-        }
-      } catch {
-        // Fall through to 401
-      }
-    }
-  }
-
-  throw new DuHttpError(
-    createProblem(401, 'UNAUTHENTICATED', 'Missing or invalid x-api-key or Authorization Bearer credentials'),
-  );
-}
-
 export function createDuDisableBodyParserMiddleware() {
   return async (ctx: Context, next: Next) => {
     const matched = matchDuGatewayPath(ctx.path);
@@ -169,6 +114,11 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
       return;
     }
 
+    let authenticatedPrincipal: DuPrincipal | undefined;
+    let rejectedBusinessId: string | undefined;
+    let rejectedAction: string | undefined;
+    let rejectedSummary: Record<string, unknown> | undefined;
+
     try {
       // 1. Health endpoint (`GET /health`)
       if (method === 'GET' && subPath === '/health') {
@@ -178,11 +128,23 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
       }
 
       // Authenticate all non-health endpoints (Fail-Closed before reading large payloads)
-      const principal = await resolveGatewayPrincipal(ctx, service);
+      const principal = await service.access.fromGateway(ctx);
+      authenticatedPrincipal = principal;
+      const access = service.access;
+      const effectiveMaxFileBytes =
+        config.maxFileSizeBytes && config.maxFileSizeBytes > 0 ? config.maxFileSizeBytes : 64 * 1024 * 1024;
 
       // 2. Upload Gateway (`POST /uploads`, `PUT /uploads/:id/content`, `POST /uploads/:id/complete|abort`)
       if (method === 'POST' && subPath === '/uploads') {
+        access.require(principal, 'upload');
         const body = await readJsonBody(ctx);
+        access.assertTenant(principal, body.tenantId);
+        rejectedAction = 'upload';
+        rejectedSummary = {
+          fileName: body.fileName,
+          mimeType: body.mimeType,
+          sizeBytes: body.sizeBytes,
+        };
         const res = await service.orchestrator.artifactStorage.initiateUpload({
           tenantId: principal.tenantId,
           fileName: String(body.fileName || ''),
@@ -190,6 +152,7 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
           sizeBytes: Number(body.sizeBytes ?? 0),
           uploadToken: typeof body.uploadToken === 'string' ? body.uploadToken : undefined,
           idempotencyKey: ctx.get('Idempotency-Key') || undefined,
+          maxFileSizeBytes: effectiveMaxFileBytes,
           userId: principal.userId,
           urlPrefix,
         });
@@ -206,14 +169,17 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
       const uploadContentMatch = /^\/uploads\/([^/]+)\/content$/.exec(subPath);
       if (method === 'PUT' && uploadContentMatch) {
         const artifactId = decodeURIComponent(uploadContentMatch[1]);
+        access.require(principal, 'upload');
+        await access.assertArtifact(principal, artifactId, true);
         const rawBytes = Buffer.isBuffer(ctx.request.body)
           ? ctx.request.body
-          : await readStreamBuffer(ctx, 64 * 1024 * 1024);
+          : await readStreamBuffer(ctx, effectiveMaxFileBytes);
         const res = await service.orchestrator.artifactStorage.writeUploadContent({
           tenantId: principal.tenantId,
           artifactId,
           buffer: rawBytes,
           expectedSha256: ctx.get('x-content-sha256') || undefined,
+          maxFileSizeBytes: effectiveMaxFileBytes,
         });
         ctx.status = res.httpStatus;
         ctx.body = {
@@ -228,6 +194,8 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
       const uploadLifecycleMatch = /^\/uploads\/([^/]+)\/(complete|abort|part)$/.exec(subPath);
       if (method === 'POST' && uploadLifecycleMatch) {
         const artifactId = decodeURIComponent(uploadLifecycleMatch[1]);
+        access.require(principal, 'upload');
+        await access.assertArtifact(principal, artifactId, true);
         const subAction = uploadLifecycleMatch[2];
         if (subAction === 'part') {
           throw new DuHttpError(
@@ -251,7 +219,15 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
       if (method === 'POST' && bizActionMatch) {
         const businessId = decodeURIComponent(bizActionMatch[1]);
         const action = decodeURIComponent(bizActionMatch[2]);
+        access.require(principal, 'submit');
+        access.assertBusiness(principal, businessId, action);
+        rejectedBusinessId = businessId;
+        rejectedAction = action;
         const body = (await readJsonBody(ctx)) as unknown as SubmissionPayload;
+        access.assertTenant(principal, (body as unknown as Record<string, unknown>).tenantId);
+        rejectedSummary = isRecord(body)
+          ? { input: body.input, artifactCount: Array.isArray(body.artifacts) ? body.artifacts.length : 0 }
+          : undefined;
         const syncRequested = ctx.query.sync === 'true';
         const res = await service.orchestrator.submitOperation({
           principal,
@@ -262,6 +238,8 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
           correlationId,
           urlPrefix,
           waitCompletionMs: syncRequested ? Math.min(config.pollTimeout || 30_000, 30_000) : 0,
+          source: 'public_api',
+          ingressPath: ctx.path,
         });
         ctx.status = res.httpStatus;
         ctx.body = {
@@ -277,8 +255,10 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
 
       // 4. Operations List (`GET /operations`)
       if (method === 'GET' && subPath === '/operations') {
+        access.require(principal, 'read');
         ctx.status = 200;
         ctx.body = await service.orchestrator.listOperations({
+          accessFilter: access.operationFilter(principal),
           tenantId: principal.tenantId,
           state: typeof ctx.query.state === 'string' ? ctx.query.state : undefined,
           businessId: typeof ctx.query.business === 'string' ? ctx.query.business : undefined,
@@ -296,6 +276,7 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
       const opDetailMatch = /^\/operations\/([^/]+)$/.exec(subPath);
       if (method === 'GET' && opDetailMatch) {
         const operationId = decodeURIComponent(opDetailMatch[1]);
+        await access.assertOperation(principal, operationId);
         const waitSec = typeof ctx.query.wait === 'string' ? Number(ctx.query.wait) : 0;
         ctx.status = 200;
         ctx.body = await service.orchestrator.waitForOperation(principal.tenantId, operationId, waitSec, urlPrefix);
@@ -305,6 +286,9 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
       const opActionMatch = /^\/operations\/([^/]+)\/(cancel|resume|result)$/.exec(subPath);
       if (opActionMatch) {
         const operationId = decodeURIComponent(opActionMatch[1]);
+        const requiredAction =
+          opActionMatch[2] === 'cancel' ? 'cancel' : opActionMatch[2] === 'resume' ? 'resume' : 'read';
+        await access.assertOperation(principal, operationId, requiredAction);
         const subAction = opActionMatch[2];
         if (method === 'POST' && subAction === 'cancel') {
           const res = await service.orchestrator.cancelOperation(principal.tenantId, operationId);
@@ -326,7 +310,8 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
             waitId: typeof body.waitId === 'string' ? body.waitId : undefined,
             expectedStateVersion:
               body.expectedStateVersion !== undefined ? Number(body.expectedStateVersion) : undefined,
-            input: resumeInput,
+            input: access.applyDefaults(principal, resumeInput),
+            principal,
             urlPrefix,
           });
           ctx.status = res.httpStatus;
@@ -344,6 +329,8 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
       const artifactDownloadMatch = /^\/artifacts\/([^/]+)\/download$/.exec(subPath);
       if (method === 'GET' && artifactDownloadMatch) {
         const artifactId = decodeURIComponent(artifactDownloadMatch[1]);
+        access.require(principal, 'download');
+        await access.assertArtifact(principal, artifactId);
         const record = await service.orchestrator.artifactStorage.getArtifactOrThrow(principal.tenantId, artifactId);
         const bytes = service.orchestrator.artifactStorage.readArtifactBuffer(record);
         ctx.status = 200;
@@ -356,8 +343,10 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
 
       // 7. Usage Summary & Events (`GET /usage/summary`, `GET /usage/events`)
       if (method === 'GET' && subPath === '/usage/summary') {
+        access.require(principal, 'usage');
         ctx.status = 200;
         ctx.body = await service.orchestrator.getUsageSummary({
+          accessFilter: access.operationFilter(principal),
           tenantId: principal.tenantId,
           from: String(ctx.query.from || ''),
           to: String(ctx.query.to || ''),
@@ -366,8 +355,10 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
       }
 
       if (method === 'GET' && subPath === '/usage/events') {
+        access.require(principal, 'usage');
         ctx.status = 200;
         ctx.body = await service.orchestrator.listUsageEvents({
+          accessFilter: access.operationFilter(principal),
           tenantId: principal.tenantId,
           operationId: typeof ctx.query.operationId === 'string' ? ctx.query.operationId : undefined,
           provider: typeof ctx.query.provider === 'string' ? ctx.query.provider : undefined,
@@ -381,12 +372,26 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
       // 8. Legacy Compatibility Facade (`POST /docs/:action` & `POST /docs/workflows`)
       const legacyDocsMatch = /^\/docs\/([^/]+)$/.exec(subPath);
       if (method === 'POST' && legacyDocsMatch) {
+        access.require(principal, 'upload');
+        access.require(principal, 'submit');
         const target = decodeURIComponent(legacyDocsMatch[1]);
         await legacyMultipartUpload(ctx, async () => undefined);
         const rawFields = isRecord(ctx.request.body) ? ctx.request.body : {};
+        access.assertTenant(principal, rawFields.tenantId);
         const uploadedFiles = Array.isArray((ctx.request as Context['request'] & { files?: unknown }).files)
           ? (ctx.request as Context['request'] & { files: Array<Record<string, unknown>> }).files
           : [];
+
+        const maxFiles = config.maxFilesPerRequest ?? 20;
+        if (uploadedFiles.length > maxFiles) {
+          throw new DuHttpError(
+            createProblem(
+              422,
+              'INVALID_SCHEMA',
+              `Too many input artifacts (${uploadedFiles.length} > max ${maxFiles})`,
+            ),
+          );
+        }
 
         const artifactRefs = [];
         for (const f of uploadedFiles) {
@@ -397,6 +402,7 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
               mimeType: String(f.mimetype || 'application/octet-stream'),
               buffer: f.buffer,
               userId: principal.userId,
+              maxFileSizeBytes: effectiveMaxFileBytes,
             });
             artifactRefs.push({ artifactId: created.artifactId, role: 'input' as const });
           }
@@ -416,9 +422,16 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
         }
 
         const isWorkflowFacade = target === 'workflows';
+        const isIngestShorthand = target === 'parse' || target === 'ocr' || target === 'digitize' || target === 'split';
+        if (isIngestShorthand && !parsedFields.mode) {
+          parsedFields.mode = target;
+        }
         const processName = String(parsedFields.process || 'disbursement');
         const businessId = isWorkflowFacade && processName === 'lc-checker' ? 'lc-checker' : 'document-core';
-        const actionName = isWorkflowFacade ? processName : target;
+        const actionName = isWorkflowFacade ? processName : isIngestShorthand ? 'ingest' : target;
+        rejectedBusinessId = businessId;
+        rejectedAction = actionName;
+        rejectedSummary = { input: parsedFields, fileCount: uploadedFiles.length };
         const syncMode = ctx.query.sync === 'true';
 
         const submitted = await service.orchestrator.submitOperation({
@@ -433,6 +446,8 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
           correlationId,
           urlPrefix,
           waitCompletionMs: syncMode ? 30_000 : 0,
+          source: 'legacy_api',
+          ingressPath: ctx.path,
         });
 
         const latest = await service.orchestrator.getOperationRecordOrThrow(principal.tenantId, submitted.operationId);
@@ -457,6 +472,20 @@ export function createDuGatewayRouter(getService: () => DocumentUnderstandingSer
         err instanceof DuHttpError
           ? { ...err.problem, correlationId: err.problem.correlationId || correlationId }
           : createProblem(500, 'INTERNAL_ERROR', err instanceof Error ? err.message : String(err), { correlationId });
+      if (authenticatedPrincipal && (method === 'POST' || method === 'PUT')) {
+        await service.orchestrator.historyLedger.recordGatewayRejection({
+          principal: authenticatedPrincipal,
+          source: subPath.startsWith('/docs/') ? 'legacy_api' : 'public_api',
+          method,
+          path: ctx.path,
+          correlationId,
+          engineMode: config.engineMode || 'builtin',
+          businessId: rejectedBusinessId,
+          action: rejectedAction,
+          requestSummary: rejectedSummary,
+          problem,
+        });
+      }
       ctx.status = problem.status;
       ctx.type = 'application/problem+json';
       ctx.body = problem;

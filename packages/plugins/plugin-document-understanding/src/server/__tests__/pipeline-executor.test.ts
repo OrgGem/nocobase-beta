@@ -1,7 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { mkdirSync, rmSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
 import axios from 'axios';
-import { AsyncJobManager } from '../services/AsyncJobManager';
 import { ExternalApiClient } from '../services/ExternalApiClient';
 import { PipelineExecutor, resolveUploadFilePath } from '../services/PipelineExecutor';
 
@@ -42,14 +43,12 @@ describe('PipelineExecutor upload path resolution', () => {
 describe('PipelineExecutor remote file handling', () => {
   it('does not fetch arbitrary remote URLs', async () => {
     const getSpy = vi.spyOn(axios, 'get');
-    const executor = new PipelineExecutor(
-      { getRepository: vi.fn() } as never,
-      {} as ExternalApiClient,
-      {} as AsyncJobManager,
-      { error: vi.fn(), warn: vi.fn() },
-    );
+    const executor = new PipelineExecutor({ getRepository: vi.fn() } as never, {} as ExternalApiClient, {
+      error: vi.fn(),
+      warn: vi.fn(),
+    });
 
-    await expect((executor as any).resolveFile('https://evil.example/private.pdf')).resolves.toBeNull();
+    await expect(executor.resolveFile('https://evil.example/private.pdf')).resolves.toBeNull();
     expect(getSpy).not.toHaveBeenCalled();
   });
 });
