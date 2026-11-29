@@ -1,0 +1,14 @@
+{
+  "Knowledge Base": "Knowledge Base",
+  "Prepare vectorization": "Prepare vectorization",
+  "Extract document text": "Extract document text",
+  "Split document text": "Split document text",
+  "Embed and upsert batch": "Embed and upsert batch",
+  "Activate index revision": "Activate index revision",
+  "Finalize vectorization": "Finalize vectorization",
+  "Batches": "Batches",
+  "Managed vectorization step. Configure the vector store in Knowledge Base settings.": "Managed vectorization step. Configure the vector store in Knowledge Base settings.",
+  "Use Knowledge Base settings to manage this workflow": "Use Knowledge Base settings to manage this workflow",
+  "Knowledge Base vectorization": "Knowledge Base vectorization",
+  "Process embedding batches": "Process embedding batches"
+}

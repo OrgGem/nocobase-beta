@@ -1,0 +1,45 @@
+{
+  "name": "plugin-workflow-knowledge-base",
+  "displayName": "Knowledge Base Workflows",
+  "displayName.zh-CN": "知识库向量化工作流",
+  "displayName.vi-VN": "Luồng vector hóa kho tri thức",
+  "description": "Durable native workflow orchestration for knowledge base vectorization.",
+  "version": "0.1.1",
+  "license": "Apache-2.0",
+  "main": "dist/server/index.js",
+  "keywords": [
+    "NocoBase",
+    "Workflow",
+    "AI",
+    "Knowledge Base"
+  ],
+  "files": [
+    "dist",
+    "src",
+    "client.js",
+    "client-v2.js",
+    "server.js",
+    "client.d.ts",
+    "client-v2.d.ts",
+    "server.d.ts"
+  ],
+  "nocobase": {
+    "supportedVersions": [
+      ">=2.2.40 <3.0.0"
+    ],
+    "editionLevel": 0
+  },
+  "peerDependencies": {
+    "@nocobase/actions": "2.x",
+    "@nocobase/client": "2.x",
+    "@nocobase/client-v2": "2.x",
+    "@nocobase/database": "2.x",
+    "@nocobase/flow-engine": "2.x",
+    "@nocobase/server": "2.x",
+    "@nocobase/plugin-workflow": ">=2.2.40 <3.0.0",
+    "@nocobase/plugin-workflow-loop": ">=2.2.40 <3.0.0",
+    "plugin-knowledge-base": "^1.3.1",
+    "@nocobase/lock-manager": "2.x",
+    "@nocobase/acl": "2.x"
+  }
+}

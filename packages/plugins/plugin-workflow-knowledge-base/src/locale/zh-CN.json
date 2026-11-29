@@ -1,0 +1,14 @@
+{
+  "Knowledge Base": "知识库",
+  "Prepare vectorization": "准备向量化",
+  "Extract document text": "提取文档文本",
+  "Split document text": "拆分文档文本",
+  "Embed and upsert batch": "批量嵌入并写入",
+  "Activate index revision": "激活索引版本",
+  "Finalize vectorization": "完成向量化",
+  "Batches": "批次",
+  "Managed vectorization step. Configure the vector store in Knowledge Base settings.": "托管向量化步骤。请在知识库设置中配置向量存储。",
+  "Use Knowledge Base settings to manage this workflow": "请使用知识库设置管理此工作流",
+  "Knowledge Base vectorization": "知识库向量化",
+  "Process embedding batches": "处理嵌入批次"
+}
