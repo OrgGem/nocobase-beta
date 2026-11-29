@@ -1,7 +1,17 @@
-﻿import React, { useState, useEffect, useCallback } from 'react';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import React, { useState, useEffect, useCallback } from 'react';
 import { Card, Table, Tag, Button, Typography, Space, Tooltip, Popconfirm, message } from 'antd';
 import { ReloadOutlined, DownloadOutlined, DeleteOutlined } from '@ant-design/icons';
 import { Upload } from '@nocobase/client';
+const ReadPrettyUpload = Upload.ReadPretty || (() => null);
 import { useApp } from '@nocobase/client-v2';
 import { useT } from '../locale';
 import { parseJsonText } from '../utils/jsonFields';
@@ -109,7 +119,7 @@ export const ExecutionHistory: React.FC = () => {
           url: `/api/skillHub:download?execId=${record.id}&filename=${encodeURIComponent(f.name)}`,
           status: 'done',
         }));
-        return <Upload.ReadPretty value={formattedFiles} multiple={true} showFileName={true} />;
+        return <ReadPrettyUpload value={formattedFiles} multiple={true} showFileName={true} />;
       },
     },
     {

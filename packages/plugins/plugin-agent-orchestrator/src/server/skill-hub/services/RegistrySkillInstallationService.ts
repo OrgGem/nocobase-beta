@@ -111,7 +111,7 @@ export class RegistrySkillInstallationService {
       filter: { registryVersionId: { $in: registryVersionIds } },
       sort: ['-installedAt', '-id'],
     });
-    return installations.map((installation) => {
+    return installations.map((installation: Model) => {
       const record = installation as unknown as Model;
       const installedAt = installation.get('installedAt');
       return {

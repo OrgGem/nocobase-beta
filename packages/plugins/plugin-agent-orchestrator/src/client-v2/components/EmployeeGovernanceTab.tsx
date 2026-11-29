@@ -163,7 +163,7 @@ function formatDepartmentOption(department: DepartmentTarget, byId: Map<string, 
     if (seen.has(currentId)) break;
     seen.add(currentId);
     if (current.title?.trim()) parts.unshift(current.title.trim());
-    const parentKey = current.parentId != null && current.parentId !== '' ? String(current.parentId) : '';
+    const parentKey: string = current.parentId != null && current.parentId !== '' ? String(current.parentId) : '';
     current = parentKey ? byId.get(parentKey) : undefined;
   }
   const title = parts.join(' / ');

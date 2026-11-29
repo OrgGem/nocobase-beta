@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useState } from 'react';
 import { Modal, Input, Button, Alert, Typography, Space, Spin } from 'antd';
 import { useApiClient as useAPIClient } from '../../hooks/useApiRequest';
@@ -15,7 +24,7 @@ interface SkillTestPanelProps {
 export const SkillTestPanel: React.FC<SkillTestPanelProps> = ({ skill, onClose }) => {
   const api = useAPIClient();
   const t = useT();
-  const inputSchema = parseJsonText(skill.inputSchema, null);
+  const inputSchema = parseJsonText<{ properties?: Record<string, unknown> } | null>(skill.inputSchema, null);
   const [input, setInput] = useState(
     inputSchema?.properties
       ? JSON.stringify(Object.fromEntries(Object.keys(inputSchema.properties).map((k) => [k, ''])), null, 2)

@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Plugin } from '@nocobase/server';
 import { LoopRunRepository } from '../services/LoopRunRepository';
 import { asObject, valuesFromCtx } from '../utils/ctx-utils';
@@ -15,10 +24,10 @@ export function registerAgentLoopApprovalResource(plugin: Plugin) {
           const result = await repository.listApprovals({
             userId: actor.userId,
             isAdmin: actor.isAdmin,
-            filter: ctx.action.params.filter || {},
-            sort: ctx.action.params.sort,
-            page: Number(ctx.action.params.page),
-            pageSize: Number(ctx.action.params.pageSize),
+            filter: ctx.action?.params.filter || {},
+            sort: ctx.action?.params.sort,
+            page: Number(ctx.action?.params.page),
+            pageSize: Number(ctx.action?.params.pageSize),
           });
           ctx.body = {
             data: result.rows,
@@ -38,7 +47,7 @@ export function registerAgentLoopApprovalResource(plugin: Plugin) {
       async get(ctx, next) {
         try {
           const actor = requestActor(ctx);
-          const approvalId = ctx.action.params.filterByTk;
+          const approvalId = ctx.action?.params.filterByTk;
           if (!approvalId) ctx.throw(400, 'approval id is required');
           ctx.body = {
             data: await repository.requireAccessibleApproval(approvalId, actor.userId, actor.isAdmin),
@@ -52,12 +61,12 @@ export function registerAgentLoopApprovalResource(plugin: Plugin) {
       async decide(ctx, next) {
         try {
           const actor = requestActor(ctx);
-          const approvalId = ctx.action.params.filterByTk;
+          const approvalId = ctx.action?.params.filterByTk;
           if (!approvalId) ctx.throw(400, 'approval id is required');
           const values = valuesFromCtx(ctx);
           const decision =
             values.decision === 'approve' ? 'approved' : values.decision === 'reject' ? 'rejected' : null;
-          if (!decision) ctx.throw(400, 'decision must be "approve" or "reject"');
+          if (!decision) return ctx.throw(400, 'decision must be "approve" or "reject"');
           const editedInput = values.editedInput;
           ctx.body = {
             data: await repository.decideApproval({

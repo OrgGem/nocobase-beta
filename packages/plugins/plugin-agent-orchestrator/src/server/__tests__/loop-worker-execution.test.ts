@@ -373,3 +373,69 @@ describe('LoopWorkerService tool loop guard', () => {
     expect(String(repositories.get('agentLoopRuns')?.rows[0].escalationReason)).toContain('searchDocs');
   });
 });
+
+describe('loop worker shutdown', () => {
+  it('waits for the approval sweep and does not claim work after stop', async () => {
+    vi.useFakeTimers();
+    const { service } = createWorker(baseRun());
+    const internals = service as unknown as { stateMachine: LoopRunStateMachine; app: Application };
+    internals.app.serving = () => true;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const sweep = vi.spyOn(internals.stateMachine, 'expireOverdueApprovals').mockImplementation(async () => {
+      await gate;
+      return 0;
+    });
+    const claim = vi.spyOn(internals.stateMachine, 'claimNext').mockResolvedValue(null);
+    try {
+      service.start();
+      vi.advanceTimersByTime(3000);
+      expect(sweep).toHaveBeenCalledOnce();
+      let stopped = false;
+      const stopping = service.stop().then(() => {
+        stopped = true;
+      });
+      await Promise.resolve();
+      expect(stopped).toBe(false);
+      release();
+      await stopping;
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(claim).not.toHaveBeenCalled();
+      expect(sweep).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      await service.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases a run claimed while shutdown was waiting without invoking an agent', async () => {
+    const { service } = createWorker(baseRun());
+    const internals = service as unknown as {
+      stateMachine: LoopRunStateMachine;
+      running: boolean;
+      draining: Promise<void>;
+      poll(): Promise<void>;
+    };
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(internals.stateMachine, 'expireOverdueApprovals').mockResolvedValue(0);
+    const claim = vi.spyOn(internals.stateMachine, 'claimNext').mockImplementation(async () => {
+      await gate;
+      return claimedRun(baseRun()) as Awaited<ReturnType<LoopRunStateMachine['claimNext']>>;
+    });
+    const releaseLease = vi.spyOn(internals.stateMachine, 'releaseLease').mockResolvedValue(undefined);
+    internals.running = true;
+    internals.draining = internals.poll();
+    await vi.waitFor(() => expect(claim).toHaveBeenCalledOnce());
+    const stopping = service.stop();
+    release();
+    await stopping;
+    expect(releaseLease).toHaveBeenCalledWith(1, 'worker-a:lease');
+    expect(invokeCalls).toEqual([]);
+  });
+});

@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useMemo, useRef, useState } from 'react';
 import type { Dayjs } from 'dayjs';
 import {
@@ -387,11 +396,13 @@ export const TracingTab: React.FC = () => {
                   </Tag>
                 </Descriptions.Item>
                 <Descriptions.Item label={t('Leader')}>
-                  <Tag color="blue">{employeeMap.get(selectedLog.leaderUsername) || selectedLog.leaderUsername}</Tag>
+                  <Tag color="blue">
+                    {employeeMap.get(selectedLog.leaderUsername || '') || selectedLog.leaderUsername}
+                  </Tag>
                 </Descriptions.Item>
                 <Descriptions.Item label={t('Sub-Agent')}>
                   <Tag color="green">
-                    {employeeMap.get(selectedLog.subAgentUsername) || selectedLog.subAgentUsername}
+                    {employeeMap.get(selectedLog.subAgentUsername || '') || selectedLog.subAgentUsername}
                   </Tag>
                 </Descriptions.Item>
                 <Descriptions.Item label={t('Tool')}>
@@ -440,7 +451,7 @@ export const TracingTab: React.FC = () => {
                                 {item.content}
                               </Paragraph>
                             )}
-                            {item.args && (
+                            {item.args != null && (
                               <Paragraph style={{ whiteSpace: 'pre-wrap', margin: 0, fontSize: 12 }}>
                                 {JSON.stringify(item.args, null, 2)}
                               </Paragraph>

@@ -1,4 +1,13 @@
-import type { Context } from '@nocobase/actions';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import type { ResourcerActionContext as Context } from '@nocobase/resourcer';
 import type { Plugin } from '@nocobase/server';
 import { LoopRunRepository } from '../services/LoopRunRepository';
 import { getRunEventBus } from '../services/RunEventBus';
@@ -36,7 +45,7 @@ export function registerAgentLoopEventsStreamResource(plugin: Plugin) {
       async stream(ctx, next) {
         try {
           const actor = requestActor(ctx);
-          const runId = Number(ctx.action.params.runId || ctx.action.params.filterByTk);
+          const runId = Number(ctx.action?.params.runId || ctx.action?.params.filterByTk);
           if (!Number.isSafeInteger(runId) || runId <= 0) ctx.throw(400, 'runId is required');
           await repository.requireOwnedRun(runId, actor.userId, actor.isAdmin);
 
@@ -62,12 +71,18 @@ export function registerAgentLoopEventsStreamResource(plugin: Plugin) {
           ctx.req.once('aborted', close);
           ctx.res.once('close', close);
           const unsubscribe = getRunEventBus().subscribe(runId, send);
+          const keepaliveTimer = setInterval(() => {
+            if (!closed && !ctx.res.destroyed && !ctx.res.writableEnded) {
+              ctx.res.write(': keepalive\n\n');
+            }
+          }, KEEPALIVE_INTERVAL_MS);
+          keepaliveTimer.unref?.();
 
           try {
             const initial = await ctx.db.getRepository('agentLoopEvents').find({
               filter: lastEventId > 0 ? { runId, id: { $gt: lastEventId } } : { runId },
               sort: ['id'],
-              pageSize: 1000,
+              limit: 1000,
             });
             for (const event of initial) send(event);
 
@@ -81,7 +96,7 @@ export function registerAgentLoopEventsStreamResource(plugin: Plugin) {
                   const events = await ctx.db.getRepository('agentLoopEvents').find({
                     filter: { runId, id: { $gt: lastEventId } },
                     sort: ['id'],
-                    pageSize: 1000,
+                    limit: 1000,
                   });
                   for (const event of events) send(event);
                 } catch (error) {
@@ -93,6 +108,7 @@ export function registerAgentLoopEventsStreamResource(plugin: Plugin) {
               setTimeout(poll, POLL_INTERVAL_MS);
             });
           } finally {
+            clearInterval(keepaliveTimer);
             unsubscribe();
             ctx.req.off('aborted', close);
             ctx.res.off('close', close);

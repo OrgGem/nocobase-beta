@@ -50,7 +50,7 @@ const transitions: Record<LoopRunStatus, ReadonlySet<LoopRunStatus>> = {
   ]),
   waiting_approval: new Set(['queued', 'running', 'waiting_human', 'paused', 'blocked', 'failed', 'canceled']),
   verifying: new Set(['queued', 'running', 'waiting_human', 'paused', 'blocked', 'succeeded', 'failed', 'canceled']),
-  waiting_human: new Set(['running', 'succeeded', 'failed', 'canceled']),
+  waiting_human: new Set(['queued', 'running', 'succeeded', 'failed', 'canceled']),
   paused: new Set(['queued', 'preparing', 'running', 'waiting_approval', 'verifying', 'blocked', 'canceled']),
   blocked: new Set(['queued', 'waiting_human', 'failed', 'canceled']),
   succeeded: new Set(),
@@ -357,9 +357,29 @@ export class LoopRunStateMachine {
 
       for (const [runId, overdue] of overdueByRun) {
         const run = await runs.findOne({ filterByTk: runId, transaction, lock: transaction.LOCK.UPDATE });
-        if (!run) continue;
+        if (!run) {
+          for (const approval of overdue) {
+            await approvals.update({
+              filterByTk: Number(read(approval, 'id')),
+              values: { status: 'expired', decidedAt: now },
+              transaction,
+            });
+          }
+          continue;
+        }
         if (String(read(run, 'runtimeVersion')) !== 'control-plane-v2') continue;
-        if (asStatus(read(run, 'status')) !== 'waiting_approval') continue;
+        const currentStatus = asStatus(read(run, 'status'));
+        if (['canceled', 'failed', 'succeeded', 'blocked'].includes(currentStatus)) {
+          for (const approval of overdue) {
+            await approvals.update({
+              filterByTk: Number(read(approval, 'id')),
+              values: { status: 'expired', decidedAt: now },
+              transaction,
+            });
+          }
+          continue;
+        }
+        if (currentStatus !== 'waiting_approval') continue;
 
         assertRunTransition({
           from: 'waiting_approval',
@@ -501,6 +521,32 @@ export class LoopRunStateMachine {
         },
         transaction,
       });
+
+      if (
+        (from === 'waiting_approval' || from === 'paused') &&
+        (['canceled', 'failed', 'succeeded'].includes(input.to) ||
+          (input.to === 'queued' && input.values?.approvalStatus === null))
+      ) {
+        let approvals: Repository | null = null;
+        try {
+          approvals = this.database.getRepository('agentLoopActionApprovals');
+        } catch {
+          approvals = null;
+        }
+        if (approvals) {
+          const pendingApprovals = await approvals.find({
+            filter: { runId: input.runId, status: 'pending' },
+            transaction,
+          });
+          for (const pending of pendingApprovals) {
+            await approvals.update({
+              filterByTk: Number(read(pending, 'id')),
+              values: { status: 'expired', decidedAt: now },
+              transaction,
+            });
+          }
+        }
+      }
       const event = await this.createEvent(
         {
           runId: input.runId,

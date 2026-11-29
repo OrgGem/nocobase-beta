@@ -1,12 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Plugin, Application } from '@nocobase/client-v2';
+import { Plugin, Application, ExtendCollectionsProvider } from '@nocobase/client-v2';
 import { InteractionSchemasProvider, registerSkillCard } from './skill-hub/tools/InteractionSchemasProvider';
 import { AutoApprovalProvider, registerAutoApprovalWorkContext } from './auto-approval/AutoApprovalProvider';
 import type { AIManager } from '@nocobase/plugin-ai/client-v2';
+import type WorkflowClient from '@nocobase/plugin-workflow/client-v2';
+import {
+  installApprovalCollection,
+  installApprovalTask,
+  SkillSandboxNode,
+  SkillPrepareNode,
+  SkillPublishNode,
+  SkillManualNode,
+} from './skill-hub/InstallApproval';
+import {
+  loopGateTaskCollection,
+  loopApprovalTask,
+  LoopGatePrepareNode,
+  LoopGateApplyNode,
+  LoopEnqueueNode,
+} from './LoopApproval';
 
 export class PluginAgentOrchestratorClient extends Plugin<Record<string, never>, Application> {
   async load() {
+    this.app.addProvider(ExtendCollectionsProvider, {
+      collections: [installApprovalCollection, loopGateTaskCollection],
+    });
+    const workflow = this.app.pm.get<WorkflowClient>('workflow');
+    if (workflow && !workflow.getInstruction('manual')) workflow.registerInstruction('manual', SkillManualNode);
+    workflow?.registerTaskType('skill-hub-install-approval', installApprovalTask);
+    workflow?.registerTaskType('agent-loop-approval', loopApprovalTask);
+    workflow?.registerInstruction('skill-hub-sandbox', SkillSandboxNode);
+    workflow?.registerInstruction('skill-hub-install-prepare', SkillPrepareNode);
+    workflow?.registerInstruction('skill-hub-install-publish', SkillPublishNode);
+    workflow?.registerInstruction('agent-loop-gate-prepare', LoopGatePrepareNode);
+    workflow?.registerInstruction('agent-loop-gate-apply', LoopGateApplyNode);
+    workflow?.registerInstruction('agent-loop-enqueue', LoopEnqueueNode);
     this.app.use(InteractionSchemasProvider);
     this.app.use(AutoApprovalProvider);
     const aiPlugin = (this.app.pm?.get?.('ai') || this.app.pm?.get?.('@nocobase/plugin-ai')) as

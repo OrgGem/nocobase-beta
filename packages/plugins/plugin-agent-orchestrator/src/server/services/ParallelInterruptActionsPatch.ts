@@ -124,7 +124,7 @@ export function toInterruptActionsFixed(interrupt?: InterruptPayload): Map<strin
 }
 
 export function installParallelInterruptActionsPatch(targetPrototype?: PatchableAIEmployeePrototype): () => void {
-  const target = targetPrototype ?? (AIEmployee?.prototype as PatchableAIEmployeePrototype | undefined);
+  const target = targetPrototype ?? (AIEmployee?.prototype as unknown as PatchableAIEmployeePrototype | undefined);
   if (!target || typeof target.toInterruptActions !== 'function') {
     return () => undefined;
   }

@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Database, Model, Transaction } from '@nocobase/database';
 import type { Application, Plugin } from '@nocobase/server';
 import type { LoopPattern } from './LoopPatternSchema';
@@ -145,12 +154,12 @@ export class LoopSchedulerService {
       // an unhandled promise. Catch and log so a failed resync/broadcast does
       // not silently drop the schedule change.
       options.transaction.afterCommit(() =>
-        apply().catch((error) =>
+        apply().catch((error) => {
           this.plugin.app.logger.error(
             `[AgentOrchestrator] Failed to apply schedule change for loop pattern ${patternId} after commit.`,
             { error },
-          ),
-        ),
+          );
+        }),
       );
       return;
     }

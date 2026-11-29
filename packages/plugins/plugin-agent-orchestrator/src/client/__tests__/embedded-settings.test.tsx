@@ -2,7 +2,7 @@
 
 import React, { Suspense } from 'react';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
-import { Application } from '@nocobase/client';
+import { Application, ACLContext } from '@nocobase/client';
 import * as ClientV2 from '@nocobase/client-v2';
 import { AxiosHeaders } from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -112,6 +112,20 @@ vi.mock('@nocobase/flow-engine', async (importOriginal) => {
   };
 });
 
+function renderWithAcl(node: React.ReactNode) {
+  return render(
+    <ACLContext.Provider
+      value={{
+        loading: false,
+        data: { data: { role: 'admin', snippets: ['pm.*'] }, meta: {} },
+        refresh: async () => {},
+      }}
+    >
+      {node}
+    </ACLContext.Provider>,
+  );
+}
+
 describe('Agent Orchestrator v1 embedded settings', () => {
   async function loadPlugin() {
     const legacyApp = new Application({});
@@ -130,7 +144,9 @@ describe('Agent Orchestrator v1 embedded settings', () => {
         data:
           url === 'agentHarnessProfiles:capabilities'
             ? { data: emptyCapabilityMatrix }
-            : { data: [], meta: { count: 0 } },
+            : url === 'embedSettings:enabled'
+              ? { data: [{ pluginName: 'ai-orchestrator', title: 'Agent Orchestrator' }] }
+              : { data: [], meta: { count: 0 } },
         status: 200,
         statusText: 'OK',
         headers: {},
@@ -201,7 +217,7 @@ describe('Agent Orchestrator v1 embedded settings', () => {
     legacyApp.pluginSettingsManager.setAclSnippets([]);
     const { request } = await prepareEmbeddedApp(legacyApp);
 
-    const view = render(<EmbedSettingsBlock pluginName="ai-orchestrator" enabledTabKeys={[selectedKey]} />);
+    const view = renderWithAcl(<EmbedSettingsBlock pluginName="ai-orchestrator" enabledTabKeys={[selectedKey]} />);
     await waitFor(() => expect(request).toHaveBeenCalled());
 
     expect(await screen.findByText(bodyLabel)).toBeTruthy();
@@ -209,17 +225,31 @@ describe('Agent Orchestrator v1 embedded settings', () => {
     expect(view.container.textContent).not.toContain('Native Monitor');
   });
 
-  it('recovers all child pages for a saved v1 root key without nesting the old settings tabs', async () => {
+  it('renders all child pages when no tab selection is stored without nesting the old settings tabs', async () => {
     const legacyApp = await loadPlugin();
     legacyApp.pluginSettingsManager.setAclSnippets([]);
     const { request } = await prepareEmbeddedApp(legacyApp);
 
-    const view = render(<EmbedSettingsBlock pluginName="ai-orchestrator" enabledTabKeys={['ai-orchestrator']} />);
+    const view = renderWithAcl(<EmbedSettingsBlock pluginName="ai-orchestrator" />);
     await waitFor(() => expect(request).toHaveBeenCalled());
     await waitFor(() => expect(view.container.querySelectorAll('.ant-tabs-nav')).toHaveLength(1));
 
     expect(view.container.querySelectorAll('.ant-tabs-tab')).toHaveLength(tabKeys.length);
     expect(view.container.textContent).toContain('Native Monitor');
     expect(view.container.querySelectorAll('.ant-tabs-nav')).toHaveLength(1);
+  });
+
+  it('does not expand a stale root key into unselected child pages', async () => {
+    const legacyApp = await loadPlugin();
+    legacyApp.pluginSettingsManager.setAclSnippets([]);
+    await prepareEmbeddedApp(legacyApp);
+
+    const view = renderWithAcl(
+      <EmbedSettingsBlock pluginName="ai-orchestrator" enabledTabKeys={['ai-orchestrator']} />,
+    );
+
+    expect(await screen.findByText('No tabs enabled')).toBeTruthy();
+    expect(view.container.querySelector('.ant-tabs-nav')).toBeNull();
+    expect(view.container.textContent).not.toContain('Native Monitor');
   });
 });

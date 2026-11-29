@@ -112,6 +112,37 @@ describe('agent governance HTTP and prompt admission', () => {
     });
   });
 
+  it('wires shutdown to drain the loop worker before the database closes', async () => {
+    const plugin = app.pm.get(PluginAgentOrchestratorServer) as unknown as {
+      stopLoopRuntime(): Promise<void>;
+      loopWorker: { stop(): Promise<void> };
+      loopScheduler: { stop(): void };
+    };
+    expect(app.listeners('beforeStop')).toContain(plugin.stopLoopRuntime);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const worker = vi.spyOn(plugin.loopWorker, 'stop').mockReturnValue(gate);
+    const scheduler = vi.spyOn(plugin.loopScheduler, 'stop');
+    try {
+      let stopped = false;
+      const stopping = plugin.stopLoopRuntime().then(() => {
+        stopped = true;
+      });
+      await Promise.resolve();
+      expect(stopped).toBe(false);
+      expect(scheduler).toHaveBeenCalledOnce();
+      release();
+      await stopping;
+      expect(worker).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      worker.mockRestore();
+      scheduler.mockRestore();
+    }
+  });
+
   afterAll(async () => {
     vi.restoreAllMocks();
     await app?.destroy();

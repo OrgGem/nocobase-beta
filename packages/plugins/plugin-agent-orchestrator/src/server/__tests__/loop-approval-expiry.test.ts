@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Database } from '@nocobase/database';
 import type { Application } from '@nocobase/server';
 import { describe, expect, it, vi } from 'vitest';
@@ -189,6 +198,39 @@ describe('LoopRunStateMachine.expireOverdueApprovals', () => {
     const runs = repositories.get('agentLoopRuns')?.rows || [];
     expect(runs.find((row) => row.id === 1)?.status).toBe('blocked');
     expect(runs.find((row) => row.id === 2)?.status).toBe('waiting_approval');
+  });
+
+  it('expires overdue pending approvals when parent run was deleted or already terminal', async () => {
+    const { repositories, stateMachine } = createStateMachine(
+      [waitingRun({ id: 2, status: 'canceled' })],
+      [approval({ id: 20, runId: 999 }), approval({ id: 21, runId: 2 })],
+    );
+
+    const blocked = await stateMachine.expireOverdueApprovals(new Date());
+
+    expect(blocked).toEqual([]);
+    const approvals = repositories.get('agentLoopActionApprovals')?.rows || [];
+    expect(approvals.find((row) => row.id === 20)?.status).toBe('expired');
+    expect(approvals.find((row) => row.id === 21)?.status).toBe('expired');
+    expect(repositories.get('agentLoopRuns')?.rows[0].status).toBe('canceled');
+  });
+
+  it('settles pending approvals immediately when a waiting_approval run is canceled', async () => {
+    const { repositories, stateMachine } = createStateMachine(
+      [waitingRun({ id: 1 })],
+      [approval({ id: 30, runId: 1, expiresAt: new Date(Date.now() + 60_000) })],
+    );
+
+    await stateMachine.transition({
+      runId: 1,
+      to: 'canceled',
+      actorType: 'human',
+      actorIdentity: '1',
+      eventType: 'run_canceled',
+    });
+
+    expect(repositories.get('agentLoopRuns')?.rows[0].status).toBe('canceled');
+    expect(repositories.get('agentLoopActionApprovals')?.rows[0].status).toBe('expired');
   });
 });
 

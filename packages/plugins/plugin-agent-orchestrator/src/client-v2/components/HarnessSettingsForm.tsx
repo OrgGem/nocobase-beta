@@ -149,7 +149,9 @@ export function HarnessSettingsForm({ value, onChange }: { value: string; onChan
           })}
         </Space>
       )}
-      {modelsRequest.error && <Typography.Text type="danger">{t('Unable to load enabled models.')}</Typography.Text>}
+      {Boolean(modelsRequest.error) && (
+        <Typography.Text type="danger">{t('Unable to load enabled models.')}</Typography.Text>
+      )}
       <Form.Item label={t('Allowed tools')}>
         <Select
           mode="tags"

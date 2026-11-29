@@ -1,6 +1,16 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useState } from 'react';
 import { Modal, Input, Button, Alert, Typography, Space, Spin } from 'antd';
 import { Upload } from '@nocobase/client';
+const ReadPrettyUpload = Upload.ReadPretty || (() => null);
 import { useApp } from '@nocobase/client-v2';
 import { useT } from '../locale';
 import { parseJsonText } from '../utils/jsonFields';
@@ -15,7 +25,7 @@ interface SkillTestPanelProps {
 export const SkillTestPanel: React.FC<SkillTestPanelProps> = ({ skill, onClose }) => {
   const api = useApp().apiClient;
   const t = useT();
-  const inputSchema = parseJsonText(skill.inputSchema, null);
+  const inputSchema = parseJsonText<{ properties?: Record<string, unknown> } | null>(skill.inputSchema, null);
   const [input, setInput] = useState(
     inputSchema?.properties
       ? JSON.stringify(Object.fromEntries(Object.keys(inputSchema.properties).map((k) => [k, ''])), null, 2)
@@ -118,7 +128,7 @@ export const SkillTestPanel: React.FC<SkillTestPanelProps> = ({ skill, onClose }
               <div>
                 <Typography.Text strong>{t('Output Files')}:</Typography.Text>
                 <div style={{ marginTop: 8 }}>
-                  <Upload.ReadPretty
+                  <ReadPrettyUpload
                     value={result.files.map((f: any, i: number) => ({
                       id: `test-${f.name}-${i}`,
                       title: f.name,

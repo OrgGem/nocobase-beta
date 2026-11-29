@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { z } from 'zod';
 
 const TOOL_NAME = 'external_rag_search';
@@ -87,7 +96,7 @@ function toPlain(record: unknown): RecordLike {
 function sanitizeMetadata(value: unknown): RecordLike {
   const metadata = toRecord(value);
   return Object.fromEntries(
-    METADATA_FIELDS.flatMap((key) => {
+    METADATA_FIELDS.flatMap<[string, string | number | boolean]>((key) => {
       const field = metadata[key];
       if (typeof field === 'string') {
         return [[key, truncate(field, MAX_METADATA_VALUE_LENGTH)]];

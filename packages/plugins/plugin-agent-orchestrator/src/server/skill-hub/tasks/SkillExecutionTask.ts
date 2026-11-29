@@ -8,15 +8,14 @@
  */
 
 import Application from '@nocobase/server';
-import { cpSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
-import { resolve, sep } from 'path';
-import { SandboxRunner } from '../../services/SandboxRunner';
+import { existsSync, rmSync, statSync, writeFileSync } from 'fs';
+import { resolve } from 'path';
+import { renderSkillTemplate } from '../services/skill-template';
+import { snapshotPackage, type ExecuteOptions, type ExecutionResult } from '../services/WorkflowSandboxRunner';
 import { FileManager } from '../../services/FileManager';
 import { SkillRepositoryService } from '../../services/SkillRepositoryService';
-import { CodeValidator } from '../../services/CodeValidator';
 import { spilledText } from '../../services/harness-runtime-policy';
 import { createHash } from 'crypto';
-import { assertSkillToolNameAvailable, buildSkillToolName } from '../../utils/skill-tool-name';
 import { parseJsonLike, parseJsonText, stringifyJsonText } from '../utils/json-fields';
 import {
   registryNodeEntrypoint,
@@ -65,14 +64,15 @@ class TaskAbortController {
 export class SkillExecutionTask {
   constructor(
     private execution: any,
-    private sandboxRunner: SandboxRunner,
+    private sandboxRunner: { execute(options: ExecuteOptions): Promise<ExecutionResult> },
     private fileManager: FileManager,
     private skillRepoService: SkillRepositoryService,
     private app: Application,
+    private requestInstallation?: (execId: string) => Promise<string | null>,
   ) {}
 
-  async run() {
-    const skill = this.execution.get('skill') || this.execution.skill;
+  async run(signal?: AbortSignal) {
+    const skill = this.execution.get('skillSnapshot') || this.execution.get('skill') || this.execution.skill;
     const execId = String(this.execution.get('id'));
     const workerId = String(this.execution.get('workerId') || '');
     if (this.execution.get('status') !== 'running' || !workerId) {
@@ -82,6 +82,9 @@ export class SkillExecutionTask {
 
     // Set up abort controller — listens for cancel from main server via PubSub
     const abortController = new TaskAbortController();
+    const abortFromWorkflow = () => abortController.abort();
+    signal?.addEventListener('abort', abortFromWorkflow, { once: true });
+    if (signal?.aborted) abortFromWorkflow();
     const abortChannel = `skill-hub.abort.${execId}`;
     const abortCallback = async () => {
       (this as any).app.logger.info(`[skill-hub] Task ${execId}: received abort signal`);
@@ -121,6 +124,9 @@ export class SkillExecutionTask {
       const skillName = skill.get ? skill.get('name') : skill.name;
       const workDir = this.fileManager.createExecDir(execId);
       let skillDir: string | undefined;
+      const packageKey = (skill.get ? skill.get('approvedPackageKey') : skill.approvedPackageKey) || skillName;
+      if (packageKey !== skillName && !existsSync(this.skillRepoService.getSkillPath(packageKey)))
+        throw new Error('Approved skill package is unavailable on this worker');
 
       if (storageType === 'plugin') {
         const pluginSkillName = (skill.get ? skill.get('pluginSource') : skill.pluginSource) || skillName;
@@ -164,6 +170,7 @@ export class SkillExecutionTask {
             const mountMode = pluginTemplate.skillPackage?.mountMode || 'reference';
             if (mountMode === 'copy') {
               skillDir = resolve(workDir, 'skill');
+              snapshotPackage(packageRoot);
               this.skillRepoService.copyDirectoryTo(packageRoot, skillDir);
             } else {
               skillDir = packageRoot;
@@ -200,12 +207,10 @@ export class SkillExecutionTask {
         this.app.i18n?.t?.(message, { ns: 'plugin-agent-orchestrator' }) || message;
       const entrypoint = registryNode ? registryNodeEntrypoint(rawCodeTemplate, translateRegistryError) : null;
       if (storageType !== 'plugin') {
-        skillDir = entrypoint ? resolve(workDir, 'skill') : workDir;
+        skillDir = resolve(workDir, 'skill');
       }
 
-      const code = entrypoint
-        ? registryNodeWrapper(entrypoint)
-        : this.renderTemplate(rawCodeTemplate, inputArgs, execId, skillDir);
+      const code = entrypoint ? registryNodeWrapper(entrypoint) : renderSkillTemplate(rawCodeTemplate, inputArgs);
       const skillDigest = createHash('sha256').update(code, 'utf8').digest('hex');
       if (!(await this.updateIfOwned(execId, workerId, { executedCode: code, skillDigest }))) {
         abortController.abort();
@@ -233,7 +238,7 @@ export class SkillExecutionTask {
       const fileId = skill.get ? skill.get('fileId') : skill.fileId;
 
       // In multi-node setups, local cache might be missing on this specific worker node. Re-download from S3 if needed.
-      if (!require('fs').existsSync(this.skillRepoService.getSkillPath(skillName)) && fileId) {
+      if (!require('fs').existsSync(this.skillRepoService.getSkillPath(packageKey)) && fileId) {
         const fmPlugin = (this as any).app.pm.get('@nocobase/plugin-file-manager') as any;
         const attachment = await (this as any).app.db.getRepository('attachments').findOne({ filter: { id: fileId } });
         if (fmPlugin && attachment) {
@@ -280,12 +285,19 @@ export class SkillExecutionTask {
         }
       }
 
-      if (storageType !== 'plugin') {
-        if (entrypoint) rmSync(skillDir, { recursive: true, force: true });
-        this.skillRepoService.copySkillPackageTo(skillName, skillDir);
+      if ((storageType !== 'plugin' || registryNode) && !skillDir) {
+        throw new Error(translateRegistryError('Skill package directory is unavailable.'));
+      }
+      if (storageType !== 'plugin' && skillDir) {
+        if (entrypoint) {
+          if (resolve(skillDir) !== resolve(workDir, 'skill')) throw new Error('Invalid skill package snapshot path.');
+          rmSync(skillDir, { recursive: true, force: true });
+        }
+        snapshotPackage(this.skillRepoService.getSkillPath(packageKey));
+        this.skillRepoService.copySkillPackageTo(packageKey, skillDir);
       }
 
-      if (registryNode) {
+      if (registryNode && skillDir) {
         validateRegistryNodePackage(code, workDir, skillDir, packageWhitelist, translateRegistryError);
       }
 
@@ -307,7 +319,10 @@ export class SkillExecutionTask {
       });
 
       if (result.success) {
-        const installMessage = await this.installGeneratedSkillIfRequested(execId);
+        const manifest = this.fileManager.getOutputFilePath(execId, 'skill-hub-install.json');
+        if (manifest && !this.requestInstallation)
+          throw new Error('Skill installation approval workflow is unavailable');
+        const installMessage = manifest ? await this.requestInstallation?.(execId) : null;
         if (installMessage) {
           result.stdout = [result.stdout, installMessage].filter(Boolean).join('\n');
         }
@@ -383,9 +398,7 @@ export class SkillExecutionTask {
       );
     } catch (error) {
       let errorMessage = error instanceof Error ? error.message : String(error);
-      if (errorMessage === 'Invalid skill package snapshot path.') {
-        errorMessage = this.app.i18n?.t?.(errorMessage, { ns: 'plugin-agent-orchestrator' }) || errorMessage;
-      }
+      errorMessage = this.app.i18n?.t?.(errorMessage, { ns: 'plugin-agent-orchestrator' }) || errorMessage;
 
       const failed = await this.updateIfOwned(execId, workerId, {
         status: 'failed',
@@ -406,6 +419,7 @@ export class SkillExecutionTask {
       (this as any).app.logger.error(`[skill-hub] Execution ${execId} error: ${errorMessage}`);
     } finally {
       clearInterval(heartbeat);
+      signal?.removeEventListener('abort', abortFromWorkflow);
       // Always cleanup abort subscription
       try {
         await (this as any).app.pubSubManager.unsubscribe(abortChannel, abortCallback);
@@ -425,173 +439,5 @@ export class SkillExecutionTask {
       },
     });
     return affected > 0;
-  }
-
-  private renderTemplate(template: string, args: Record<string, any>, execId: string, skillDir?: string): string {
-    let code = template;
-    for (const [key, value] of Object.entries(args)) {
-      const serialized = typeof value === 'string' ? value : JSON.stringify(value);
-      // Raw injection — use for simple scalar values (canvas_format, transition, etc.)
-      code = code.replaceAll(`{{${key}}}`, serialized);
-      // Safe base64 injection — use for fields that may contain quotes/newlines (slides_svg, title, etc.)
-      // Template placeholder: {{key_b64}}
-      const b64 = Buffer.from(serialized, 'utf-8').toString('base64');
-      code = code.replaceAll(`{{${key}_b64}}`, b64);
-    }
-    // Inject outputDir so code templates can use {{outputDir}}
-    code = code.replaceAll('{{outputDir}}', this.fileManager.getOutputDir(execId).replace(/\\/g, '/'));
-    code = code.replaceAll('{{skillDir}}', (skillDir || '').replace(/\\/g, '/'));
-    code = code.replaceAll(
-      '{{inputFile}}',
-      resolve(this.fileManager.getExecDir(execId), 'input.json').replace(/\\/g, '/'),
-    );
-    return code;
-  }
-
-  private async installGeneratedSkillIfRequested(execId: string): Promise<string | null> {
-    const manifestPath = this.fileManager.getOutputFilePath(execId, 'skill-hub-install.json');
-    if (!manifestPath) return null;
-
-    let manifest: any;
-    try {
-      manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-    } catch (error) {
-      throw new Error(
-        `Generated skill install manifest is invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-
-    if (!manifest?.autoInstall) return null;
-
-    const skill = manifest.skill || {};
-    const name = String(skill.name || '').trim();
-    if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) {
-      throw new Error(`Generated skill name "${name}" is invalid. Use lowercase letters, numbers, and hyphens.`);
-    }
-
-    const language = skill.language;
-    if (language !== 'python' && language !== 'node') {
-      throw new Error(`Generated skill "${name}" has unsupported language "${language}".`);
-    }
-
-    if (!skill.codeTemplate) {
-      throw new Error(`Generated skill "${name}" is missing codeTemplate.`);
-    }
-
-    const validator = new CodeValidator();
-    validator.validate(skill.codeTemplate, language);
-    await this.validateGeneratedSkillPackages(name, language, skill.packages);
-
-    const outputDir = this.fileManager.getOutputDir(execId);
-    const outputRoot = resolve(outputDir);
-    const packageDirName = String(manifest.packageDir || name);
-    const packageDir = resolve(outputRoot, packageDirName);
-    if ((packageDir !== outputRoot && !packageDir.startsWith(outputRoot + sep)) || !existsSync(packageDir)) {
-      throw new Error(`Generated skill package directory "${packageDirName}" was not found in output.`);
-    }
-
-    if (manifest.testInput && Object.keys(manifest.testInput).length > 0) {
-      const verifyExecId = `${execId}-verify-${name}`;
-      const verifyCode = this.renderTemplate(skill.codeTemplate, manifest.testInput, verifyExecId, packageDir);
-      const verifyResult = await this.sandboxRunner.execute({
-        language,
-        code: verifyCode,
-        execId: verifyExecId,
-        timeoutSeconds: Math.min(Number(skill.timeoutSeconds || 60), 30),
-        maxOutputSizeMb: Math.min(Number(skill.maxOutputSizeMb || 50), 10),
-        skillDir: packageDir,
-        inputArgs: manifest.testInput,
-      });
-
-      if (!verifyResult.success) {
-        throw new Error(
-          `Generated skill "${name}" failed smoke verification: ${
-            verifyResult.stderr || verifyResult.stdout || 'unknown error'
-          }`,
-        );
-      }
-    }
-
-    const skillRepoDir = this.skillRepoService.getSkillPath(name);
-    if (existsSync(skillRepoDir)) {
-      rmSync(skillRepoDir, { recursive: true, force: true });
-    }
-    cpSync(packageDir, skillRepoDir, {
-      recursive: true,
-      force: true,
-      filter: (src) => {
-        const leaf = src.split(/[\\/]/).pop();
-        return !['node_modules', '.git', '__pycache__'].includes(leaf || '') && !src.endsWith('.pyc');
-      },
-    });
-
-    const values: any = {
-      name,
-      toolName: buildSkillToolName(name),
-      title: skill.title || name,
-      description: skill.description || '',
-      instructions: skill.instructions || '',
-      language,
-      codeTemplate: skill.codeTemplate,
-      inputSchema: stringifyJsonText(skill.inputSchema || { type: 'object', properties: {} }),
-      packages: stringifyJsonText(skill.packages || [], []),
-      timeoutSeconds: skill.timeoutSeconds || 60,
-      maxOutputSizeMb: skill.maxOutputSizeMb || 50,
-      enabled: skill.enabled !== false,
-      toolScope: skill.toolScope || 'CUSTOM',
-      autoCall: !!skill.autoCall,
-      storageType: 'local',
-      storageUrl: `local://generated/${name}`,
-    };
-
-    if (skill.interactionSchema) {
-      values.interactionSchema = stringifyJsonText(skill.interactionSchema);
-    }
-
-    const repo = (this as any).app.db.getRepository('skillDefinitions');
-    const existing = await repo.findOne({ filter: { name } });
-    if (existing) {
-      if (manifest.overwrite === false) {
-        throw new Error(`Skill "${name}" already exists and overwrite=false.`);
-      }
-      const { toolName: _stableToolName, ...updateValues } = values;
-      await repo.update({ filter: { name }, values: updateValues });
-      return `[skill-hub] Updated generated skill "${name}" in Skill Hub.`;
-    }
-
-    await assertSkillToolNameAvailable((this as any).app.db, values.toolName);
-    await repo.create({ values });
-    return `[skill-hub] Installed generated skill "${name}" in Skill Hub.`;
-  }
-
-  private async validateGeneratedSkillPackages(name: string, language: 'python' | 'node', packages: any) {
-    if (!Array.isArray(packages) || packages.length === 0) return;
-    if (!packages.every((pkg) => typeof pkg === 'string' && pkg.trim())) {
-      throw new Error(`Generated skill "${name}" has invalid packages. Use an array of package names.`);
-    }
-
-    const workerConfig = await (this as any).app.db.getRepository('skillWorkerConfigs').findOne();
-    if (!workerConfig) return;
-
-    const whitelist = parseJsonText(
-      workerConfig.get ? workerConfig.get('packageWhitelist') : workerConfig.packageWhitelist,
-      null,
-    );
-    const allowed = whitelist?.[language];
-    if (!Array.isArray(allowed) || allowed.length === 0) return;
-
-    const allowedSet = new Set(allowed.map((pkg: string) => pkg.toLowerCase()));
-    const missing = packages
-      .map((pkg: string) => pkg.trim())
-      .filter((pkg: string) => !allowedSet.has(pkg.toLowerCase()));
-
-    if (missing.length > 0) {
-      throw new Error(
-        `Generated skill "${name}" requires ${language} package(s) not available in the Skill Hub worker environment: ` +
-          `${missing.join(
-            ', ',
-          )}. Add them to the worker environment and refresh/init Skill Hub before installing this skill.`,
-      );
-    }
   }
 }

@@ -513,6 +513,6 @@ export class PluginAiRuntimeAdapter {
   private async rolesFor(userId?: number) {
     if (!userId) return [];
     const rows = await this.app.db.getRepository('rolesUsers').find({ filter: { userId } });
-    return rows.map((row) => String(read(row, 'roleName') || '')).filter(Boolean);
+    return rows.map((row: unknown) => String(read(row, 'roleName') || '')).filter(Boolean);
   }
 }

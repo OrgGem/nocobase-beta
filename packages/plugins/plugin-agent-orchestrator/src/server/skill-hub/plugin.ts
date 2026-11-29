@@ -7,14 +7,24 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import type { Model, Transaction } from '@nocobase/database';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { resolve } from 'path';
 import { createReadStream, createWriteStream, unlinkSync } from 'fs';
 import * as os from 'os';
-import { SandboxRunner } from '../services/SandboxRunner';
-import { FileManager } from '../services/FileManager';
+import { WorkflowSandboxRunner } from './services/WorkflowSandboxRunner';
+import { SkillWorkflowService } from './services/SkillWorkflowService';
+import { registerInstallApprovals } from './services/install-approvals';
+import { FileManager, type OutputFileInfo } from '../services/FileManager';
 import { SkillManager } from '../services/SkillManager';
-import { WorkerEnvManager } from '../services/WorkerEnvManager';
-import { SkillExecutionTask } from './tasks/SkillExecutionTask';
 import { createSkillExecuteTool } from '../tools/skill-execute';
 import { McpController } from './mcp/McpController';
 import { SkillRepositoryService } from '../services/SkillRepositoryService';
@@ -31,18 +41,19 @@ import { validateSkillInput } from '../services/InputSchemaValidator';
 import { currentUserId } from '../utils/ctx-utils';
 import { getSkillToolName, normalizeSkillToolScope, readRecordValue } from '../utils/skill-tool-name';
 
+type LegacySkillResult = {
+  status: string;
+  stdout: string;
+  stderr: string;
+  files: OutputFileInfo[];
+  durationMs: number;
+  workflowExecutionId?: string | number;
+};
+
 type ToolRuntimeInput = string | ToolsRuntime | undefined;
 type ExecuteSkillOptions = {
   privileged?: boolean;
 };
-const SKILL_TASK_POLL_INTERVAL_MS = Number.parseInt(process.env.SKILL_HUB_TASK_POLL_INTERVAL_MS || '5000', 10);
-const SKILL_TASK_POLL_LIMIT = Number.parseInt(process.env.SKILL_HUB_TASK_POLL_LIMIT || '3', 10);
-
-function positiveInteger(value: string | undefined, fallback: number): number {
-  const parsed = Number.parseInt(value || '', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
 function normalizeToolRuntime(runtime: ToolRuntimeInput): ToolsRuntime | undefined {
   if (!runtime) return undefined;
   if (typeof runtime === 'string') {
@@ -67,7 +78,7 @@ function assignToolRuntime(ctx: any, runtime: ToolRuntimeInput) {
 
 /**
  * Simple in-memory rate limiter per user.
- * Tracks execution counts within a sliding time window.
+ * shortcut: per-process sliding window (scales by HA replica count), move to shared cache/DB if strict global quota is required.
  */
 class RateLimiter {
   private userExecutions = new Map<string, number[]>();
@@ -119,19 +130,39 @@ class RateLimiter {
 }
 
 export class SkillHubSubFeature {
-  sandboxRunner: SandboxRunner;
-  fileManager: FileManager;
-  skillManager: SkillManager;
-  workerEnvManager: WorkerEnvManager;
+  sandboxRunner!: WorkflowSandboxRunner;
+  workflowService!: SkillWorkflowService;
+  fileManager!: FileManager;
+  skillManager!: SkillManager;
   private cleanupInterval: ReturnType<typeof setInterval> | null = null;
-  private initEnvDoneCallback: any = null;
-  private initEnvProgressCallback: any = null;
-  private skillTaskCallback: any = null;
-  private initEnvTaskCallback: any = null;
-  private skillTaskPoller: ReturnType<typeof setInterval> | null = null;
-  private skillTaskPolling = false;
-  private mcpController: McpController;
-  private skillRepoService: SkillRepositoryService;
+  private backgroundStopping = false;
+  private readonly backgroundRuns = new Set<Promise<void>>();
+
+  private runBackground(operation: () => Promise<unknown>): Promise<void> {
+    if (this.backgroundStopping) return Promise.resolve();
+    const running = Promise.resolve()
+      .then(async () => {
+        if (!this.backgroundStopping) await operation();
+      })
+      .catch((error: unknown) => {
+        this.app.logger.error('[skill-hub] Background task failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => this.backgroundRuns.delete(running));
+    this.backgroundRuns.add(running);
+    return running;
+  }
+
+  async stopBackground() {
+    this.backgroundStopping = true;
+    if (this.cleanupInterval) clearInterval(this.cleanupInterval);
+    this.cleanupInterval = null;
+    await this.workflowService?.stop();
+    await Promise.all(this.backgroundRuns);
+  }
+  private mcpController!: McpController;
+  private skillRepoService!: SkillRepositoryService;
   readonly skillAccessService: SkillAccessService;
   private rateLimiter = new RateLimiter(
     parseInt(process.env.SKILL_HUB_RATE_LIMIT_MAX || '10', 10),
@@ -139,10 +170,10 @@ export class SkillHubSubFeature {
   );
   private skillTemplates = new Map<string, any>();
   private readonly afterStart = async () => {
-    this.registerAITools();
+    this.backgroundStopping = false;
+    await this.registerAITools();
     this.startCleanupInterval();
-    this.startSkillTaskPoller();
-    await this.subscribeInitEnvDone();
+    await this.workflowService.start();
     await this.skillManager.seedDefaults().catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       (this as any).app.logger.error(`[skill-hub] Failed to seed default skills: ${message}`);
@@ -173,11 +204,18 @@ export class SkillHubSubFeature {
     // 2. Init services
     const storagePath = resolve(process.cwd(), 'storage', 'plugin-skill-hub'); // Keep old storage path for backwards compatibility
     this.fileManager = new FileManager(storagePath);
-    this.sandboxRunner = new SandboxRunner(this.fileManager, (this as any).app.logger, storagePath);
+    this.sandboxRunner = new WorkflowSandboxRunner(this.app, this.fileManager);
     this.skillManager = new SkillManager((this as any).db);
-    this.workerEnvManager = new WorkerEnvManager((this as any).app, (this as any).db, storagePath);
     this.skillRepoService = new SkillRepositoryService(storagePath);
     this.mcpController = new McpController(this);
+    this.workflowService = new SkillWorkflowService(
+      this.plugin,
+      this.fileManager,
+      this.skillRepoService,
+      this.sandboxRunner,
+    );
+    this.workflowService.load();
+    registerInstallApprovals(this.plugin, this.workflowService);
 
     // 3. Register REST actions
     (this as any).app.resourceManager.use(createGitImportRequestMethodPolicy());
@@ -197,7 +235,7 @@ export class SkillHubSubFeature {
     });
 
     // 4.5. Register DB hooks for automatic storage physical cleanup
-    (this as any).db.on('skillExecutions.afterDestroy', async (model, options) => {
+    (this as any).db.on('skillExecutions.afterDestroy', async (model: Model) => {
       const execId = model.get('id');
       try {
         const dir = this.fileManager.getExecDir(String(execId));
@@ -211,7 +249,7 @@ export class SkillHubSubFeature {
       }
     });
 
-    (this as any).db.on('skillDefinitions.afterSave', async (model, options) => {
+    (this as any).db.on('skillDefinitions.afterSave', async (model: Model, options: { transaction?: Transaction }) => {
       // If a zip file was uploaded, extract it and update the skill record
       if (model.changed('fileId') && model.get('fileId')) {
         try {
@@ -302,165 +340,10 @@ export class SkillHubSubFeature {
       }
     });
 
-    // 5. Subscribe PubSub — worker processes skill execution tasks
-    if (shouldRunSkillSandbox()) {
-      this.skillTaskCallback = async (payload: any) => {
-        await this.onQueueTask(payload);
-      };
-      (this as any).app.pubSubManager.subscribe('skill-hub.task', this.skillTaskCallback);
-    }
-
-    // 5b. Subscribe PubSub — worker processes init-env tasks
-    if (shouldRunSkillSandbox()) {
-      this.initEnvTaskCallback = async (payload: any) => {
-        await this.workerEnvManager.executeInit(payload);
-      };
-      (this as any).app.pubSubManager.subscribe('skill-hub.init-env', this.initEnvTaskCallback);
-    }
-
     // 6. Register AI tools + subscriptions (deferred — after all plugins loaded)
     (this as any).app.on('afterStart', this.afterStart);
   }
 
-  private async onQueueTask(message: { id: string }) {
-    (this as any).app.logger.info(`[skill-hub] Worker received queue task: ${message.id}`);
-    if (process.env.SKILL_HUB_SANDBOX === 'false') {
-      return;
-    }
-    const claimed = await this.claimSkillExecution(message.id);
-    if (!claimed) {
-      (this as any).app.logger.debug(`[skill-hub] Task ${message.id} ignored: already claimed or not pending.`);
-      return;
-    }
-
-    const execution = await (this as any).db.getRepository('skillExecutions').findOne({
-      filter: { id: message.id },
-      appends: ['skill'],
-    });
-    if (!execution) {
-      (this as any).app.logger.warn(`[skill-hub] Task ${message.id} ignored: execution record not found.`);
-      return;
-    }
-
-    const task = new SkillExecutionTask(
-      execution,
-      this.sandboxRunner,
-      this.fileManager,
-      this.skillRepoService,
-      (this as any).app,
-    );
-    await task.run();
-  }
-
-  private async claimSkillExecution(id: string): Promise<boolean> {
-    const model = (this as any).db.getModel('skillExecutions');
-    const now = new Date();
-    const [affected] = await model.update(
-      {
-        status: 'running',
-        startedAt: now,
-        heartbeatAt: now,
-        workerId: `${process.env.HOSTNAME || process.env.COMPUTERNAME || 'worker'}:${process.pid}`,
-      },
-      {
-        where: {
-          id,
-          status: 'pending',
-        },
-      },
-    );
-    return affected > 0;
-  }
-
-  private startSkillTaskPoller() {
-    if (!shouldRunSkillSandbox() || this.skillTaskPoller) {
-      return;
-    }
-
-    const tick = async () => {
-      await this.processSkillExecutionQueue();
-    };
-
-    this.skillTaskPoller = runWithDistributedLock(
-      (this as any).app,
-      'skill-hub:task-poller',
-      tick,
-      SKILL_TASK_POLL_INTERVAL_MS,
-    );
-    setTimeout(tick, 1000);
-  }
-
-  private async processSkillExecutionQueue() {
-    await this.recoverStaleSkillExecutions();
-    await this.processPendingSkillExecutions();
-  }
-
-  private async recoverStaleSkillExecutions() {
-    const staleAfterMs = positiveInteger(process.env.SKILL_HUB_STALE_EXECUTION_MS, 120000);
-    const maxRetries = positiveInteger(process.env.SKILL_HUB_MAX_EXECUTION_RETRIES, 2);
-    const cutoff = new Date(Date.now() - staleAfterMs);
-    const repo = (this as any).db.getRepository('skillExecutions');
-    const model = (this as any).db.getModel('skillExecutions');
-    const staleExecutions = await repo.find({
-      filter: {
-        status: 'running',
-        $or: [{ heartbeatAt: null }, { heartbeatAt: { $lt: cutoff } }],
-      },
-      limit: SKILL_TASK_POLL_LIMIT,
-    });
-
-    for (const execution of staleExecutions) {
-      const id = execution.get('id');
-      const retryCount = Number(execution.get('retryCount') || 0);
-      const failed = retryCount >= maxRetries;
-      const Op = model.sequelize.Sequelize.Op;
-      const [affected] = await model.update(
-        {
-          status: failed ? 'failed' : 'pending',
-          retryCount: retryCount + 1,
-          workerId: null,
-          heartbeatAt: null,
-          stderr: failed ? `Execution abandoned after ${retryCount + 1} worker attempts.` : execution.get('stderr'),
-        },
-        {
-          where: {
-            id,
-            status: 'running',
-            [Op.or]: [{ heartbeatAt: null }, { heartbeatAt: { [Op.lt]: cutoff } }],
-          },
-        },
-      );
-      if (affected > 0) {
-        (this as any).app.logger.warn(
-          `[skill-hub] Recovered stale execution ${id}: ${failed ? 'failed' : 'returned to pending'}.`,
-        );
-      }
-    }
-  }
-
-  private async processPendingSkillExecutions() {
-    if (this.skillTaskPolling) return;
-    this.skillTaskPolling = true;
-    try {
-      const records = await (this as any).db.getRepository('skillExecutions').find({
-        filter: { status: 'pending' },
-        sort: ['createdAt'],
-        limit: SKILL_TASK_POLL_LIMIT,
-      });
-      for (const record of records) {
-        await this.onQueueTask({ id: String(record.get('id')) });
-      }
-    } finally {
-      this.skillTaskPolling = false;
-    }
-  }
-
-  /**
-   * Resolve harness-derived enforcement overrides for one skill execution. The worker node owns
-   * the sandbox but not the harness, so the decision is made here (run snapshot for loop runs,
-   * employee harness-tag profile otherwise) and persisted on the execution row. A resolution
-   * failure must never block execution: the skill falls back to its own defaults.
-   */
   private async resolveRuntimePolicy(
     traceContext: ReturnType<typeof getOrchestratorTraceContext>,
     skill: any,
@@ -491,7 +374,7 @@ export class SkillHubSubFeature {
 
   /**
    * Execute skill — called by both AI tool and REST test endpoint.
-   * Dispatches to sandbox workers via PubSub, waits for result via PubSub.
+   * The managed workflow owns execution; this adapter preserves the existing tool result.
    * Pushes progress to SSE via runtime.writer (if within AI tool context).
    * Includes rate limiting and graceful abort propagation.
    */
@@ -517,8 +400,11 @@ export class SkillHubSubFeature {
 
     const traceContext = getOrchestratorTraceContext(ctx);
     const runtimePolicy = await this.resolveRuntimePolicy(traceContext, skill, aiEmployeeUsername);
+    const workflowValues = await this.workflowService.executionValues();
     const execution = await (this as any).db.getRepository('skillExecutions').create({
       values: {
+        ...workflowValues,
+        skillSnapshot: typeof skill.toJSON === 'function' ? skill.toJSON() : { ...skill },
         skillId: skill.id,
         status: 'pending',
         inputArgs: stringifyJsonText(inputArgs, {}),
@@ -550,110 +436,14 @@ export class SkillHubSubFeature {
         `user=${userId || 'system'}`,
     );
 
-    // Track PubSub subscriptions for cleanup
-    const cleanups: Array<{ channel: string; callback: any }> = [];
-
-    // Define callbacks with references for unsubscribe
-    const progressChannel = `skill-hub.progress.${execId}`;
-    const doneChannel = `skill-hub.done.${execId}`;
-    const abortChannel = `skill-hub.abort.${execId}`;
-
-    const progressCallback = async (progress: any) => {
-      try {
-        ctx?.runtime?.writer?.({
-          action: 'skillProgress',
-          body: { execId, skillName: skill.name || skill.get?.('name'), ...progress },
-        });
-      } catch {
-        // Ignore SSE write errors (connection may have closed)
-      }
-    };
-
-    // Wait for result via PubSub (progress streaming + completion)
-    let result: any;
-    try {
-      let resolvePromise: any;
-      let rejectPromise: any;
-
-      const resultPromise = new Promise<any>((resolve, reject) => {
-        resolvePromise = resolve;
-        rejectPromise = reject;
-      });
-
-      const effectiveTimeoutSeconds =
-        runtimePolicy?.timeoutSeconds || skill.timeoutSeconds || skill.get?.('timeoutSeconds') || 60;
-      const timeoutMs = (effectiveTimeoutSeconds + 15) * 1000;
-      const timeout = setTimeout(() => {
-        clearInterval(poll);
-        rejectPromise(new Error(`Skill execution timeout after ${effectiveTimeoutSeconds}s`));
-      }, timeoutMs);
-      const poll = setInterval(async () => {
-        try {
-          const current = await (this as any).db.getRepository('skillExecutions').findOne({ filterByTk: execId });
-          const status = current?.get?.('status') || current?.status;
-          if (!['succeeded', 'failed', 'timeout', 'canceled'].includes(status)) return;
-          clearTimeout(timeout);
-          clearInterval(poll);
-          resolvePromise({
-            status,
-            stdout: current?.get?.('stdout') || current?.stdout || '',
-            stderr: current?.get?.('stderr') || current?.stderr || '',
-            files: parseJsonText(current?.get?.('outputFiles') || current?.outputFiles, []),
-            durationMs: current?.get?.('durationMs') || current?.durationMs || 0,
-          });
-        } catch {
-          // Pub/Sub remains the primary completion path; polling is a recovery fallback.
-        }
-      }, 2000);
-      poll.unref?.();
-
-      const doneCallback = async (data: any) => {
-        clearTimeout(timeout);
-        clearInterval(poll);
-        resolvePromise(data);
-      };
-
-      // Subscribe progress and completion FIRST (before dispatching)
-      await (this as any).app.pubSubManager.subscribe(progressChannel, progressCallback);
-      cleanups.push({ channel: progressChannel, callback: progressCallback });
-
-      await (this as any).app.pubSubManager.subscribe(doneChannel, doneCallback);
-      cleanups.push({ channel: doneChannel, callback: doneCallback });
-
-      // Handle user abort (cancel chat) → propagate to worker
-      if (ctx?.req?.signal || ctx?.signal) {
-        const signal = ctx.req?.signal || ctx.signal;
-        signal.addEventListener?.('abort', () => {
-          clearTimeout(timeout);
-          // Publish abort to worker via PubSub
-          (this as any).app.pubSubManager.publish(abortChannel, { reason: 'user_cancel' }).catch(() => {});
-          // Also update the execution status
-          (this as any).db
-            .getRepository('skillExecutions')
-            .update({
-              filter: { id: execId },
-              values: { status: 'canceled' },
-            })
-            .catch(() => {});
-          rejectPromise(new Error('Canceled by user'));
-        });
-      }
-
-      // NOW dispatch to sandbox workers.
-      await (this as any).app.pubSubManager.publish('skill-hub.task', { id: execId });
-
-      // Wait for completion
-      result = await resultPromise;
-    } finally {
-      // Cleanup all PubSub subscriptions
-      for (const { channel, callback } of cleanups) {
-        try {
-          await (this as any).app.pubSubManager.unsubscribe(channel, callback);
-        } catch {
-          // ignore cleanup errors
-        }
-      }
-    }
+    const result = await this.waitForWorkflowResult(
+      execId,
+      ctx,
+      Math.min(
+        Number(runtimePolicy?.timeoutSeconds || skill.timeoutSeconds || skill.get?.('timeoutSeconds') || 60),
+        600,
+      ),
+    );
 
     // Build download URLs for output files (use base64 filename to prevent Markdown link breaks if LLM decodes spaces)
     const filesWithUrls = (result.files || []).map((f: any) => {
@@ -671,6 +461,69 @@ export class SkillHubSubFeature {
       agentLoopRunId: traceContext?.agentLoopRunId,
       agentLoopStepId: traceContext?.agentLoopStepId,
     };
+  }
+
+  private async waitForWorkflowResult(execId: string, ctx: any, timeoutSeconds: number): Promise<LegacySkillResult> {
+    const signal: AbortSignal | undefined = ctx?.req?.signal || ctx?.signal;
+    const progressChannel = `skill-hub.progress.${execId}`;
+    const progress = (value: unknown) =>
+      ctx?.runtime?.writer?.({ action: 'skillProgress', body: { execId, ...(value as object) } });
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let checkRunning = false;
+    let stop: () => void = () => {};
+    await this.app.pubSubManager.subscribe(progressChannel, progress);
+    try {
+      return await new Promise<LegacySkillResult>((resolve, reject) => {
+        const cancel = (status: 'canceled' | 'timeout') => {
+          this.workflowService
+            .cancel(execId, status)
+            .catch((error: unknown) => this.app.logger.warn('Skill cancellation will be reconciled', { error }));
+          reject(
+            new Error(
+              ctx?.t?.(status === 'timeout' ? 'Skill workflow timed out' : 'Canceled by user', {
+                ns: 'plugin-agent-orchestrator',
+              }) || status,
+            ),
+          );
+        };
+        stop = () => cancel('canceled');
+        signal?.addEventListener('abort', stop, { once: true });
+        if (signal?.aborted) {
+          stop();
+          return;
+        }
+        const check = async () => {
+          if (checkRunning) return;
+          checkRunning = true;
+          try {
+            const row = await this.db.getRepository('skillExecutions').findOne({ filterByTk: execId });
+            if (!row) throw new Error('Skill execution is unavailable');
+            if (['succeeded', 'failed', 'timeout', 'canceled'].includes(row.status))
+              resolve({
+                status: row.status,
+                stdout: row.stdout || '',
+                stderr: row.stderr || '',
+                files: parseJsonText(row.outputFiles, []),
+                durationMs: row.durationMs || 0,
+                workflowExecutionId: row.workflowExecutionId,
+              });
+          } catch (error) {
+            reject(error);
+          } finally {
+            checkRunning = false;
+          }
+        };
+        timer = setInterval(check, 500);
+        deadline = setTimeout(() => cancel('timeout'), (timeoutSeconds + 90) * 1000);
+        check();
+      });
+    } finally {
+      clearInterval(timer);
+      clearTimeout(deadline);
+      signal?.removeEventListener('abort', stop);
+      await this.app.pubSubManager.unsubscribe(progressChannel, progress);
+    }
   }
 
   private async linkSkillExecutionToSpan(traceContext: any, executionId: string) {
@@ -745,7 +598,7 @@ export class SkillHubSubFeature {
 
     const filePath = this.fileManager.getOutputFilePath(execId, targetFile);
     if (!filePath) {
-      ctx.throw(404, 'File not found');
+      return ctx.throw(404, 'File not found');
     }
 
     ctx.attachment(targetFile);
@@ -776,70 +629,13 @@ export class SkillHubSubFeature {
    * Dispatches init task to all workers via EventQueue.
    */
   private async handleInitEnv(ctx: any, next: any) {
-    const config = await this.workerEnvManager.getOrCreateConfig();
-    const customPackages = parseJsonText(config.get?.('customPackages') ?? config.customPackages, {
-      python: [],
-      node: [],
-    });
-    const message = await this.workerEnvManager.initEnvironment(
-      config.get
-        ? {
-            npmRegistryUrl: config.get('npmRegistryUrl'),
-            npmAuthToken: config.get('npmAuthToken'),
-            pypiIndexUrl: config.get('pypiIndexUrl'),
-            pypiTrustedHost: config.get('pypiTrustedHost'),
-            aptMirrorUrl: config.get('aptMirrorUrl'),
-            aptGpgKeyUrl: config.get('aptGpgKeyUrl'),
-            customPackages,
-          }
-        : config,
+    ctx.throw(
+      409,
+      ctx.t('Skill Hub now uses AI Sandbox. Configure the runner and its runtime image.', {
+        ns: 'plugin-agent-orchestrator',
+      }),
     );
-    ctx.body = { message };
     await next();
-  }
-
-  /**
-   * Subscribe to init-env done AND progress PubSub channels.
-   * When a worker finishes init, auto-update the DB with status.
-   */
-  private async subscribeInitEnvDone() {
-    this.initEnvDoneCallback = async (data: any) => {
-      try {
-        const values: any = {
-          initStatus: data.status,
-          lastInitLog: data.log,
-        };
-        if (data.status === 'succeeded' && data.whitelist) {
-          values.packageWhitelist = stringifyJsonText(data.whitelist, { python: [], node: [], apt: [] });
-        }
-        await (this as any).db.getRepository('skillWorkerConfigs').update({
-          filter: {},
-          values,
-          forceUpdate: true,
-        });
-        (this as any).app.logger.info(`[skill-hub] Init env ${data.status}`);
-      } catch (err) {
-        (this as any).app.logger.warn('[skill-hub] Failed to update init env status:', err);
-      }
-    };
-
-    this.initEnvProgressCallback = async (data: any) => {
-      try {
-        await (this as any).db.getRepository('skillWorkerConfigs').update({
-          filter: {},
-          values: {
-            initProgressPercent: data.percent,
-            initProgressLog: data.log,
-          },
-          forceUpdate: true,
-        });
-      } catch (err) {
-        // ignore progress update errors
-      }
-    };
-
-    await (this as any).app.pubSubManager.subscribe('skill-hub.init-env.done', this.initEnvDoneCallback);
-    await (this as any).app.pubSubManager.subscribe('skill-hub.init-env.progress', this.initEnvProgressCallback);
   }
 
   private getSkillRecordId(skill: any) {
@@ -849,7 +645,10 @@ export class SkillHubSubFeature {
   private resolveLoopInteractionSchema(loopConfig: any) {
     if (!loopConfig) return null;
 
-    const schema = parseJsonText(loopConfig.get ? loopConfig.get('schema') : loopConfig.schema, null);
+    const schema = parseJsonText<Record<string, unknown> | null>(
+      loopConfig.get ? loopConfig.get('schema') : loopConfig.schema,
+      null,
+    );
     const prompt = loopConfig.get ? loopConfig.get('prompt') : loopConfig.prompt;
 
     if (schema && typeof schema === 'object') {
@@ -1025,81 +824,52 @@ export class SkillHubSubFeature {
     this.cleanupInterval = runWithDistributedLock(
       (this as any).app,
       'skill-hub:cleanup',
-      async () => {
-        // 1. Storage Retention Cleanup
-        try {
-          const config = await (this as any).db.getRepository('skillWorkerConfigs').findOne();
-          const hours = config ? config.get('retentionHours') : 24;
+      () =>
+        this.runBackground(async () => {
+          // 1. Storage Retention Cleanup
+          try {
+            const config = await (this as any).db.getRepository('skillWorkerConfigs').findOne();
+            const hours = config ? config.get('retentionHours') : 24;
 
-          if (hours && hours > 0) {
-            const MAX_AGE_MS = hours * 60 * 60 * 1000;
-            const cutoff = new Date(Date.now() - MAX_AGE_MS);
-            const repo = (this as any).db.getRepository('skillExecutions');
+            if (hours && hours > 0) {
+              const MAX_AGE_MS = hours * 60 * 60 * 1000;
+              const cutoff = new Date(Date.now() - MAX_AGE_MS);
+              const repo = (this as any).db.getRepository('skillExecutions');
 
-            const outdated = await repo.find({
-              filter: { createdAt: { $lt: cutoff } },
-            });
+              const outdated = await repo.find({
+                filter: { createdAt: { $lt: cutoff }, status: { $in: ['succeeded', 'failed', 'timeout', 'canceled'] } },
+              });
 
-            if (outdated.length > 0) {
-              for (const record of outdated) {
-                await record.destroy(); // Fires afterDestroy hook which removes physical folder
+              if (outdated.length > 0) {
+                for (const record of outdated) {
+                  await record.destroy(); // Fires afterDestroy hook which removes physical folder
+                }
+                (this as any).app.logger.info(
+                  `[skill-hub] Auto-cleaned up ${outdated.length} expired execution records`,
+                );
               }
-              (this as any).app.logger.info(`[skill-hub] Auto-cleaned up ${outdated.length} expired execution records`);
             }
+            const removedSnapshots = await this.workflowService?.installations.cleanupOrphanSnapshots();
+            if (removedSnapshots) {
+              (this as any).app.logger.info(
+                `[skill-hub] Auto-cleaned up ${removedSnapshots} orphan skill installation snapshot(s)`,
+              );
+            }
+          } catch (err) {
+            (this as any).app.logger.warn('[skill-hub] Auto Cleanup error:', err);
           }
-        } catch (err) {
-          (this as any).app.logger.warn('[skill-hub] Auto Cleanup error:', err);
-        }
 
-        // 2. Cleanup rate limiter stale entries
-        this.rateLimiter.cleanup();
-      },
+          // 2. Cleanup rate limiter stale entries
+          this.rateLimiter.cleanup();
+        }),
       CLEANUP_INTERVAL,
     );
   }
 
   async beforeStop() {
+    await this.stopBackground();
     (this as any).app.off?.('afterStart', this.afterStart);
     (this as any).app.removeListener?.('afterStart', this.afterStart);
-    // Unsubscribe PubSub
-    if (this.skillTaskCallback) {
-      try {
-        await (this as any).app.pubSubManager.unsubscribe('skill-hub.task', this.skillTaskCallback);
-      } catch {
-        /* ignore */
-      }
-    }
-    if (this.initEnvTaskCallback) {
-      try {
-        await (this as any).app.pubSubManager.unsubscribe('skill-hub.init-env', this.initEnvTaskCallback);
-      } catch {
-        /* ignore */
-      }
-    }
-    if (this.initEnvDoneCallback) {
-      try {
-        await (this as any).app.pubSubManager.unsubscribe('skill-hub.init-env.done', this.initEnvDoneCallback);
-      } catch {
-        /* ignore */
-      }
-    }
-    if (this.initEnvProgressCallback) {
-      try {
-        await (this as any).app.pubSubManager.unsubscribe('skill-hub.init-env.progress', this.initEnvProgressCallback);
-      } catch {
-        /* ignore */
-      }
-    }
-
-    // Clear cleanup interval
-    if (this.cleanupInterval) {
-      clearInterval(this.cleanupInterval);
-      this.cleanupInterval = null;
-    }
-    if (this.skillTaskPoller) {
-      clearInterval(this.skillTaskPoller);
-      this.skillTaskPoller = null;
-    }
   }
 
   // --- Handlers ---
@@ -1109,7 +879,10 @@ export class SkillHubSubFeature {
     let count = 0;
 
     if (type === 'all') {
-      const results = await repo.find({ fields: ['id'] });
+      const results = await repo.find({
+        filter: { status: { $in: ['succeeded', 'failed', 'timeout', 'canceled'] } },
+        fields: ['id'],
+      });
       for (const rec of results) {
         await rec.destroy();
       }
@@ -1119,13 +892,17 @@ export class SkillHubSubFeature {
       const hours = config ? config.get('retentionHours') : 24;
       if (hours > 0) {
         const cutoff = new Date(Date.now() - hours * 60 * 60 * 1000);
-        const results = await repo.find({ filter: { createdAt: { $lt: cutoff } }, fields: ['id'] });
+        const results = await repo.find({
+          filter: { createdAt: { $lt: cutoff }, status: { $in: ['succeeded', 'failed', 'timeout', 'canceled'] } },
+          fields: ['id'],
+        });
         for (const rec of results) {
           await rec.destroy();
         }
         count = results.length;
       }
     }
+    await this.workflowService?.installations.cleanupOrphanSnapshots(0).catch(() => 0);
 
     ctx.body = { count };
     await next();
@@ -1148,7 +925,9 @@ export class SkillHubSubFeature {
         }
       }
     } catch (e) {
-      (this as any).app.logger.warn(`[skill-hub] Failed to discover some plugin skills: ${e.message}`);
+      (this as any).app.logger.warn(
+        `[skill-hub] Failed to discover some plugin skills: ${e instanceof Error ? e.message : String(e)}`,
+      );
     }
 
     ctx.body = { data: Array.from(this.skillTemplates.values()) };
@@ -1186,7 +965,9 @@ export class SkillHubSubFeature {
         }
       }
     } catch (e: any) {
-      (this as any).app.logger.warn(`[skill-hub] Failed to resolve plugin skill "${templateName}": ${e.message}`);
+      (this as any).app.logger.warn(
+        `[skill-hub] Failed to resolve plugin skill "${templateName}": ${e instanceof Error ? e.message : String(e)}`,
+      );
     }
 
     return null;
@@ -1252,21 +1033,3 @@ export class SkillHubSubFeature {
 }
 
 export default SkillHubSubFeature;
-export function shouldRunSkillSandbox(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (env.SKILL_HUB_SANDBOX === 'false') return false;
-  const workerMode = String(env.WORKER_MODE || '').trim();
-  if (!workerMode) return true;
-  if (
-    workerMode === '*' ||
-    workerMode
-      .split(',')
-      .map((value) => value.trim())
-      .includes('skill-hub:sandbox')
-  ) {
-    return true;
-  }
-  return workerMode
-    .split(',')
-    .map((value) => value.trim())
-    .includes('skill-hub.task');
-}

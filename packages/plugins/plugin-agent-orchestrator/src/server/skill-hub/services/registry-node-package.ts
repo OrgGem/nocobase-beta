@@ -31,10 +31,11 @@ export function registryNodeEntrypoint(template: string, translate: (message: st
     /^require\(require\('path'\)\.join\(process\.env\.SKILL_DIR, ("(?:[^"\\]|\\.)*")\)\);\s*$/,
   );
   const current = template.match(/^require\(("(?:[^"\\]|\\.)*")\);\s*$/);
-  if (!legacy && !current) return null;
+  const match = legacy || current;
+  if (!match) return null;
   let path: string;
   try {
-    path = JSON.parse((legacy || current)[1]) as string;
+    path = JSON.parse(match[1]) as string;
   } catch {
     throw new Error(translate('Registry Node package requires must stay inside the package.'));
   }

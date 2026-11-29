@@ -68,7 +68,8 @@ export async function guardManagedChildActions(ctx: Context, next: Next) {
   if (!conversation) return next();
   const isManagedChild = async (record: Model) => {
     if (read(record, 'from') !== 'sub-agent') return false;
-    const childSessionId = read(record, 'sessionId');
+    const childSessionId = String(read(record, 'sessionId') || '');
+    if (!childSessionId) return false;
     const options = asRecord(read(record, 'options'));
     // The marker also covers a crash between creating the child and attaching it to the journal.
     if (typeof options.hierarchyRootSessionId === 'string' && typeof options.hierarchyParentSessionId === 'string') {
@@ -131,7 +132,7 @@ export async function guardHierarchyEnrollment(ctx: Context, next: Next) {
   const workerTools = new Set<string>();
   const autoApprove = await sessionAutoApprovalEnabled(ctx, sessionId);
   for (const root of roots as Model[]) {
-    const specialist = read(root, 'subAgentUsername');
+    const specialist = String(read(root, 'subAgentUsername') || '');
     const workerBindings = await ctx.db.getRepository('orchestratorConfig').find({
       filter: { leaderUsername: specialist, enabled: true, routingEnabled: true, routingRole: 'worker' },
     });

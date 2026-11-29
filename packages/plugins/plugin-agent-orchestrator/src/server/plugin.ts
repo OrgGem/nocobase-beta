@@ -26,6 +26,8 @@ import { LoopPatternService } from './services/LoopPatternService';
 import { LoopSchedulerService } from './services/LoopSchedulerService';
 import { LoopTriggerService } from './services/LoopTriggerService';
 import { LoopWorkerService } from './services/LoopWorkerService';
+import { LoopWorkflowService } from './services/LoopWorkflowService';
+import { registerLoopGateTasks } from './resources/loop-gate-tasks';
 import { asObject, isAdminUser, currentUserId } from './utils/ctx-utils';
 import { employeeHarnessResolver, worktreeCapability } from './utils/loop-pattern-context';
 import { getAIToolsManager } from './utils/ai-manager';
@@ -165,19 +167,22 @@ async function validateAgentMemoryContextValues(ctx: any) {
 
 export class PluginAgentOrchestratorServer extends Plugin {
   private readonly hierarchyCancellation = new HierarchyRequestCancellation(this);
-  skillHub: SkillHubSubFeature;
-  registrySkillSnapshotService: RegistrySkillSnapshotService;
-  registrySkillInstallationService: RegistrySkillInstallationService;
-  nativeObserver: NativeSubAgentObserver;
-  agentRuntimeLifecycle: AgentRuntimeLifecycle;
+  skillHub!: SkillHubSubFeature;
+  registrySkillSnapshotService!: RegistrySkillSnapshotService;
+  registrySkillInstallationService!: RegistrySkillInstallationService;
+  nativeObserver!: NativeSubAgentObserver;
+  agentRuntimeLifecycle!: AgentRuntimeLifecycle;
   private nativeMonitorSyncService!: NativeAgentMonitorSyncService;
   private removeNativeMonitorHook?: () => void;
   private removeManagedPromptProtection?: () => void;
   private removeNativeUsageAttribution?: () => void;
   private removeParallelInterruptActionsPatch?: () => void;
+  private logRetentionJob?: ReturnType<typeof this.app.cronJobManager.addJob>;
+  private skillMetricsJob?: ReturnType<typeof this.app.cronJobManager.addJob>;
   private governanceEnabled = true;
-  loopScheduler: LoopSchedulerService;
-  loopWorker: LoopWorkerService;
+  loopScheduler!: LoopSchedulerService;
+  loopWorker!: LoopWorkerService;
+  loopWorkflow?: LoopWorkflowService;
   private readonly installNativeObserver = () => {
     this.nativeObserver?.install();
   };
@@ -228,6 +233,7 @@ export class PluginAgentOrchestratorServer extends Plugin {
         'agentHierarchy:*',
         'agentKnowledgeInsights:*',
         'agentMemoryContexts:*',
+        'agentLoopPatterns:*',
         'agentLoopRuns:*',
         'agentLoopSteps:*',
         'agentLoopEvents:*',
@@ -259,7 +265,19 @@ export class PluginAgentOrchestratorServer extends Plugin {
     // here; ownership itself is enforced inside each handler by LoopRunRepository.
     this.app.acl.allow(
       'agentLoops',
-      ['list', 'get', 'runNow', 'pause', 'resume', 'cancel', 'retry', 'escalate', 'acceptResult', 'status'],
+      [
+        'list',
+        'get',
+        'runNow',
+        'pause',
+        'resume',
+        'cancel',
+        'retry',
+        'escalate',
+        'acceptResult',
+        'rejectResult',
+        'status',
+      ],
       'loggedIn',
     );
     this.app.acl.allow('agentLoopApprovals', ['list', 'get', 'decide'], 'loggedIn');
@@ -349,7 +367,7 @@ export class PluginAgentOrchestratorServer extends Plugin {
           if (!isAdminUser(ctx)) {
             const userId = currentUserId(ctx);
             const ownerFilter = userId ? { triggeredById: userId } : { triggeredById: null };
-            ctx.action.mergeParams({ filter: ownerFilter });
+            ctx.action?.mergeParams({ filter: ownerFilter });
           }
         }
         await next();
@@ -464,8 +482,15 @@ export class PluginAgentOrchestratorServer extends Plugin {
     const triggers = new LoopTriggerService(this.db, patterns, this.app.log);
     this.loopScheduler = new LoopSchedulerService(this, patterns, triggers);
     this.loopWorker = new LoopWorkerService(this.app, this.db);
+    if (this.app.pm?.get?.('workflow')) {
+      this.loopWorkflow = new LoopWorkflowService(this);
+      this.loopWorkflow.load();
+      registerLoopGateTasks(this, this.loopWorkflow);
+    }
     this.loopScheduler.install();
     this.app.on?.('afterStart', this.startLoopWorker);
+    this.app.prependListener('beforeStop', this.stopLoopRuntime);
+    this.app.on('beforeDestroy', this.disposeRuntime);
 
     registerAgentLoopResource(this);
     registerAgentLoopApprovalResource(this);
@@ -490,53 +515,67 @@ export class PluginAgentOrchestratorServer extends Plugin {
     // --- Log Retention ---
     // Daily prune of orchestratorLogs / agentExecutionSpans to keep tables bounded.
     // Override window via env: ORCHESTRATOR_LOG_RETENTION_DAYS (default 30).
-    this.app.cronJobManager.addJob({
+    this.logRetentionJob = this.app.cronJobManager.addJob({
       cronTime: '0 30 2 * * *',
       onTick: async () => {
+        let lock: Awaited<ReturnType<typeof this.app.lockManager.tryAcquire>>;
         try {
-          const days = await resolveTracingRetentionDays(this);
-          const cutoff = new Date(Date.now() - days * 86400000);
-          const repo = this.db.getRepository('orchestratorLogs');
-          const spansRepo = this.db.getRepository('agentExecutionSpans');
-          const deletedLogs = repo
-            ? await repo.destroy({
-                filter: { createdAt: { $lt: cutoff.toISOString() } },
-              })
-            : 0;
-          const deletedSpans = spansRepo
-            ? await spansRepo.destroy({
-                // Model-call rows are the accounting ledger; trace retention must not remove
-                // usage needed for future totals and historical price snapshots.
-                filter: {
-                  $and: [
-                    { $or: [{ type: { $ne: 'model_call' } }, { type: null }] },
-                    {
-                      $or: [
-                        { source: 'native-plugin-ai', nativeActivityAt: { $lt: cutoff.toISOString() } },
-                        {
-                          source: 'native-plugin-ai',
-                          nativeActivityAt: null,
-                          startedAt: { $lt: cutoff.toISOString() },
-                        },
-                        {
-                          source: 'native-plugin-ai',
-                          nativeActivityAt: null,
-                          startedAt: null,
-                          createdAt: { $lt: cutoff.toISOString() },
-                        },
-                        { source: { $ne: 'native-plugin-ai' }, createdAt: { $lt: cutoff.toISOString() } },
-                        { source: null, createdAt: { $lt: cutoff.toISOString() } },
-                      ],
-                    },
-                  ],
-                },
-              })
-            : 0;
-          this.app.log.info(
-            `[AgentOrchestrator] Pruned ${deletedLogs} orchestratorLogs and ${deletedSpans} agentExecutionSpans rows older than ${days} day(s).`,
-          );
+          lock = await this.app.lockManager.tryAcquire(`agent-orchestrator:log-retention:${this.app.name}`);
+        } catch (error) {
+          if (error instanceof Error && error.constructor.name === 'LockAcquireError') return;
+          this.app.log.error('[AgentOrchestrator] Log retention lock acquisition failed', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return;
+        }
+        try {
+          await lock.runExclusive(async () => {
+            const days = await resolveTracingRetentionDays(this);
+            const cutoff = new Date(Date.now() - days * 86400000);
+            const repo = this.db.getRepository('orchestratorLogs');
+            const spansRepo = this.db.getRepository('agentExecutionSpans');
+            const deletedLogs = repo
+              ? await repo.destroy({
+                  filter: { createdAt: { $lt: cutoff.toISOString() } },
+                })
+              : 0;
+            const deletedSpans = spansRepo
+              ? await spansRepo.destroy({
+                  // Model-call rows are the accounting ledger; trace retention must not remove
+                  // usage needed for future totals and historical price snapshots.
+                  filter: {
+                    $and: [
+                      { $or: [{ type: { $ne: 'model_call' } }, { type: null }] },
+                      {
+                        $or: [
+                          { source: 'native-plugin-ai', nativeActivityAt: { $lt: cutoff.toISOString() } },
+                          {
+                            source: 'native-plugin-ai',
+                            nativeActivityAt: null,
+                            startedAt: { $lt: cutoff.toISOString() },
+                          },
+                          {
+                            source: 'native-plugin-ai',
+                            nativeActivityAt: null,
+                            startedAt: null,
+                            createdAt: { $lt: cutoff.toISOString() },
+                          },
+                          { source: { $ne: 'native-plugin-ai' }, createdAt: { $lt: cutoff.toISOString() } },
+                          { source: null, createdAt: { $lt: cutoff.toISOString() } },
+                        ],
+                      },
+                    ],
+                  },
+                })
+              : 0;
+            this.app.log.info(
+              `[AgentOrchestrator] Pruned ${deletedLogs} orchestratorLogs and ${deletedSpans} agentExecutionSpans rows older than ${days} day(s).`,
+            );
+          }, 120_000);
         } catch (e) {
-          this.app.log.error('[AgentOrchestrator] Log retention job failed', e);
+          this.app.log.error('[AgentOrchestrator] Log retention job failed', {
+            error: e instanceof Error ? e.message : String(e),
+          });
         }
       },
     });
@@ -544,13 +583,27 @@ export class PluginAgentOrchestratorServer extends Plugin {
     // --- Skill Metrics Aggregation ---
     // Daily roll-up of skillExecutions into per-skill/per-employee metrics for
     // operational dashboards. Override schedule via env: SKILL_METRICS_CRON (default 03:00).
-    this.app.cronJobManager.addJob({
+    this.skillMetricsJob = this.app.cronJobManager.addJob({
       cronTime: process.env.SKILL_METRICS_CRON || '0 0 3 * * *',
       onTick: async () => {
+        let lock: Awaited<ReturnType<typeof this.app.lockManager.tryAcquire>>;
         try {
-          await this.aggregateSkillMetrics();
+          lock = await this.app.lockManager.tryAcquire(`agent-orchestrator:skill-metrics:${this.app.name}`);
+        } catch (error) {
+          if (error instanceof Error && error.constructor.name === 'LockAcquireError') return;
+          this.app.log.error('[AgentOrchestrator] Skill metrics lock acquisition failed', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return;
+        }
+        try {
+          await lock.runExclusive(async () => {
+            await this.aggregateSkillMetrics();
+          }, 120_000);
         } catch (e) {
-          this.app.log.error('[AgentOrchestrator] Skill metrics aggregation job failed', e);
+          this.app.log.error('[AgentOrchestrator] Skill metrics aggregation job failed', {
+            error: e instanceof Error ? e.message : String(e),
+          });
         }
       },
     });
@@ -662,6 +715,10 @@ export class PluginAgentOrchestratorServer extends Plugin {
     this.installNativeMonitorHook();
   }
   async afterDisable() {
+    await this.stopLoopRuntime();
+    this.removeCronJobs();
+    await this.skillHub?.beforeStop();
+    await this.loopScheduler?.dispose();
     this.governanceEnabled = false;
     this.hierarchyCancellation.abortAll();
     this.removeManagedPromptProtection?.();
@@ -689,7 +746,9 @@ export class PluginAgentOrchestratorServer extends Plugin {
     this.app.removeListener?.('afterStart', this.installNativeObserver);
     this.app.off?.('afterStart', this.startLoopWorker);
     this.app.removeListener?.('afterStart', this.startLoopWorker);
+    this.removeCronJobs();
     await this.loopWorker?.stop();
+    await this.loopWorkflow?.stop();
     await this.loopScheduler?.dispose();
     this.nativeObserver?.uninstall();
     this.removeNativeMonitorHook?.();
@@ -698,14 +757,37 @@ export class PluginAgentOrchestratorServer extends Plugin {
     resetRunEventBus();
   }
 
+  private removeCronJobs() {
+    if (this.logRetentionJob) {
+      this.app.cronJobManager.removeJob(this.logRetentionJob);
+      this.logRetentionJob = undefined;
+    }
+    if (this.skillMetricsJob) {
+      this.app.cronJobManager.removeJob(this.skillMetricsJob);
+      this.skillMetricsJob = undefined;
+    }
+  }
+
+  private readonly stopLoopRuntime = async () => {
+    this.loopScheduler?.stop();
+    await Promise.all([this.loopWorker?.stop(), this.loopWorkflow?.stop(), this.skillHub?.stopBackground()]);
+  };
+
+  private readonly disposeRuntime = async () => {
+    this.app.off('beforeStop', this.stopLoopRuntime);
+    this.app.off('beforeDestroy', this.disposeRuntime);
+    await this.beforeStop();
+  };
+
   async handleSyncMessage(message: unknown) {
     this.hierarchyCancellation.handleSyncMessage(message);
     await this.loopScheduler?.handleSyncMessage(message);
     await this.loopWorker?.handleSyncMessage(message);
   }
 
-  private readonly startLoopWorker = () => {
+  private readonly startLoopWorker = async () => {
     this.loopWorker?.start();
+    await this.loopWorkflow?.start();
   };
 
   private installGovernanceHooks() {

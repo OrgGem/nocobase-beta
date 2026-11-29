@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { randomUUID } from 'node:crypto';
 import type { Plugin } from '@nocobase/server';
 import { LoopPatternService } from '../services/LoopPatternService';
@@ -21,7 +30,7 @@ function formatRunRow(row: Record<string, unknown>) {
 
 function runIdFromContext(ctx: Parameters<typeof requestActor>[0]) {
   const values = valuesFromCtx(ctx);
-  return values.runId || ctx.action.params.filterByTk;
+  return values.runId || ctx.action?.params.filterByTk;
 }
 
 function stringValue(value: unknown) {
@@ -56,12 +65,27 @@ async function transitionOwnedRun(
   repository: LoopRunRepository,
   ctx: Parameters<typeof requestActor>[0],
   to: LoopRunStatus,
-  input?: { values?: Record<string, unknown>; humanAccepted?: boolean; eventType?: string; abort?: boolean },
+  input?: {
+    values?: Record<string, unknown>;
+    humanAccepted?: boolean;
+    eventType?: string;
+    abort?: boolean;
+    allowApprover?: boolean;
+    requireFrom?: LoopRunStatus;
+  },
 ) {
   const actor = requestActor(ctx);
   const runId = runIdFromContext(ctx);
   if (!runId) ctx.throw(400, 'runId is required');
-  await repository.requireMutableV2Run(runId, actor.userId, actor.isAdmin);
+  const current = input?.allowApprover
+    ? await repository.requireAccessibleHumanReview(runId, actor.userId, actor.isAdmin)
+    : await repository.requireMutableV2Run(runId, actor.userId, actor.isAdmin);
+  if (input?.allowApprover && current.status !== 'waiting_human') {
+    await repository.requireMutableV2Run(runId, actor.userId, actor.isAdmin);
+  }
+  if (input?.requireFrom && current.status !== input.requireFrom) {
+    ctx.throw(409, `Run must be ${input.requireFrom} to perform this action.`);
+  }
   const transitioned = await stateMachine.transition({
     runId: Number(runId),
     to,
@@ -92,10 +116,10 @@ export function registerAgentLoopResource(plugin: LoopResourcePlugin) {
           const result = await repository.listOwnedRuns({
             userId: actor.userId,
             isAdmin: actor.isAdmin,
-            filter: ctx.action.params.filter || {},
-            sort: ctx.action.params.sort,
-            page: Number(ctx.action.params.page),
-            pageSize: Number(ctx.action.params.pageSize),
+            filter: ctx.action?.params.filter || {},
+            sort: ctx.action?.params.sort,
+            page: Number(ctx.action?.params.page),
+            pageSize: Number(ctx.action?.params.pageSize),
           });
           ctx.body = {
             data: result.rows.map(formatRunRow),
@@ -128,7 +152,7 @@ export function registerAgentLoopResource(plugin: LoopResourcePlugin) {
         try {
           const actor = requestActor(ctx);
           const values = valuesFromCtx(ctx);
-          const patternId = Number(values.patternId || ctx.action.params.filterByTk);
+          const patternId = Number(values.patternId || ctx.action?.params.filterByTk);
           if (!Number.isSafeInteger(patternId) || patternId <= 0) ctx.throw(400, 'patternId is required');
           const { pattern } = await patterns.get(patternId);
           if (
@@ -198,6 +222,7 @@ export function registerAgentLoopResource(plugin: LoopResourcePlugin) {
               // and prior approval outcome must not leak into the new attempt.
               values: { blockedReason: null, escalationReason: null, resumeContext: null, approvalStatus: null },
               eventType: 'run_retried',
+              allowApprover: true,
             }),
           };
         } catch (error) {
@@ -223,10 +248,31 @@ export function registerAgentLoopResource(plugin: LoopResourcePlugin) {
 
       async acceptResult(ctx, next) {
         try {
+          const actor = requestActor(ctx);
           ctx.body = {
             data: await transitionOwnedRun(plugin, stateMachine, repository, ctx, 'succeeded', {
               humanAccepted: true,
               eventType: 'run_result_accepted',
+              allowApprover: true,
+              values: { approvedById: actor.userId, approvedAt: new Date() },
+            }),
+          };
+        } catch (error) {
+          throwResourceError(ctx, error);
+        }
+        await next();
+      },
+
+      async rejectResult(ctx, next) {
+        try {
+          const values = valuesFromCtx(ctx);
+          const reason = stringValue(values.reason) || stringValue(values.note) || 'Rejected during human review.';
+          ctx.body = {
+            data: await transitionOwnedRun(plugin, stateMachine, repository, ctx, 'failed', {
+              values: { rejectionReason: reason, summary: reason },
+              eventType: 'run_result_rejected',
+              allowApprover: true,
+              requireFrom: 'waiting_human',
             }),
           };
         } catch (error) {

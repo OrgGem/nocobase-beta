@@ -1,9 +1,24 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { CollectionOptions } from '@nocobase/database';
 
 export default {
   name: 'skillExecutions',
   title: 'Skill Executions',
   fields: [
+    { name: 'workflowKey', type: 'string' },
+    { name: 'workflowId', type: 'bigInt' },
+    { name: 'workflowExecutionId', type: 'bigInt', unique: true },
+    { name: 'workflowJobId', type: 'bigInt' },
+    { name: 'workflowCompletedAt', type: 'date' },
+    { name: 'skillSnapshot', type: 'json' },
     {
       name: 'id',
       type: 'bigInt',
@@ -151,4 +166,5 @@ export default {
       type: 'date',
     },
   ],
+  indexes: [{ fields: ['workflowCompletedAt', 'id'] }],
 } as CollectionOptions;

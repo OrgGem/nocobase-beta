@@ -1,7 +1,16 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { createHash } from 'node:crypto';
 import type { Database, Model } from '@nocobase/database';
 import type { LoopPatternPolicy } from './LoopPatternSchema';
-import { read } from '../utils/record-utils';
+import { read, recordId } from '../utils/record-utils';
 
 type DistributedLock = {
   runExclusive<T>(key: string, operation: () => Promise<T>, ttl?: number): Promise<T>;
@@ -148,7 +157,7 @@ export class DurableCircuitBreakerService {
         });
         if (!record) return;
         await repository.update({
-          filterByTk: read(record, 'id'),
+          filterByTk: recordId(record),
           values: {
             state: 'closed',
             attempts: 0,

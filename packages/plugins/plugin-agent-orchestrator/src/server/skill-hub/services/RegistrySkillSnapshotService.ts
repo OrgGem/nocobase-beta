@@ -1,6 +1,15 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { createHash } from 'crypto';
 
-import type { Database } from '@nocobase/database';
+import type { Database, Model } from '@nocobase/database';
 
 type JsonValue = boolean | number | string | null | JsonValue[] | { [key: string]: JsonValue };
 
@@ -77,7 +86,7 @@ function text(model: DefinitionModel, attribute: string, fallback = ''): string 
 function parseJson(raw: unknown, fallback: JsonValue): JsonValue {
   if (raw === null || typeof raw === 'string' || typeof raw === 'boolean') {
     if (typeof raw !== 'string') {
-      return raw;
+      return raw === null ? null : Boolean(raw);
     }
     try {
       return JSON.parse(raw) as JsonValue;
@@ -215,7 +224,7 @@ export class RegistrySkillSnapshotService {
     if (definitions.length > MAX_REGISTRY_SKILL_SNAPSHOTS) {
       throw new RegistryExportLimitError('Skill Hub registry export exceeds the configured source-item limit.');
     }
-    return definitions.map((definition) => ({ id: String(definition.get('id')) }));
+    return definitions.map((definition: Model) => ({ id: String(definition.get('id')) }));
   }
 
   async getSkillSnapshot(skillDefinitionId: string): Promise<RegistrySkillSnapshot> {

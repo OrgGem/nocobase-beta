@@ -212,7 +212,10 @@ export class LoopWorkerService {
     this.timer = setTimeout(() => {
       this.draining = this.poll()
         .catch((error) => {
-          this.app.logger.error('[AgentOrchestrator] Loop worker poll failed.', { error });
+          this.app.logger.error('[AgentOrchestrator] Loop worker poll failed.', {
+            errorName: error instanceof Error ? error.name : 'Error',
+            message: error instanceof Error ? error.message : String(error),
+          });
         })
         .finally(() => this.scheduleNextPoll());
     }, POLL_INTERVAL_MS);
@@ -221,10 +224,18 @@ export class LoopWorkerService {
   private async poll() {
     if (!this.running) return;
     await this.stateMachine.expireOverdueApprovals(new Date()).catch((error) => {
-      this.app.logger.error('[AgentOrchestrator] Approval expiry sweep failed.', { error });
+      this.app.logger.error('[AgentOrchestrator] Approval expiry sweep failed.', {
+        errorName: error instanceof Error ? error.name : 'Error',
+        message: error instanceof Error ? error.message : String(error),
+      });
     });
+    if (!this.running) return;
     const claimed = await this.stateMachine.claimNext(this.workerId, LEASE_MS);
     if (!claimed) return;
+    if (!this.running) {
+      await this.stateMachine.releaseLease(Number(claimed.run.id), claimed.leaseToken);
+      return;
+    }
     await this.execute(claimed);
   }
 
@@ -248,11 +259,17 @@ export class LoopWorkerService {
     // The path lock TTL is much longer than the run lease, but a run can outlive it. Renewing both
     // on the same beat keeps them expiring together, so a run can never keep executing on paths
     // whose lock another run is already free to take.
+    let pendingHeartbeat: Promise<void> | undefined;
     const heartbeat = setInterval(() => {
-      this.heartbeat(runId, claimed.leaseToken).catch((error) => {
-        this.app.logger.warn(`[AgentOrchestrator] Loop run ${runId} lost its worker lease.`, { error });
-        controller.abort();
-      });
+      if (pendingHeartbeat) return;
+      pendingHeartbeat = this.heartbeat(runId, claimed.leaseToken)
+        .catch((error) => {
+          this.app.logger.warn(`[AgentOrchestrator] Loop run ${runId} lost its worker lease.`, { error });
+          controller.abort();
+        })
+        .finally(() => {
+          pendingHeartbeat = undefined;
+        });
     }, HEARTBEAT_MS);
 
     let snapshot: RunSnapshot | null = null;
@@ -263,6 +280,7 @@ export class LoopWorkerService {
       await this.failRun(runId, claimed.leaseToken, snapshot, error);
     } finally {
       clearInterval(heartbeat);
+      await pendingHeartbeat;
       this.active.delete(runId);
       const repositoryKey = this.heldPathLocks.get(runId);
       this.heldPathLocks.delete(runId);

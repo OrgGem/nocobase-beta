@@ -1,11 +1,20 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { resolve } from 'path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import type Application from '@nocobase/server';
 import { FileManager } from '../services/FileManager';
-import type { SandboxRunner } from '../services/SandboxRunner';
 import type { SkillRepositoryService } from '../services/SkillRepositoryService';
+import type { WorkflowSandboxRunner } from '../skill-hub/services/WorkflowSandboxRunner';
 import { SkillExecutionTask } from '../skill-hub/tasks/SkillExecutionTask';
 import { parseJsonText } from '../skill-hub/utils/json-fields';
 
@@ -85,7 +94,7 @@ function createTask(options: {
   };
   const task = new SkillExecutionTask(
     execution,
-    sandboxRunner as unknown as SandboxRunner,
+    sandboxRunner as unknown as WorkflowSandboxRunner,
     fileManager,
     skillRepoService as unknown as SkillRepositoryService,
     app as unknown as Application,

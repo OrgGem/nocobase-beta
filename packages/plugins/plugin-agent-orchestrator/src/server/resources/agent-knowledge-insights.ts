@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Plugin } from '@nocobase/server';
 import { AgentMemoryContextService } from '../services/AgentMemoryContextService';
 import { currentUserId, isAdminUser, trimText } from '../utils/ctx-utils';
@@ -232,10 +241,10 @@ export function registerAgentKnowledgeInsightsResource(plugin: Plugin) {
       async retrievalTrace(ctx, next) {
         if (!ensureAdmin(ctx)) return;
         const values = paramsValues(ctx);
-        const page = Math.max(Number(values.page || ctx.action.params.page || 1), 1);
-        const pageSize = Math.min(Math.max(Number(values.pageSize || ctx.action.params.pageSize || 20), 1), 100);
+        const page = Math.max(Number(values.page || ctx.action?.params.page || 1), 1);
+        const pageSize = Math.min(Math.max(Number(values.pageSize || ctx.action?.params.pageSize || 20), 1), 100);
         const filter: PlainRecord = { toolName: 'external_rag_search' };
-        const employeeUsername = text(values.employeeUsername || ctx.action.params.employeeUsername);
+        const employeeUsername = text(values.employeeUsername || ctx.action?.params.employeeUsername);
         if (employeeUsername) filter.employeeUsername = employeeUsername;
 
         const [spans, count] = await ctx.db.getRepository('agentExecutionSpans').findAndCount({

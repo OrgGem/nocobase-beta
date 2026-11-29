@@ -1,6 +1,0 @@
-{
-  "verifyPackages": [
-    "xlsx",
-    "dayjs"
-  ]
-}

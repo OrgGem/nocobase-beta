@@ -12,6 +12,7 @@ const INDEXED_COLLECTIONS = [
   'agentLoopCircuitStates',
   'agentLoopControlSettings',
   'agentLoopEvents',
+  'agentLoopHumanGates',
   'agentLoopPathLocks',
   'agentLoopPatterns',
   'agentLoopRuns',
@@ -20,6 +21,8 @@ const INDEXED_COLLECTIONS = [
   'agentLoopWorktrees',
   'agentMemoryContexts',
   'orchestratorConfig',
+  'skillExecutions',
+  'skillInstallRequests',
   'skillRegistryInstallations',
 ] as const;
 

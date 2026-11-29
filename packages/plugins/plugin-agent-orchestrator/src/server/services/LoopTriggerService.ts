@@ -41,7 +41,7 @@ export class LoopTriggerService {
   constructor(
     private readonly database: Database,
     private readonly patterns: LoopPatternService,
-    private readonly logger?: { info?: (...args: unknown[]) => void; debug?: (...args: unknown[]) => void },
+    private readonly logger?: { debug?: (message: string) => unknown },
   ) {
     this.control = new LoopControlService(database);
   }

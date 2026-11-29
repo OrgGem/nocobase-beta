@@ -16,8 +16,8 @@ import type { Database } from '@nocobase/database';
 import type { Application } from '@nocobase/server';
 import { CodeValidator } from '../services/CodeValidator';
 import { FileManager } from '../services/FileManager';
-import type { SandboxRunner } from '../services/SandboxRunner';
 import type { SkillRepositoryService } from '../services/SkillRepositoryService';
+import type { WorkflowSandboxRunner } from '../skill-hub/services/WorkflowSandboxRunner';
 import { RegistrySkillInstallationService } from '../skill-hub/services/RegistrySkillInstallationService';
 import { SkillExecutionTask } from '../skill-hub/tasks/SkillExecutionTask';
 
@@ -187,7 +187,7 @@ async function executeInstalledRegistrySkill(options: {
   };
   const task = new SkillExecutionTask(
     execution,
-    sandboxRunner as unknown as SandboxRunner,
+    sandboxRunner as unknown as WorkflowSandboxRunner,
     fileManager,
     skillRepository as unknown as SkillRepositoryService,
     app as unknown as Application,

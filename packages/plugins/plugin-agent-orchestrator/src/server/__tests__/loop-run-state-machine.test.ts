@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { describe, expect, it } from 'vitest';
 import { assertRunTransition } from '../services/LoopRunStateMachine';
 
@@ -84,6 +93,20 @@ describe('LoopRunStateMachine transition guard', () => {
         to: 'succeeded',
         verifierEvidence: passingEvidence,
         humanAccepted: true,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertRunTransition({
+        from: 'waiting_human',
+        to: 'queued',
+        runtimeVersion: 'control-plane-v2',
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertRunTransition({
+        from: 'waiting_human',
+        to: 'failed',
+        runtimeVersion: 'control-plane-v2',
       }),
     ).not.toThrow();
   });

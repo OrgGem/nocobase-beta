@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Context } from '@nocobase/actions';
-import type { Model } from '@nocobase/database';
+import type { Model, Filter } from '@nocobase/database';
 import type { Plugin } from '@nocobase/server';
 import { isDeepStrictEqual } from 'node:util';
 import PluginAIServer, { AIEmployee } from '@nocobase/plugin-ai/server';
@@ -155,7 +155,9 @@ class RestrictedAIEmployee extends AIEmployee {
       name: 'HierarchyLiveAuthorization',
       wrapToolCall: async (request, handler) => {
         if (!signal || !guardTool) throw new Error('The hierarchy tool guard is unavailable.');
-        await withAbort(signal, () => guardTool(request.toolCall.name, request.toolCall.id));
+        const toolCallId = request.toolCall.id;
+        if (!toolCallId) throw new Error('The hierarchy tool call id is unavailable.');
+        await withAbort(signal, () => guardTool(request.toolCall.name, toolCallId));
         return withAbort(signal, () => handler(request));
       },
       wrapModelCall: async (request, handler) => {
@@ -259,7 +261,7 @@ export class HierarchicalAgentRuntime {
 
   private async assertCallingTool(ctx: Context, scope: HierarchyScope, toolCallId: string, toolName?: string) {
     const toolCall = await ctx.db.getRepository('aiToolMessages').findOne({
-      filter: { sessionId: scope.sessionId, toolCallId, toolName },
+      filter: { sessionId: scope.sessionId, toolCallId, ...(toolName ? { toolName } : {}) },
     });
     const messageId = read(toolCall, 'messageId');
     if (!messageId) throw new Error('The invoking tool call is unavailable.');
@@ -271,7 +273,7 @@ export class HierarchicalAgentRuntime {
   }
 
   private async accessibleEmployee(ctx: Context, username: string): Promise<Model> {
-    const filter: Record<string, unknown> = { username, enabled: true, category: 'business', deprecated: false };
+    const filter: Filter = { username, enabled: true, category: 'business', deprecated: false };
     const roles = await this.currentRoles(ctx);
     if (!roles.includes('root')) {
       const mappings = await ctx.db.getRepository('rolesAiEmployees').find({ filter: { roleName: roles } });

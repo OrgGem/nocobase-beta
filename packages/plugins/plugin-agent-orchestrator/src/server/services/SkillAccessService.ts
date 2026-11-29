@@ -1,3 +1,13 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { asRecord } from '../utils/record-utils';
 import { getAgentExecutionContext } from './AgentExecutionContext';
 import { asObject, isAdminUser, normalizeEmployeeUsername, valuesFromCtx } from '../utils/ctx-utils';
 import { getSkillToolName, normalizeSkillToolScope, readRecordValue } from '../utils/skill-tool-name';
@@ -25,6 +35,12 @@ export class SkillAccessService {
     },
   ) {}
 
+  private repository(name: string) {
+    const repository = this.plugin.db.getRepository(name);
+    if (!repository) throw new Error(`Repository ${name} is unavailable.`);
+    return repository;
+  }
+
   async resolveAgentUsername(ctx: Record<string, unknown>): Promise<string | undefined> {
     const executionIdentity = getAgentExecutionContext();
     if (executionIdentity?.employeeUsername) return executionIdentity.employeeUsername;
@@ -32,19 +48,22 @@ export class SkillAccessService {
     const values = valuesFromCtx(ctx);
     const direct = normalizeEmployeeUsername(
       ctx?._currentAIEmployee ||
-        ctx?.state?.currentAIEmployee ||
-        ctx?.runtime?.context?.currentAIEmployee ||
+        asRecord(ctx.state).currentAIEmployee ||
+        asRecord(asRecord(ctx.runtime).context).currentAIEmployee ||
         values.aiEmployee ||
         values.aiEmployeeUsername,
     );
     if (direct) return direct;
 
     const sessionId =
-      executionIdentity?.sessionId || values.sessionId || ctx?.action?.params?.sessionId || ctx?.state?.sessionId;
+      executionIdentity?.sessionId ||
+      values.sessionId ||
+      asRecord(asRecord(ctx.action).params).sessionId ||
+      asRecord(ctx.state).sessionId;
     if (!sessionId) return undefined;
 
     try {
-      const conversation = await this.plugin.db.getRepository('aiConversations').findOne({
+      const conversation = await this.repository('aiConversations').findOne({
         filter: { sessionId },
       });
       return (
@@ -60,7 +79,7 @@ export class SkillAccessService {
   async canAgentUseSkill(agentUsername: string, skill: unknown): Promise<boolean> {
     if (normalizeSkillToolScope(readRecordValue(skill, 'toolScope')) === 'GENERAL') return true;
 
-    const employee = await this.plugin.db.getRepository('aiEmployees').findOne({
+    const employee = await this.repository('aiEmployees').findOne({
       filter: { username: agentUsername },
     });
     if (!employee) return false;
@@ -100,7 +119,7 @@ export class SkillAccessService {
 
   async findAgentUsernamesUsingTool(toolName: string): Promise<string[]> {
     // Cap at 500 employees to prevent unbounded scans. Most deployments have <100.
-    const employees = await this.plugin.db.getRepository('aiEmployees').find({ limit: 500 });
+    const employees = await this.repository('aiEmployees').find({ limit: 500 });
     const usernames: string[] = [];
     for (const employee of employees || []) {
       const settings = asObject(readRecordValue(employee, 'skillSettings'));
@@ -124,7 +143,7 @@ export class SkillAccessService {
   async cascadeDisableSkill(skillToolName: string): Promise<string[]> {
     const affectedUsernames: string[] = [];
     // Cap at 500 employees to prevent unbounded scans. Most deployments have <100.
-    const employees = await this.plugin.db.getRepository('aiEmployees').find({ limit: 500 });
+    const employees = await this.repository('aiEmployees').find({ limit: 500 });
 
     // Collect all updates first, then apply in parallel to reduce round-trips.
     const updates: Array<{ username: string; skillSettings: Record<string, unknown> }> = [];
@@ -154,8 +173,7 @@ export class SkillAccessService {
       const batch = updates.slice(i, i + BATCH_SIZE);
       await Promise.all(
         batch.map((update) =>
-          this.plugin.db
-            .getRepository('aiEmployees')
+          this.repository('aiEmployees')
             .update({
               filter: { username: update.username },
               values: { skillSettings: update.skillSettings },

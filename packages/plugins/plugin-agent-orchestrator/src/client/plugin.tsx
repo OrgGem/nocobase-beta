@@ -6,6 +6,10 @@ import { InteractionSchemasProvider } from './skill-hub/tools/InteractionSchemas
 import { registerSkillLoopCards } from './skill-hub/tools/registerSkillLoopCards';
 import { AutoApprovalProvider, registerAutoApprovalWorkContext } from '../client-v2/auto-approval/AutoApprovalProvider';
 import type { AIManager } from '@nocobase/plugin-ai/client-v2';
+import { installApprovalTask, SkillSandboxNode, SkillPrepareNode, SkillPublishNode } from './skill-hub/InstallApproval';
+import { installApprovalCollection } from '../client-v2/skill-hub/InstallApproval';
+import { loopApprovalTask, LoopGatePrepareNode, LoopGateApplyNode, LoopEnqueueNode } from './LoopApproval';
+import { loopGateTaskCollection } from '../client-v2/LoopApproval';
 
 const RulesPage = lazy(() => import('../client-v2/pages/RulesPage'));
 const TracingPage = lazy(() => import('../client-v2/pages/TracingPage'));
@@ -20,6 +24,36 @@ const MemoryInspectorPage = lazy(() => import('../client-v2/pages/MemoryInspecto
 
 export class PluginAgentOrchestratorClient extends Plugin {
   async load() {
+    const source = this.app.dataSourceManager.getDataSource('main');
+    const registerApprovalCollection = () => {
+      const missing = [installApprovalCollection, loopGateTaskCollection].filter(
+        (collection) => !source.collectionManager.getCollection(collection.name),
+      );
+      if (missing.length) source.collectionManager.addCollections(missing);
+    };
+    registerApprovalCollection();
+    source.addReloadCallback(registerApprovalCollection);
+    const workflow = this.app.pm.get<{
+      registerTaskType(key: string, options: typeof installApprovalTask | typeof loopApprovalTask): void;
+      registerInstruction(
+        key: string,
+        node:
+          | typeof SkillSandboxNode
+          | typeof SkillPrepareNode
+          | typeof SkillPublishNode
+          | typeof LoopGatePrepareNode
+          | typeof LoopGateApplyNode
+          | typeof LoopEnqueueNode,
+      ): void;
+    }>('workflow');
+    workflow?.registerTaskType('skill-hub-install-approval', installApprovalTask);
+    workflow?.registerTaskType('agent-loop-approval', loopApprovalTask);
+    workflow?.registerInstruction('skill-hub-sandbox', SkillSandboxNode);
+    workflow?.registerInstruction('skill-hub-install-prepare', SkillPrepareNode);
+    workflow?.registerInstruction('skill-hub-install-publish', SkillPublishNode);
+    workflow?.registerInstruction('agent-loop-gate-prepare', LoopGatePrepareNode);
+    workflow?.registerInstruction('agent-loop-gate-apply', LoopGateApplyNode);
+    workflow?.registerInstruction('agent-loop-enqueue', LoopEnqueueNode);
     (this as any).app.use(InteractionSchemasProvider);
     this.app.use(AutoApprovalProvider);
     const aiPlugin = (this.app.pm?.get?.('ai') || this.app.pm?.get?.('@nocobase/plugin-ai')) as

@@ -1,5 +1,14 @@
-import { mkdirSync, readdirSync, statSync, existsSync, rmSync, chownSync } from 'fs';
-import { resolve, join } from 'path';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { mkdirSync, readdirSync, statSync, lstatSync, existsSync, rmSync, chownSync } from 'fs';
+import { resolve, join, dirname, sep } from 'path';
 
 export interface OutputFileInfo {
   name: string;
@@ -76,13 +85,18 @@ export class FileManager {
     const filePath = resolve(safeBase, filename);
 
     // Path traversal protection
-    if (!filePath.startsWith(safeBase)) {
+    if (!filePath.startsWith(safeBase + sep)) {
       return null;
     }
     if (!existsSync(filePath)) {
       return null;
     }
-    return filePath;
+    let current = filePath;
+    while (current !== safeBase) {
+      if (lstatSync(current).isSymbolicLink()) return null;
+      current = dirname(current);
+    }
+    return lstatSync(filePath).isFile() ? filePath : null;
   }
 
   listOutputFiles(execId: string): OutputFileInfo[] {
@@ -90,20 +104,19 @@ export class FileManager {
     if (!existsSync(outputDir)) return [];
 
     try {
-      return readdirSync(outputDir)
-        .filter((name) => {
-          const filePath = join(outputDir, name);
-          return statSync(filePath).isFile();
-        })
-        .map((name) => {
-          const filePath = join(outputDir, name);
-          const stat = statSync(filePath);
-          return {
-            name,
-            size: stat.size,
-            mimeType: getMimeType(name),
-          };
-        });
+      const result: OutputFileInfo[] = [];
+      const walk = (directory: string, prefix = '') => {
+        for (const entry of readdirSync(directory).sort()) {
+          const path = join(directory, entry);
+          const info = lstatSync(path);
+          if (info.isSymbolicLink()) continue;
+          const name = prefix + entry;
+          if (info.isDirectory()) walk(path, name + '/');
+          else if (info.isFile()) result.push({ name, size: info.size, mimeType: getMimeType(name) });
+        }
+      };
+      walk(outputDir);
+      return result;
     } catch {
       return [];
     }

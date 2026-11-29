@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Model } from '@nocobase/database';
 
 /**
@@ -16,4 +25,10 @@ export function read(record: Model | Record<string, unknown> | unknown, key: str
  */
 export function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+export function recordId(record: unknown): number {
+  const id = Number(read(record, 'id'));
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Invalid record id.');
+  return id;
 }

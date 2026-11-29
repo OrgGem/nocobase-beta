@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { ToolsUIProperties } from '@nocobase/client-v2';
 import { useRequest } from 'ahooks';
 import { App, Button, Card, Checkbox, Form, Input, InputNumber, Radio, Select, Space, Typography } from 'antd';
@@ -20,7 +29,7 @@ export function SkillHubCard({ toolCall, decisions }: ToolsUIProperties) {
     if (!needsApproval) return;
     form.resetFields();
     const args = asRecord(toolCall.args);
-    form.setFieldsValue(generic ? asRecord(args.input) : args);
+    form.setFields(Object.entries(generic ? asRecord(args.input) : args).map(([name, value]) => ({ name, value })));
   }, [form, toolCall.id, toolCall.args, schema, generic, needsApproval]);
 
   const submit = useRequest(

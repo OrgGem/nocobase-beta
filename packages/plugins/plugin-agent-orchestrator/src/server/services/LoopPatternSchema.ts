@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { z } from 'zod';
 import { harnessSettingsSchema } from './HarnessSchema';
 
@@ -94,7 +103,11 @@ export const loopPatternSchema = z
       .max(120)
       .regex(/^[a-z0-9][a-z0-9._-]*$/),
     title: z.string().trim().min(1).max(240),
-    description: z.string().default(''),
+    description: z
+      .string()
+      .nullable()
+      .default('')
+      .transform((value) => value ?? ''),
     goalTemplate: z.string().trim().min(1),
     enabled: z.boolean().default(false),
     autonomyLevel: z.enum(['L1', 'L2', 'L3']).default('L1'),

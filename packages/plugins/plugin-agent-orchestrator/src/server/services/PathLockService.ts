@@ -1,5 +1,14 @@
-import type { Database, Model, Transaction } from '@nocobase/database';
-import { read } from '../utils/record-utils';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import type { Database, Model, Repository, Transaction } from '@nocobase/database';
+import { read, recordId } from '../utils/record-utils';
 
 type DistributedLock = {
   runExclusive<T>(key: string, operation: () => Promise<T>, ttl?: number): Promise<T>;
@@ -178,14 +187,14 @@ export class PathLockService {
             transaction,
             lock: transaction.LOCK.UPDATE,
           });
-          const active: typeof held = [];
+          const active: Model[] = [];
           for (const lock of held) {
             if (!lockIsExpired(lock, now)) {
               active.push(lock);
               continue;
             }
             await repository.update({
-              filterByTk: read(lock, 'id'),
+              filterByTk: recordId(lock),
               values: { status: 'expired', releasedAt: now, blockerRunIds: [] },
               transaction,
             });
@@ -219,7 +228,7 @@ export class PathLockService {
               releasedAt: null,
             };
             if (existing) {
-              await repository.update({ filterByTk: read(existing, 'id'), values, transaction });
+              await repository.update({ filterByTk: recordId(existing), values, transaction });
             } else {
               await repository.create({ values, transaction });
             }
@@ -265,9 +274,9 @@ export class PathLockService {
           throw new Error('Path lock is no longer owned by this worker.');
         }
         const now = new Date();
-        if (lockIsExpired(lock, now)) return { id: read(lock, 'id'), at: now };
+        if (lockIsExpired(lock, now)) return { id: recordId(lock), at: now };
         await repository.update({
-          filterByTk: read(lock, 'id'),
+          filterByTk: recordId(lock),
           values: { expiresAt: new Date(now.getTime() + ttl) },
           transaction,
         });
@@ -296,7 +305,7 @@ export class PathLockService {
       if (!lock || ['released', 'expired'].includes(String(read(lock, 'status')))) return false;
       if (owner !== undefined && String(read(lock, 'owner') || '') !== owner) return false;
       await repository.update({
-        filterByTk: read(lock, 'id'),
+        filterByTk: recordId(lock),
         values: { status: 'released', releasedAt: new Date(), blockerRunIds: [] },
       });
       return true;
@@ -304,7 +313,7 @@ export class PathLockService {
   }
 
   private async updateAndRead(
-    repository: ReturnType<Database['getRepository']>,
+    repository: Repository,
     id: number,
     values: Record<string, unknown>,
     transaction: Transaction,

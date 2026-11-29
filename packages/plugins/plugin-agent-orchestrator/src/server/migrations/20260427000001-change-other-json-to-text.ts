@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Migration } from '@nocobase/server';
 
 export default class ChangeOtherJsonToTextMigration extends Migration {
@@ -31,7 +40,9 @@ export default class ChangeOtherJsonToTextMigration extends Migration {
         }
       }
     } catch (e) {
-      (this as any).app.logger.warn(`[skill-hub] Failed to migrate skillWorkerConfigs: ${e.message}`);
+      (this as any).app.logger.warn(
+        `[skill-hub] Failed to migrate skillWorkerConfigs: ${e instanceof Error ? e.message : String(e)}`,
+      );
     }
 
     // 2. skillExecutions
@@ -55,7 +66,9 @@ export default class ChangeOtherJsonToTextMigration extends Migration {
         }
       }
     } catch (e) {
-      (this as any).app.logger.warn(`[skill-hub] Failed to migrate skillExecutions: ${e.message}`);
+      (this as any).app.logger.warn(
+        `[skill-hub] Failed to migrate skillExecutions: ${e instanceof Error ? e.message : String(e)}`,
+      );
     }
   }
 }

@@ -8,7 +8,7 @@ import type { PluginAiRuntimeAdapter } from './PluginAiRuntimeAdapter';
 import { ToolLoopDetectionService, toolLoopReason } from './ToolLoopDetectionService';
 import { parseVerificationVerdict } from './VerificationSchema';
 import type { VerificationVerdict } from './VerificationSchema';
-import { read } from '../utils/record-utils';
+import { read, recordId } from '../utils/record-utils';
 import { TokenTracker } from './TokenTracker';
 
 export type VerificationRequest = {
@@ -259,7 +259,7 @@ export class VerificationService {
     }
 
     await this.database.getRepository('agentLoopSteps').update({
-      filterByTk: read(step, 'id'),
+      filterByTk: recordId(step),
       values: {
         status: 'succeeded',
         output: { content: outcome.content },
@@ -315,7 +315,7 @@ export class VerificationService {
 
   private async runArtifacts(runId: number) {
     const rows = await this.database.getRepository('agentLoopArtifacts').find({ filter: { runId } });
-    return rows.map((row) => ({
+    return rows.map((row: unknown) => ({
       id: Number(read(row, 'id')),
       kind: String(read(row, 'kind') || ''),
       title: String(read(row, 'title') || ''),

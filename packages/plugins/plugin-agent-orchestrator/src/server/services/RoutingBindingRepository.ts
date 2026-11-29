@@ -91,7 +91,7 @@ export class RoutingBindingRepository extends Repository {
               this.graphTransactions.delete(transaction);
             }
             const after = await this.find(query);
-            const previous = new Map(before.map((row) => [String(read(row, 'id')), row]));
+            const previous = new Map(before.map((row: unknown) => [String(read(row, 'id')), row]));
             for (const binding of after) {
               const id = read(binding, 'id');
               const candidate = {

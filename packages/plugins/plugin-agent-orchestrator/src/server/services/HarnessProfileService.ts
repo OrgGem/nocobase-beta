@@ -1,7 +1,16 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Database, Model, Transaction } from '@nocobase/database';
 import { parseHarnessSettings, validateHarnessSettings } from './HarnessSchema';
 import type { HarnessSettings } from './HarnessSchema';
-import { read } from '../utils/record-utils';
+import { read, recordId } from '../utils/record-utils';
 
 type HarnessProfileVersion = {
   id: number;
@@ -90,8 +99,8 @@ export class HarnessProfileService {
         transaction,
       });
       if (latest && read(latest, 'status') !== 'published') {
-        await versions.update({ filterByTk: read(latest, 'id'), values: { settings }, transaction });
-        const updated = await versions.findOne({ filterByTk: read(latest, 'id'), transaction });
+        await versions.update({ filterByTk: recordId(latest), values: { settings }, transaction });
+        const updated = await versions.findOne({ filterByTk: recordId(latest), transaction });
         if (!updated) throw new Error(`Harness profile version ${read(latest, 'id')} was not found after update.`);
         return versionRecord(updated);
       }

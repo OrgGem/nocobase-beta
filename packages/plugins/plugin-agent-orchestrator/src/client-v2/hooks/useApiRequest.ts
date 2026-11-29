@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { useApp } from '@nocobase/client-v2';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
@@ -92,10 +101,15 @@ export function useRequest<TData = unknown>(
         if (typeof current === 'function') {
           body = (await current()) as TData;
         } else {
+          // Serialize object filters as JSON, matching APIClient.resource(), so qs arrayFormat='brackets' does not collapse $or/$and arrays.
+          const mergedParams: Record<string, unknown> = { ...(current.params || {}), ...(overrideParams || {}) };
+          if (mergedParams.filter && typeof mergedParams.filter === 'object') {
+            mergedParams.filter = JSON.stringify(mergedParams.filter);
+          }
           const response = await api.request({
             url: current.url,
             method: current.method || 'get',
-            params: { ...(current.params || {}), ...(overrideParams || {}) },
+            params: mergedParams,
             data: current.data,
           });
           const rawData = response?.data;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { Database, Model } from '@nocobase/database';
+import type { Database, Model, Filter } from '@nocobase/database';
 import { getRunEventBus } from './RunEventBus';
 import { read } from '../utils/record-utils';
 
@@ -37,8 +37,18 @@ function requireUserId(userId: number | undefined) {
   return Number(userId);
 }
 
-function mergeFilter(filter: Record<string, unknown>, required: Record<string, unknown>) {
+function mergeFilter(filter: Filter, required: Filter) {
   return Object.keys(filter).length > 0 ? { $and: [filter, required] } : required;
+}
+
+export function policyApproverIds(run: LoopRunRecord): number[] {
+  const policySnapshot = run.policySnapshot;
+  if (!policySnapshot || typeof policySnapshot !== 'object' || Array.isArray(policySnapshot)) return [];
+  const actions = (policySnapshot as Record<string, unknown>).actions;
+  if (!actions || typeof actions !== 'object' || Array.isArray(actions)) return [];
+  const configured = (actions as Record<string, unknown>).approvalAssigneeIds;
+  if (!Array.isArray(configured)) return [];
+  return [...new Set(configured.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
 }
 
 export class LoopRunRepository {
@@ -71,7 +81,7 @@ export class LoopRunRepository {
   async listOwnedRuns(input: {
     userId: number | undefined;
     isAdmin: boolean;
-    filter?: Record<string, unknown>;
+    filter?: Filter;
     sort?: string[];
     page?: number;
     pageSize?: number;
@@ -81,7 +91,8 @@ export class LoopRunRepository {
     const pageSize =
       Number.isSafeInteger(input.pageSize) && Number(input.pageSize) > 0 ? Math.min(Number(input.pageSize), 100) : 20;
     const requestedFilter = input.filter || {};
-    const filter = input.isAdmin ? requestedFilter : mergeFilter(requestedFilter, { userId });
+    const accessible = input.isAdmin ? {} : await this.accessibleRunsFilter(userId);
+    const filter = input.isAdmin ? requestedFilter : mergeFilter(requestedFilter, accessible);
     const [rows, count] = await this.database.getRepository('agentLoopRuns').findAndCount({
       filter,
       sort: input.sort || ['-createdAt'],
@@ -100,7 +111,7 @@ export class LoopRunRepository {
   async listOwnedRunIds(userId: number | undefined, isAdmin: boolean) {
     const authenticatedUserId = requireUserId(userId);
     const repository = this.database.getRepository('agentLoopRuns');
-    const filter = isAdmin ? {} : { userId: authenticatedUserId };
+    const filter: Filter = isAdmin ? {} : { userId: authenticatedUserId };
     const pageSize = 5_000;
     const ids: number[] = [];
     for (let page = 1; ; page += 1) {
@@ -156,20 +167,111 @@ export class LoopRunRepository {
   async listApprovals(input: {
     userId: number | undefined;
     isAdmin: boolean;
-    filter?: Record<string, unknown>;
+    filter?: Filter;
     sort?: string[];
     page?: number;
     pageSize?: number;
   }) {
     const userId = requireUserId(input.userId);
-    // Scope via the run association so ownership holds for any number of runs
-    // (a materialized id list would silently truncate for prolific users).
-    const accessible = input.isAdmin
-      ? {}
+    // Scope via the run association plus configured policy approvers so ownership and review grants hold consistently.
+    const approverScope = input.isAdmin
+      ? { patternIds: [] as number[], runIds: [] as number[] }
+      : await this.resolveApproverScope(userId);
+    const accessible: Filter = input.isAdmin
+      ? { 'run.id': { $notEmpty: true } }
       : {
-          $or: [{ assignedToId: userId }, { 'run.userId': userId }],
+          'run.id': { $notEmpty: true },
+          $or: [
+            { assignedToId: userId },
+            { 'run.userId': userId },
+            ...(approverScope.patternIds.length ? [{ 'run.patternId': approverScope.patternIds }] : []),
+            ...(approverScope.runIds.length ? [{ runId: approverScope.runIds }] : []),
+          ],
         };
     return this.findAndCount('agentLoopActionApprovals', input, accessible);
+  }
+
+  private async accessibleRunsFilter(userId: number): Promise<Filter> {
+    const approverScope = await this.resolveApproverScope(userId);
+    if (!approverScope.patternIds.length && !approverScope.runIds.length) {
+      return { userId };
+    }
+    return {
+      $or: [
+        { userId },
+        ...(approverScope.patternIds.length ? [{ patternId: approverScope.patternIds }] : []),
+        ...(approverScope.runIds.length ? [{ id: approverScope.runIds }] : []),
+      ],
+    };
+  }
+
+  private async resolveApproverScope(userId: number): Promise<{ patternIds: number[]; runIds: number[] }> {
+    const patternIds: number[] = [];
+    const runIds = new Set<number>();
+
+    const patternsRepo = this.database.getRepository('agentLoopPatterns');
+    if (patternsRepo) {
+      const patterns = await patternsRepo.find({ fields: ['id', 'policy'], limit: 500 });
+      for (const item of patterns) {
+        const record = plain(item);
+        const id = Number(record.id);
+        if (
+          Number.isSafeInteger(id) &&
+          id > 0 &&
+          policyApproverIds({ policySnapshot: record.policy }).includes(userId)
+        ) {
+          patternIds.push(id);
+        }
+      }
+    }
+
+    const gatesRepo = this.database.getRepository('agentLoopHumanGates');
+    if (gatesRepo) {
+      const gates = await gatesRepo.find({ fields: ['runId', 'assigneeIds'], sort: ['-id'], limit: 2000 });
+      for (const gate of gates) {
+        const record = plain(gate);
+        const runId = Number(record.runId);
+        const assignees = Array.isArray(record.assigneeIds) ? record.assigneeIds.map(Number) : [];
+        if (Number.isSafeInteger(runId) && runId > 0 && assignees.includes(userId)) {
+          runIds.add(runId);
+        }
+      }
+    }
+
+    const runsRepo = this.database.getRepository('agentLoopRuns');
+    if (runsRepo) {
+      const adHocRuns = await runsRepo.find({
+        filter: { patternId: null, runtimeVersion: 'control-plane-v2' },
+        fields: ['id', 'policySnapshot'],
+        sort: ['-id'],
+        limit: 1000,
+      });
+      for (const item of adHocRuns) {
+        const record = plain(item);
+        const id = Number(record.id);
+        if (Number.isSafeInteger(id) && id > 0 && policyApproverIds(record).includes(userId)) {
+          runIds.add(id);
+        }
+      }
+    }
+
+    return { patternIds, runIds: [...runIds] };
+  }
+
+  async requireAccessibleHumanReview(runId: string | number, userId: number | undefined, isAdmin: boolean) {
+    const authenticatedUserId = requireUserId(userId);
+    const run = await this.requireRun(runId);
+    if (run.runtimeVersion !== 'control-plane-v2') {
+      throw new LoopRunAccessError(409, 'Historical plan-era runs are read-only.');
+    }
+    if (
+      !isAdmin &&
+      Number(run.userId) !== authenticatedUserId &&
+      !policyApproverIds(run).includes(authenticatedUserId)
+    ) {
+      throw new LoopRunAccessError(403, 'You cannot review this agent loop run.');
+    }
+    return run;
   }
 
   async requireAccessibleApproval(approvalId: string | number, userId: number | undefined, isAdmin: boolean) {
@@ -182,7 +284,8 @@ export class LoopRunRepository {
     if (
       !isAdmin &&
       Number(run.userId) !== authenticatedUserId &&
-      Number(approval.assignedToId) !== authenticatedUserId
+      Number(approval.assignedToId) !== authenticatedUserId &&
+      !policyApproverIds(run).includes(authenticatedUserId)
     ) {
       throw new LoopRunAccessError(403, 'You cannot access this agent loop approval.');
     }
@@ -293,13 +396,13 @@ export class LoopRunRepository {
   async listArtifacts(input: {
     userId: number | undefined;
     isAdmin: boolean;
-    filter?: Record<string, unknown>;
+    filter?: Filter;
     sort?: string[];
     page?: number;
     pageSize?: number;
   }) {
     const userId = requireUserId(input.userId);
-    const accessible = input.isAdmin ? {} : { 'run.userId': userId };
+    const accessible: Filter = input.isAdmin ? {} : { 'run.userId': userId };
     return this.findAndCount('agentLoopArtifacts', input, accessible);
   }
 
@@ -315,12 +418,12 @@ export class LoopRunRepository {
   private async findAndCount(
     collection: string,
     input: {
-      filter?: Record<string, unknown>;
+      filter?: Filter;
       sort?: string[];
       page?: number;
       pageSize?: number;
     },
-    accessible: Record<string, unknown>,
+    accessible: Filter,
   ) {
     const page = Number.isSafeInteger(input.page) && Number(input.page) > 0 ? Number(input.page) : 1;
     const pageSize =

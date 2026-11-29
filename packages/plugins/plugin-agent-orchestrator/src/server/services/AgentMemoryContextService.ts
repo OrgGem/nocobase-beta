@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { asObject, toPlain, trimText } from '../utils/ctx-utils';
 import { HarnessProfileService } from './HarnessProfileService';
 import type { HarnessSettings } from './HarnessSchema';
@@ -268,7 +277,7 @@ export class AgentMemoryContextService {
         filter.userId = userId;
       }
 
-      const records = await repo.find({
+      const records: unknown[] = await repo.find({
         filter,
         sort: ['scope', 'aiEmployeeUsername', 'updatedAt'],
       });
