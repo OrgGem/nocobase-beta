@@ -97,13 +97,17 @@ it('passes page limits and piped stderr to pdftoppm and aborts timed-out command
   let spawnedChild: (EventEmitter & { kill: ReturnType<typeof vi.fn> }) | null = null;
   mockCommand(async (_command, _args, child) => {
     spawnedChild = child;
+    child.kill.mockImplementation(() => {
+      setImmediate(() => child.emit('close', null));
+      return true;
+    });
   });
 
   const runner = new TesseractRunner(undefined, { commandTimeoutMs: 50, maxPdfPages: 12 });
   await expect(runner.runOcr(input, 1)).rejects.toThrow('pdftoppm timed out');
   expect(spawn).toHaveBeenCalledWith(
     'pdftoppm',
-    ['-png', '-r', '150', '-f', '1', '-l', '12', input, expect.any(String)],
+    ['-png', '-r', '150', '-f', '1', '-l', '13', input, expect.any(String)],
     {
       shell: false,
       windowsHide: true,
@@ -111,4 +115,32 @@ it('passes page limits and piped stderr to pdftoppm and aborts timed-out command
     },
   );
   expect(spawnedChild?.kill).toHaveBeenCalledWith('SIGKILL');
+});
+
+it('rejects PDFs over the page limit instead of returning partial success', async () => {
+  input = path.join(directory, 'long.pdf');
+  await fs.writeFile(input, 'fixture');
+  mockCommand(async (_command, args, child) => {
+    await fs.writeFile(`${args[args.length - 1]}-1.png`, 'image');
+    await fs.writeFile(`${args[args.length - 1]}-2.png`, 'image');
+    child.emit('close', 0);
+  });
+  await expect(new TesseractRunner(undefined, { maxPdfPages: 1 }).runOcr(input, 1)).rejects.toThrow('page limit');
+  expect(spawn).toHaveBeenCalledTimes(1);
+});
+it('kills an aborted process and waits for close before cleanup', async () => {
+  const controller = new AbortController();
+  let closed = false;
+  mockCommand(async (_command, _args, child) => {
+    child.kill.mockImplementation(() => {
+      setImmediate(() => {
+        closed = true;
+        child.emit('close', null);
+      });
+      return true;
+    });
+    setImmediate(() => controller.abort());
+  });
+  await expect(new TesseractRunner().runOcr(input, 1, controller.signal)).rejects.toThrow('cancelled');
+  expect(closed).toBe(true);
 });

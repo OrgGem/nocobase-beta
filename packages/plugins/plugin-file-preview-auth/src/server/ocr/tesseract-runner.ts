@@ -43,17 +43,21 @@ export class TesseractRunner {
   async runOcr(
     filePath: string,
     _attachmentId: number | string,
+    signal?: AbortSignal,
   ): Promise<{ pages: Array<{ page_number: number; items: OcrWordItem[] }> }> {
     if (!existsSync(filePath)) throw new Error('OCR input file not found');
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nocobase-ocr-'));
     try {
       const imagePaths =
-        path.extname(filePath).toLowerCase() === '.pdf' ? await this.convertPdfToImages(filePath, tempDir) : [filePath];
+        path.extname(filePath).toLowerCase() === '.pdf'
+          ? await this.convertPdfToImages(filePath, tempDir, signal)
+          : [filePath];
       if (!imagePaths.length) throw new Error('PDF conversion produced no pages');
       const pages: Array<{ page_number: number; items: OcrWordItem[] }> = [];
       for (let i = 0; i < imagePaths.length; i++) {
         const outBase = path.join(tempDir, `page_${i + 1}_raw`);
-        await this.executeTesseract(imagePaths[i], outBase);
+        signal?.throwIfAborted();
+        await this.executeTesseract(imagePaths[i], outBase, signal);
         const tsvContent = await fs.readFile(`${outBase}.tsv`, 'utf-8');
         pages.push({ page_number: i + 1, items: this.parseTsv(tsvContent, i + 1) });
       }
@@ -63,12 +67,13 @@ export class TesseractRunner {
     }
   }
 
-  private executeTesseract(imagePath: string, outputPathBase: string): Promise<void> {
-    return this.runCommand('tesseract', [imagePath, outputPathBase, '-l', 'eng+vie', 'tsv']);
+  private executeTesseract(imagePath: string, outputPathBase: string, signal?: AbortSignal): Promise<void> {
+    return this.runCommand('tesseract', [imagePath, outputPathBase, '-l', 'eng+vie', 'tsv'], signal);
   }
 
-  private runCommand(command: string, args: string[]): Promise<void> {
+  private runCommand(command: string, args: string[], signal?: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
+      signal?.throwIfAborted();
       const child = spawn(command, args, {
         shell: false,
         windowsHide: true,
@@ -81,6 +86,7 @@ export class TesseractRunner {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         if (err) {
           reject(err);
         } else {
@@ -88,13 +94,19 @@ export class TesseractRunner {
         }
       };
 
+      const abort = () => {
+        child.kill('SIGKILL');
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) abort();
+      let timeoutError: Error | undefined;
       const timer = setTimeout(() => {
         try {
           child.kill?.('SIGKILL');
         } catch {
           // Ignore kill errors if the process already exited.
         }
-        finish(new Error(`${command} timed out after ${this.commandTimeoutMs}ms`));
+        timeoutError = new Error(`${command} timed out after ${this.commandTimeoutMs}ms`);
       }, this.commandTimeoutMs);
       timer.unref?.();
 
@@ -105,7 +117,9 @@ export class TesseractRunner {
       });
 
       child.on('close', (code) => {
-        if (code === 0) {
+        if (signal?.aborted || timeoutError) {
+          finish(timeoutError || new Error('OCR cancelled'));
+        } else if (code === 0) {
           finish();
         } else {
           finish(new Error(`${command} exited with code ${code}. Stderr: ${stderr}`));
@@ -217,19 +231,16 @@ export class TesseractRunner {
     return items;
   }
 
-  private async convertPdfToImages(pdfPath: string, outputDir: string): Promise<string[]> {
-    await this.runCommand('pdftoppm', [
-      '-png',
-      '-r',
-      '150',
-      '-f',
-      '1',
-      '-l',
-      String(this.maxPdfPages),
-      pdfPath,
-      path.join(outputDir, 'page'),
-    ]);
+  private async convertPdfToImages(pdfPath: string, outputDir: string, signal?: AbortSignal): Promise<string[]> {
+    await this.runCommand(
+      'pdftoppm',
+      ['-png', '-r', '150', '-f', '1', '-l', String(this.maxPdfPages + 1), pdfPath, path.join(outputDir, 'page')],
+      signal,
+    );
     const files = await fs.readdir(outputDir);
+    if (files.filter((f) => f.startsWith('page-') && f.endsWith('.png')).length > this.maxPdfPages) {
+      throw new Error('PDF exceeds the OCR page limit');
+    }
     return files
       .filter((f) => f.startsWith('page-') && f.endsWith('.png'))
       .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))

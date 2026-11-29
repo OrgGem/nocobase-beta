@@ -50,5 +50,6 @@
   "Invalid document preview source.": "无效的文档预览来源。",
   "Unable to render document preview": "无法渲染文档预览",
   "The file was loaded, but its preview could not be rendered. You can still download the original file.": "文件已加载，但无法渲染预览内容。您仍可以下载原始文件。",
-  "Sheets": "工作表"
+  "Sheets": "工作表",
+  "Enable File OCR Workflows to run OCR.": "请启用文件 OCR 工作流以运行 OCR。"
 }

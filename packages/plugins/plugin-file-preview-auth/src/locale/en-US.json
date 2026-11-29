@@ -50,5 +50,6 @@
   "Invalid document preview source.": "Invalid document preview source.",
   "Unable to render document preview": "Unable to render document preview",
   "The file was loaded, but its preview could not be rendered. You can still download the original file.": "The file was loaded, but its preview could not be rendered. You can still download the original file.",
-  "Sheets": "Sheets"
+  "Sheets": "Sheets",
+  "Enable File OCR Workflows to run OCR.": "Enable File OCR Workflows to run OCR."
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Plugin, type Application } from '@nocobase/server';
+import { Plugin } from '@nocobase/server';
 import type { Context } from '@nocobase/actions';
 import type { AttachmentLike, DocumentParseService } from 'plugin-document-parser';
 import { koaMulter as multer } from '@nocobase/utils';
@@ -9,12 +9,6 @@ import { readFile, unlink } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { col } from 'sequelize';
-import {
-  FILE_PREVIEW_OCR_QUEUE_REDIS_KEY,
-  TesseractWorker,
-  WORKER_JOB_FILE_PREVIEW_OCR_PROCESS,
-} from './ocr/tesseract-worker';
-
 const FILE_PREVIEW_WORK_CONTEXT_TYPE = 'file-preview';
 const MAX_AI_CONTEXT_CHARS = 50000;
 const MAX_RAW_PARSE_UPLOAD_BYTES = 200 * 1024 * 1024;
@@ -27,7 +21,6 @@ type DocumentParserPlugin = {
 
 export class PluginFilePreviewAuthServer extends Plugin {
   private cache: any;
-  private ocrWorker: TesseractWorker;
 
   async beforeLoad() {
     await this.db.import({ directory: path.resolve(__dirname, 'collections') });
@@ -39,34 +32,16 @@ export class PluginFilePreviewAuthServer extends Plugin {
 
   async load() {
     this.cache = await this.app.cacheManager.createCache({ name: 'file-preview-auth' });
-    this.ocrWorker = new TesseractWorker(this.app);
     this.registerAIWorkContext();
     this.registerDownloadApi();
 
     this.app.on('afterStart', async () => {
       await this.disableBuiltinOfficePreviewer();
-      if (this.ocrWorker && isFilePreviewOcrWorker(this.app)) {
-        await this.ocrWorker.start();
-      } else {
-        this.log.debug('[FilePreviewAuth] OCR worker disabled on this node by WORKER_MODE.');
-      }
     });
   }
 
   async afterEnable() {
     await this.disableBuiltinOfficePreviewer();
-  }
-
-  async beforeDisable() {
-    if (this.ocrWorker) {
-      this.ocrWorker.stop();
-    }
-  }
-
-  async beforeDestroy() {
-    if (this.ocrWorker) {
-      this.ocrWorker.stop();
-    }
   }
 
   private async syncOcrResultCollection() {
@@ -461,14 +436,14 @@ export class PluginFilePreviewAuthServer extends Plugin {
 
           await this.assertCanAccessAttachment(ctx, attachment);
 
-          // Cập nhật trạng thái sang pending-ocr
-          const ocrRecord = await this.upsertOcrResult(attachmentId, {
-            status: 'pending-ocr',
-            error: null,
-          });
-
-          // Đẩy job vào worker xử lý nền
-          await this.ocrWorker.enqueue(attachmentId);
+          const workflow = this.pm.get('plugin-workflow-file-ocr') as unknown as
+            | { request(attachmentId: string | number): Promise<void> }
+            | undefined;
+          if (!workflow?.request) {
+            ctx.throw(503, ctx.t('Enable File OCR Workflows to run OCR.', { ns: 'plugin-file-preview-auth' }));
+          }
+          await workflow.request(attachmentId);
+          const ocrRecord = await this.getOcrResultByAttachmentId(attachmentId);
 
           ctx.body = {
             ok: true,
@@ -1282,24 +1257,6 @@ function isUniqueConstraintError(error: unknown): boolean {
     err.original?.code === 'SQLITE_CONSTRAINT' ||
     err.original?.code === 'ER_DUP_ENTRY'
   );
-}
-
-function isFilePreviewOcrWorker(app: Application) {
-  return app.serving(WORKER_JOB_FILE_PREVIEW_OCR_PROCESS) || workerModeServesFilePreviewOcr();
-}
-
-function workerModeServesFilePreviewOcr() {
-  const workerModes = String(process.env.WORKER_MODE || '')
-    .split(',')
-    .map((mode) => mode.trim())
-    .filter(Boolean);
-
-  return workerModes.some((mode) => {
-    if (mode === '*' || mode === 'worker' || mode === 'task' || mode === WORKER_JOB_FILE_PREVIEW_OCR_PROCESS) {
-      return true;
-    }
-    return mode === FILE_PREVIEW_OCR_QUEUE_REDIS_KEY;
-  });
 }
 
 function safeDebugJson(value: unknown): string {
