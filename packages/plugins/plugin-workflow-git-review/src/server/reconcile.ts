@@ -34,6 +34,7 @@ async function findExecution(app: Application, workflowId: string | number, requ
 
 /** Recover dispatch gaps and report terminal states without ever expiring a project reservation. */
 export async function reconcileRequests(app: Application, workflow: WorkflowPlugin): Promise<void> {
+  if (typeof workflow.serving === 'function' && !workflow.serving()) return;
   const service = reviewService(app);
   await service.reconcile();
   const requests = await app.db.getRepository('gitReviewRequests').find({ sort: ['id'] });

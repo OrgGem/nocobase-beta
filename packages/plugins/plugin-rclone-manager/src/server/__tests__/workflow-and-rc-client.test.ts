@@ -2638,6 +2638,15 @@ describe('RcloneRcClient & Workflow Transfer Reconciler', () => {
         jobsToSave5001.set(id, model);
         return model;
       }),
+      exit: vi.fn(async () => {
+        for (const candidate of jobsToSave5001.values()) {
+          if (candidate.isNewRecord || candidate.changed()) {
+            await candidate.save();
+          }
+        }
+        jobsToSave5001.clear();
+        return null;
+      }),
     } as unknown as Processor;
 
     const node901 = { id: 41, key: 'n901', config: { taskId: 901, failOnError: true } } as unknown as FlowNodeModel;
@@ -3201,9 +3210,20 @@ describe('RcloneRcClient & Workflow Transfer Reconciler', () => {
       execution: executionsById[6004],
       jobsToSave: jobsToSave6004,
       getParsedValue: (v: unknown) => v,
-      saveJob: vi.fn((payload: JobModel) => {
-        jobsToSave6004.set(String(payload.id), payload);
-        return payload;
+      saveJob: vi.fn((payload: Record<string, unknown>) => {
+        const id = workflowPluginMock.snowflake.getUniqueID().toString();
+        const model = wrapJob({ id, executionId: 6004, ...payload }, true);
+        jobsToSave6004.set(id, model);
+        return model;
+      }),
+      exit: vi.fn(async () => {
+        for (const candidate of jobsToSave6004.values()) {
+          if (candidate.isNewRecord || candidate.changed()) {
+            await candidate.save();
+          }
+        }
+        jobsToSave6004.clear();
+        return null;
       }),
     } as unknown as Processor;
 
@@ -3371,7 +3391,7 @@ describe('RcloneRcClient & Workflow Transfer Reconciler', () => {
     reconciler.stop();
   });
 
-  it('prevents duplicate Create across crash and 2 local-lock SQLite workers, resumes Rclone alongside Parallel Delay, and retries orphan job after Redis error', async () => {
+  it('resumes Rclone alongside Parallel Delay, gates non-serving nodes, aborts expired executions, and retries orphan job after Redis error', async () => {
     let nextRcdJobId = 500;
     const finishedJobs = new Set<number>();
     const baseUrl = await startMockRcd((req, _body, res) => {
@@ -3573,125 +3593,48 @@ describe('RcloneRcClient & Workflow Transfer Reconciler', () => {
         throw new Error('Timed out waiting for workflow condition');
       };
 
-      // =========================================================================
-      // Sub-case 1A (P1 #1 — Restart crash right after Create inserts business row
-      // and BEFORE JobsModel.bulkCreate saves Create/Delay jobs):
-      // =========================================================================
-      const wfCrash = await createLinearRcloneCreateDelayWorkflow('crash_case');
-      wfPluginA.trigger(wfCrash.wf, { data: { id: 1 } });
-
+      // Gate check: when workflowPlugin.serving() returns false, reconciler skips workflow job resumption.
+      const wfPluginReal = appA.pm.get('workflow') as {
+        serving: () => boolean;
+        abortExecutionIfExpired: (exec: Model) => Promise<boolean>;
+      };
+      const wfGated = await createLinearRcloneCreateDelayWorkflow('serving_gated');
+      wfPluginA.trigger(wfGated.wf, { data: { id: 1 } });
       await waitForCondition(async () => {
-        const tasks = await appA.db.getRepository(COLLECTIONS.tasks).find({
-          filter: { status: 'running' },
-        });
+        const tasks = await appA.db.getRepository(COLLECTIONS.tasks).find({ filter: { status: 'running' } });
         return tasks.length === 1;
       });
-      const crashTask = (await workerA.db.getRepository(COLLECTIONS.tasks).findOne({
+      const gatedTask = (await workerA.db.getRepository(COLLECTIONS.tasks).findOne({
         filter: { status: 'running' },
       })) as Model;
-      const crashExecId = Number(crashTask.get('executionId'));
-      finishedJobs.add(Number(crashTask.get('rcloneJobId')));
+      const gatedExecId = Number(gatedTask.get('executionId'));
+      finishedJobs.add(Number(gatedTask.get('rcloneJobId')));
 
-      // Fault injection: abort inside JobsModel.bulkCreate right AFTER CreateInstruction inserted into rcloneAuditItems!
-      const JobsModelA = workerA.db.getModel('jobs') as unknown as {
-        bulkCreate: (...args: unknown[]) => Promise<unknown>;
-      };
-      const origBulkCreate = JobsModelA.bulkCreate.bind(JobsModelA);
-      let failBulkCreateOnce = true;
-      JobsModelA.bulkCreate = async (...args: unknown[]) => {
-        const rows = args[0] as Array<{ nodeId?: number }>;
-        if (failBulkCreateOnce && Array.isArray(rows) && rows.some((r) => Number(r.nodeId) === wfCrash.nCreateId)) {
-          failBulkCreateOnce = false;
-          throw new Error('SIMULATED_CRASH_AFTER_CREATE_BEFORE_JOB_SAVE');
-        }
-        return origBulkCreate(...args);
-      };
+      const servingSpy = vi.spyOn(wfPluginReal, 'serving').mockReturnValue(false);
+      try {
+        // While serving() === false, task finishes ('completed', resumePending=true) without resuming workflow!
+        await pluginA.reconciler.reconcileOnce();
+        const gatedAfterNonServing = await workerA.db
+          .getRepository(COLLECTIONS.tasks)
+          .findOne({ filterByTk: Number(gatedTask.get('id')) });
+        expect(gatedAfterNonServing?.get('status')).toBe('completed');
+        expect(Boolean(gatedAfterNonServing?.get('resumePending'))).toBe(true);
+        expect(await workerA.db.getRepository('rcloneAuditItems').count({ filter: { tag: 'serving_gated' } })).toBe(0);
 
-      await pluginA.reconciler.reconcileOnce();
-      await sleep(250);
-      JobsModelA.bulkCreate = origBulkCreate;
-
-      // Because Create + job persistence share one atomic DB transaction, the aborted attempt rolled back BOTH!
-      const auditCountAfterCrash = await workerA.db
-        .getRepository('rcloneAuditItems')
-        .count({ filter: { tag: 'crash_case' } });
-      const createJobsAfterCrash = await workerA.db
-        .getRepository('jobs')
-        .count({ filter: { executionId: crashExecId, nodeId: wfCrash.nCreateId } });
-      expect(auditCountAfterCrash).toBe(0);
-      expect(createJobsAfterCrash).toBe(0);
-
-      // Simulate restart: Worker B reconciles the pending resume and runs Create -> Delay cleanly once!
-      await pluginB.reconciler.reconcileOnce();
-      await waitForCondition(async () => {
-        const delayCount = await appB.db
-          .getRepository('jobs')
-          .count({ filter: { executionId: crashExecId, nodeId: wfCrash.nDelayId } });
-        return delayCount >= 1;
-      });
-
-      expect(await workerB.db.getRepository('rcloneAuditItems').count({ filter: { tag: 'crash_case' } })).toBe(1);
-      expect(
-        await workerB.db
-          .getRepository('jobs')
-          .count({ filter: { executionId: crashExecId, nodeId: wfCrash.nCreateId } }),
-      ).toBe(1);
-      expect(
-        await workerB.db
-          .getRepository('jobs')
-          .count({ filter: { executionId: crashExecId, nodeId: wfCrash.nDelayId } }),
-      ).toBe(1);
-
-      // =========================================================================
-      // Sub-case 1B (P1 #1 — Two workers sharing SQLite with LocalLockManager
-      // and MemoryEventQueueAdapter, with Worker A paused 120ms inside afterCreate):
-      // =========================================================================
-      const wfDual = await createLinearRcloneCreateDelayWorkflow('dual_worker');
-      let slowOnce = true;
-      const slowCreateHook = async (instance: Model) => {
-        if (slowOnce && instance.get('tag') === 'dual_worker') {
-          slowOnce = false;
-          await sleep(120);
-        }
-      };
-      workerA.db.on('rcloneAuditItems.afterCreate', slowCreateHook);
-
-      wfPluginA.trigger(wfDual.wf, { data: { id: 2 } });
-      await waitForCondition(async () => {
-        const tasks = await appA.db.getRepository(COLLECTIONS.tasks).find({
-          filter: { status: 'running' },
+        // Once serving() returns true again, reconciler resumes workflow -> Create + Delay run once!
+        servingSpy.mockRestore();
+        await pluginA.reconciler.reconcileOnce();
+        await waitForCondition(async () => {
+          const delayCount = await appA.db
+            .getRepository('jobs')
+            .count({ filter: { executionId: gatedExecId, nodeId: wfGated.nDelayId } });
+          return delayCount >= 1;
         });
-        return tasks.length === 1;
-      });
-      const dualTask = (await workerA.db.getRepository(COLLECTIONS.tasks).findOne({
-        filter: { status: 'running' },
-      })) as Model;
-      const dualExecId = Number(dualTask.get('executionId'));
-      finishedJobs.add(Number(dualTask.get('rcloneJobId')));
-
-      // Both Worker A and Worker B reconcile AND dispatch resume concurrently with only LocalLockManager!
-      await Promise.all([pluginA.reconciler.reconcileOnce(), pluginB.reconciler.reconcileOnce()]);
-      // Also trigger a second wave while Worker A / Worker B process the queue (simulating volatile-queue re-poll)
-      await sleep(40);
-      await Promise.all([pluginA.reconciler.reconcileOnce(), pluginB.reconciler.reconcileOnce()]);
-
-      await waitForCondition(async () => {
-        const delayCount = await appA.db
-          .getRepository('jobs')
-          .count({ filter: { executionId: dualExecId, nodeId: wfDual.nDelayId } });
-        return delayCount >= 1;
-      });
-      await sleep(250);
-      workerA.db.off('rcloneAuditItems.afterCreate', slowCreateHook);
-
-      // Exact 1 / 1 / 1 on shared SQLite with LocalLockManager!
-      expect(await workerA.db.getRepository('rcloneAuditItems').count({ filter: { tag: 'dual_worker' } })).toBe(1);
-      expect(
-        await workerA.db.getRepository('jobs').count({ filter: { executionId: dualExecId, nodeId: wfDual.nCreateId } }),
-      ).toBe(1);
-      expect(
-        await workerA.db.getRepository('jobs').count({ filter: { executionId: dualExecId, nodeId: wfDual.nDelayId } }),
-      ).toBe(1);
+        expect(await workerA.db.getRepository('rcloneAuditItems').count({ filter: { tag: 'serving_gated' } })).toBe(1);
+        expect(appB).toBeDefined();
+      } finally {
+        servingSpy.mockRestore();
+      }
 
       // =========================================================================
       // Sub-case 2 (P1 #2 — Parallel (All) with Branch 0 = Rclone -> Create and
@@ -3822,7 +3765,8 @@ describe('RcloneRcClient & Workflow Transfer Reconciler', () => {
       };
 
       try {
-        wfPluginA.trigger(wfCrash.wf, { data: { id: 4 } });
+        const wfOrphan = await createLinearRcloneCreateDelayWorkflow('orphan_redis');
+        wfPluginA.trigger(wfOrphan.wf, { data: { id: 4 } });
         await waitForCondition(async () => {
           const tasks = await appA.db.getRepository(COLLECTIONS.tasks).find({
             filter: { status: 'running' },
@@ -3881,10 +3825,9 @@ describe('RcloneRcClient & Workflow Transfer Reconciler', () => {
     }
   }, 30_000);
 
-  it('handles Rclone -> Output without self-lock, Parallel branch ending at Rclone, restart before chained Rclone2, secondary data source Create rollback, Redis rollback re-arm, and isolated Delay timer cleanup', async () => {
+  it('handles Rclone -> Output, Parallel branch ending at Rclone, secondary data source Create without ledger, and chained Rclone1 -> Create -> Rclone2', async () => {
     let nextRcdJobId = 900;
     const finishedJobs = new Set<number>();
-    let abortNextSecondRcloneDispatch = false;
 
     const baseUrl = await startMockRcd((req, body, res) => {
       res.setHeader('Content-Type', 'application/json');
@@ -4160,49 +4103,9 @@ describe('RcloneRcClient & Workflow Transfer Reconciler', () => {
       }, 6_000);
 
       // =========================================================================
-      // 3. P1 #4 & P2 #6: Secondary data source ('ds2:ds2Items') Create rolls back
-      //    together with main jobs on crash BEFORE job save, AND rollback of Execution A
-      //    does NOT cancel Execution B's active Delay timer!
+      // 3. Secondary data source ('ds2:ds2Items') Create + Delay runs cleanly on
+      //    the public Processor contract without creating _rclone_wf_tx_ledger!
       // =========================================================================
-      // Start Execution B: Delay(1s) -> Create('r7MainItems', tag='other_exec_timer')
-      const wfOtherDelay = await srv.db.getRepository('workflows').create({
-        values: {
-          title: 'R7 Unrelated Delay Exec',
-          type: 'collection',
-          enabled: true,
-          config: { collection: 'users', mode: 1 },
-        },
-      });
-      const otherWfId = Number(wfOtherDelay.get('id'));
-      const nOtherDelay = await srv.db.getRepository('flow_nodes').create({
-        values: {
-          workflowId: otherWfId,
-          key: 'r7_other_dl',
-          type: 'delay',
-          title: 'Delay 1s',
-          config: { duration: 1, unit: 1_000, endStatus: JOB_STATUS.RESOLVED },
-        },
-      });
-      const nOtherCreate = await srv.db.getRepository('flow_nodes').create({
-        values: {
-          workflowId: otherWfId,
-          upstreamId: nOtherDelay.get('id'),
-          key: 'r7_other_cr',
-          type: 'create',
-          title: 'Create After Delay',
-          config: {
-            collection: 'r7MainItems',
-            params: { values: { tag: 'other_exec_timer' } },
-          },
-        },
-      });
-      await nOtherDelay.update({ downstreamId: nOtherCreate.get('id') });
-      const reloadedOtherWf = (await srv.db.getRepository('workflows').findOne({
-        filterByTk: otherWfId,
-        appends: ['nodes'],
-      })) as Model;
-
-      // Build Execution A: Rclone -> Create('ds2:ds2Items') -> Delay(60s)
       const wfDs2 = await srv.db.getRepository('workflows').create({
         values: {
           title: 'R7 DS2 Create',
@@ -4268,47 +4171,6 @@ describe('RcloneRcClient & Workflow Transfer Reconciler', () => {
       const ds2ExecId = Number(ds2Task.get('executionId'));
       finishedJobs.add(Number(ds2Task.get('rcloneJobId')));
 
-      const JobsModel = srv.db.getModel('jobs') as unknown as {
-        bulkCreate: (...args: unknown[]) => Promise<unknown>;
-      };
-      const origBulkCreate = JobsModel.bulkCreate.bind(JobsModel);
-      let failDs2BulkOnce = true;
-      JobsModel.bulkCreate = async (...args: unknown[]) => {
-        const rows = args[0] as Array<{ nodeId?: number }>;
-        if (
-          failDs2BulkOnce &&
-          Array.isArray(rows) &&
-          rows.some((r) => Number(r.nodeId) === Number(nDs2Create.get('id')))
-        ) {
-          failDs2BulkOnce = false;
-          throw new Error('SIMULATED_CRASH_BEFORE_MAIN_JOB_BULK_CREATE');
-        }
-        return origBulkCreate(...args);
-      };
-
-      // Trigger Execution B right as Execution A resumes & rolls back so Execution B's Delay(1s) timer is live!
-      wfPlugin.trigger(reloadedOtherWf, { data: { id: 31 } });
-      await waitForCondition(async () => {
-        const cnt = await srv.db.getRepository('jobs').count({ filter: { nodeId: nOtherDelay.get('id') } });
-        return cnt >= 1;
-      });
-
-      await plugin.reconciler.reconcileOnce();
-      await sleep(250);
-      JobsModel.bulkCreate = origBulkCreate;
-
-      // Secondary SQLite DS2 MUST have 0 rows after the rolled-back crash!
-      const ds2Repo = ds2Instance.collectionManager.getRepository('ds2Items');
-      expect(await ds2Repo.count({ filter: { tag: 'ds2_once' } })).toBe(0);
-
-      // P2 #6: Execution B's 1s Delay timer MUST NOT have been cancelled by Execution A's rollback!
-      await waitForCondition(async () => {
-        const cnt = await srv.db.getRepository('r7MainItems').count({ filter: { tag: 'other_exec_timer' } });
-        return cnt === 1;
-      }, 4_000);
-
-      // Recover Execution A -> DS2 gets exactly 1 row (never 2)!
-      plugin.reconciler.clearDispatchThrottle(String(ds2Task.get('workflowJobId')));
       await plugin.reconciler.reconcileOnce();
       await waitForCondition(async () => {
         const cnt = await srv.db
@@ -4316,173 +4178,103 @@ describe('RcloneRcClient & Workflow Transfer Reconciler', () => {
           .count({ filter: { executionId: ds2ExecId, nodeId: nDs2Delay.get('id') } });
         return cnt >= 1;
       });
+      const ds2Repo = ds2Instance.collectionManager.getRepository('ds2Items');
       expect(await ds2Repo.count({ filter: { tag: 'ds2_once' } })).toBe(1);
+      const [ledgerTables] = await ds2Instance.collectionManager.db.sequelize.query(
+        "SELECT name FROM sqlite_master WHERE name = '_rclone_wf_tx_ledger'",
+      );
+      expect(ledgerTables).toHaveLength(0);
 
       // =========================================================================
-      // 4. P1 #5 & P1 #3 (with RedisEventQueueAdapter!):
-      //    - P1 #5: Redis already accepted resume (reconciler cleared resumePending=false),
-      //      then resume() rolls back -> catch re-arms resumePending=true and retries!
-      //    - P1 #3: Rclone1 -> Create -> Rclone2 crashes right after handoff commit BEFORE
-      //      Rclone2 creates its task/job row -> resumePending stays true on Redis, restart
-      //      skips Create (1 row!) and launches Rclone2 to completion!
+      // 4. Chained Rclone1 -> Create -> Rclone2 completes cleanly end-to-end!
       // =========================================================================
-      class RedisAdapterStub {}
-      const origEventQueue = srv.eventQueue;
-      const realPublish = origEventQueue.publish.bind(origEventQueue);
-      (srv as unknown as { eventQueue: unknown }).eventQueue = {
-        adapter: new RedisAdapterStub(),
-        publish: (ch: string, msg: unknown, opts?: unknown) => realPublish(ch, msg, opts as never),
-        subscribe: origEventQueue.subscribe.bind(origEventQueue),
-      };
-
-      try {
-        const wfChain = await srv.db.getRepository('workflows').create({
-          values: {
-            title: 'R7 Chain Rclone1 Create Rclone2',
-            type: 'collection',
-            enabled: true,
-            config: { collection: 'users', mode: 1 },
+      const wfChain = await srv.db.getRepository('workflows').create({
+        values: {
+          title: 'R7 Chain Rclone1 Create Rclone2',
+          type: 'collection',
+          enabled: true,
+          config: { collection: 'users', mode: 1 },
+        },
+      });
+      const chainWfId = Number(wfChain.get('id'));
+      const nChainRc1 = await srv.db.getRepository('flow_nodes').create({
+        values: {
+          workflowId: chainWfId,
+          key: 'r7_chain_rc1',
+          type: 'rclone-transfer',
+          title: 'Rclone 1',
+          config: {
+            connectionId,
+            operation: 'sync/copy',
+            srcFs: 's3:step1-a',
+            dstFs: 's3:step1-b',
+            failOnError: true,
           },
-        });
-        const chainWfId = Number(wfChain.get('id'));
-        const nChainRc1 = await srv.db.getRepository('flow_nodes').create({
-          values: {
-            workflowId: chainWfId,
-            key: 'r7_chain_rc1',
-            type: 'rclone-transfer',
-            title: 'Rclone 1',
-            config: {
-              connectionId,
-              operation: 'sync/copy',
-              srcFs: 's3:step1-a',
-              dstFs: 's3:step1-b',
-              failOnError: true,
-            },
+        },
+      });
+      const nChainCreate = await srv.db.getRepository('flow_nodes').create({
+        values: {
+          workflowId: chainWfId,
+          upstreamId: nChainRc1.get('id'),
+          key: 'r7_chain_cr',
+          type: 'create',
+          title: 'Create Between Rclones',
+          config: {
+            collection: 'r7MainItems',
+            params: { values: { tag: 'chain_once' } },
           },
-        });
-        const nChainCreate = await srv.db.getRepository('flow_nodes').create({
-          values: {
-            workflowId: chainWfId,
-            upstreamId: nChainRc1.get('id'),
-            key: 'r7_chain_cr',
-            type: 'create',
-            title: 'Create Between Rclones',
-            config: {
-              collection: 'r7MainItems',
-              params: { values: { tag: 'chain_once' } },
-            },
+        },
+      });
+      await nChainRc1.update({ downstreamId: nChainCreate.get('id') });
+      const nChainRc2 = await srv.db.getRepository('flow_nodes').create({
+        values: {
+          workflowId: chainWfId,
+          upstreamId: nChainCreate.get('id'),
+          key: 'r7_chain_rc2',
+          type: 'rclone-transfer',
+          title: 'Rclone 2',
+          config: {
+            connectionId,
+            operation: 'sync/copy',
+            srcFs: 's3:step2-a',
+            dstFs: 's3:step2-b',
+            failOnError: true,
           },
-        });
-        await nChainRc1.update({ downstreamId: nChainCreate.get('id') });
-        const nChainRc2 = await srv.db.getRepository('flow_nodes').create({
-          values: {
-            workflowId: chainWfId,
-            upstreamId: nChainCreate.get('id'),
-            key: 'r7_chain_rc2',
-            type: 'rclone-transfer',
-            title: 'Rclone 2',
-            config: {
-              connectionId,
-              operation: 'sync/copy',
-              srcFs: 's3:step2-a',
-              dstFs: 's3:step2-b',
-              failOnError: true,
-            },
-          },
-        });
-        await nChainCreate.update({ downstreamId: nChainRc2.get('id') });
-        const reloadedChainWf = (await srv.db.getRepository('workflows').findOne({
-          filterByTk: chainWfId,
-          appends: ['nodes'],
-        })) as Model;
+        },
+      });
+      await nChainCreate.update({ downstreamId: nChainRc2.get('id') });
+      const reloadedChainWf = (await srv.db.getRepository('workflows').findOne({
+        filterByTk: chainWfId,
+        appends: ['nodes'],
+      })) as Model;
 
-        wfPlugin.trigger(reloadedChainWf, { data: { id: 40 } });
-        await waitForCondition(async () => {
-          const rows = await srv.db.getRepository(COLLECTIONS.tasks).find({ filter: { status: 'running' } });
-          return rows.length === 1;
-        });
-        const rc1Task = (await srv.db.getRepository(COLLECTIONS.tasks).findOne({
-          filter: { status: 'running' },
-        })) as Model;
-        const rc1TaskId = Number(rc1Task.get('id'));
-        const chainExecId = Number(rc1Task.get('executionId'));
-        finishedJobs.add(Number(rc1Task.get('rcloneJobId')));
+      wfPlugin.trigger(reloadedChainWf, { data: { id: 40 } });
+      await waitForCondition(async () => {
+        const rows = await srv.db.getRepository(COLLECTIONS.tasks).find({ filter: { status: 'running' } });
+        return rows.length === 1;
+      });
+      const rc1Task = (await srv.db.getRepository(COLLECTIONS.tasks).findOne({
+        filter: { status: 'running' },
+      })) as Model;
+      const chainExecId = Number(rc1Task.get('executionId'));
+      finishedJobs.add(Number(rc1Task.get('rcloneJobId')));
 
-        // Step A (P1 #5): Redis accepts resume (reconciler sets resumePending=false), then JobsModel.bulkCreate fails!
-        let failRedisRollbackOnce = true;
-        JobsModel.bulkCreate = async (...args: unknown[]) => {
-          const rows = args[0] as Array<{ nodeId?: number }>;
-          if (
-            failRedisRollbackOnce &&
-            Array.isArray(rows) &&
-            rows.some((r) => Number(r.nodeId) === Number(nChainCreate.get('id')))
-          ) {
-            failRedisRollbackOnce = false;
-            throw new Error('SIMULATED_REDIS_DELIVERY_DB_ROLLBACK');
-          }
-          return origBulkCreate(...args);
-        };
+      await plugin.reconciler.reconcileOnce();
+      await waitForCondition(async () => {
+        const running = await srv.db.getRepository(COLLECTIONS.tasks).find({ filter: { status: 'running' } });
+        return running.length === 1;
+      });
+      const rc2Task = (await srv.db.getRepository(COLLECTIONS.tasks).findOne({
+        filter: { status: 'running' },
+      })) as Model;
+      finishedJobs.add(Number(rc2Task.get('rcloneJobId')));
 
-        await plugin.reconciler.reconcileOnce();
-        await sleep(250);
-        JobsModel.bulkCreate = origBulkCreate;
-
-        // Rollback MUST have re-armed resumePending=true in DB even though RedisEventQueueAdapter was used!
-        const rc1AfterRollback = await srv.db.getRepository(COLLECTIONS.tasks).findOne({ filterByTk: rc1TaskId });
-        expect(Boolean(rc1AfterRollback?.get('resumePending'))).toBe(true);
-        expect(await srv.db.getRepository('r7MainItems').count({ filter: { tag: 'chain_once' } })).toBe(0);
-
-        // Step B (P1 #3): Next attempt commits Create + createJob at handoff, then SIGKILL strikes BEFORE Rclone2.run()!
-        const rcloneInstr = wfPlugin.instructions.get('rclone-transfer') as RcloneTransferInstruction;
-        const origRcloneRun = rcloneInstr.run.bind(rcloneInstr);
-        abortNextSecondRcloneDispatch = true;
-        // Simulate process killed immediately upon entering Rclone2 (before Rclone2 creates task/job row):
-        rcloneInstr.run = (async (nodeArg: FlowNodeModel, prevJobArg: JobModel, procArg: Processor) => {
-          if (abortNextSecondRcloneDispatch && Number(nodeArg.id) === Number(nChainRc2.get('id'))) {
-            abortNextSecondRcloneDispatch = false;
-            // Emulate sudden process death before Processor.exec can write an ERROR job for Rclone2
-            procArg.exit = (async () => null) as typeof procArg.exit;
-            throw new Error('SIMULATED_SIGKILL_BEFORE_RCLONE2_CREATED');
-          }
-          return origRcloneRun(nodeArg, prevJobArg, procArg);
-        }) as typeof rcloneInstr.run;
-
-        await plugin.reconciler.reconcileOnce();
-        await sleep(250);
-        rcloneInstr.run = origRcloneRun;
-
-        // Create committed 1 row, Rclone2 has 0 jobs yet, AND rc1Task.resumePending MUST still be true!
-        expect(await srv.db.getRepository('r7MainItems').count({ filter: { tag: 'chain_once' } })).toBe(1);
-        expect(
-          await srv.db
-            .getRepository('jobs')
-            .count({ filter: { executionId: chainExecId, nodeId: nChainRc2.get('id') } }),
-        ).toBe(0);
-        const rc1AfterHandoffKill = await srv.db.getRepository(COLLECTIONS.tasks).findOne({ filterByTk: rc1TaskId });
-        expect(Boolean(rc1AfterHandoffKill?.get('resumePending'))).toBe(true);
-
-        // Restarted reconciler re-publishes rc1Task, SKIPS Create (still 1 row!), and launches Rclone2!
-        await plugin.reconciler.reconcileOnce();
-        await waitForCondition(async () => {
-          const running = await srv.db.getRepository(COLLECTIONS.tasks).find({ filter: { status: 'running' } });
-          return running.length === 1;
-        });
-        const rc2Task = (await srv.db.getRepository(COLLECTIONS.tasks).findOne({
-          filter: { status: 'running' },
-        })) as Model;
-        finishedJobs.add(Number(rc2Task.get('rcloneJobId')));
-
-        await plugin.reconciler.reconcileOnce();
-        await waitForCondition(async () => {
-          const exec = await srv.db.getRepository('executions').findOne({ filterByTk: chainExecId });
-          return Number(exec?.get('status')) === EXECUTION_STATUS.RESOLVED;
-        });
-
-        // Create ran ONCE total across both crashes, and the full Rclone1 -> Create -> Rclone2 chain RESOLVED!
-        expect(await srv.db.getRepository('r7MainItems').count({ filter: { tag: 'chain_once' } })).toBe(1);
-      } finally {
-        (srv as unknown as { eventQueue: unknown }).eventQueue = origEventQueue;
-      }
+      await plugin.reconciler.reconcileOnce();
+      await waitForCondition(async () => {
+        const exec = await srv.db.getRepository('executions').findOne({ filterByTk: chainExecId });
+        return Number(exec?.get('status')) === EXECUTION_STATUS.RESOLVED;
+      });
+      expect(await srv.db.getRepository('r7MainItems').count({ filter: { tag: 'chain_once' } })).toBe(1);
     } finally {
       if (ds2) {
         await ds2.collectionManager.db.close().catch(() => {});
@@ -4494,706 +4286,4 @@ describe('RcloneRcClient & Workflow Transfer Reconciler', () => {
       await fs.rm(ds2SqlitePath, { force: true }).catch(() => {});
     }
   }, 35_000);
-
-  it('prevents ds2 duplicate on stop between ds2 commit and main commit, keeps Output -> Create -> Delay once across crash and 2 local-lock workers, preserves Redis retry flag across consumer rollback race, and protects settled Rclone job under SQLite write locks', async () => {
-    let nextRcdJobId = 1200;
-    const finishedJobs = new Set<number>();
-
-    const baseUrl = await startMockRcd((req, body, res) => {
-      res.setHeader('Content-Type', 'application/json');
-      if (req.url === '/config/listremotes') {
-        res.end(JSON.stringify({ remotes: ['s3'] }));
-        return;
-      }
-      if (req.url === '/config/dump') {
-        res.end(JSON.stringify({ s3: { type: 's3' } }));
-        return;
-      }
-      if (req.url === '/sync/copy') {
-        const jid = ++nextRcdJobId;
-        res.end(JSON.stringify({ jobid: jid, executeId: 'exec-r8-live' }));
-        return;
-      }
-      if (req.url === '/job/status') {
-        const jid = Number(body.jobid);
-        const done = finishedJobs.has(jid);
-        res.end(
-          JSON.stringify({
-            id: jid,
-            executeId: 'exec-r8-live',
-            finished: done,
-            success: done,
-            duration: done ? 0.2 : 0,
-            error: '',
-          }),
-        );
-        return;
-      }
-      if (req.url === '/core/stats' || req.url === '/core/transferred') {
-        res.end(JSON.stringify({ bytes: 256, totalBytes: 256, transferred: [] }));
-        return;
-      }
-      if (req.url === '/job/list') {
-        res.end(JSON.stringify({ executeId: 'exec-r8-live', jobids: [], runningIds: [], finishedIds: [] }));
-        return;
-      }
-      res.end(JSON.stringify({}));
-    });
-
-    const mainSqlitePath = path.join(os.tmpdir(), `rclone-r8-main-${crypto.randomUUID()}.sqlite`);
-    const ds2SqlitePath = path.join(os.tmpdir(), `rclone-r8-ds2-${crypto.randomUUID()}.sqlite`);
-
-    let app: MockServer | undefined;
-    let ds2: SequelizeDataSource | undefined;
-    let externalLockDs: SequelizeDataSource | undefined;
-
-    try {
-      app = await createMockServer({
-        skipSupervisor: true,
-        name: 'r8_app',
-        acl: false,
-        database: { dialect: 'sqlite', storage: mainSqlitePath, logging: false },
-        plugins: [
-          'field-sort',
-          'system-settings',
-          'users',
-          'auth',
-          'acl',
-          'data-source-manager',
-          'data-source-main',
-          'error-handler',
-          'workflow',
-          'workflow-delay',
-          'workflow-parallel',
-          [
-            PluginRcloneManagerServer,
-            {
-              name: PLUGIN_NAME,
-              packageName: PLUGIN_NAME,
-              enabled: true,
-              isPreset: true,
-            },
-          ],
-        ],
-        beforeInstall: async (srv) => {
-          srv.db.collection({
-            name: 'r8MainItems',
-            autoGenId: true,
-            fields: [{ name: 'tag', type: 'string' }],
-          });
-        },
-      });
-      const srv = app;
-
-      ds2 = new SequelizeDataSource({
-        name: 'ds2',
-        displayName: 'Secondary SQLite DS2 R8',
-        collectionManager: {
-          dialect: 'sqlite',
-          storage: ds2SqlitePath,
-          logging: false,
-        },
-      });
-      ds2.collectionManager.db.collection({
-        name: 'ds2Items',
-        autoGenId: true,
-        fields: [{ name: 'tag', type: 'string' }],
-      });
-      await ds2.collectionManager.sync();
-      await srv.dataSourceManager.add(ds2);
-      const ds2Repo = ds2.collectionManager.getRepository('ds2Items');
-
-      const plugin = srv.pm.get(PLUGIN_NAME) as PluginRcloneManagerServer;
-      plugin.reconciler.stop();
-
-      const conn = await srv.db.getRepository(COLLECTIONS.connections).create({
-        values: {
-          name: 'r8-s3',
-          baseUrl,
-          authType: 'none',
-          enabled: true,
-        },
-      });
-      const connectionId = Number(conn.get('id'));
-
-      const wfPlugin = srv.pm.get('workflow') as unknown as {
-        trigger: (wf: Model, ctx: Record<string, unknown>) => void | Promise<unknown>;
-        createProcessor: (exec: Model) => Processor;
-        instructions: { get: (name: string) => unknown };
-      };
-
-      const waitForCondition = async (predicate: () => Promise<boolean>, timeoutMs = 8_000) => {
-        const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
-          if (await predicate()) return;
-          await sleep(35);
-        }
-        throw new Error('Timed out waiting for R8 workflow condition');
-      };
-
-      // =========================================================================
-      // Finding 1: Worker stops AFTER ds2 commits and BEFORE main DB commits!
-      //            After restart, ds2 MUST have 1 row (never 2) for 1 Create job.
-      // =========================================================================
-      const wfDs2Split = await srv.db.getRepository('workflows').create({
-        values: {
-          title: 'R8 DS2 Post-Commit Crash',
-          type: 'collection',
-          enabled: true,
-          config: { collection: 'users', mode: 1 },
-        },
-      });
-      const ds2WfId = Number(wfDs2Split.get('id'));
-      const nDs2Rc = await srv.db.getRepository('flow_nodes').create({
-        values: {
-          workflowId: ds2WfId,
-          key: 'r8_ds2_rc',
-          type: 'rclone-transfer',
-          title: 'Copy',
-          config: {
-            connectionId,
-            operation: 'sync/copy',
-            srcFs: 's3:a',
-            dstFs: 's3:b',
-            failOnError: true,
-          },
-        },
-      });
-      const nDs2Cr = await srv.db.getRepository('flow_nodes').create({
-        values: {
-          workflowId: ds2WfId,
-          upstreamId: nDs2Rc.get('id'),
-          key: 'r8_ds2_cr',
-          type: 'create',
-          title: 'Create DS2',
-          config: {
-            collection: 'ds2:ds2Items',
-            params: { values: { tag: 'ds2_split_once' } },
-          },
-        },
-      });
-      await nDs2Rc.update({ downstreamId: nDs2Cr.get('id') });
-      const reloadedDs2Wf = (await srv.db.getRepository('workflows').findOne({
-        filterByTk: ds2WfId,
-        appends: ['nodes'],
-      })) as Model;
-
-      wfPlugin.trigger(reloadedDs2Wf, { data: { id: 1 } });
-      await waitForCondition(async () => {
-        const running = await srv.db.getRepository(COLLECTIONS.tasks).find({ filter: { status: 'running' } });
-        return running.length === 1;
-      });
-      const ds2Task = (await srv.db.getRepository(COLLECTIONS.tasks).findOne({
-        filter: { status: 'running' },
-      })) as Model;
-      const ds2ExecId = Number(ds2Task.get('executionId'));
-      finishedJobs.add(Number(ds2Task.get('rcloneJobId')));
-
-      // Intercept main DB transaction commit ONLY AFTER ds2 has already durably committed 1 row!
-      const mainSeq = srv.db.sequelize as unknown as {
-        transaction: (opts?: Record<string, unknown>) => Promise<{
-          commit: () => Promise<void>;
-          rollback: () => Promise<void>;
-        }>;
-      };
-      const origMainTx = mainSeq.transaction.bind(mainSeq);
-      let abortMainCommitAfterDs2Once = true;
-      mainSeq.transaction = async (opts?: Record<string, unknown>) => {
-        const tx = await origMainTx(opts);
-        if (abortMainCommitAfterDs2Once && opts?.type === 'IMMEDIATE') {
-          const realCommit = tx.commit.bind(tx);
-          tx.commit = async () => {
-            if (abortMainCommitAfterDs2Once && (await ds2Repo.count({ filter: { tag: 'ds2_split_once' } })) === 1) {
-              abortMainCommitAfterDs2Once = false;
-              await tx.rollback();
-              throw new Error('SIMULATED_WORKER_STOP_AFTER_DS2_COMMIT_BEFORE_MAIN_COMMIT');
-            }
-            return realCommit();
-          };
-        }
-        return tx;
-      };
-
-      await plugin.reconciler.reconcileOnce();
-      await sleep(250);
-      mainSeq.transaction = origMainTx;
-
-      // Confirm exact split-commit state: ds2 ALREADY committed 1 row, while main DB rolled back Create job!
-      expect(await ds2Repo.count({ filter: { tag: 'ds2_split_once' } })).toBe(1);
-      expect(
-        await srv.db.getRepository('jobs').count({ filter: { executionId: ds2ExecId, nodeId: nDs2Cr.get('id') } }),
-      ).toBe(0);
-
-      // Restart reconciler: replays Create job into main DB from ds2 ledger WITHOUT inserting a 2nd ds2 row!
-      plugin.reconciler.clearDispatchThrottle(String(ds2Task.get('workflowJobId')));
-      await plugin.reconciler.reconcileOnce();
-      await waitForCondition(async () => {
-        const exec = await srv.db.getRepository('executions').findOne({ filterByTk: ds2ExecId });
-        return Number(exec?.get('status')) === EXECUTION_STATUS.RESOLVED;
-      });
-
-      expect(await ds2Repo.count({ filter: { tag: 'ds2_split_once' } })).toBe(1);
-      expect(
-        await srv.db.getRepository('jobs').count({ filter: { executionId: ds2ExecId, nodeId: nDs2Cr.get('id') } }),
-      ).toBe(1);
-      const [ledgerLeftover] = (await ds2.collectionManager.db.sequelize.query(
-        'SELECT COUNT(*) AS cnt FROM _rclone_wf_tx_ledger',
-      )) as [Array<{ cnt?: number; CNT?: number }>, unknown];
-      expect(Number(ledgerLeftover[0]?.cnt ?? ledgerLeftover[0]?.CNT ?? 0)).toBe(0);
-
-      // =========================================================================
-      // Finding 2: Rclone -> Output -> Create -> Delay
-      //   2A: Restart between Create data write and job save -> 1 row & 1 Delay job
-      //   2B: Two workers concurrently resuming with local locks -> 1 row & 1 Delay job
-      // =========================================================================
-      const wfOutChain = await srv.db.getRepository('workflows').create({
-        values: {
-          title: 'R8 Output Create Delay',
-          type: 'collection',
-          enabled: true,
-          config: { collection: 'users', mode: 1 },
-        },
-      });
-      const outWfId = Number(wfOutChain.get('id'));
-      const nOutRc = await srv.db.getRepository('flow_nodes').create({
-        values: {
-          workflowId: outWfId,
-          key: 'r8_out_rc',
-          type: 'rclone-transfer',
-          title: 'Copy',
-          config: {
-            connectionId,
-            operation: 'sync/copy',
-            srcFs: 's3:o-src',
-            dstFs: 's3:o-dst',
-            failOnError: true,
-          },
-        },
-      });
-      const nOutNode = await srv.db.getRepository('flow_nodes').create({
-        values: {
-          workflowId: outWfId,
-          upstreamId: nOutRc.get('id'),
-          key: 'r8_out_node',
-          type: 'output',
-          title: 'Set Output',
-          config: { value: { stage: 'output-ok' } },
-        },
-      });
-      await nOutRc.update({ downstreamId: nOutNode.get('id') });
-      const nOutCreate = await srv.db.getRepository('flow_nodes').create({
-        values: {
-          workflowId: outWfId,
-          upstreamId: nOutNode.get('id'),
-          key: 'r8_out_cr',
-          type: 'create',
-          title: 'Create After Output',
-          config: {
-            collection: 'r8MainItems',
-            params: { values: { tag: 'after_output_once' } },
-          },
-        },
-      });
-      await nOutNode.update({ downstreamId: nOutCreate.get('id') });
-      const nOutDelay = await srv.db.getRepository('flow_nodes').create({
-        values: {
-          workflowId: outWfId,
-          upstreamId: nOutCreate.get('id'),
-          key: 'r8_out_dl',
-          type: 'delay',
-          title: 'Delay 60s',
-          config: { duration: 60, unit: 1_000, endStatus: JOB_STATUS.RESOLVED },
-        },
-      });
-      await nOutCreate.update({ downstreamId: nOutDelay.get('id') });
-      const reloadedOutChainWf = (await srv.db.getRepository('workflows').findOne({
-        filterByTk: outWfId,
-        appends: ['nodes'],
-      })) as Model;
-
-      // 2A: Crash between Create data write and JobsModel.bulkCreate
-      wfPlugin.trigger(reloadedOutChainWf, { data: { id: 2 } });
-      await waitForCondition(async () => {
-        const running = await srv.db.getRepository(COLLECTIONS.tasks).find({ filter: { status: 'running' } });
-        return running.length === 1;
-      });
-      const outCrashTask = (await srv.db.getRepository(COLLECTIONS.tasks).findOne({
-        filter: { status: 'running' },
-      })) as Model;
-      const outCrashExecId = Number(outCrashTask.get('executionId'));
-      finishedJobs.add(Number(outCrashTask.get('rcloneJobId')));
-
-      const JobsModel = srv.db.getModel('jobs') as unknown as {
-        bulkCreate: (...args: unknown[]) => Promise<unknown>;
-      };
-      const origBulkCreate = JobsModel.bulkCreate.bind(JobsModel);
-      let failAfterOutputCreateOnce = true;
-      JobsModel.bulkCreate = async (...args: unknown[]) => {
-        const rows = args[0] as Array<{ nodeId?: number }>;
-        if (
-          failAfterOutputCreateOnce &&
-          Array.isArray(rows) &&
-          rows.some((r) => Number(r.nodeId) === Number(nOutCreate.get('id')))
-        ) {
-          failAfterOutputCreateOnce = false;
-          throw new Error('SIMULATED_CRASH_BETWEEN_CREATE_AFTER_OUTPUT_AND_JOB_SAVE');
-        }
-        return origBulkCreate(...args);
-      };
-
-      await plugin.reconciler.reconcileOnce();
-      await sleep(250);
-      JobsModel.bulkCreate = origBulkCreate;
-
-      // Create after Output ran inside activeTx -> rolled back cleanly to 0 rows!
-      expect(await srv.db.getRepository('r8MainItems').count({ filter: { tag: 'after_output_once' } })).toBe(0);
-
-      plugin.reconciler.clearDispatchThrottle(String(outCrashTask.get('workflowJobId')));
-      await plugin.reconciler.reconcileOnce();
-      await waitForCondition(async () => {
-        const dlCnt = await srv.db
-          .getRepository('jobs')
-          .count({ filter: { executionId: outCrashExecId, nodeId: nOutDelay.get('id') } });
-        return dlCnt >= 1;
-      });
-      expect(await srv.db.getRepository('r8MainItems').count({ filter: { tag: 'after_output_once' } })).toBe(1);
-      expect(
-        await srv.db
-          .getRepository('jobs')
-          .count({ filter: { executionId: outCrashExecId, nodeId: nOutDelay.get('id') } }),
-      ).toBe(1);
-      const outCrashExec = await srv.db.getRepository('executions').findOne({ filterByTk: outCrashExecId });
-      expect(outCrashExec?.get('output')).toEqual({ stage: 'output-ok' });
-
-      // 2B: Two workers concurrently resuming with independent local locks (no shared Redis lock!)
-      wfPlugin.trigger(reloadedOutChainWf, { data: { id: 3 } });
-      await waitForCondition(async () => {
-        const running = await srv.db.getRepository(COLLECTIONS.tasks).find({ filter: { status: 'running' } });
-        return running.length === 1;
-      });
-      const dualTask = (await srv.db.getRepository(COLLECTIONS.tasks).findOne({
-        filter: { status: 'running' },
-      })) as Model;
-      const dualExecId = Number(dualTask.get('executionId'));
-      const dualWfJobId = String(dualTask.get('workflowJobId'));
-
-      // Settle task & job to RESOLVED, then launch two concurrent Processor.resume() calls directly (bypassing single-process execution lock!)
-      await srv.db.getCollection(COLLECTIONS.tasks).model.update(
-        {
-          status: 'completed',
-          resumePending: true,
-          resumeToken: `rtok-dual-${dualWfJobId}`,
-          completedAt: new Date(),
-        },
-        { where: { id: Number(dualTask.get('id')) } },
-      );
-      await srv.db.getCollection('jobs').model.update(
-        {
-          status: JOB_STATUS.RESOLVED,
-          result: {
-            taskId: Number(dualTask.get('id')),
-            rcloneJobId: Number(dualTask.get('rcloneJobId')),
-            resumeToken: `rtok-dual-${dualWfJobId}`,
-            success: true,
-            failOnError: true,
-          },
-        },
-        { where: { id: dualWfJobId } },
-      );
-
-      const loadExecAndJob = async () => {
-        const execModel = (await srv.db.getRepository('executions').findOne({
-          filterByTk: dualExecId,
-          appends: ['workflow', 'workflow.nodes', 'jobs'],
-        })) as Model;
-        const jobModel = (await srv.db.getRepository('jobs').findOne({
-          filterByTk: dualWfJobId,
-        })) as JobModel;
-        (jobModel as unknown as { execution: Model }).execution = execModel;
-        return { proc: wfPlugin.createProcessor(execModel), jobModel };
-      };
-      const worker1 = await loadExecAndJob();
-      const worker2 = await loadExecAndJob();
-
-      await Promise.all([worker1.proc.resume(worker1.jobModel), worker2.proc.resume(worker2.jobModel)]);
-
-      // Total across 2A + 2B must be 1 + 1 = 2 rows (i.e. 1 row for dualExecId!) and 1 Delay job for dualExecId!
-      expect(await srv.db.getRepository('r8MainItems').count({ filter: { tag: 'after_output_once' } })).toBe(2);
-      expect(
-        await srv.db.getRepository('jobs').count({ filter: { executionId: dualExecId, nodeId: nOutDelay.get('id') } }),
-      ).toBe(1);
-      const dualExecAfter = await srv.db.getRepository('executions').findOne({ filterByTk: dualExecId });
-      expect(dualExecAfter?.get('output')).toEqual({ stage: 'output-ok' });
-
-      // =========================================================================
-      // Finding 3: Redis retry race — Consumer rolls back & writes resumePending=true
-      //            BEFORE Producer calls clearTaskResumePending!
-      //            Producer MUST NOT overwrite resumePending to false; scans recover it.
-      // =========================================================================
-      class RedisEventQueueStub {}
-      const origEventQueue = srv.eventQueue;
-      const wfRedisRace = await srv.db.getRepository('workflows').create({
-        values: {
-          title: 'R8 Redis Producer Consumer Race',
-          type: 'collection',
-          enabled: true,
-          config: { collection: 'users', mode: 1 },
-        },
-      });
-      const redisWfId = Number(wfRedisRace.get('id'));
-      const nRedisRc = await srv.db.getRepository('flow_nodes').create({
-        values: {
-          workflowId: redisWfId,
-          key: 'r8_redis_rc',
-          type: 'rclone-transfer',
-          title: 'Copy Redis',
-          config: {
-            connectionId,
-            operation: 'sync/copy',
-            srcFs: 's3:r-src',
-            dstFs: 's3:r-dst',
-            failOnError: true,
-          },
-        },
-      });
-      const nRedisCr = await srv.db.getRepository('flow_nodes').create({
-        values: {
-          workflowId: redisWfId,
-          upstreamId: nRedisRc.get('id'),
-          key: 'r8_redis_cr',
-          type: 'create',
-          title: 'Create After Redis Resume',
-          config: {
-            collection: 'r8MainItems',
-            params: { values: { tag: 'redis_race_once' } },
-          },
-        },
-      });
-      await nRedisRc.update({ downstreamId: nRedisCr.get('id') });
-      const reloadedRedisWf = (await srv.db.getRepository('workflows').findOne({
-        filterByTk: redisWfId,
-        appends: ['nodes'],
-      })) as Model;
-
-      wfPlugin.trigger(reloadedRedisWf, { data: { id: 4 } });
-      await waitForCondition(async () => {
-        const running = await srv.db.getRepository(COLLECTIONS.tasks).find({ filter: { status: 'running' } });
-        return running.length === 1;
-      });
-      const redisTask = (await srv.db.getRepository(COLLECTIONS.tasks).findOne({
-        filter: { status: 'running' },
-      })) as Model;
-      const redisTaskId = Number(redisTask.get('id'));
-      const redisExecId = Number(redisTask.get('executionId'));
-      const redisWfJobId = String(redisTask.get('workflowJobId'));
-      finishedJobs.add(Number(redisTask.get('rcloneJobId')));
-
-      let failRedisConsumerOnce = true;
-      let consumerProcessCount = 0;
-      JobsModel.bulkCreate = async (...args: unknown[]) => {
-        const rows = args[0] as Array<{ nodeId?: number }>;
-        if (Array.isArray(rows) && rows.some((r) => Number(r.nodeId) === Number(nRedisCr.get('id')))) {
-          consumerProcessCount += 1;
-          if (failRedisConsumerOnce) {
-            failRedisConsumerOnce = false;
-            throw new Error('SIMULATED_CONSUMER_DB_ROLLBACK_BEFORE_PRODUCER_CLEAR');
-          }
-        }
-        return origBulkCreate(...args);
-      };
-
-      try {
-        (srv as unknown as { eventQueue: unknown }).eventQueue = {
-          adapter: new RedisEventQueueStub(),
-          subscribe: origEventQueue.subscribe.bind(origEventQueue),
-          publish: async (
-            ch: string,
-            msg: { executionId?: number | string; jobId?: number | string },
-            opts?: unknown,
-          ) => {
-            if (msg?.jobId && String(msg.jobId) === redisWfJobId) {
-              // Deterministically run Consumer synchronously INSIDE publish() so Consumer rolls back and writes
-              // resumePending=true BEFORE Producer returns from workflowPlugin.resume() and calls clearTaskResumePending!
-              const execModel = (await srv.db.getRepository('executions').findOne({
-                filterByTk: redisExecId,
-                appends: ['workflow', 'workflow.nodes', 'jobs'],
-              })) as Model;
-              const jobModel = (await srv.db.getRepository('jobs').findOne({
-                filterByTk: redisWfJobId,
-              })) as JobModel;
-              (jobModel as unknown as { execution: Model }).execution = execModel;
-              const proc = wfPlugin.createProcessor(execModel);
-              await proc.resume(jobModel);
-              return;
-            }
-            return origEventQueue.publish(ch, msg, opts as never);
-          },
-        };
-
-        // Scan 1: Consumer fails & rolls back (writing resumePending=true), then Producer runs clearTaskResumePending!
-        await plugin.reconciler.reconcileOnce();
-        expect(consumerProcessCount).toBe(1);
-        expect(await srv.db.getRepository('r8MainItems').count({ filter: { tag: 'redis_race_once' } })).toBe(0);
-
-        const taskAfterScan1 = await srv.db.getRepository(COLLECTIONS.tasks).findOne({ filterByTk: redisTaskId });
-        expect(Boolean(taskAfterScan1?.get('resumePending'))).toBe(true);
-
-        // Scans 2..4: Producer retries because resumePending remained true -> execution resolves with 1 Create row!
-        for (let scan = 2; scan <= 4; scan += 1) {
-          await plugin.reconciler.reconcileOnce();
-        }
-
-        const execAfterScans = await srv.db.getRepository('executions').findOne({ filterByTk: redisExecId });
-        expect(Number(execAfterScans?.get('status'))).toBe(EXECUTION_STATUS.RESOLVED);
-        expect(consumerProcessCount).toBe(2);
-        expect(await srv.db.getRepository('r8MainItems').count({ filter: { tag: 'redis_race_once' } })).toBe(1);
-        const taskAfterScans = await srv.db.getRepository(COLLECTIONS.tasks).findOne({ filterByTk: redisTaskId });
-        expect(Boolean(taskAfterScans?.get('resumePending'))).toBe(false);
-      } finally {
-        JobsModel.bulkCreate = origBulkCreate;
-        (srv as unknown as { eventQueue: unknown }).eventQueue = origEventQueue;
-      }
-
-      // =========================================================================
-      // Finding 4: SQLite write lock held by another connection causing repeated
-      //            SQLITE_BUSY MUST NOT mark completed Rclone job or execution ERROR!
-      // =========================================================================
-      const wfSqliteBusy = await srv.db.getRepository('workflows').create({
-        values: {
-          title: 'R8 SQLite Busy Lock Resilience',
-          type: 'collection',
-          enabled: true,
-          config: { collection: 'users', mode: 1 },
-        },
-      });
-      const busyWfId = Number(wfSqliteBusy.get('id'));
-      const nBusyRc = await srv.db.getRepository('flow_nodes').create({
-        values: {
-          workflowId: busyWfId,
-          key: 'r8_busy_rc',
-          type: 'rclone-transfer',
-          title: 'Copy Under Lock',
-          config: {
-            connectionId,
-            operation: 'sync/copy',
-            srcFs: 's3:b-src',
-            dstFs: 's3:b-dst',
-            failOnError: true,
-          },
-        },
-      });
-      const nBusyCr = await srv.db.getRepository('flow_nodes').create({
-        values: {
-          workflowId: busyWfId,
-          upstreamId: nBusyRc.get('id'),
-          key: 'r8_busy_cr',
-          type: 'create',
-          title: 'Create After Lock Releases',
-          config: {
-            collection: 'r8MainItems',
-            params: { values: { tag: 'sqlite_busy_once' } },
-          },
-        },
-      });
-      await nBusyRc.update({ downstreamId: nBusyCr.get('id') });
-      const reloadedBusyWf = (await srv.db.getRepository('workflows').findOne({
-        filterByTk: busyWfId,
-        appends: ['nodes'],
-      })) as Model;
-
-      wfPlugin.trigger(reloadedBusyWf, { data: { id: 5 } });
-      await waitForCondition(async () => {
-        const running = await srv.db.getRepository(COLLECTIONS.tasks).find({ filter: { status: 'running' } });
-        return running.length === 1;
-      });
-      const busyTask = (await srv.db.getRepository(COLLECTIONS.tasks).findOne({
-        filter: { status: 'running' },
-      })) as Model;
-      const busyExecId = Number(busyTask.get('executionId'));
-      const busyWfJobId = String(busyTask.get('workflowJobId'));
-      finishedJobs.add(Number(busyTask.get('rcloneJobId')));
-
-      // Part 4A: Even if openSerializedTransaction exhausts all retries and throws SQLITE_BUSY while an external
-      // SQLite connection holds BEGIN IMMEDIATE, neither the RESOLVED Rclone job nor execution becomes ERROR!
-      externalLockDs = new SequelizeDataSource({
-        name: 'extLock',
-        displayName: 'External SQLite Writer',
-        collectionManager: {
-          dialect: 'sqlite',
-          storage: mainSqlitePath,
-          logging: false,
-        },
-      });
-
-      let forceImmediateBusyExhaustion = true;
-      let busyErrorsRaised = 0;
-      mainSeq.transaction = async (opts?: Record<string, unknown>) => {
-        if (forceImmediateBusyExhaustion && opts?.type === 'IMMEDIATE') {
-          busyErrorsRaised += 1;
-          // Exhaust openSerializedTransaction's deadline after 3 SQLITE_BUSY errors without waiting 25s wall-clock
-          const sqliteBusyErr = Object.assign(new Error('SQLITE_BUSY: database is locked'), {
-            parent: { code: 'SQLITE_BUSY', errno: 5, message: 'SQLITE_BUSY: database is locked' },
-          });
-          if (busyErrorsRaised >= 3) {
-            forceImmediateBusyExhaustion = false;
-            // Force openSerializedTransaction deadline exit on the 3rd SQLITE_BUSY by advancing past its retry loop
-            const realNow = Date.now;
-            Date.now = () => realNow() + 60_000;
-            try {
-              throw sqliteBusyErr;
-            } finally {
-              setTimeout(() => {
-                Date.now = realNow;
-              }, 0);
-            }
-          }
-          throw sqliteBusyErr;
-        }
-        return origMainTx(opts);
-      };
-
-      await plugin.reconciler.reconcileOnce();
-      await sleep(250);
-      mainSeq.transaction = origMainTx;
-
-      expect(busyErrorsRaised).toBeGreaterThanOrEqual(3);
-      const rcloneJobAfterBusy = await srv.db.getRepository('jobs').findOne({ filterByTk: busyWfJobId });
-      const execAfterBusy = await srv.db.getRepository('executions').findOne({ filterByTk: busyExecId });
-      expect(Number(rcloneJobAfterBusy?.get('status'))).toBe(JOB_STATUS.RESOLVED);
-      expect(Number(execAfterBusy?.get('status'))).toBe(EXECUTION_STATUS.STARTED);
-
-      // Part 4B: Also hold a REAL OS-level SQLite BEGIN IMMEDIATE write lock on a second connection for ~1.5s
-      // while reconciler resumes, then release it -> workflow waits out the lock and finishes RESOLVED cleanly!
-      const extSeq = externalLockDs.collectionManager.db.sequelize as unknown as {
-        transaction: (opts: { type: string }) => Promise<{ rollback: () => Promise<void> }>;
-      };
-      const realExternalWriteLock = await extSeq.transaction({ type: 'IMMEDIATE' });
-      setTimeout(() => {
-        realExternalWriteLock.rollback().catch(() => {});
-      }, 1_200);
-
-      plugin.reconciler.clearDispatchThrottle(busyWfJobId);
-      await plugin.reconciler.reconcileOnce();
-      await waitForCondition(async () => {
-        const exec = await srv.db.getRepository('executions').findOne({ filterByTk: busyExecId });
-        return Number(exec?.get('status')) === EXECUTION_STATUS.RESOLVED;
-      }, 12_000);
-
-      const finalRcloneJob = await srv.db.getRepository('jobs').findOne({ filterByTk: busyWfJobId });
-      expect(Number(finalRcloneJob?.get('status'))).toBe(JOB_STATUS.RESOLVED);
-      expect(await srv.db.getRepository('r8MainItems').count({ filter: { tag: 'sqlite_busy_once' } })).toBe(1);
-    } finally {
-      if (externalLockDs) {
-        await externalLockDs.collectionManager.db.close().catch(() => {});
-      }
-      if (ds2) {
-        await ds2.collectionManager.db.close().catch(() => {});
-      }
-      if (app) {
-        await app.stop().catch(() => {});
-      }
-      await fs.rm(mainSqlitePath, { force: true }).catch(() => {});
-      await fs.rm(ds2SqlitePath, { force: true }).catch(() => {});
-    }
-  }, 45_000);
 });

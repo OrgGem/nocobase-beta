@@ -376,6 +376,11 @@ export class GitReviewLLMInstruction extends Instruction {
       String(execution.workflowId) !== String(request.workflowId)
     )
       return false;
+    if (
+      typeof this.workflow.abortExecutionIfExpired === 'function' &&
+      (await this.workflow.abortExecutionIfExpired(execution))
+    )
+      return false;
     if (execution.expiresAt && new Date(execution.expiresAt).getTime() <= Date.now()) return false;
     const inbox = await db.getRepository('gitReviewInbox').findOne({ filterByTk: request.inboxId });
     if (!inbox || inbox.state !== 'running') return false;
@@ -443,23 +448,7 @@ export class GitReviewLLMInstruction extends Instruction {
         where: { executionId, nodeId: downstreamId },
         transaction,
       });
-      if (nextJob) {
-        if (nextNode.get('type') !== 'git-review-result') return false;
-        const followingId = nextNode.get('downstreamId');
-        const following =
-          followingId == null
-            ? null
-            : await this.workflow.db.getCollection('flow_nodes').model.findOne({
-                where: { id: followingId, workflowId: request.get('workflowId'), type: 'manual' },
-                transaction,
-              });
-        if (!following) return false;
-        const manualJob = await this.workflow.db.getCollection('jobs').model.findOne({
-          where: { executionId, nodeId: followingId },
-          transaction,
-        });
-        return !manualJob;
-      }
+      if (nextJob) return false;
       if (
         nextNode.get('type') === 'git-review-llm' &&
         Object.prototype.hasOwnProperty.call(claims, String(downstreamId))
@@ -480,6 +469,35 @@ export class GitReviewLLMInstruction extends Instruction {
       const lock = await this.workflow.app.lockManager.tryAcquire(getExecutionLockKey(executionId), 60_000);
       await lock.runExclusive(async () => {
         if (!(await this.isContinuationFrontier(requestId, executionId, job.nodeId, job.id))) return;
+        await this.withOwnedRequest(requestId, executionId, async (request, transaction) => {
+          const node = await this.workflow.db.getCollection('flow_nodes').model.findOne({
+            where: { id: job.nodeId, workflowId: request.get('workflowId'), type: 'git-review-llm' },
+            transaction,
+          });
+          const downstreamId = node?.get('downstreamId');
+          if (downstreamId == null) return;
+          const nextNode = await this.workflow.db.getCollection('flow_nodes').model.findOne({
+            where: { id: downstreamId, workflowId: request.get('workflowId'), type: 'git-review-result' },
+            transaction,
+          });
+          if (!nextNode) return;
+          const nextJob = await this.workflow.db.getCollection('jobs').model.findOne({
+            where: { executionId, nodeId: downstreamId },
+            transaction,
+          });
+          if (nextJob) return;
+          const taskCount = await this.workflow.db.getCollection('workflowManualTasks').model.count({
+            where: { executionId },
+            transaction,
+          });
+          if (taskCount > 0) return;
+          const existingClaims = request.get('llmClaims');
+          if (isRecord(existingClaims) && Object.prototype.hasOwnProperty.call(existingClaims, String(downstreamId))) {
+            const nextClaims = { ...existingClaims };
+            delete nextClaims[String(downstreamId)];
+            await request.update({ llmClaims: nextClaims }, { transaction });
+          }
+        });
         const terminal = await this.workflow.db.getRepository('jobs').findOne({ filterByTk: job.id });
         if (terminal) await this.workflow.resume(terminal);
       }, 60_000);

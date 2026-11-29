@@ -9,7 +9,9 @@ import {
   EXECUTION_STATUS,
   JOB_STATUS,
   type ExecutionModel,
+  type FlowNodeModel,
   type JobModel,
+  type Processor,
   type WorkflowModel,
 } from '@nocobase/plugin-workflow';
 import { createMockServer, type MockServer } from '@nocobase/test';
@@ -109,61 +111,90 @@ async function preparePath(steps: Array<{ type: string; config?: Record<string, 
     },
   });
   await task.update({ workflowJobId: String(job.id), resumePending: true, resumeToken: 'resume' });
-  async function resume() {
+  async function createPreparedProcessor() {
     const execution = (await app.db
       .getRepository('executions')
       .findOne({ filterByTk: exec.id, appends: ['workflow', 'workflow.nodes', 'jobs'] })) as ExecutionModel;
     const anchor = execution.jobs?.find((row) => String(row.id) === String(job.id));
     if (!anchor) throw new Error('Rclone job missing from fixture');
     anchor.execution = execution;
-    await workflow.createProcessor(execution).resume(anchor);
+    return { processor: workflow.createProcessor(execution), anchor };
   }
-  return { exec, task, job, nodes, resume };
+  async function resume() {
+    const { processor, anchor } = await createPreparedProcessor();
+    await processor.resume(anchor);
+  }
+  return { exec, task, job, nodes, resume, createPreparedProcessor };
 }
 
-it.each([false, true])(
-  'fails the mutation before writing when the ledger cannot be created or written (provisioned=%s)',
-  async (provisioned) => {
-    const db = ds2.collectionManager.db;
-    if (provisioned) {
-      await db.sequelize.query(
-        'CREATE TABLE _rclone_wf_tx_ledger (step_key TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at BIGINT NOT NULL)',
-      );
-    }
-    const fixture = await preparePath([
-      { type: 'create', config: { collection: 'ds2:effects', params: { values: { tag: 'denied' } } } },
-    ]);
-    await db.sequelize.query('PRAGMA query_only = ON');
-    try {
-      await fixture.resume();
-      const failed = await app.db
-        .getRepository('jobs')
-        .findOne({ filter: { executionId: fixture.exec.id, nodeId: fixture.nodes[1].id } });
-      expect(failed?.get('status')).toBe(JOB_STATUS.ERROR);
-      expect(failed?.get('result').message).toContain('_rclone_wf_tx_ledger');
-      expect(failed?.get('result').message).toContain('ds2');
-      expect((await fixture.exec.reload()).get('status')).toBe(EXECUTION_STATUS.ERROR);
-      expect((await fixture.task.reload()).get('resumePending')).toBe(false);
-      expect(await db.getRepository('effects').count()).toBe(0);
-    } finally {
-      await db.sequelize.query('PRAGMA query_only = OFF');
-      await db.sequelize.query('DROP TABLE IF EXISTS _rclone_wf_tx_ledger');
-    }
-  },
-);
-
-it('can query a read-only secondary data source without a ledger', async () => {
+it('resumes on the public Processor contract without monkey-patching methods or creating a secondary ledger table', async () => {
   const db = ds2.collectionManager.db;
-  const fixture = await preparePath([{ type: 'query', config: { collection: 'ds2:effects', multiple: true } }]);
-  await db.sequelize.query('PRAGMA query_only = ON');
+  const fixture = await preparePath([
+    { type: 'create', config: { collection: 'ds2:effects', params: { values: { tag: 'public-contract' } } } },
+    { type: 'query', config: { collection: 'ds2:effects', multiple: true } },
+  ]);
+  const { processor, anchor } = await fixture.createPreparedProcessor();
+  const origRun = processor.run;
+  const origExit = processor.exit;
+  const origSaveJob = processor.saveJob;
+  const origGetScopeTransaction = processor.getScopeTransaction;
+
+  const instruction = workflow.instructions.get('rclone-transfer') as RcloneTransferInstruction;
+  const createInstr = workflow.instructions.get('create');
+  if (!createInstr || typeof createInstr.run !== 'function') {
+    throw new Error('Expected built-in create instruction');
+  }
+  const origCreateRun = createInstr.run;
+  const observedRefs: Array<boolean> = [];
+  const spy = vi.spyOn(createInstr, 'run').mockImplementationOnce(async (...args) => {
+    const activeProc = args[2];
+    observedRefs.push(
+      activeProc.run === origRun,
+      activeProc.exit === origExit,
+      activeProc.saveJob === origSaveJob,
+      activeProc.getScopeTransaction === origGetScopeTransaction,
+    );
+    return origCreateRun.apply(createInstr, args);
+  });
+
   try {
-    await fixture.resume();
+    await processor.resume(anchor);
+    expect(observedRefs).toEqual([true, true, true, true]);
+    expect(instruction).toBeDefined();
     expect((await fixture.exec.reload()).get('status')).toBe(EXECUTION_STATUS.RESOLVED);
+    expect((await fixture.task.reload()).get('resumePending')).toBe(false);
+    expect(await db.getRepository('effects').count({ filter: { tag: 'public-contract' } })).toBe(1);
     const [rows] = await db.sequelize.query("SELECT name FROM sqlite_master WHERE name = '_rclone_wf_tx_ledger'");
     expect(rows).toHaveLength(0);
   } finally {
-    await db.sequelize.query('PRAGMA query_only = OFF');
+    spy.mockRestore();
   }
+});
+
+it('rejects synchronous or transaction-scoped execution cleanly without leaving a pending job', async () => {
+  const instruction = workflow.instructions.get('rclone-transfer') as RcloneTransferInstruction;
+  const saveJob = vi.fn();
+  const node = { id: 1, key: 'sync_rc', config: { failOnError: true } } as unknown as FlowNodeModel;
+  const syncProcessor = {
+    execution: { id: 100, workflowId: 10 },
+    isInstructionSync: () => true,
+    getParsedValue: (v: unknown) => v,
+    saveJob,
+  } as unknown as Processor;
+
+  const failedRes = await instruction.run(node, null as unknown as JobModel, syncProcessor);
+  expect(failedRes).toMatchObject({
+    status: JOB_STATUS.FAILED,
+    result: { success: false, error: expect.stringMatching(/synchronous workflow|transaction scope/i) },
+  });
+  expect(saveJob).not.toHaveBeenCalled();
+
+  const ignoredNode = { id: 2, key: 'sync_rc_ignore', config: { failOnError: false } } as unknown as FlowNodeModel;
+  const resolvedRes = await instruction.run(ignoredNode, null as unknown as JobModel, syncProcessor);
+  expect(resolvedRes).toMatchObject({
+    status: JOB_STATUS.RESOLVED,
+    result: { success: false },
+  });
 });
 
 it('continues when this worker has resolved its own pre-saved Rclone job', async () => {
@@ -193,60 +224,43 @@ it('continues when this worker has resolved its own pre-saved Rclone job', async
 });
 
 it.each(['parked', 'finished', 'saved Create'])(
-  'discards the stale second Rclone job after another worker has %s',
+  'skips already-persisted downstream steps on duplicate resume after %s',
   async (state) => {
-    const secondTask = await app.db.getRepository(COLLECTIONS.tasks).create({ values: transfer });
     const steps = [
-      { type: 'rclone-transfer', config: { taskId: secondTask.id } },
       { type: 'create', config: { collection: 'effects', params: { values: { tag: state } } } },
       ...(state !== 'finished'
         ? [{ type: 'delay', config: { duration: 120, unit: 1000, endStatus: JOB_STATUS.RESOLVED } }]
         : []),
     ];
     const fixture = await preparePath(steps);
-    const instruction = workflow.instructions.get('rclone-transfer') as RcloneTransferInstruction;
-    const run = instruction.run.bind(instruction);
-    // A has released its execution lock. Drive B to its commit before allowing A to return from Rclone2.
-    const hook = vi.spyOn(instruction, 'run').mockImplementationOnce(async (...args) => {
-      if (state === 'saved Create') {
-        // Model a worker that committed the prefix and stopped before recording Delay.
-        await app.db.sequelize.transaction(async (transaction) => {
-          await app.db.getRepository('effects').create({ values: { tag: state }, transaction });
-          let upstreamId = fixture.job.id;
-          for (const node of fixture.nodes.slice(1, 3)) {
-            const row = await app.db.getRepository('jobs').create({
-              transaction,
-              values: {
-                executionId: fixture.exec.id,
-                id: workflow.snowflake.getUniqueID().toString(),
-                upstreamId,
-                nodeId: node.id,
-                nodeKey: node.key,
-                status: JOB_STATUS.RESOLVED,
-              },
-            });
-            upstreamId = row.id;
-          }
+    if (state === 'saved Create') {
+      await app.db.sequelize.transaction(async (transaction) => {
+        await app.db.getRepository('effects').create({ values: { tag: state }, transaction });
+        await app.db.getRepository('jobs').create({
+          transaction,
+          values: {
+            executionId: fixture.exec.id,
+            id: workflow.snowflake.getUniqueID().toString(),
+            upstreamId: fixture.job.id,
+            nodeId: fixture.nodes[1].id,
+            nodeKey: fixture.nodes[1].key,
+            status: JOB_STATUS.RESOLVED,
+          },
         });
-      } else {
-        await fixture.resume();
-      }
-      return run(...args);
-    });
-    try {
+      });
       await fixture.resume();
-      expect(hook).toHaveBeenCalledTimes(state === 'saved Create' ? 1 : 2);
-      expect(await app.db.getRepository('effects').count({ filter: { tag: state } })).toBe(1);
-      const jobs = (await app.db
-        .getRepository('jobs')
-        .find({ filter: { executionId: fixture.exec.id } })) as JobModel[];
-      for (const node of fixture.nodes)
-        expect(jobs.filter((j) => String(j.nodeId) === String(node.id))).toHaveLength(1);
-      expect((await fixture.exec.reload()).get('status')).toBe(
-        state === 'finished' ? EXECUTION_STATUS.RESOLVED : EXECUTION_STATUS.STARTED,
-      );
-    } finally {
-      hook.mockRestore();
+    } else {
+      await fixture.resume();
+      await fixture.resume();
     }
+
+    expect(await app.db.getRepository('effects').count({ filter: { tag: state } })).toBe(1);
+    const jobs = (await app.db.getRepository('jobs').find({ filter: { executionId: fixture.exec.id } })) as JobModel[];
+    for (const node of fixture.nodes) {
+      expect(jobs.filter((j) => String(j.nodeId) === String(node.id))).toHaveLength(1);
+    }
+    expect((await fixture.exec.reload()).get('status')).toBe(
+      state === 'finished' ? EXECUTION_STATUS.RESOLVED : EXECUTION_STATUS.STARTED,
+    );
   },
 );

@@ -1201,83 +1201,100 @@ describe('Git review native Workflow execution', () => {
     }
   }, 120_000);
 
-  it('rebuilds an orphan native approval job with its original id from the durable task checkpoint', async () => {
+  it('delegates approval job and task creation to ManualInstruction, including after a result-to-manual gap', async () => {
     const manager = app.pm.get('git-manager') as PluginGitManagerServer;
     const provider = stubGitLab();
     postedBodies = provider.postedBodies;
     const setup = await provision(app, { flowId: quick.flowId, template: 'quick', approverIds: [actorId] });
     quick.workflowId = Number(setup.workflowId);
-    const beforeCalls = llmInvocations.length;
-    const reviewId = await manager.reviewService.enqueue({
-      flowId: quick.flowId,
-      repositoryId: quick.repositoryId,
-      targetType: 'mr',
-      mrIid: 97,
-      triggeredBy: 'manual',
-      userId: actorId,
-      actorRoles,
-    });
-    const requests = app.db.getRepository('gitReviewRequests');
-    const request = await waitForValue(
-      () => requests.findOne({ filter: { reviewId } }),
-      (row) => Boolean(row?.executionId != null && row.aiSettled && row.resultFingerprint),
-      'settled review before simulating a missing manual job',
-    );
-    const executionId = Number(request.executionId);
-    const taskRepository = app.db.getRepository('workflowManualTasks');
-    const task = await waitForValue(
-      () => taskRepository.findOne({ filter: { executionId, status: JOB_STATUS.PENDING } }),
-      (row) => row != null,
-      'durable native approval task',
-    );
-    const originalManualJobId = task.get('jobId') as number | string;
-    const manualJobs = app.db.getRepository('jobs');
-    const originalManualJob = await manualJobs.findOne({ filterByTk: originalManualJobId });
-    if (!originalManualJob) throw new Error('Expected the native manual job before simulating a crash gap');
-    const llmNodeIds = new Set(
-      (
-        await app.db
-          .getRepository('flow_nodes')
-          .find({ filter: { workflowId: request.workflowId, type: 'git-review-llm' } })
-      ).map((node) => String(node.id)),
-    );
-    const invocationCount = () =>
-      llmInvocations.filter((call) => call.sessionId?.startsWith(`workflow-${executionId}-`)).length;
-    expect(invocationCount()).toBe(llmNodeIds.size);
-
-    await app.db.getCollection('jobs').model.destroy({ where: { id: originalManualJobId } });
-    const orphanTask = await taskRepository.findOne({ filterByTk: task.id });
-    expect(orphanTask).toBeTruthy();
-    expect(String(orphanTask?.get('jobId'))).toBe(String(originalManualJobId));
-    expect(await manualJobs.findOne({ filterByTk: originalManualJobId })).toBeNull();
-
     const workflowPlugin = app.pm.get('workflow') as Parameters<typeof reconcileRequests>[1];
-    await reconcileRequests(app, workflowPlugin);
-    const restoredManualJob = await waitForValue(
-      () => manualJobs.findOne({ filter: { executionId, nodeKey: 'gr_approval' } }),
-      (row) => row != null,
-      'manual job restored from the saved task after reconciliation',
-    );
-    expect(String(restoredManualJob.get('id'))).toBe(String(originalManualJobId));
-    const restoredTasks = await taskRepository.find({ filter: { executionId, nodeId: task.nodeId } });
-    expect(restoredTasks).toHaveLength(1);
-    expect(String(restoredTasks[0].get('jobId'))).toBe(String(originalManualJobId));
-    expect(invocationCount()).toBe(llmNodeIds.size);
+    const manualInstruction = workflowPlugin.instructions.get('manual');
+    if (!manualInstruction) throw new Error('Expected upstream ManualInstruction to be registered');
+    const manualRunSpy = vi.spyOn(manualInstruction, 'run');
+    const beforeCalls = llmInvocations.length;
+    try {
+      const reviewId = await manager.reviewService.enqueue({
+        flowId: quick.flowId,
+        repositoryId: quick.repositoryId,
+        targetType: 'mr',
+        mrIid: 97,
+        triggeredBy: 'manual',
+        userId: actorId,
+        actorRoles,
+      });
+      const requests = app.db.getRepository('gitReviewRequests');
+      const request = await waitForValue(
+        () => requests.findOne({ filter: { reviewId } }),
+        (row) => Boolean(row?.executionId != null && row.aiSettled && row.resultFingerprint),
+        'settled review before simulating a missing manual step',
+      );
+      const executionId = Number(request.executionId);
+      const taskRepository = app.db.getRepository('workflowManualTasks');
+      const manualJobs = app.db.getRepository('jobs');
+      const initialTask = await waitForValue(
+        () => taskRepository.findOne({ filter: { executionId, status: JOB_STATUS.PENDING } }),
+        (row) => row != null,
+        'native approval task created by ManualInstruction',
+      );
+      const initialManualJobId = initialTask.get('jobId') as number | string;
+      const initialManualJob = await waitForValue(
+        () => manualJobs.findOne({ filterByTk: initialManualJobId }),
+        (row) => row != null,
+        'native manual job persisted by Processor',
+      );
+      expect(initialManualJob.get('status')).toBe(JOB_STATUS.PENDING);
+      expect(manualRunSpy).toHaveBeenCalledTimes(1);
 
-    const approver = await app.db.getRepository('users').findOne({ filterByTk: actorId });
-    if (!approver) throw new Error('Expected the persisted manual approver');
-    const approval = await (await app.agent().login(approver)).resource('workflowManualTasks').submit({
-      filterByTk: task.id,
-      values: { result: { review: { fingerprint: String(request.resultFingerprint) }, _: 'approve' } },
-    });
-    expect(approval.status).toBe(202);
-    await waitForValue(
-      () => app.db.getRepository('gitCodeReviews').findOne({ filterByTk: reviewId }),
-      (review) => review?.postStatus === 'posted',
-      'publication after orphan task recovery',
-    );
-    expect(provider.postedBodies).toHaveLength(1);
-    expect(llmInvocations.length - beforeCalls).toBe(llmNodeIds.size);
+      const llmNodeIds = new Set(
+        (
+          await app.db
+            .getRepository('flow_nodes')
+            .find({ filter: { workflowId: request.workflowId, type: 'git-review-llm' } })
+        ).map((node) => String(node.id)),
+      );
+      const invocationCount = () =>
+        llmInvocations.filter((call) => call.sessionId?.startsWith(`workflow-${executionId}-`)).length;
+      expect(invocationCount()).toBe(llmNodeIds.size);
+
+      // Simulate an interrupted continuation where gr_result persisted RESOLVED before ManualInstruction ran.
+      await app.db.getCollection('workflowManualTasks').model.destroy({ where: { executionId } });
+      await app.db.getCollection('jobs').model.destroy({ where: { id: initialManualJobId } });
+      expect(await manualJobs.findOne({ filter: { executionId, nodeKey: 'gr_approval' } })).toBeNull();
+      expect(await taskRepository.count({ filter: { executionId } })).toBe(0);
+
+      await reconcileRequests(app, workflowPlugin);
+      const restoredTask = await waitForValue(
+        () => taskRepository.findOne({ filter: { executionId, status: JOB_STATUS.PENDING } }),
+        (row) => row != null,
+        'manual task recreated by ManualInstruction after reconciliation',
+      );
+      const restoredManualJob = await waitForValue(
+        () => manualJobs.findOne({ filter: { executionId, nodeKey: 'gr_approval' } }),
+        (row) => row != null,
+        'manual job recreated by ManualInstruction after reconciliation',
+      );
+      expect(manualRunSpy).toHaveBeenCalledTimes(2);
+      expect(String(restoredTask.get('jobId'))).toBe(String(restoredManualJob.get('id')));
+      expect(await taskRepository.count({ filter: { executionId } })).toBe(1);
+      expect(invocationCount()).toBe(llmNodeIds.size);
+
+      const approver = await app.db.getRepository('users').findOne({ filterByTk: actorId });
+      if (!approver) throw new Error('Expected the persisted manual approver');
+      const approval = await (await app.agent().login(approver)).resource('workflowManualTasks').submit({
+        filterByTk: restoredTask.id,
+        values: { result: { review: { fingerprint: String(request.resultFingerprint) }, _: 'approve' } },
+      });
+      expect(approval.status).toBe(202);
+      await waitForValue(
+        () => app.db.getRepository('gitCodeReviews').findOne({ filterByTk: reviewId }),
+        (review) => review?.postStatus === 'posted',
+        'publication after ManualInstruction reconciliation',
+      );
+      expect(provider.postedBodies).toHaveLength(1);
+      expect(llmInvocations.length - beforeCalls).toBe(llmNodeIds.size);
+    } finally {
+      manualRunSpy.mockRestore();
+    }
   }, 120_000);
 
   it('reconciles a confirmed publication checkpoint gap without sending another provider request', async () => {

@@ -5,7 +5,7 @@ import { Instruction, JOB_STATUS, type FlowNodeModel, type IJob, type Processor 
 import { isRecord, reviewService, type ID } from './contracts';
 import { parseReview, renderReview, validateFindingLocations } from './review-result';
 import { assertSafeWorkflow, assertSafeNodes, verifyManualDecision, type SafeNode } from './safe-graph';
-import { persistPublishCheckpoint, persistReviewCheckpoint } from './checkpoint';
+import { claimPublishStep, claimReviewResultStep } from './checkpoint';
 import { reviewTestContext } from './manual-test';
 
 function requestId(processor: Processor): ID {
@@ -127,37 +127,29 @@ export class ReviewResultInstruction extends Instruction {
         throw new Error('Source limitations are missing');
       const markdown = renderReview(review, context.headSha);
       const expected = createHash('sha256').update(markdown, 'utf8').digest('hex');
-      if (test) return { status: JOB_STATUS.RESOLVED, result: { markdown, fingerprint: expected } };
+      const upstreamId =
+        isRecord(input) && (typeof input.id === 'string' || typeof input.id === 'number') ? input.id : null;
+      if (test) return { status: JOB_STATUS.RESOLVED, result: { markdown, fingerprint: expected }, upstreamId };
       if (!('requestId' in context)) throw new Error('Review request context is missing');
       const id = requestId(processor);
       const fingerprint = await service.saveResult(id, processor.execution.id, markdown);
       if (fingerprint !== expected) throw new Error('Stored review fingerprint does not match the result');
       await service.markAISettled(id, processor.execution.id);
-      const upstreamId =
-        isRecord(input) && (typeof input.id === 'string' || typeof input.id === 'number') ? input.id : null;
-      const checkpoint = await persistReviewCheckpoint(
+      const claimed = await claimReviewResultStep(
         this.workflow,
-        processor,
+        processor.execution.id,
         nodes,
         context,
         markdown,
         fingerprint,
-        upstreamId,
       );
-      await processor.exit();
-      if (checkpoint.created && checkpoint.resumeJobId != null) {
-        const job = await this.workflow.db.getRepository('jobs').findOne({ filterByTk: checkpoint.resumeJobId });
-        if (job) await this.workflow.resume(job);
-      }
-      return;
+      if (!claimed) return;
+      return { status: JOB_STATUS.RESOLVED, result: { markdown, fingerprint }, upstreamId };
     } catch (error) {
       const existing = await this.workflow.db.getRepository('jobs').findOne({
         filter: { executionId: processor.execution.id, nodeId: node.id, status: JOB_STATUS.RESOLVED },
       });
-      if (existing) {
-        await processor.exit();
-        return;
-      }
+      if (existing) return;
       return errorJob(error);
     }
   }
@@ -192,38 +184,29 @@ export class ReviewPublishInstruction extends Instruction {
         );
       }
       const publication = await service.publish(id, processor.execution.id, result.fingerprint);
-      if (publication.status === 'in_progress') {
-        await processor.exit();
-        return;
-      }
+      if (publication.status === 'in_progress') return;
       const upstreamId =
         isRecord(input) && (typeof input.id === 'string' || typeof input.id === 'number') ? input.id : null;
-      const nodeKey: unknown = node.get('key');
-      if (typeof nodeKey !== 'string' || !nodeKey) throw new Error('Review publication node key is missing');
-      const checkpoint = await persistPublishCheckpoint(
+      const claimed = await claimPublishStep(
         this.workflow,
         id,
         processor.execution.id,
-        { id: node.id, key: nodeKey },
+        node.id,
         result.fingerprint,
         context.postMode,
         publication.status,
-        upstreamId,
       );
-      await processor.exit();
-      if (checkpoint.created) {
-        const job = await this.workflow.db.getRepository('jobs').findOne({ filterByTk: checkpoint.jobId });
-        if (job) await this.workflow.resume(job);
-      }
-      return;
+      if (!claimed) return;
+      return {
+        status: JOB_STATUS.RESOLVED,
+        result: { fingerprint: result.fingerprint, postMode: context.postMode },
+        upstreamId,
+      };
     } catch (error) {
       const existing = await this.workflow.db.getRepository('jobs').findOne({
         filter: { executionId: processor.execution.id, nodeId: node.id, status: JOB_STATUS.RESOLVED },
       });
-      if (existing) {
-        await processor.exit();
-        return;
-      }
+      if (existing) return;
       return errorJob(error);
     }
   }

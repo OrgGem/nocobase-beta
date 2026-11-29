@@ -245,9 +245,11 @@ export class RcloneJobReconciler {
       // Also discover pending workflow jobs and settled orphan jobs of STARTED executions (for both volatile memory
       // queues and durable queues like RedisEventQueueAdapter whose prior publish attempt failed before confirmation).
       const workflowPlugin = this.app.pm.get('workflow') as WorkflowPlugin | undefined;
+      const workflowServing =
+        !workflowPlugin || typeof workflowPlugin.serving !== 'function' || Boolean(workflowPlugin.serving());
       const pendingJobsById = new Map<string, JobModel>();
       const settledStartedJobs: JobModel[] = [];
-      if (workflowPlugin && this.app.db.getCollection('jobs')) {
+      if (workflowPlugin && workflowServing && this.app.db.getCollection('jobs')) {
         const jobModel = this.app.db.getCollection('jobs').model;
         const pendingJobs = (await jobModel.findAll({
           where: { status: JOB_STATUS.PENDING },
@@ -655,7 +657,7 @@ export class RcloneJobReconciler {
           await this.clearTaskResumePending(task);
           continue;
         }
-        if (!workflowPlugin) {
+        if (!workflowPlugin || !workflowServing) {
           hasActiveWork = true;
           continue;
         }
@@ -1234,6 +1236,15 @@ export class RcloneJobReconciler {
           if (!currentJob.execution && typeof currentJob.getExecution === 'function') {
             currentJob.execution = await currentJob.getExecution();
           }
+          if (
+            currentJob.execution &&
+            typeof workflowPlugin.abortExecutionIfExpired === 'function' &&
+            (await workflowPlugin.abortExecutionIfExpired(currentJob.execution))
+          ) {
+            this.memoryDispatchRecords.delete(wfJobId);
+            await this.setOrphanJobResumePendingFlag(currentJob, false);
+            return true;
+          }
           if (!currentJob.execution || currentJob.execution.status !== EXECUTION_STATUS.STARTED) {
             this.memoryDispatchRecords.delete(wfJobId);
             await this.setOrphanJobResumePendingFlag(currentJob, false);
@@ -1472,6 +1483,15 @@ export class RcloneJobReconciler {
 
           if (!wfJob.execution && typeof wfJob.getExecution === 'function') {
             wfJob.execution = await wfJob.getExecution();
+          }
+          if (
+            wfJob.execution &&
+            typeof workflowPlugin.abortExecutionIfExpired === 'function' &&
+            (await workflowPlugin.abortExecutionIfExpired(wfJob.execution))
+          ) {
+            this.memoryDispatchRecords.delete(wfJobId);
+            await this.clearTaskResumePending(currentTask);
+            return true;
           }
           if (!wfJob.execution || wfJob.execution.status !== EXECUTION_STATUS.STARTED) {
             this.memoryDispatchRecords.delete(wfJobId);
