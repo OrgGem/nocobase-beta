@@ -137,5 +137,12 @@
   "Column name": "列名",
   "Column name is required": "请输入列名",
   "Foreign key {{foreignKey}} cannot have the same name as relation field {{name}}": "外键 {{foreignKey}} 不能与关系字段 {{name}} 同名",
-  "Foreign key {{collection}}.{{field}} has incompatible PostgreSQL type {{type}}": "外键 {{collection}}.{{field}} 的 PostgreSQL 类型 {{type}} 不兼容"
+  "Foreign key {{collection}}.{{field}} has incompatible PostgreSQL type {{type}}": "外键 {{collection}}.{{field}} 的 PostgreSQL 类型 {{type}} 不兼容",
+  "Saved connection": "已保存的连接",
+  "Reuse an existing PostgreSQL connection or leave blank to create a new one": "复用已有的 PostgreSQL 连接，或留空以创建新连接",
+  "Create new connection": "创建新连接",
+  "Leave blank to reuse saved password": "留空以复用已保存的密码",
+  "Leave blank to reuse saved CA certificate": "留空以复用已保存的 CA 证书",
+  "Saved PostgreSQL connection {{name}} does not exist": "已保存的 PostgreSQL 连接 {{name}} 不存在",
+  "No saved PostgreSQL connections": "暂无已保存的 PostgreSQL 连接"
 }

@@ -14,7 +14,13 @@ import { Plugin } from '@nocobase/server';
 import { isValidFilter } from '@nocobase/utils';
 import { cloneDeep, isEqual, omit, pick } from 'lodash';
 import type { Transaction } from 'sequelize';
-import { DATA_SOURCE_TYPE } from '../constants';
+import {
+  DATA_SOURCE_TYPE,
+  DEFAULT_PORT,
+  DEFAULT_SCHEMA,
+  LIST_SAVED_CONNECTIONS_ACTION,
+  type SavedPostgresConnection,
+} from '../constants';
 import { PostgresSQLCollection } from './collections/sql-collection';
 import { PostgresTreeCollection } from './collections/tree-collection';
 import {
@@ -715,6 +721,93 @@ function prepareFields(values: Record<string, unknown>): void {
   values.fields = mapped;
 }
 
+function toSavedPostgresConnection(record: Model): SavedPostgresConnection | null {
+  const key = String(record.get('key') || '').trim();
+  const options = record.get('options');
+  if (!key || !isRecord(options)) return null;
+  const host = typeof options.host === 'string' ? options.host.trim() : '';
+  const username = typeof options.username === 'string' ? options.username.trim() : '';
+  if (!host || !username) return null;
+  const rawPort = Number(options.port);
+  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : DEFAULT_PORT;
+  const database = typeof options.database === 'string' ? options.database.trim() : '';
+  const schema = typeof options.schema === 'string' && options.schema.trim() ? options.schema.trim() : DEFAULT_SCHEMA;
+  const displayName = String(record.get('displayName') || key);
+  return {
+    key,
+    displayName,
+    host,
+    port,
+    database,
+    schema,
+    username,
+    ssl: Boolean(options.ssl),
+    hasPassword: typeof options.password === 'string' && options.password.length > 0,
+    hasSslCa: typeof options.sslCa === 'string' && options.sslCa.trim().length > 0,
+  };
+}
+
+async function resolveSavedConnectionOptions(ctx: Context, targetOptions: Record<string, unknown>): Promise<void> {
+  const rawSourceKey = targetOptions.sourceConnectionKey;
+  if ('sourceConnectionKey' in targetOptions) {
+    delete targetOptions.sourceConnectionKey;
+  }
+  const sourceKey = typeof rawSourceKey === 'string' ? rawSourceKey.trim() : '';
+  if (!sourceKey) return;
+
+  const repo = ctx.db?.getRepository?.('dataSources');
+  const sourceRecord = (await repo?.findOne?.({
+    filter: { key: sourceKey, type: DATA_SOURCE_TYPE },
+  })) as Model | null | undefined;
+  if (!sourceRecord) {
+    throw new PostgresValidationError('Saved PostgreSQL connection {{name}} does not exist', { name: sourceKey });
+  }
+  const sourceOptions = sourceRecord.get('options');
+  if (!isRecord(sourceOptions)) return;
+
+  if (!targetOptions.host && typeof sourceOptions.host === 'string') {
+    targetOptions.host = sourceOptions.host;
+  }
+  if (
+    (targetOptions.port === undefined || targetOptions.port === null || targetOptions.port === '') &&
+    sourceOptions.port !== undefined
+  ) {
+    targetOptions.port = sourceOptions.port;
+  }
+  if (!targetOptions.database && typeof sourceOptions.database === 'string') {
+    targetOptions.database = sourceOptions.database;
+  }
+  if (!targetOptions.schema && typeof sourceOptions.schema === 'string') {
+    targetOptions.schema = sourceOptions.schema;
+  }
+  if (!targetOptions.username && typeof sourceOptions.username === 'string') {
+    targetOptions.username = sourceOptions.username;
+  }
+  if (targetOptions.ssl === undefined && sourceOptions.ssl !== undefined) {
+    targetOptions.ssl = Boolean(sourceOptions.ssl);
+  }
+
+  // Only inherit secret credentials when endpoint host, port, and username match the saved connection.
+  const sameHost = String(targetOptions.host || '').trim() === String(sourceOptions.host || '').trim();
+  const samePort = Number(targetOptions.port ?? DEFAULT_PORT) === Number(sourceOptions.port ?? DEFAULT_PORT);
+  const sameUsername = String(targetOptions.username || '').trim() === String(sourceOptions.username || '').trim();
+  if (sameHost && samePort && sameUsername) {
+    const hasCustomPassword = typeof targetOptions.password === 'string' && targetOptions.password.length > 0;
+    if (!hasCustomPassword && typeof sourceOptions.password === 'string' && sourceOptions.password.length > 0) {
+      targetOptions.password = sourceOptions.password;
+    }
+    const hasCustomSslCa = typeof targetOptions.sslCa === 'string' && targetOptions.sslCa.trim().length > 0;
+    if (
+      !hasCustomSslCa &&
+      targetOptions.ssl !== false &&
+      typeof sourceOptions.sslCa === 'string' &&
+      sourceOptions.sslCa.trim().length > 0
+    ) {
+      targetOptions.sslCa = sourceOptions.sslCa;
+    }
+  }
+}
+
 async function localizeValidationErrors(ctx: Context, next: Next) {
   try {
     await next();
@@ -1024,11 +1117,41 @@ export class PluginDataSourcePostgresServer extends Plugin {
         );
       },
     );
+    const listSavedConnectionsHandler = async (ctx: Context, next: Next) => {
+      const records = (await ctx.db.getRepository('dataSources').find({
+        filter: { type: DATA_SOURCE_TYPE },
+        sort: ['createdAt'],
+      })) as Model[];
+      ctx.body = records
+        .map((record) => toSavedPostgresConnection(record))
+        .filter((item): item is SavedPostgresConnection => item !== null);
+      await next();
+    };
+    const hasDefinedDataSources = Boolean(this.app.resourceManager.isDefined?.('dataSources'));
+    if (hasDefinedDataSources) {
+      const dataSourcesResource = this.app.resourceManager.getResource?.('dataSources') as
+        | {
+            actions?: Map<string, unknown>;
+            addAction?: (name: string, handler: (ctx: Context, next: Next) => Promise<void>) => void;
+          }
+        | undefined;
+      if (dataSourcesResource && !dataSourcesResource.actions?.has('listPostgresConnections')) {
+        dataSourcesResource.addAction?.('listPostgresConnections', listSavedConnectionsHandler);
+      }
+    } else {
+      this.app.resourceManager.registerActionHandlers?.({
+        [LIST_SAVED_CONNECTIONS_ACTION]: listSavedConnectionsHandler,
+      });
+    }
     this.app.resourceManager.registerPreActionHandler('dataSources:readTables', async (ctx, next) => {
       const { dataSourceKey, dbOptions } = ctx.action.params.values || {};
       if (dbOptions?.type !== DATA_SOURCE_TYPE) {
         await next();
         return;
+      }
+
+      if (isRecord(dbOptions)) {
+        await resolveSavedConnectionOptions(ctx, dbOptions);
       }
 
       const manager = this.app.dataSourceManager;
@@ -1128,6 +1251,42 @@ export class PluginDataSourcePostgresServer extends Plugin {
         await next();
       },
       { tag: 'postgres-schema-actions', after: ['acl'] },
+    );
+    this.app.resourceManager.use(
+      async (ctx: Context, next: Next) => {
+        const { resourceName, actionName, params } = ctx.action || {};
+        if (resourceName === 'dataSources') {
+          const values = isRecord(params?.values) ? params.values : undefined;
+          if (
+            actionName === 'readTables' &&
+            isRecord(values?.dbOptions) &&
+            values.dbOptions.type === DATA_SOURCE_TYPE
+          ) {
+            await resolveSavedConnectionOptions(ctx, values.dbOptions);
+          } else if (
+            (actionName === 'testConnection' || actionName === 'create') &&
+            values?.type === DATA_SOURCE_TYPE &&
+            isRecord(values.options)
+          ) {
+            await resolveSavedConnectionOptions(ctx, values.options);
+          } else if (actionName === 'update' && isRecord(values?.options) && 'sourceConnectionKey' in values.options) {
+            let isPostgresTarget =
+              values.type === DATA_SOURCE_TYPE ||
+              this.app.dataSourceManager.get(params?.filterByTk) instanceof PostgresDataSource;
+            if (!isPostgresTarget && params?.filterByTk) {
+              const target = (await ctx.db
+                ?.getRepository?.('dataSources')
+                ?.findOne?.({ filterByTk: params.filterByTk })) as Model | null | undefined;
+              isPostgresTarget = target?.get?.('type') === DATA_SOURCE_TYPE;
+            }
+            if (isPostgresTarget) {
+              await resolveSavedConnectionOptions(ctx, values.options);
+            }
+          }
+        }
+        await next();
+      },
+      { tag: 'postgres-saved-connection', after: ['acl'], before: ['default'] },
     );
   }
 

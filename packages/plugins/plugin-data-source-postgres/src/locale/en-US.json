@@ -137,5 +137,12 @@
   "Column name": "Column name",
   "Column name is required": "Column name is required",
   "Foreign key {{foreignKey}} cannot have the same name as relation field {{name}}": "Foreign key {{foreignKey}} cannot have the same name as relation field {{name}}",
-  "Foreign key {{collection}}.{{field}} has incompatible PostgreSQL type {{type}}": "Foreign key {{collection}}.{{field}} has incompatible PostgreSQL type {{type}}"
+  "Foreign key {{collection}}.{{field}} has incompatible PostgreSQL type {{type}}": "Foreign key {{collection}}.{{field}} has incompatible PostgreSQL type {{type}}",
+  "Saved connection": "Saved connection",
+  "Reuse an existing PostgreSQL connection or leave blank to create a new one": "Reuse an existing PostgreSQL connection or leave blank to create a new one",
+  "Create new connection": "Create new connection",
+  "Leave blank to reuse saved password": "Leave blank to reuse saved password",
+  "Leave blank to reuse saved CA certificate": "Leave blank to reuse saved CA certificate",
+  "Saved PostgreSQL connection {{name}} does not exist": "Saved PostgreSQL connection {{name}} does not exist",
+  "No saved PostgreSQL connections": "No saved PostgreSQL connections"
 }

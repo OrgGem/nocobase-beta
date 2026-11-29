@@ -18,3 +18,18 @@ export const NAMESPACE = 'plugin-data-source-postgres';
 export const DEFAULT_PORT = 5432;
 
 export const DEFAULT_SCHEMA = 'public';
+
+export const LIST_SAVED_CONNECTIONS_ACTION = 'dataSources:listPostgresConnections';
+
+export interface SavedPostgresConnection {
+  key: string;
+  displayName: string;
+  host: string;
+  port: number;
+  database: string;
+  schema: string;
+  username: string;
+  ssl: boolean;
+  hasPassword: boolean;
+  hasSslCa: boolean;
+}

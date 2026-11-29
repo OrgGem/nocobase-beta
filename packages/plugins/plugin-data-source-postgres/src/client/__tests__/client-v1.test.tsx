@@ -262,4 +262,84 @@ describe('PostgreSQL legacy client v1', () => {
     expect(refreshCMSpy).toHaveBeenCalledOnce();
     expect(refreshResourceSpy).toHaveBeenCalledOnce();
   });
+
+  it('loads saved PostgreSQL connections in v1 ConfigurationForm, translates tab labels directly, and populates fields on selection', async () => {
+    apiRequestSpy.mockResolvedValueOnce({
+      data: {
+        data: [
+          {
+            key: 'pg_existing',
+            displayName: 'Existing PG',
+            host: 'pg.internal',
+            port: 5433,
+            database: 'sales',
+            schema: 'public',
+            username: 'pg_user',
+            ssl: true,
+            hasPassword: true,
+            hasSslCa: false,
+          },
+        ],
+      },
+    });
+    const form = createForm({ values: { options: {} } });
+
+    render(
+      <FormProvider form={form}>
+        <ConfigurationForm from="create" />
+      </FormProvider>,
+    );
+
+    await waitFor(() => {
+      expect(apiRequestSpy).toHaveBeenCalledWith({
+        url: 'dataSources:listPostgresConnections',
+        method: 'get',
+      });
+    });
+
+    const schemaProps = capturedSchema?.properties as
+      | {
+          options?: {
+            properties?: {
+              tabs?: {
+                properties?: {
+                  connection?: {
+                    'x-component-props'?: { tab?: string };
+                    properties?: {
+                      sourceConnectionKey?: { 'x-component-props'?: { options?: unknown } };
+                    };
+                  };
+                  advanced?: { 'x-component-props'?: { tab?: string } };
+                };
+              };
+            };
+          };
+        }
+      | undefined;
+    const tabs = schemaProps?.options?.properties?.tabs?.properties;
+    expect(tabs?.connection?.['x-component-props']?.tab).toBe('Connection Settings');
+    expect(tabs?.advanced?.['x-component-props']?.tab).toBe('Advanced Settings');
+    expect(tabs?.connection?.properties?.sourceConnectionKey?.['x-component-props']?.options).toEqual([
+      { value: 'pg_existing', label: 'Existing PG (pg_user@pg.internal:5433/sales)' },
+    ]);
+
+    const sourceField = form.createField({ name: 'options.sourceConnectionKey' });
+    const hostField = form.createField({ name: 'options.host' });
+    sourceField.onInput('pg_existing');
+
+    expect(form.values.options).toMatchObject({
+      sourceConnectionKey: 'pg_existing',
+      host: 'pg.internal',
+      port: 5433,
+      database: 'sales',
+      schema: 'public',
+      username: 'pg_user',
+      password: '',
+      ssl: true,
+      sslCa: '',
+    });
+
+    hostField.onInput('other.host');
+    expect(form.values.options.sourceConnectionKey).toBeUndefined();
+  });
 });

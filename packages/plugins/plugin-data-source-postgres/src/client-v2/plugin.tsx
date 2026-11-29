@@ -7,11 +7,11 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import React from 'react';
 import { Application, Plugin } from '@nocobase/client-v2';
 import PluginDataSourceManagerClientV2 from '@nocobase/plugin-data-source-manager/client-v2';
 import { DATA_SOURCE_TYPE, DEFAULT_PORT, DEFAULT_SCHEMA } from '../constants';
 import { PostgresAddCollection } from './PostgresAddCollection';
+import PostgresConfigForm from './PostgresConfigForm';
 import { PostgresDeleteCollection } from './PostgresDeleteCollection';
 
 const UNSUPPORTED_CREATE_FIELD_INTERFACES = [
@@ -41,7 +41,7 @@ export class PluginDataSourcePostgresClientV2 extends Plugin<Record<string, neve
           addAllCollections: true,
         },
       },
-      SettingsForm: React.lazy(() => import('./PostgresConfigForm')),
+      SettingsForm: PostgresConfigForm,
       allowCollectionCreate: true,
       allowCollectionDeletion: true,
       disableAddFields: false,

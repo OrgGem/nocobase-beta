@@ -369,4 +369,73 @@ describe('PostgreSQL native client v2', () => {
     await waitFor(() => expect(submitted).toHaveBeenCalledOnce());
     expect(app.apiMock.history.post[0].params).toEqual({ filterByTk: ['orders'], cascade: false });
   });
+
+  it('allows selecting a saved PostgreSQL connection in v2 PostgresConfigForm and clears it when host changes', async () => {
+    const { app } = registerPostgresType();
+    app.apiMock.onGet('dataSources:listPostgresConnections').reply(200, {
+      data: [
+        {
+          key: 'pg_saved',
+          displayName: 'Primary PG',
+          host: 'pg.internal',
+          port: 5433,
+          database: 'sales',
+          schema: 'billing',
+          username: 'pg_admin',
+          ssl: true,
+          hasPassword: true,
+          hasSslCa: true,
+        },
+      ],
+    });
+    app.apiMock.onPost('dataSources:readTables').reply(200, { data: [{ name: 'invoices' }] });
+
+    function SavedConnectionHarness() {
+      const [form] = Form.useForm();
+      return (
+        <FlowEngineProvider engine={app.flowEngine}>
+          <Form form={form} initialValues={{ key: 'pg_new', options: { addAllCollections: false } }}>
+            <PostgresConfigForm mode="create" loadCollections={vi.fn().mockResolvedValue([])} />
+          </Form>
+        </FlowEngineProvider>
+      );
+    }
+
+    render(<SavedConnectionHarness />);
+
+    const savedSelect = await screen.findByRole('combobox', { name: 'Saved connection' });
+    fireEvent.mouseDown(savedSelect);
+    fireEvent.click(await screen.findByText('Primary PG (pg_admin@pg.internal:5433/sales)'));
+
+    await waitFor(() => {
+      expect((screen.getByLabelText('Host') as HTMLInputElement).value).toBe('pg.internal');
+      expect((screen.getByLabelText('Database') as HTMLInputElement).value).toBe('sales');
+      expect((screen.getByLabelText('Schema') as HTMLInputElement).value).toBe('billing');
+      expect((screen.getByLabelText('Username') as HTMLInputElement).value).toBe('pg_admin');
+      expect((screen.getByLabelText('Password') as HTMLInputElement).placeholder).toBe(
+        'Leave blank to reuse saved password',
+      );
+      expect((screen.getByLabelText('CA certificate (PEM)') as HTMLTextAreaElement).placeholder).toBe(
+        'Leave blank to reuse saved CA certificate',
+      );
+    });
+
+    // Triggering readTables forwards sourceConnectionKey so the server hydrates credentials.
+    fireEvent.focus(screen.getByLabelText('Collections'));
+    await waitFor(() => expect(app.apiMock.history.post).toHaveLength(1));
+    const readTablesPayload = JSON.parse(app.apiMock.history.post[0].data);
+    expect(readTablesPayload.dbOptions).toMatchObject({
+      type: DATA_SOURCE_TYPE,
+      sourceConnectionKey: 'pg_saved',
+      host: 'pg.internal',
+      port: 5433,
+      username: 'pg_admin',
+    });
+
+    // Editing host to a different server clears sourceConnectionKey and secret reuse placeholders.
+    fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'other.internal' } });
+    await waitFor(() => {
+      expect((screen.getByLabelText('Password') as HTMLInputElement).placeholder).toBe('');
+    });
+  });
 });

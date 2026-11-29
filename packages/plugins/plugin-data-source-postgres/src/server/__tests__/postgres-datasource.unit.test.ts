@@ -442,6 +442,8 @@ describe('PostgresTreeCollection and PostgresAdjacencyListRepository', () => {
 describe('PluginDataSourcePostgresServer middleware and sync', () => {
   function createPluginHarness() {
     const preHandlers = new Map<string, (ctx: unknown, next: () => Promise<void>) => Promise<void>>();
+    const actionHandlers = new Map<string, (ctx: unknown, next: () => Promise<void>) => Promise<void>>();
+    const resourceActions = new Map<string, (ctx: unknown, next: () => Promise<void>) => Promise<void>>();
     const middlewares: Array<(ctx: unknown, next: () => Promise<void>) => Promise<void>> = [];
     const dataSourceManager = new DataSourceManager();
     dataSourceManager.registerDataSourceType(DATA_SOURCE_TYPE, PostgresDataSource);
@@ -492,6 +494,23 @@ describe('PluginDataSourcePostgresServer middleware and sync', () => {
         },
       },
       resourceManager: {
+        registerActionHandlers: (
+          handlers: Record<string, (ctx: unknown, next: () => Promise<void>) => Promise<void>>,
+        ) => {
+          for (const [name, fn] of Object.entries(handlers)) {
+            actionHandlers.set(name, fn);
+          }
+        },
+        isDefined: (name: string) => name === 'dataSources',
+        getResource: (name: string) =>
+          name === 'dataSources'
+            ? {
+                actions: resourceActions,
+                addAction: (actionName: string, fn: (ctx: unknown, next: () => Promise<void>) => Promise<void>) => {
+                  resourceActions.set(actionName, fn);
+                },
+              }
+            : undefined,
         registerPreActionHandler: (name: string, fn: (ctx: unknown, next: () => Promise<void>) => Promise<void>) => {
           preHandlers.set(name, fn);
         },
@@ -505,6 +524,8 @@ describe('PluginDataSourcePostgresServer middleware and sync', () => {
     return {
       plugin,
       ds,
+      actionHandlers,
+      resourceActions,
       preHandlers,
       middlewares,
       fieldsRepo,
@@ -2419,5 +2440,137 @@ describe('PluginDataSourcePostgresServer middleware and sync', () => {
     expect(executedDefaults[executedDefaults.length - 1]).toBe(
       `ALTER TABLE "public"."legacy_orders" ALTER COLUMN "tags" SET DEFAULT '["x","y"]'`,
     );
+  });
+
+  it('lists saved PostgreSQL connections without secrets and hydrates matching host/port/user credentials on reuse', async () => {
+    const { plugin, actionHandlers, resourceActions, middlewares, dataSourcesRepo, app } = createPluginHarness();
+    await plugin.load();
+    expect(resourceActions.has('listPostgresConnections')).toBe(true);
+
+    const savedRecord = {
+      get: (key: string) => {
+        if (key === 'key') return 'pg_saved';
+        if (key === 'displayName') return 'Primary PG';
+        if (key === 'type') return DATA_SOURCE_TYPE;
+        if (key === 'options') {
+          return {
+            host: 'pg.internal',
+            port: 5433,
+            database: 'sales',
+            schema: 'billing',
+            username: 'pg_admin',
+            password: 'super-secret-password',
+            ssl: true,
+            sslCa: '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----',
+          };
+        }
+        return undefined;
+      },
+    };
+    (dataSourcesRepo as Record<string, unknown>).find = vi.fn().mockResolvedValue([savedRecord]);
+    dataSourcesRepo.findOne.mockImplementation(async (query?: { filter?: { key?: string } }) =>
+      query?.filter?.key === 'pg_saved' ? savedRecord : null,
+    );
+
+    const listHandler =
+      resourceActions.get('listPostgresConnections') || actionHandlers.get('dataSources:listPostgresConnections');
+    expect(listHandler).toBeDefined();
+    expect(actionHandlers.has('dataSources:listPostgresConnections')).toBe(false);
+    const listCtx: { db: typeof app.db; body?: unknown } = { db: app.db };
+    await listHandler?.(listCtx, vi.fn().mockResolvedValue(undefined));
+    expect(listCtx.body).toEqual([
+      {
+        key: 'pg_saved',
+        displayName: 'Primary PG',
+        host: 'pg.internal',
+        port: 5433,
+        database: 'sales',
+        schema: 'billing',
+        username: 'pg_admin',
+        ssl: true,
+        hasPassword: true,
+        hasSslCa: true,
+      },
+    ]);
+    expect(JSON.stringify(listCtx.body)).not.toContain('super-secret-password');
+    expect(JSON.stringify(listCtx.body)).not.toContain('BEGIN CERTIFICATE');
+
+    const savedConnectionMiddleware = middlewares[2];
+    expect(savedConnectionMiddleware).toBeDefined();
+
+    // Same host/port/username with a different database & schema inherits password and sslCa, and strips sourceConnectionKey.
+    const createOptions: Record<string, unknown> = {
+      sourceConnectionKey: 'pg_saved',
+      host: 'pg.internal',
+      port: 5433,
+      database: 'analytics',
+      schema: 'reporting',
+      username: 'pg_admin',
+      password: '',
+      ssl: true,
+      sslCa: '',
+    };
+    await savedConnectionMiddleware(
+      {
+        db: app.db,
+        action: {
+          resourceName: 'dataSources',
+          actionName: 'create',
+          params: { values: { type: DATA_SOURCE_TYPE, options: createOptions } },
+        },
+      },
+      vi.fn().mockResolvedValue(undefined),
+    );
+    expect(createOptions.sourceConnectionKey).toBeUndefined();
+    expect(createOptions.password).toBe('super-secret-password');
+    expect(createOptions.sslCa).toContain('BEGIN CERTIFICATE');
+    expect(createOptions.database).toBe('analytics');
+    expect(createOptions.schema).toBe('reporting');
+
+    // Different host must NOT inherit saved secrets (prevents credential exfiltration).
+    const differentHostOptions: Record<string, unknown> = {
+      sourceConnectionKey: 'pg_saved',
+      host: 'other.example.com',
+      port: 5433,
+      database: 'analytics',
+      username: 'pg_admin',
+      password: '',
+      ssl: true,
+      sslCa: '',
+    };
+    await savedConnectionMiddleware(
+      {
+        db: app.db,
+        action: {
+          resourceName: 'dataSources',
+          actionName: 'testConnection',
+          params: { values: { type: DATA_SOURCE_TYPE, options: differentHostOptions } },
+        },
+      },
+      vi.fn().mockResolvedValue(undefined),
+    );
+    expect(differentHostOptions.sourceConnectionKey).toBeUndefined();
+    expect(differentHostOptions.password).toBe('');
+    expect(differentHostOptions.sslCa).toBe('');
+
+    // Missing saved connection key fails with a validation error.
+    await expect(
+      savedConnectionMiddleware(
+        {
+          db: app.db,
+          action: {
+            resourceName: 'dataSources',
+            actionName: 'create',
+            params: {
+              values: {
+                type: DATA_SOURCE_TYPE,
+                options: { sourceConnectionKey: 'missing_pg', host: 'pg.internal' },
+              },
+            },
+          },
+        },
+        vi.fn(),
+      ),
+    ).rejects.toThrow('Saved PostgreSQL connection missing_pg does not exist');
   });
 });
