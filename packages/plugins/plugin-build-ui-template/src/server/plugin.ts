@@ -3,14 +3,10 @@
 import { InstallOptions, Plugin } from '@nocobase/server';
 import type { Context, Next } from '@nocobase/actions';
 import { resolve } from 'path';
-import {
-  build,
-  recoverInterruptedBuilds,
-  registerBuildTemplateQueue,
-  startBuildTemplateQueue,
-  unregisterBuildTemplateQueue,
-} from './actions/build';
+import { BUILD_UI_TEMPLATE_RUNS_COLLECTION, BUILD_UI_TEMPLATE_SPACES_COLLECTION } from '../shared/constants';
+import { build } from './actions/build';
 import { guardBuildUiTemplateSpaces } from './guards';
+import { BuildUiTemplateWorkflowService } from './services/BuildUiTemplateWorkflowService';
 
 interface RawColumnAttribute {
   field?: string;
@@ -20,13 +16,45 @@ interface RawColumnAttribute {
 }
 
 export class PluginBuildUITemplateServer extends Plugin {
-  private readonly schemaCollections = ['aiBuildUiTemplateSpaces'];
+  workflowService!: BuildUiTemplateWorkflowService;
+
+  private readonly schemaCollections = [BUILD_UI_TEMPLATE_SPACES_COLLECTION, BUILD_UI_TEMPLATE_RUNS_COLLECTION];
+
+  private readonly handleAfterStart = async () => {
+    try {
+      await this.workflowService.startLifecycle();
+    } catch (err) {
+      this.app.logger.warn('[plugin-build-ui-template] Failed to start workflow lifecycle', err);
+    }
+  };
+
+  private readonly handleBeforeStop = async () => {
+    await this.workflowService?.stopLifecycle();
+  };
+
+  async beforeLoad() {
+    this.workflowService = new BuildUiTemplateWorkflowService(this.app);
+
+    this.db.addMigrations({
+      namespace: this.name,
+      directory: resolve(__dirname, 'migrations'),
+      context: {
+        plugin: this,
+      },
+    });
+  }
 
   async load() {
+    if (!this.workflowService) {
+      this.workflowService = new BuildUiTemplateWorkflowService(this.app);
+    }
+
     await this.db.import({
       directory: resolve(__dirname, 'collections'),
     });
     await this.ensureSchema();
+
+    this.workflowService.registerInstruction();
 
     this.app.resourceManager.registerActionHandlers({
       'aiBuildUiTemplateSpaces:build': (ctx, next) => build(ctx as unknown as Context, next as Next),
@@ -46,23 +74,9 @@ export class PluginBuildUITemplateServer extends Plugin {
       ],
     });
 
-    registerBuildTemplateQueue(this.app);
-
-    this.app.on('afterStart', async () => {
-      try {
-        await recoverInterruptedBuilds(this.app);
-      } catch (err) {
-        this.app.logger.warn('[plugin-build-ui-template] Failed to recover interrupted builds', err);
-      }
-      startBuildTemplateQueue(this.app);
-    });
-
-    this.app.on('beforeStop', () => {
-      unregisterBuildTemplateQueue(this.app);
-    });
-    this.app.on('beforeDestroy', () => {
-      unregisterBuildTemplateQueue(this.app);
-    });
+    this.app.on('afterStart', this.handleAfterStart);
+    this.app.prependListener?.('beforeStop', this.handleBeforeStop);
+    this.app.on('beforeDestroy', this.handleBeforeStop);
   }
 
   private async ensureCollectionSchema(collectionName: string) {
@@ -108,7 +122,7 @@ export class PluginBuildUITemplateServer extends Plugin {
     if (collectionsRepo) {
       await collectionsRepo
         .update({
-          filter: { name: 'aiBuildUiTemplateSpaces' },
+          filter: { name: { $in: this.schemaCollections } },
           values: { hidden: true },
         })
         .catch(() => undefined);
@@ -124,19 +138,29 @@ export class PluginBuildUITemplateServer extends Plugin {
   }
 
   async beforeDisable() {
-    unregisterBuildTemplateQueue(this.app);
+    await this.cleanupListeners();
   }
 
   async afterDisable() {
-    unregisterBuildTemplateQueue(this.app);
+    await this.cleanupListeners();
   }
 
   async beforeUnload() {
-    unregisterBuildTemplateQueue(this.app);
+    await this.cleanupListeners();
   }
 
   async remove() {
-    unregisterBuildTemplateQueue(this.app);
+    await this.cleanupListeners();
+  }
+
+  private async cleanupListeners() {
+    this.app.off?.('afterStart', this.handleAfterStart);
+    this.app.removeListener?.('afterStart', this.handleAfterStart);
+    this.app.off?.('beforeStop', this.handleBeforeStop);
+    this.app.removeListener?.('beforeStop', this.handleBeforeStop);
+    this.app.off?.('beforeDestroy', this.handleBeforeStop);
+    this.app.removeListener?.('beforeDestroy', this.handleBeforeStop);
+    await this.workflowService?.stopLifecycle();
   }
 }
 

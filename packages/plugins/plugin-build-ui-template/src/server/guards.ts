@@ -2,12 +2,15 @@
 
 import type { Context, Next } from '@nocobase/actions';
 import type { Model } from '@nocobase/database';
+import { BUILD_UI_TEMPLATE_RUNS_COLLECTION, BUILD_UI_TEMPLATE_SPACES_COLLECTION } from '../shared/constants';
 import { assertTargetCollectionAccess, isRecord, PLUGIN_NAMESPACE } from './flow-model-builder';
 
 const PROTECTED_SPACE_WRITE_FIELDS = new Set([
   'status',
   'buildPhase',
   'buildRunId',
+  'workflowId',
+  'executionId',
   'buildQueuedAt',
   'buildStartedAt',
   'buildHeartbeatAt',
@@ -97,7 +100,7 @@ export async function guardBuildUiTemplateSpaces(ctx: Context, next: Next): Prom
   }
 
   if (action === 'destroy') {
-    const spaceRepo = ctx.db.getRepository('aiBuildUiTemplateSpaces');
+    const spaceRepo = ctx.db.getRepository(BUILD_UI_TEMPLATE_SPACES_COLLECTION);
     const targetSpaces: Model[] = await spaceRepo.find({
       ...(params?.filterByTk !== undefined ? { filterByTk: params.filterByTk as string } : {}),
       ...(isRecord(params?.filter) ? { filter: params.filter } : {}),
@@ -108,11 +111,23 @@ export async function guardBuildUiTemplateSpaces(ctx: Context, next: Next): Prom
       ctx.throw(409, ctx.t('Cannot delete a generation space while a build is in progress', { ns: PLUGIN_NAMESPACE }));
     }
 
+    const deletedSpaceIds = targetSpaces
+      .map((space) => space.get('id'))
+      .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()));
     const templateUids = targetSpaces
       .map((space) => space.get('templateUid'))
       .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()));
 
     await next();
+
+    if (deletedSpaceIds.length > 0) {
+      const runsRepo = ctx.db.getRepository(BUILD_UI_TEMPLATE_RUNS_COLLECTION);
+      if (runsRepo) {
+        await runsRepo.destroy({
+          filter: { spaceId: { $in: deletedSpaceIds } },
+        });
+      }
+    }
 
     for (const tplUid of templateUids) {
       await cleanupUnusedGeneratedTemplate(ctx, tplUid);

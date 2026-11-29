@@ -3,13 +3,15 @@
   "displayName": "Build UI Template",
   "displayName.vi-VN": "Khối tạo giao diện",
   "displayName.zh-CN": "构建UI模板",
-  "description": "Generate standard UI Block and Popup templates using AI, saving directly to plugin-ui-templates.",
-  "description.vi-VN": "Tạo block và popup template bằng AI, lưu trực tiếp vào plugin-ui-templates.",
-  "version": "1.0.8",
+  "description": "Generate standard UI Block and Popup templates using AI via NocoBase Workflow queue, saving directly to plugin-ui-templates.",
+  "description.vi-VN": "Tạo block và popup template bằng AI qua hàng đợi NocoBase Workflow, lưu trực tiếp vào plugin-ui-templates.",
+  "description.zh-CN": "通过 NocoBase 工作流队列使用 AI 生成标准 UI 区块与弹窗模板，并直接保存到 plugin-ui-templates。",
+  "version": "1.1.0",
   "license": "Apache-2.0",
   "keywords": [
     "AI",
     "Blocks",
+    "Workflow",
     "ui",
     "templates",
     "nocobase-plugin"
@@ -18,6 +20,7 @@
   "files": [
     "dist",
     "src",
+    "!src/**/__tests__/**",
     "client.js",
     "server.js",
     "client.d.ts",
@@ -26,12 +29,14 @@
     "client-v2.d.ts"
   ],
   "peerDependencies": {
+    "@nocobase/actions": "2.x",
     "@nocobase/client": "2.x",
     "@nocobase/server": "2.x",
     "@nocobase/database": "2.x",
     "@nocobase/plugin-ai": "2.x",
     "@nocobase/plugin-ui-templates": "2.x",
     "@nocobase/plugin-flow-engine": "2.x",
+    "@nocobase/plugin-workflow": "2.x",
     "@langchain/core": "*",
     "@nocobase/client-v2": "2.x",
     "@nocobase/flow-engine": "2.x"

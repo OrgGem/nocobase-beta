@@ -54,6 +54,14 @@ export default defineCollection({
       name: 'buildRunId',
     },
     {
+      type: 'bigInt',
+      name: 'workflowId',
+    },
+    {
+      type: 'bigInt',
+      name: 'executionId',
+    },
+    {
       type: 'date',
       name: 'buildQueuedAt',
     },

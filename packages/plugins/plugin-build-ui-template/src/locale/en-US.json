@@ -61,5 +61,10 @@
   "Cannot delete a generation space while a build is in progress": "Cannot delete a generation space while a build is in progress",
   "Collection \"{{collection}}\" is an internal system collection and cannot be bound to a UI template": "Collection \"{{collection}}\" is an internal system collection and cannot be bound to a UI template",
   "Collection \"{{collection}}\" is unavailable or cannot be used for UI templates": "Collection \"{{collection}}\" is unavailable or cannot be used for UI templates",
-  "You do not have permission to read collection \"{{collection}}\"": "You do not have permission to read collection \"{{collection}}\""
+  "You do not have permission to read collection \"{{collection}}\"": "You do not have permission to read collection \"{{collection}}\"",
+  "Generate UI Template": "Generate UI Template",
+  "Generate NocoBase v2 Block or Popup UI templates asynchronously via Workflow queue": "Generate NocoBase v2 Block or Popup UI templates asynchronously via Workflow queue",
+  "This node is managed by Build UI Template to execute queued UI template generation runs across cluster workers. No manual configuration is required.": "This node is managed by Build UI Template to execute queued UI template generation runs across cluster workers. No manual configuration is required.",
+  "Managed Build UI Template workflow is unavailable or disabled": "Managed Build UI Template workflow is unavailable or disabled",
+  "Workflow Execution": "Workflow Execution"
 }

@@ -61,5 +61,10 @@
   "Cannot delete a generation space while a build is in progress": "构建进行中无法删除该生成空间",
   "Collection \"{{collection}}\" is an internal system collection and cannot be bound to a UI template": "数据表 \"{{collection}}\" 是系统内部表，不能绑定到 UI 模板",
   "Collection \"{{collection}}\" is unavailable or cannot be used for UI templates": "数据表 \"{{collection}}\" 不可用或不支持用于 UI 模板",
-  "You do not have permission to read collection \"{{collection}}\"": "您没有读取数据表 \"{{collection}}\" 的权限"
+  "You do not have permission to read collection \"{{collection}}\"": "您没有读取数据表 \"{{collection}}\" 的权限",
+  "Generate UI Template": "生成 UI 模板",
+  "Generate NocoBase v2 Block or Popup UI templates asynchronously via Workflow queue": "通过工作流队列异步生成 NocoBase v2 区块或弹窗模板",
+  "This node is managed by Build UI Template to execute queued UI template generation runs across cluster workers. No manual configuration is required.": "此节点由构建 UI 模板插件托管，用于在集群工作节点上执行排队的 UI 模板生成任务，无需手动配置。",
+  "Managed Build UI Template workflow is unavailable or disabled": "托管的构建 UI 模板工作流不可用或已禁用",
+  "Workflow Execution": "工作流执行"
 }

@@ -8,6 +8,7 @@ export const PLUGIN_NAMESPACE = 'plugin-build-ui-template';
 
 export const BLOCKED_COLLECTION_NAMES = new Set([
   'aiBuildUiTemplateSpaces',
+  'aiBuildUiTemplateRuns',
   'aiBuildGuideSpaces',
   'aiBuildGuidePages',
   'aiBuildGuideRuns',
@@ -26,7 +27,7 @@ export const BLOCKED_COLLECTION_NAMES = new Set([
   'migrations',
 ]);
 
-const BLOCKED_COLLECTION_PREFIXES = ['aiBuildGuide', 'flowModel', 'uiSchema'];
+const BLOCKED_COLLECTION_PREFIXES = ['aiBuildUiTemplate', 'aiBuildGuide', 'flowModel', 'uiSchema'];
 
 const SYSTEM_FIELD_NAMES = new Set([
   'id',

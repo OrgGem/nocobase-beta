@@ -12,7 +12,8 @@ import {
   resolveTemplateLibraryRoutePath,
 } from '../BuildUITemplateManager';
 import { BuildUITemplateManager as LegacyReExportedManager } from '../../client/BuildUITemplateManager';
-import { PluginBuildUiTemplateClient } from '../plugin';
+import { BuildUiTemplateInstructionV2, BuildUiTemplateNodeFieldset, PluginBuildUiTemplateClient } from '../plugin';
+import { BUILD_UI_TEMPLATE_INSTRUCTION_KEY } from '../../shared/constants';
 
 const mocks = vi.hoisted(() => {
   const spaceApi = {
@@ -65,7 +66,20 @@ const mocks = vi.hoisted(() => {
     }
   }
 
-  return { spaceApi, collectionApi, aiApi, navigate, getRoutePath, flowContextT, apiClient, t, MockPluginBase };
+  class MockWorkflowInstruction {}
+
+  return {
+    spaceApi,
+    collectionApi,
+    aiApi,
+    navigate,
+    getRoutePath,
+    flowContextT,
+    apiClient,
+    t,
+    MockPluginBase,
+    MockWorkflowInstruction,
+  };
 });
 
 vi.mock('@nocobase/client-v2', () => ({
@@ -76,6 +90,10 @@ vi.mock('@nocobase/client-v2', () => ({
     pluginSettingsManager: { getRoutePath: mocks.getRoutePath },
     flowEngine: { context: { t: mocks.flowContextT } },
   }),
+}));
+
+vi.mock('@nocobase/plugin-workflow/client-v2', () => ({
+  Instruction: mocks.MockWorkflowInstruction,
 }));
 
 vi.mock('react-i18next', () => ({
@@ -91,7 +109,7 @@ describe('client-v2 BuildUITemplateManager & PluginBuildUiTemplateClient', () =>
     cleanup();
   });
 
-  it('loads spaces, collections, and LLM services once on mount without an infinite request loop', async () => {
+  it('loads spaces, renders workflow execution tag, and navigates to template libraries', async () => {
     mocks.spaceApi.list.mockResolvedValue({
       data: {
         data: [
@@ -104,6 +122,7 @@ describe('client-v2 BuildUITemplateManager & PluginBuildUiTemplateClient', () =>
             targetCollection: 'orders',
             status: 'completed',
             buildPhase: 'completed',
+            executionId: 42,
             templateUid: 'tpl-block-1',
             promptRequirements: 'Show order summary',
           },
@@ -133,6 +152,7 @@ describe('client-v2 BuildUITemplateManager & PluginBuildUiTemplateClient', () =>
 
     expect(await screen.findByText('Order Block Space')).toBeTruthy();
     expect(await screen.findByText('Order Popup Space')).toBeTruthy();
+    expect(screen.getByText('Workflow Execution: #42')).toBeTruthy();
 
     await new Promise((resolve) => setTimeout(resolve, 100));
 
@@ -152,11 +172,12 @@ describe('client-v2 BuildUITemplateManager & PluginBuildUiTemplateClient', () =>
     expect(mocks.navigate).toHaveBeenCalledWith('/admin/settings/ui-templates/popup');
   });
 
-  it('filters out Build Guide, FlowModel, hidden, and system collections while resolving {{t(...)}} collection titles', () => {
+  it('filters out Build UI Template runs, Build Guide, FlowModel, hidden, and system collections', () => {
     const rawCollections = [
       { name: 'aiBuildGuideRuns', title: 'Guide Runs' },
       { name: 'aiBuildGuideSpaces', title: 'Guide Spaces' },
       { name: 'aiBuildUiTemplateSpaces', title: 'Template Spaces' },
+      { name: 'aiBuildUiTemplateRuns', title: 'Template Runs' },
       { name: 'flowModels', title: 'Flow Models' },
       { name: 'flowModelTemplates', title: 'Templates' },
       { name: 'internalHidden', hidden: true },
@@ -170,7 +191,7 @@ describe('client-v2 BuildUITemplateManager & PluginBuildUiTemplateClient', () =>
     const selectable = rawCollections.filter(isSelectableCollection);
     expect(selectable).toHaveLength(22);
     expect(selectable.some((c) => c.name.startsWith('aiBuildGuide'))).toBe(false);
-    expect(selectable.some((c) => c.name === 'aiBuildUiTemplateSpaces')).toBe(false);
+    expect(selectable.some((c) => c.name.startsWith('aiBuildUiTemplate'))).toBe(false);
     expect(selectable.some((c) => c.name === 'business_col_22')).toBe(true);
 
     expect(
@@ -185,16 +206,20 @@ describe('client-v2 BuildUITemplateManager & PluginBuildUiTemplateClient', () =>
     expect(fallbackPopupRoute.routePath).toBe('/admin/settings/ui-templates/popup');
   });
 
-  it('registers client-v2 settings menu, tab loader, setPluginSettingsLink, and preserves v1 -> v2 re-export', async () => {
+  it('registers workflow instruction, client-v2 settings menu, tab loader, setPluginSettingsLink, and preserves v1 -> v2 re-export', async () => {
     expect(LegacyReExportedManager).toBe(BuildUITemplateManager);
 
     const addMenuItem = vi.fn();
     const addPageTabItem = vi.fn();
     const setPluginSettingsLink = vi.fn();
+    const registerInstruction = vi.fn();
 
     const plugin = new PluginBuildUiTemplateClient(
       { name: 'plugin-build-ui-template', packageName: 'plugin-build-ui-template' } as never,
       {
+        pm: {
+          get: (name: string) => (name === 'workflow' ? { registerInstruction } : undefined),
+        },
         pluginSettingsManager: {
           addMenuItem,
           addPageTabItem,
@@ -204,6 +229,20 @@ describe('client-v2 BuildUITemplateManager & PluginBuildUiTemplateClient', () =>
     );
 
     await plugin.load();
+
+    expect(registerInstruction).toHaveBeenCalledWith(BUILD_UI_TEMPLATE_INSTRUCTION_KEY, BuildUiTemplateInstructionV2);
+
+    const instructionInstance = new BuildUiTemplateInstructionV2();
+    expect(instructionInstance.type).toBe(BUILD_UI_TEMPLATE_INSTRUCTION_KEY);
+    const loadedFieldset = await instructionInstance.FieldsetLoader();
+    expect(loadedFieldset.default).toBe(BuildUiTemplateNodeFieldset);
+
+    render(<BuildUiTemplateNodeFieldset />);
+    expect(
+      screen.getByText(
+        'This node is managed by Build UI Template to execute queued UI template generation runs across cluster workers. No manual configuration is required.',
+      ),
+    ).toBeTruthy();
 
     expect(addMenuItem).toHaveBeenCalledWith(
       expect.objectContaining({

@@ -39,6 +39,7 @@ const TEMPLATE_EXPR_PATTERN =
 
 const BLOCKED_COLLECTION_NAMES = new Set([
   'aiBuildUiTemplateSpaces',
+  'aiBuildUiTemplateRuns',
   'aiBuildGuideSpaces',
   'aiBuildGuidePages',
   'aiBuildGuideRuns',
@@ -57,7 +58,7 @@ const BLOCKED_COLLECTION_NAMES = new Set([
   'migrations',
 ]);
 
-const BLOCKED_COLLECTION_PREFIXES = ['aiBuildGuide', 'flowModel', 'uiSchema'];
+const BLOCKED_COLLECTION_PREFIXES = ['aiBuildUiTemplate', 'aiBuildGuide', 'flowModel', 'uiSchema'];
 
 export interface TemplateSpaceRecord {
   id: string;
@@ -70,6 +71,8 @@ export interface TemplateSpaceRecord {
   targetCollection?: string;
   status?: string;
   buildPhase?: string;
+  workflowId?: number | string | null;
+  executionId?: number | string | null;
   templateUid?: string;
   buildLog?: string;
 }
@@ -555,6 +558,9 @@ export const BuildUITemplateManager: React.FC<{ embedded?: boolean }> = ({ embed
                       <Tag color="purple">{`${t('Collection')}: ${space.targetCollection}`}</Tag>
                     )}
                     <Tag color="cyan">{`${t('LLM')}: ${space.llmService || '-'} (${space.model || '-'})`}</Tag>
+                    {space.executionId != null && (
+                      <Tag color="geekblue">{`${t('Workflow Execution')}: #${space.executionId}`}</Tag>
+                    )}
                   </div>
                 </div>
 
