@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { BlockModel } from '@nocobase/client';
 import { escapeT } from '@nocobase/flow-engine';
 import React from 'react';
@@ -6,12 +15,12 @@ import { SpaceSelect } from '../components/SpaceSelect';
 
 export class UserGuideBlockModel extends BlockModel {
   renderComponent() {
-    const { spaceId } = (this as any).props || {};
+    const { spaceId } = this.props || {};
     return React.createElement(UserGuideBlock, { spaceId });
   }
 }
 
-(UserGuideBlockModel as any).registerFlow({
+UserGuideBlockModel.registerFlow({
   key: 'userGuideBlockSettings',
   title: escapeT('User guide block setting', { ns: 'build-guide-block' }),
   steps: {
@@ -39,6 +48,6 @@ export class UserGuideBlockModel extends BlockModel {
   },
 });
 
-(UserGuideBlockModel as any).define({
+UserGuideBlockModel.define({
   label: escapeT('User Guide'),
 });

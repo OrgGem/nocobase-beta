@@ -23,11 +23,8 @@ vi.mock('../actions/build', () => ({
   markdownToCleanHtml: vi.fn(),
   materializeBuildGuideInputSnapshot: vi.fn(),
   normalizePlan: vi.fn(),
-  recoverInterruptedBuilds: vi.fn(),
-  registerBuildGuideQueue: vi.fn(),
   slugify: vi.fn(),
   toPlainText: vi.fn(),
-  unregisterBuildGuideQueue: vi.fn(),
 }));
 let app: MockServer;
 let reader: ReturnType<MockServer['agent']>;

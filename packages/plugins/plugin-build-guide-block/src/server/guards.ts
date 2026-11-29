@@ -7,6 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import type { Model } from '@nocobase/database';
 import type { Context, Next } from '@nocobase/actions';
 
 const PRIVATE_RESOURCES = new Set(['aiBuildGuideRunSteps', 'aiBuildGuideRunArtifacts']);
@@ -116,7 +117,7 @@ async function assertNoActiveSpacesInDestroyTarget(ctx: Context) {
     fields: ['id', 'status'],
     appends: [],
   });
-  if (spaces.some((space) => space.get('status') === 'building')) reject(ctx);
+  if (spaces.some((space: Model) => space.get('status') === 'building')) reject(ctx);
 }
 
 function mergePublishedPageFilter(filter: unknown) {
@@ -150,7 +151,8 @@ export async function guardBuildGuideResources(ctx: Context, next: Next) {
     if (['create', 'update', 'firstOrCreate', 'updateOrCreate'].includes(action) && isRecord(values)) {
       if ([...PRIVATE_SPACE_FIELDS].some((field) => field in values)) reject(ctx);
       if ([...PRIVATE_SPACE_ASSOCIATIONS].some((field) => field in values)) reject(ctx);
-      if ('engine' in values && values.engine !== 'legacy' && values.engine !== 'workflow') reject(ctx);
+      if ('engine' in values && values.engine !== 'workflow') reject(ctx);
+      values.engine = 'workflow';
     }
     const associationValues = params?.updateAssociationValues;
     if (['create', 'update', 'firstOrCreate', 'updateOrCreate'].includes(action) && isRecord(associationValues)) {

@@ -19,7 +19,7 @@ export default defineCollection({
   fields: [
     { type: 'uid', name: 'id', primaryKey: true },
     { type: 'string', name: 'spaceId', index: true },
-    { type: 'string', name: 'engine' },
+    { type: 'string', name: 'engine', defaultValue: 'workflow' },
     { type: 'string', name: 'requesterId' },
     { type: 'string', name: 'workflowKey' },
     { type: 'string', name: 'workflowRevisionId' },

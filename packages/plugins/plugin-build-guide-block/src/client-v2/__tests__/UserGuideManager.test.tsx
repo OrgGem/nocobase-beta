@@ -136,6 +136,47 @@ describe('Build Guide modern manager', () => {
 
   afterEach(cleanup);
 
+  it('fetches the final run status after publication clears activeRunId', async () => {
+    const space = {
+      id: 7,
+      title: 'Finishing guide',
+      engine: 'workflow',
+      status: 'building',
+      latestRunId: 21,
+      activeRunId: 21,
+    };
+    const run = {
+      id: 21,
+      spaceId: 7,
+      engine: 'workflow',
+      status: 'running',
+      stage: 'writing_chapter',
+      expectedCount: 1,
+      completedCount: 0,
+      canCancel: true,
+      canRetry: false,
+      steps: [],
+    };
+    mocks.spaceApi.list.mockResolvedValue({ data: { data: [space] } });
+    mocks.runApi.getStatus.mockResolvedValue({ data: { data: run } });
+    render(
+      <App>
+        <UserGuideManager />
+      </App>,
+    );
+    await screen.findByRole('button', { name: 'Cancel build' });
+    mocks.spaceApi.list.mockResolvedValue({
+      data: { data: [{ ...space, status: 'completed', activeRunId: null, published: true, publishedRunId: 21 }] },
+    });
+    mocks.runApi.getStatus.mockResolvedValue({
+      data: { data: { ...run, status: 'completed', stage: 'completed', completedCount: 1, canCancel: false } },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Cancel build' })).toBeNull());
+    expect(mocks.runApi.getStatus).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('1 of 1 chapters')).toBeTruthy();
+  });
+
   it('renders run progress and uses the modern execution route only when provided', async () => {
     render(
       <App>
@@ -153,6 +194,50 @@ describe('Build Guide modern manager', () => {
     expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
 
     await waitFor(() => expect(mocks.spaceApi.list).toHaveBeenCalled());
+  });
+
+  it('keeps completed guides published before backfill and hides workflow actions for legacy runs', async () => {
+    mocks.spaceApi.list.mockResolvedValue({
+      data: {
+        data: [
+          {
+            id: 5,
+            title: 'Migrated guide',
+            engine: 'workflow',
+            status: 'completed',
+            latestRunId: 'run-legacy',
+            published: false,
+            publishedRunId: 19,
+          },
+        ],
+      },
+    });
+    mocks.runApi.getStatus.mockResolvedValue({
+      data: {
+        data: {
+          id: 'run-legacy',
+          spaceId: 5,
+          engine: 'legacy',
+          status: 'failed',
+          stage: 'failed',
+          expectedCount: 3,
+          completedCount: 1,
+          canCancel: true,
+          canRetry: true,
+          steps: [],
+        },
+      },
+    });
+
+    render(
+      <App>
+        <UserGuideManager />
+      </App>,
+    );
+
+    expect(await screen.findByText('Published · 19')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Cancel build' })).not.toBeInTheDocument();
   });
 
   it('creates with a selected document and a file-manager upload', async () => {

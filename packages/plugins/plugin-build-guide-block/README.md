@@ -16,8 +16,8 @@ Generate user guides, tutorials, and help books from documents using AI, then re
 
 ## Native Workflow execution
 
-The optional `plugin-workflow-build-guide` adapter adds native Workflow execution. It requires the AI, Workflow, Workflow Loop, and Build Guide plugins. Legacy remains the default engine for existing Spaces.
+Guide builds execute exclusively through the `plugin-workflow-build-guide` native NocoBase Workflow adapter, which requires the AI, Workflow, Workflow Loop, and Build Guide plugins.
 
-After installing and enabling the adapter, a root administrator can provision the managed graph with `POST /api/workflowBuildGuide:setup`. Check `GET /api/workflowBuildGuide:status`; proceed only when `enabled` is `true` and `blockers` is empty. The graph is managed by the adapter and must not be edited directly.
+After installing and enabling both plugins, a root administrator provisions the managed graph with `POST /api/workflowBuildGuide:setup`. Check `GET /api/workflowBuildGuide:status`; proceed only when `enabled` is `true` and `blockers` is empty. The graph is managed by the adapter and must not be edited directly.
 
-In the Build Guide manager, edit a Space and select **Workflow** under **Build engine**. The engine selection applies to new runs. Keep the Workflow adapter available while workflow runs are active; drain old runs before provisioning a new revision. See [workflow-build-operations.md](docs/workflow-build-operations.md) for staging, cutover, and rollback steps.
+Keep the Workflow adapter available while workflow runs are active, and drain active runs before provisioning a new workflow revision. See [workflow-build-operations.md](docs/workflow-build-operations.md) for deployment and operations guidance.

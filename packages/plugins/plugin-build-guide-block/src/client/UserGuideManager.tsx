@@ -73,7 +73,6 @@ const OUTPUT_FORMAT_OPTIONS = [
 ];
 
 type ID = string | number;
-type Engine = 'legacy' | 'workflow';
 type RunStep = {
   stepKey: string;
   status: string;
@@ -87,7 +86,7 @@ type SourceWarning = {
 type GuideBuildRun = {
   id: ID;
   spaceId: ID;
-  engine: Engine;
+  engine: string;
   status: string;
   stage: string;
   expectedCount: number;
@@ -107,7 +106,7 @@ type SpaceRecord = {
   pageCount?: number;
   llmService?: string;
   model?: string;
-  engine?: Engine;
+  engine?: string;
   activeRunId?: ID | null;
   latestRunId?: ID | null;
   publishedRunId?: ID | null;
@@ -121,7 +120,6 @@ type SpaceFormValues = {
   title: string;
   llmService: string;
   model: string;
-  engine: Engine;
   outputFormat: string;
   targetChapterCount: number;
   chapterGuidance?: string;
@@ -167,7 +165,7 @@ function isGuideBuildRun(value: unknown): value is GuideBuildRun {
     isRecord(value) &&
     isId(value.id) &&
     isId(value.spaceId) &&
-    (value.engine === 'legacy' || value.engine === 'workflow') &&
+    typeof value.engine === 'string' &&
     typeof value.status === 'string' &&
     typeof value.stage === 'string' &&
     typeof value.expectedCount === 'number' &&
@@ -243,10 +241,7 @@ function getRunPercent(run: GuideBuildRun) {
 }
 
 function isPublished(record: SpaceRecord) {
-  return (
-    record.published === true ||
-    (record.status === 'completed' && (record.engine !== 'workflow' || record.published == null))
-  );
+  return record.published === true || record.status === 'completed';
 }
 
 function RunProgressSummary({ run }: { run: GuideBuildRun }) {
@@ -355,9 +350,6 @@ export const UserGuideManager = () => {
         const rows = Array.isArray(records) ? records.filter(isSpaceRecord) : [];
         setData(rows);
 
-        const activeRunIds = new Set(
-          rows.filter((record) => record.activeRunId != null).map((record) => String(record.activeRunId)),
-        );
         const runRows = await Promise.all(
           rows
             .map((record) => record.latestRunId ?? record.activeRunId)
@@ -365,7 +357,7 @@ export const UserGuideManager = () => {
             .filter((runId, index, runIds) => runIds.findIndex((item) => String(item) === String(runId)) === index)
             .filter((runId) => {
               const cached = runStatusesRef.current.get(String(runId));
-              return !cached || (activeRunIds.has(String(runId)) && ACTIVE_RUN_STATUSES.has(cached.status));
+              return !cached || ACTIVE_RUN_STATUSES.has(cached.status);
             })
             .map(async (runId) => {
               try {
@@ -399,7 +391,12 @@ export const UserGuideManager = () => {
     loadList(true);
   }, [loadList]);
 
-  const hasActiveRuns = data.some((record) => record.activeRunId != null || record.status === 'building');
+  const hasActiveRuns = data.some(
+    (record) =>
+      record.activeRunId != null ||
+      record.status === 'building' ||
+      ACTIVE_RUN_STATUSES.has(runStatuses.get(String(record.latestRunId))?.status ?? ''),
+  );
   useEffect(() => {
     if (!hasActiveRuns) return undefined;
     let disposed = false;
@@ -474,7 +471,6 @@ export const UserGuideManager = () => {
     setDocumentsBusy(false);
     form.resetFields();
     form.setFieldsValue({
-      engine: 'legacy',
       outputFormat: 'html',
       targetChapterCount: DEFAULT_TARGET_CHAPTER_COUNT,
       documents: [],
@@ -501,7 +497,6 @@ export const UserGuideManager = () => {
         title: record.title,
         llmService: record.llmService,
         model: record.model,
-        engine: record.engine || 'legacy',
         outputFormat: record.outputFormat || 'html',
         targetChapterCount: normalizeTargetChapterCount(record.targetChapterCount),
         chapterGuidance: record.chapterGuidance,
@@ -519,7 +514,6 @@ export const UserGuideManager = () => {
         title: record.title,
         llmService: record.llmService,
         model: record.model,
-        engine: record.engine || 'legacy',
         outputFormat: record.outputFormat || 'html',
         targetChapterCount: normalizeTargetChapterCount(record.targetChapterCount),
         chapterGuidance: record.chapterGuidance,
@@ -614,11 +608,6 @@ export const UserGuideManager = () => {
   const columns: TableColumnsType<SpaceRecord> = [
     { title: t('Title'), dataIndex: 'title' },
     {
-      title: t('Engine'),
-      dataIndex: 'engine',
-      render: (engine: Engine | undefined) => t(engine === 'workflow' ? 'Workflow' : 'Legacy worker'),
-    },
-    {
       title: t('Status'),
       key: 'status',
       render: (_value, record) => {
@@ -654,8 +643,8 @@ export const UserGuideManager = () => {
       key: 'actions',
       render: (_value, record) => {
         const run = runStatuses.get(String(record.latestRunId ?? record.activeRunId));
-        const canCancel = record.engine === 'workflow' && run?.engine === 'workflow' && run.canCancel;
-        const canRetry = record.engine === 'workflow' && run?.engine === 'workflow' && run.canRetry;
+        const canCancel = run?.engine === 'workflow' && run.canCancel;
+        const canRetry = run?.engine === 'workflow' && run.canRetry;
         return (
           <Space wrap>
             <Button
@@ -750,15 +739,6 @@ export const UserGuideManager = () => {
           <Form.Item name="title" label={t('Title')} rules={[{ required: true }]}>
             <Input />
           </Form.Item>
-          <Form.Item name="engine" label={t('Build engine')} rules={[{ required: true }]}>
-            <Select
-              options={[
-                { value: 'legacy', label: t('Legacy worker') },
-                { value: 'workflow', label: t('Workflow') },
-              ]}
-            />
-          </Form.Item>
-          <Typography.Paragraph type="secondary">{t('The engine selection applies to new runs.')}</Typography.Paragraph>
           <Form.Item name="llmService" label={t('LLM Service')} rules={[{ required: true }]}>
             <Select
               options={serviceOptions}

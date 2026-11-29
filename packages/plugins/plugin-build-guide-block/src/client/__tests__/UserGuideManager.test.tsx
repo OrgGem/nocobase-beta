@@ -172,6 +172,43 @@ describe('Build Guide manager workflow runs', () => {
     vi.useRealTimers();
   });
 
+  it('fetches the final run status after publication clears activeRunId', async () => {
+    const space = {
+      id: 7,
+      title: 'Finishing guide',
+      engine: 'workflow',
+      status: 'building',
+      latestRunId: 21,
+      activeRunId: 21,
+    };
+    const run = {
+      id: 21,
+      spaceId: 7,
+      engine: 'workflow',
+      status: 'running',
+      stage: 'writing_chapter',
+      expectedCount: 1,
+      completedCount: 0,
+      canCancel: true,
+      canRetry: false,
+      steps: [],
+    };
+    mocks.spaceApi.list.mockResolvedValue({ data: { data: [space] } });
+    mocks.runApi.getStatus.mockResolvedValue({ data: { data: run } });
+    renderManager();
+    await screen.findByRole('button', { name: 'Cancel build' });
+    mocks.spaceApi.list.mockResolvedValue({
+      data: { data: [{ ...space, status: 'completed', activeRunId: null, published: true, publishedRunId: 21 }] },
+    });
+    mocks.runApi.getStatus.mockResolvedValue({
+      data: { data: { ...run, status: 'completed', stage: 'completed', completedCount: 1, canCancel: false } },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Cancel build' })).toBeNull());
+    expect(mocks.runApi.getStatus).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('1 of 1 chapters')).toBeTruthy();
+  });
+
   it('loads the safe run status envelope, shows progress and exposes only permitted actions and execution links', async () => {
     renderManager();
 

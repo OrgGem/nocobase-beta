@@ -105,7 +105,7 @@ export default defineCollection({
     {
       type: 'string',
       name: 'engine',
-      defaultValue: 'legacy',
+      defaultValue: 'workflow',
     },
     {
       type: 'string',

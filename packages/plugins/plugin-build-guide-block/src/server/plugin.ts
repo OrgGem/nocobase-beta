@@ -20,11 +20,8 @@ import {
   markdownToCleanHtml,
   materializeBuildGuideInputSnapshot,
   normalizePlan,
-  recoverInterruptedBuilds,
-  registerBuildGuideQueue,
   slugify,
   toPlainText,
-  unregisterBuildGuideQueue,
 } from './actions/build';
 import { getHtml } from './actions/getHtml';
 import { getMarkdown } from './actions/getMarkdown';
@@ -92,25 +89,6 @@ export class PluginBuildGuideBlockServer extends Plugin {
       ],
     });
     this.app.resourceManager.use((ctx, next) => guardBuildGuideResources(ctx as unknown as Context, next as Next));
-
-    registerBuildGuideQueue(this.app);
-
-    // Resume builds that were interrupted before their worker finished.
-    this.app.on('afterStart', async () => {
-      try {
-        await recoverInterruptedBuilds(this.app);
-      } catch (err) {
-        this.app.logger.warn('[plugin-build-guide-block] Failed to recover interrupted builds', {
-          errorName: err instanceof Error ? err.name : 'Error',
-        });
-      }
-    });
-    this.app.on('beforeStop', () => {
-      unregisterBuildGuideQueue(this.app);
-    });
-    this.app.on('beforeDestroy', () => {
-      unregisterBuildGuideQueue(this.app);
-    });
 
     this.registerAITools();
   }
@@ -205,21 +183,13 @@ export class PluginBuildGuideBlockServer extends Plugin {
 
   async afterEnable() {}
 
-  async beforeDisable() {
-    unregisterBuildGuideQueue(this.app);
-  }
+  async beforeDisable() {}
 
-  async afterDisable() {
-    unregisterBuildGuideQueue(this.app);
-  }
+  async afterDisable() {}
 
-  async beforeUnload() {
-    unregisterBuildGuideQueue(this.app);
-  }
+  async beforeUnload() {}
 
-  async remove() {
-    unregisterBuildGuideQueue(this.app);
-  }
+  async remove() {}
 }
 
 export default PluginBuildGuideBlockServer;

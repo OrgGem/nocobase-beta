@@ -316,15 +316,24 @@ export async function cancelBuildGuideRun(ctx: Context, next: Next) {
 export async function retryBuildGuideRun(ctx: Context, next: Next) {
   const { run } = await getAccessibleRun(ctx, ctx.action.params.filterByTk, 'retry');
   const runId = String(run.get('id'));
-  if (!(await canReadRunSources(ctx, runId))) {
-    ctx.throw(403, ctx.t('Guide access denied.', { ns: 'plugin-build-guide-block' }));
+  if (run.get('engine') !== 'workflow') {
+    ctx.throw(409, ctx.t('This build run cannot be retried', { ns: 'plugin-build-guide-block' }));
   }
   const adapter = (ctx.app.pm.get('plugin-workflow-build-guide') || ctx.app.pm.get('workflow-build-guide')) as
-    | { retryRun?: (runId: string, requesterId: string) => Promise<string> }
+    | {
+        canRetryRun?: (runId: string) => Promise<boolean>;
+        retryRun?: (runId: string, requesterId: string) => Promise<string>;
+      }
     | undefined;
   if (!adapter?.retryRun) {
     ctx.throw(503, ctx.t('Workflow Build Guide adapter is unavailable', { ns: 'plugin-build-guide-block' }));
     return;
+  }
+  if (adapter.canRetryRun && !(await adapter.canRetryRun(runId))) {
+    ctx.throw(409, ctx.t('This build run cannot be retried', { ns: 'plugin-build-guide-block' }));
+  }
+  if (!(await canReadRunSources(ctx, runId))) {
+    ctx.throw(403, ctx.t('Guide access denied.', { ns: 'plugin-build-guide-block' }));
   }
   const newRunId = await adapter.retryRun(runId, String(ctx.state?.currentUser?.id ?? ''));
   ctx.body = { status: 'queued', runId: newRunId };

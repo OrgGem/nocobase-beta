@@ -11,13 +11,9 @@ import { createMockServer, type MockServer } from '@nocobase/test';
 import { randomUUID } from 'crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import Plugin from '../plugin';
-import {
-  markBuildError,
-  processQueuedBuildsFromDb,
-  readDocumentsWithMetadata,
-  recoverInterruptedBuilds,
-  runBuild,
-} from '../actions/build';
+import DefaultWorkflowEngine from '../migrations/20261128000000-default-workflow-engine';
+import RetireLegacyBuildQueue from '../migrations/20261130000000-retire-legacy-build-queue';
+import { materializeBuildGuideInputSnapshot, readDocumentsWithMetadata } from '../actions/build';
 
 function attachment(id: string, filename: string, mimetype: string, extname: string) {
   return { id, filename, mimetype, extname };
@@ -35,12 +31,12 @@ function sourceSpace(documents: unknown[]) {
   return { getDocuments: async () => documents };
 }
 
-describe('Build Guide legacy recovery and source lifecycle', () => {
+describe('Build Guide workflow-only lifecycle and source safety', () => {
   let app: MockServer;
   let manager: ReturnType<MockServer['agent']>;
+  let subscribeSpy: ReturnType<typeof vi.spyOn>;
 
   beforeAll(async () => {
-    vi.stubEnv('WORKER_MODE', '');
     app = await createMockServer({
       acl: true,
       skipSupervisor: true,
@@ -55,7 +51,7 @@ describe('Build Guide legacy recovery and source lifecycle', () => {
         'file-manager',
       ],
     });
-    vi.spyOn(app, 'serving').mockReturnValue(false);
+    subscribeSpy = vi.spyOn(app.eventQueue, 'subscribe');
     await new Plugin(app, { name: 'plugin-build-guide-block' }).load();
     await app.db.sequelize.sync();
     await app.db.getRepository('roles').create({ values: { name: 'guide-lifecycle-manager', title: 'Manager' } });
@@ -66,177 +62,193 @@ describe('Build Guide legacy recovery and source lifecycle', () => {
     app.acl.define({
       role: 'guide-lifecycle-manager',
       actions: {
+        'aiBuildGuideSpaces:create': {},
+        'aiBuildGuideSpaces:update': {},
         'aiBuildGuideSpaces:get': {},
         'aiBuildGuideSpaces:build': {},
         'aiBuildGuideRuns:getStatus': {},
+        'aiBuildGuideRuns:cancel': {},
+        'aiBuildGuideRuns:retry': {},
       },
     });
   }, 120_000);
 
   afterAll(async () => {
     await app?.destroy();
-    vi.unstubAllEnvs();
   });
 
-  it('skips orphaned queued rows without starving a later runnable legacy build', async () => {
-    const runRepo = app.db.getRepository('aiBuildGuideRuns');
-    const orphanRunId = randomUUID();
-    await runRepo.create({
-      values: {
-        id: orphanRunId,
-        spaceId: randomUUID(),
-        engine: 'legacy',
-        status: 'queued',
-        stage: 'queued',
-        createdAt: new Date(Date.now() - 60 * 60_000),
-      },
-    });
-
-    const runId = randomUUID();
-    const space = await app.db.getRepository('aiBuildGuideSpaces').create({
-      values: {
-        title: 'later queued fixture',
-        status: 'building',
-        buildPhase: 'queued',
-        buildRunId: runId,
-        activeRunId: runId,
-        latestRunId: runId,
-      },
-    });
-    await runRepo.create({
-      values: { id: runId, spaceId: String(space.get('id')), engine: 'legacy', status: 'queued', stage: 'queued' },
-    });
-
-    await processQueuedBuildsFromDb(app, 1);
-    expect((await runRepo.findById(runId))?.get('status')).toBe('failed');
-    expect((await runRepo.findById(orphanRunId))?.get('status')).toBe('queued');
-    await processQueuedBuildsFromDb(app, 1);
+  it('does not register any legacy event queue consumer on plugin load', () => {
+    expect(subscribeSpy).not.toHaveBeenCalled();
   });
 
-  it('requeues only stale legacy owners, repairs old run pointers, and rolls back partial recovery', async () => {
+  it('rejects engine=legacy on Space mutations and defaults new Spaces to workflow', async () => {
+    const rejectedCreate = await manager.resource('aiBuildGuideSpaces').create({
+      values: { title: 'Legacy rejected', engine: 'legacy', llmService: 'svc', model: 'mdl' },
+    });
+    expect(rejectedCreate.status).toBe(403);
+
+    const created = await manager.resource('aiBuildGuideSpaces').create({
+      values: { title: 'Workflow space', llmService: 'svc', model: 'mdl' },
+    });
+    expect(created.status).toBe(200);
+    const spaceId = created.body.data.id;
+    expect((await app.db.getRepository('aiBuildGuideSpaces').findById(spaceId))?.get('engine')).toBe('workflow');
+
+    const rejectedUpdate = await manager.resource('aiBuildGuideSpaces').update({
+      filterByTk: spaceId,
+      values: { engine: 'legacy' },
+    });
+    expect(rejectedUpdate.status).toBe(403);
+  });
+
+  it('migrates legacy Spaces, preserves completed publication, and settles interrupted legacy runs without touching active workflow runs', async () => {
     const spaceRepo = app.db.getRepository('aiBuildGuideSpaces');
     const runRepo = app.db.getRepository('aiBuildGuideRuns');
-    const staleAt = new Date(Date.now() - 10 * 60_000);
-    const runId = randomUUID();
-    const space = await spaceRepo.create({
+    const pageRepo = app.db.getRepository('aiBuildGuidePages');
+
+    const completedLegacy = await spaceRepo.create({
       values: {
-        title: 'stale recovery fixture',
-        status: 'building',
-        buildPhase: 'running',
-        buildRunId: runId,
-        activeRunId: runId,
-        latestRunId: runId,
-        buildWorkerId: 'old-worker',
-        buildHeartbeatAt: new Date(),
+        title: 'Completed legacy guide',
+        engine: 'legacy',
+        status: 'completed',
+        published: false,
+        generatedHtml: '<p>legacy published</p>',
       },
     });
-    await runRepo.create({
-      values: { id: runId, spaceId: String(space.get('id')), engine: 'legacy', status: 'running', stage: 'writing' },
-    });
 
-    await recoverInterruptedBuilds(app);
-    let currentSpace = await spaceRepo.findById(space.get('id'));
-    let currentRun = await runRepo.findById(runId);
-    expect(currentSpace?.get('buildPhase')).toBe('running');
-    expect(currentRun?.get('status')).toBe('running');
-
-    await currentSpace?.update({ buildHeartbeatAt: staleAt });
-    await recoverInterruptedBuilds(app);
-    currentSpace = await spaceRepo.findById(space.get('id'));
-    currentRun = await runRepo.findById(runId);
-    expect(currentSpace?.get('buildPhase')).toBe('queued');
-    expect(currentSpace?.get('buildWorkerId')).toBeNull();
-    expect(currentSpace?.get('activeRunId')).toBe(runId);
-    expect(currentSpace?.get('latestRunId')).toBe(runId);
-    expect(currentRun?.get('status')).toBe('queued');
-    const queuedAt = currentSpace?.get('buildQueuedAt');
-    await recoverInterruptedBuilds(app);
-    expect((await spaceRepo.findById(space.get('id')))?.get('buildQueuedAt')).toEqual(queuedAt);
-
-    const oldSpaceId = randomUUID();
-    const oldRunId = randomUUID();
-    const oldSpace = await spaceRepo.create({
+    const stuckLegacyRunId = randomUUID();
+    const stuckLegacySpace = await spaceRepo.create({
       values: {
-        id: oldSpaceId,
-        title: 'pre-run migration fixture',
+        title: 'Interrupted legacy rebuild',
+        engine: 'legacy',
         status: 'building',
         buildPhase: 'running',
-        buildRunId: oldRunId,
-        buildWorkerId: 'old-worker',
-        buildHeartbeatAt: staleAt,
-      },
-    });
-    await recoverInterruptedBuilds(app);
-    const migratedSpace = await spaceRepo.findById(oldSpace.get('id'));
-    const migratedRun = await runRepo.findById(oldRunId);
-    expect(migratedRun?.get('status')).toBe('queued');
-    expect(migratedSpace?.get('activeRunId')).toBe(oldRunId);
-    expect(migratedSpace?.get('latestRunId')).toBe(oldRunId);
-
-    const rollbackRunId = randomUUID();
-    const rollbackSpace = await spaceRepo.create({
-      values: {
-        title: 'recovery transaction fixture',
-        status: 'building',
-        buildPhase: 'running',
-        buildRunId: rollbackRunId,
-        activeRunId: rollbackRunId,
-        buildWorkerId: 'old-worker',
-        buildHeartbeatAt: staleAt,
+        buildRunId: stuckLegacyRunId,
+        activeRunId: stuckLegacyRunId,
+        latestRunId: stuckLegacyRunId,
+        buildWorkerId: 'dead-worker',
+        published: true,
+        generatedHtml: '<p>keep existing html</p>',
       },
     });
     await runRepo.create({
       values: {
-        id: rollbackRunId,
-        spaceId: String(rollbackSpace.get('id')),
+        id: stuckLegacyRunId,
+        spaceId: String(stuckLegacySpace.get('id')),
         engine: 'legacy',
         status: 'running',
-        stage: 'writing',
+        stage: 'building_pages',
       },
     });
-    await app.db.getRepository('aiBuildGuidePages').create({
-      values: { spaceId: String(rollbackSpace.get('id')), runId: rollbackRunId, status: 'pending' },
+    const pendingPage = await pageRepo.create({
+      values: { spaceId: String(stuckLegacySpace.get('id')), runId: stuckLegacyRunId, status: 'pending' },
     });
-    const pageModel = app.db.getCollection('aiBuildGuidePages').model;
-    pageModel.addHook('beforeBulkUpdate', 'fail-build-guide-recovery-test', () => {
-      throw new Error('recovery transaction fixture');
+
+    const activeWorkflowRunId = randomUUID();
+    const activeWorkflowSpace = await spaceRepo.create({
+      values: {
+        title: 'Active workflow build',
+        engine: 'workflow',
+        status: 'building',
+        buildPhase: 'planning',
+        buildRunId: activeWorkflowRunId,
+        activeRunId: activeWorkflowRunId,
+        latestRunId: activeWorkflowRunId,
+      },
     });
-    try {
-      await expect(recoverInterruptedBuilds(app)).rejects.toThrow('recovery transaction fixture');
-    } finally {
-      pageModel.removeHook('beforeBulkUpdate', 'fail-build-guide-recovery-test');
-    }
-    expect((await runRepo.findById(rollbackRunId))?.get('status')).toBe('running');
-    expect((await spaceRepo.findById(rollbackSpace.get('id')))?.get('buildPhase')).toBe('running');
+    await runRepo.create({
+      values: {
+        id: activeWorkflowRunId,
+        spaceId: String(activeWorkflowSpace.get('id')),
+        engine: 'workflow',
+        status: 'running',
+        stage: 'planning',
+      },
+    });
+
+    const completedPage = await pageRepo.create({
+      values: { spaceId: String(completedLegacy.get('id')), runId: null, status: 'completed', published: false },
+    });
+
+    // Simulate an environment that already executed 20261128000000 before upgrading to 1.2.3.
+    await new DefaultWorkflowEngine({ app, db: app.db }).up();
+    await new RetireLegacyBuildQueue({ app, db: app.db }).up();
+
+    const migratedCompleted = await spaceRepo.findById(completedLegacy.get('id'));
+    expect(migratedCompleted?.get('engine')).toBe('workflow');
+    expect(migratedCompleted?.get('published')).toBe(true);
+    expect((await pageRepo.findById(completedPage.get('id')))?.get('published')).toBe(true);
+
+    const settledSpace = await spaceRepo.findById(stuckLegacySpace.get('id'));
+    expect(settledSpace?.get('engine')).toBe('workflow');
+    expect(settledSpace?.get('status')).toBe('error');
+    expect(settledSpace?.get('buildPhase')).toBe('failed');
+    expect(settledSpace?.get('activeRunId')).toBeNull();
+    expect(settledSpace?.get('buildWorkerId')).toBeNull();
+    expect(settledSpace?.get('published')).toBe(true);
+    expect(settledSpace?.get('generatedHtml')).toBe('<p>keep existing html</p>');
+
+    const settledRun = await runRepo.findById(stuckLegacyRunId);
+    expect(settledRun?.get('status')).toBe('failed');
+    expect(settledRun?.get('errorCode')).toBe('BUILD_FAILED');
+    expect((await pageRepo.findById(pendingPage.get('id')))?.get('status')).toBe('error');
+
+    const legacyRetry = await manager.resource('aiBuildGuideRuns').retry({ filterByTk: stuckLegacyRunId });
+    expect(legacyRetry.status).toBe(409);
+
+    const untouchedWorkflowSpace = await spaceRepo.findById(activeWorkflowSpace.get('id'));
+    expect(untouchedWorkflowSpace?.get('status')).toBe('building');
+    expect(untouchedWorkflowSpace?.get('activeRunId')).toBe(activeWorkflowRunId);
+    expect((await runRepo.findById(activeWorkflowRunId))?.get('status')).toBe('running');
   });
 
-  it('keeps published legacy output visible through a failed rebuild and does not publish page-count-only data', async () => {
+  it('rejects new builds without the workflow adapter without changing published output', async () => {
     const repo = app.db.getRepository('aiBuildGuideSpaces');
-    const oldSpace = await repo.create({
+    const space = await repo.create({
       values: {
-        title: 'Published before workflow release',
+        title: 'Workflow required',
+        engine: 'workflow',
+        status: 'completed',
+        published: true,
+        generatedMarkdown: '# Existing guide',
+        llmService: 'unused',
+        model: 'unused',
+      },
+    });
+    const response = await manager.resource('aiBuildGuideSpaces').build({ filterByTk: space.get('id') });
+    expect(response.status).toBe(503);
+    const unchanged = await repo.findById(space.get('id'));
+    expect(unchanged?.get('status')).toBe('completed');
+    expect(unchanged?.get('generatedMarkdown')).toBe('# Existing guide');
+    expect(await app.db.getRepository('aiBuildGuideRuns').count({ filter: { spaceId: String(space.get('id')) } })).toBe(
+      0,
+    );
+  });
+
+  it('keeps published output visible through a failed rebuild and does not publish page-count-only data', async () => {
+    const repo = app.db.getRepository('aiBuildGuideSpaces');
+    const publishedSpace = await repo.create({
+      values: {
+        title: 'Published guide under rebuild',
         llmService: 'unused-test-service',
         model: 'unused-test-model',
-        status: 'completed',
+        status: 'building',
+        published: true,
         pageCount: 3,
         generatedHtml: '<p>previous guide</p>',
         generatedMarkdown: '# Previous guide',
       },
     });
-    const accepted = await manager.resource('aiBuildGuideSpaces').build({ filterByTk: oldSpace.get('id') });
-    expect(accepted.status).toBe(200);
-    const oldRunId = String(accepted.body.data.runId);
-    expect((await repo.findById(oldSpace.get('id')))?.get('published')).toBe(true);
     const visibleWhileBuilding = await manager
       .resource('aiBuildGuideSpaces')
-      .getHtml({ filterByTk: oldSpace.get('id') });
+      .getHtml({ filterByTk: publishedSpace.get('id') });
     expect(visibleWhileBuilding.status).toBe(200);
     expect(visibleWhileBuilding.text).toBe('<p>previous guide</p>');
 
-    await markBuildError(app, String(oldSpace.get('id')), oldRunId, new Error('provider failed'));
+    await publishedSpace.update({ status: 'error', buildPhase: 'failed', buildLog: 'BUILD_FAILED', activeRunId: null });
     const visibleAfterFailure = await manager
       .resource('aiBuildGuideSpaces')
-      .getMarkdown({ filterByTk: oldSpace.get('id') });
+      .getMarkdown({ filterByTk: publishedSpace.get('id') });
     expect(visibleAfterFailure.status).toBe(200);
     expect(visibleAfterFailure.text).toBe('# Previous guide');
 
@@ -250,16 +262,10 @@ describe('Build Guide legacy recovery and source lifecycle', () => {
         published: false,
       },
     });
-    const partialBuild = await manager.resource('aiBuildGuideSpaces').build({ filterByTk: partialSpace.get('id') });
-    expect(partialBuild.status).toBe(200);
-    expect((await repo.findById(partialSpace.get('id')))?.get('published')).toBe(false);
-    await markBuildError(
-      app,
-      String(partialSpace.get('id')),
-      String(partialBuild.body.data.runId),
-      new Error('failed'),
-    );
-    expect((await repo.findById(partialSpace.get('id')))?.get('published')).toBe(false);
+    const deniedUnpublished = await manager
+      .resource('aiBuildGuideSpaces')
+      .getHtml({ filterByTk: partialSpace.get('id') });
+    expect(deniedUnpublished.status).toBe(400);
   });
 
   it('returns only warning codes and counts from a private source snapshot', async () => {
@@ -271,7 +277,7 @@ describe('Build Guide legacy recovery and source lifecycle', () => {
       values: {
         id: runId,
         spaceId: String(space.get('id')),
-        engine: 'legacy',
+        engine: 'workflow',
         status: 'failed',
         stage: 'failed',
         errorCode: 'BUILD_FAILED',
@@ -324,7 +330,6 @@ describe('Build Guide source extraction', () => {
   });
 
   it('fails before provider resolution when every attached source is unsupported', async () => {
-    const runId = randomUUID();
     const descriptor = {
       title: 'Unsupported source fixture',
       llmService: 'should-not-resolve',
@@ -350,23 +355,19 @@ describe('Build Guide source extraction', () => {
       mimetype: 'application/pdf',
       extname: '.pdf',
     };
-    const spaceValues = { id: 'space-1', buildRunId: runId, status: 'building' };
-    const space = { get: (field?: string) => (field ? spaceValues[field as keyof typeof spaceValues] : spaceValues) };
     const db = {
       getRepository(name: string) {
-        if (name === 'aiBuildGuideSpaces') return { findById: async () => space };
-        if (name === 'aiBuildGuideRunArtifacts')
-          return { findOne: async () => ({ get: (field: string) => (field === 'payload' ? descriptor : undefined) }) };
-        if (name === 'attachments')
+        if (name === 'attachments') {
           return {
             findOne: async () => ({ get: (field: string) => attachmentRow[field as keyof typeof attachmentRow] }),
           };
+        }
         throw new Error(`Unexpected repository ${name}`);
       },
     };
     const { app, get } = sourceApp();
     app.db = db;
-    await expect(runBuild(app, db, { spaceId: 'space-1', runId, workerId: 'test-owner' })).rejects.toMatchObject({
+    await expect(materializeBuildGuideInputSnapshot(app, descriptor)).rejects.toMatchObject({
       code: 'SOURCE_NO_USABLE_TEXT',
     });
     expect(get).not.toHaveBeenCalledWith('ai');
