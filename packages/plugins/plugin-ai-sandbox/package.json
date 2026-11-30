@@ -4,7 +4,7 @@
   "displayName.zh-CN": "AI 沙箱",
   "displayName.vi-VN": "Sandbox AI",
   "description": "Browser MicroPython tools for AI Employee and isolated Python/Node.js workflow execution.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [

@@ -41,7 +41,7 @@ export async function serveAsset(ctx: Context, next: () => Promise<void>) {
   ctx.set('Cross-Origin-Resource-Policy', 'cross-origin');
   ctx.set('Referrer-Policy', 'no-referrer');
   ctx.set('Cache-Control', 'public, max-age=3600');
-  const endpoint = new URL(ctx.originalUrl, ctx.origin).href;
+  const endpoint = new URL(ctx.originalUrl, `${ctx.protocol}://${ctx.host}`).href;
   if (name === 'frame.html') {
     ctx.set('Content-Security-Policy', sandboxCsp(endpoint));
     ctx.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');

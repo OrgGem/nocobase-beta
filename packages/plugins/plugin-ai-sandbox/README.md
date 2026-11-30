@@ -19,7 +19,7 @@ flowchart LR
 
 ### Browser chat
 
-Enable the plugin with AI Employee and Workflow enabled. The `sandbox_run_python_browser` tool is registered with `execution: frontend`, scope GENERAL and default ASK permission. Enable/select it for the appropriate employee using the native AI Employee tool configuration. Native chat pauses for frontend execution, invokes the client tool, sends its result back, then continues the conversation. No server Python process participates in this path.
+Enable the plugin with AI Employee and Workflow enabled. The `sandbox_run_python_browser` tool is registered with `execution: frontend`, scope GENERAL and default ASK permission. It appears under **General tools**, shared by AI employees; it does not need a per-employee Custom tools binding. Native chat pauses for frontend execution, invokes the client tool after approval, sends its result back, then continues the conversation. No server Python process participates in this path.
 
 Input fields: `code`, optional JSON `input`, optional `timeoutMs` (100–30000, default 10000). Code reads `input`, assigns JSON-compatible `result`, uses `print()` for logs, and `nb.emit_file()` for downloads:
 
@@ -37,7 +37,7 @@ This is MicroPython, not CPython: pandas, python-docx, openpyxl, reportlab and m
 ### Backend workflows
 
 1. Deploy the external runner as described below; set `AI_SANDBOX_RUNNER_URL` and `AI_SANDBOX_RUNNER_TOKEN` on NocoBase application/worker nodes.
-2. Create a workflow with the desired trigger. For AI chat use NocoBase's **AI Employee** workflow trigger (`ai-employee`) so its enabled workflow becomes a native AI tool. For background work use schedule/collection triggers.
+2. Create a workflow with the desired trigger. For AI chat use NocoBase's **AI Employee** workflow trigger (`ai-employee`), define its parameters, enable the configured workflow, then add it under the employee's **Tools → Custom tools** with **Ask** permission. For background work use schedule/collection triggers.
 3. Add **AI Sandbox** under extended nodes; choose Python or Node.js, bind named input arguments with the workflow variable picker, enter code, and set a bounded timeout.
 4. Downstream nodes consume the job's `result` object: `ok`, `result`, `stdout`, `stderr`, `files` (name/base64), optional `error`. A failed script fails the workflow node. For AI-facing output select the useful result fields rather than returning base64 file contents to the LLM. Persist artifacts through an explicitly configured file/storage workflow step if needed; this plugin does not upload them automatically.
 
@@ -60,6 +60,8 @@ The Skill Hub endpoint accepts `language: "python" | "node"`, `code`, `inputArgs
 The image also includes the former Skill Hub default dependencies: Jinja2, PyYAML, tabulate, XlsxWriter, python-pptx, SheetJS, pdfkit, csv-parse, archiver, sharp, lodash and dayjs. SheetJS is pinned to the [official 0.20.3 distribution](https://docs.sheetjs.com/docs/getting-started/installation/nodejs/). The lockfile overrides archiver-utils' glob and ExcelJS' uuid with patched versions; integration tests exercise archive traversal and Office output with these versions. Dependencies are installed only while building the trusted image.
 
 ## Runner deployment
+
+For the Docker Desktop / production-ha stack, see the [isolated Docker engine Compose deployment](../../../docker/production-ha/ai-sandbox/README.md). It includes the broker image, private networking, TLS to a separate Docker daemon, runtime image provisioning and smoke tests. It does not mount the host Docker socket.
 
 The runner is an independent Node.js service, bundled under `runner/`; it has no npm dependencies. Its job image contains both CPython and Node.js. Build on a **dedicated Linux sandbox host** (preferably a rootless Docker daemon; use gVisor `runsc` when available and validated):
 
@@ -86,6 +88,8 @@ Containers share the host kernel with the default OCI runtime. These controls ma
 
 Runtime assets are bundled and version pinned: MicroPython WASM `1.29.0-6`; no CDN/runtime package downloads. `scripts/prepare-runtime.mjs` verifies the upstream npm archive SHA-512 before extracting the two known assets. The public GET-only `aiSandbox:asset` action serves an exact filename allowlist, with CORS only for these nonsecret static assets.
 
+Version 0.2.1 constructs asset URLs from the request protocol and host rather than Koa's `origin` accessor (the browser's Origin header in this NocoBase runtime). This fixes HTTP 500 / `ERR_INVALID_URL` for absent or opaque `Origin: null`, and prevents a caller-supplied Origin from selecting the runtime asset endpoint. Forwarded host/protocol must be set by the trusted reverse proxy.
+
 The iframe has `sandbox="allow-scripts"` without `allow-same-origin`. Its response CSP permits scripts/WASM fetches only from the fixed asset endpoint and blocks other connections, forms and navigation capabilities. Guest code runs in a classic Blob Worker inside that opaque origin (module Blob Workers failed the opaque-origin browser test; dynamic ESM import of the runtime works). MicroPython's JavaScript FFI therefore reaches only the worker environment. No application window, DOM, cookie, storage, token, `ctx` or API client is passed in. The parent/frame handshake checks `event.source` and transfers a private MessagePort. Results and filenames are validated before use; rendered output is escaped text and file downloads use octet-stream.
 
 Code/input/result limits are 64000/256000/64000 characters; logs are truncated to 16000 characters per stream. At most ten output files, 1 MB each and 2 MB total. Python starts with an 8 MiB GC heap; this is **not a hard limit on total browser memory**. A parent-side watchdog terminates the worker/frame, including CPU-bound loops; browser throttling/background suspension can delay timers. Closing or refreshing the page ends browser work. Client results are untrusted tool output, never backend authorization or trusted business validation.
@@ -100,6 +104,7 @@ yarn test packages/plugins/plugin-ai-sandbox/src/server/__tests__/tool.test.ts -
 yarn test packages/plugins/plugin-ai-sandbox/src/server/__tests__/runner-client.test.ts --run
 yarn test packages/plugins/plugin-ai-sandbox/src/server/__tests__/instruction.test.ts --run
 yarn test packages/plugins/plugin-ai-sandbox/src/server/__tests__/assets.test.ts --run
+yarn test packages/plugins/plugin-ai-sandbox/src/server/__tests__/skill-runner.test.ts --run
 node --test packages/plugins/plugin-ai-sandbox/runner/__tests__/runner.test.mjs
 $env:PLAYWRIGHT_CHANNEL='chrome' # Or msedge; omit when Playwright Chromium is installed.
 yarn playwright test --config packages/plugins/plugin-ai-sandbox/playwright.config.ts
