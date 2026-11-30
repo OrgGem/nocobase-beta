@@ -36,6 +36,18 @@ const CONCURRENCY = Math.max(
 );
 const stages: Stage[] = ['prepare', 'extract', 'split', 'batch', 'activate', 'finalize'];
 
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function sanitizeKbErrorMessage(error: unknown, fallbackCode: string): string {
+  const raw = error instanceof Error && error.message ? error.message : fallbackCode;
+  return raw
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
+    .replace(/((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
+    .slice(0, 500);
+}
+
 class VectorizeInstruction extends Instruction {
   constructor(
     workflow: WorkflowPlugin,
@@ -45,15 +57,42 @@ class VectorizeInstruction extends Instruction {
     super(workflow);
   }
   async run(node: FlowNodeModel, _input: unknown, processor: Processor) {
+    const startedAtIso = nowIso();
     const context = processor.execution.context as { data?: { id?: string } };
     const requestId = context?.data?.id;
-    if (!requestId) return { status: JOB_STATUS.ERROR, result: { code: 'KB_REQUEST_MISSING' } };
+    if (!requestId) {
+      const message = 'Missing vectorization request id in workflow execution context';
+      return {
+        status: JOB_STATUS.ERROR,
+        result: {
+          code: 'KB_REQUEST_MISSING',
+          stage: this.stage,
+          error: message,
+          _input: { requestId: null, stage: this.stage },
+          _meta: { startedAt: startedAtIso, completedAt: nowIso(), durationMs: 0 },
+          _error: { code: 'KB_REQUEST_MISSING', stage: this.stage, message },
+        },
+        log: `[${startedAtIso}] [ERROR] stage=${this.stage}: ${message}`,
+      };
+    }
     const config = processor.getParsedValue(node.config, node.id) as { batch?: number };
+    const batchLabel = this.stage === 'batch' && config.batch != null ? ` batch=${String(config.batch)}` : '';
     const job = processor.saveJob({
       status: JOB_STATUS.PENDING,
       nodeId: node.id,
       nodeKey: node.key,
-      result: { requestId, stage: this.stage, ...(this.stage === 'batch' ? { batch: config.batch } : {}) },
+      result: {
+        requestId,
+        stage: this.stage,
+        ...(this.stage === 'batch' ? { batch: config.batch } : {}),
+        _input: {
+          requestId,
+          stage: this.stage,
+          ...(this.stage === 'batch' ? { batch: config.batch ?? null } : {}),
+        },
+        _meta: { startedAt: startedAtIso },
+      },
+      log: `[${startedAtIso}] [START] kb-vectorize-${this.stage} queued (requestId=${requestId}${batchLabel})`,
     });
     const abort = processor.createBackgroundAbortHandle();
     try {
@@ -220,12 +259,20 @@ export default class KnowledgeBaseWorkflowPlugin extends Plugin {
         },
       },
     );
+    const startedAt = Date.now();
+    const startedAtIso = nowIso();
     const run = await this.domain.vectorizationWorkflow.get(String(request.runId));
-    let result: Summary;
+    const logs: string[] = [
+      `[${startedAtIso}] [START] stage=${stage} runId=${run.id} documentId=${run.documentId} attempt=${String(
+        run.attempt,
+      )}${batch != null ? ` batch=${String(batch)}` : ''}`,
+    ];
+    let domainSummary: Summary = { runId: run.id };
+    let errorPayload: { code: string; stage: Stage; message: string } | undefined;
     let status: number = JOB_STATUS.RESOLVED;
     try {
       if (run.executionId !== executionId || run.attempt !== request.attempt) throw new Error('KB_RUN_SUPERSEDED');
-      result = await this.domain.vectorizationWorkflow.execute(run.id, executionId, stage, batch, signal);
+      domainSummary = await this.domain.vectorizationWorkflow.execute(run.id, executionId, stage, batch, signal);
     } catch (error) {
       if (error instanceof Error && error.name === 'VectorizationBusy') return;
       if (signal.aborted || this.stopping) return;
@@ -238,20 +285,58 @@ export default class KnowledgeBaseWorkflowPlugin extends Plugin {
         'KB_TOO_MANY_CHUNKS',
         'KB_CONFIG_CHANGED',
         'KB_INVALID_EMBEDDINGS',
+        'KB_INVALID_BATCH',
         'KB_PROVIDER_NOT_SUPPORTED',
         'KB_CHECKPOINT_MISSING',
         'KB_RUN_SUPERSEDED',
       ]);
       const code = error instanceof Error && known.has(error.message) ? error.message : 'KB_VECTORIZATION_FAILED';
-      result = { runId: run.id, code };
-      this.log.warn('Knowledge Base vectorization stage failed', { runId: run.id, stage, code });
+      const safeMessage = sanitizeKbErrorMessage(error, code);
+      domainSummary = { runId: run.id, code, error: safeMessage };
+      errorPayload = { code, stage, message: safeMessage };
+      this.log.warn('Knowledge Base vectorization stage failed', { runId: run.id, stage, code, error: safeMessage });
     }
     if (signal.aborted || this.stopping) return;
     const execution = await this.db.getRepository('executions').findOne({ filterByTk: executionId });
     if (execution?.status !== EXECUTION_STATUS.STARTED) return;
-    await this.db
-      .getRepository('jobs')
-      .update({ filter: { id: jobId, status: JOB_STATUS.PENDING }, values: { status, result } });
+    const completedAtIso = nowIso();
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    logs.push(
+      errorPayload
+        ? `[${completedAtIso}] [ERROR] stage=${stage} code=${errorPayload.code} (${durationMs}ms): ${errorPayload.message}`
+        : `[${completedAtIso}] [RESOLVED] stage=${stage} (${durationMs}ms)${
+            typeof domainSummary.chunkCount === 'number' ? ` chunkCount=${String(domainSummary.chunkCount)}` : ''
+          }${Array.isArray(domainSummary.batches) ? ` batches=${String(domainSummary.batches.length)}` : ''}`,
+    );
+    const jobResult = {
+      ...domainSummary,
+      stage,
+      ...(batch != null ? { batch } : {}),
+      durationMs,
+      _input: {
+        requestId,
+        runId: run.id,
+        documentId: run.documentId,
+        knowledgeBaseId: run.knowledgeBaseId,
+        attempt: run.attempt,
+        stage,
+        ...(batch != null ? { batch } : {}),
+      },
+      ...(errorPayload
+        ? { _error: errorPayload }
+        : {
+            _outputSummary: {
+              stage,
+              ...(typeof domainSummary.chunkCount === 'number' ? { chunkCount: domainSummary.chunkCount } : {}),
+              ...(Array.isArray(domainSummary.batches) ? { batchCount: domainSummary.batches.length } : {}),
+            },
+          }),
+      _meta: { startedAt: startedAtIso, completedAt: completedAtIso, durationMs },
+    };
+    await this.db.getRepository('jobs').update({
+      filter: { id: jobId, status: JOB_STATUS.PENDING },
+      values: { status, result: jobResult, log: logs.join('\n') },
+    });
     const job = await this.db.getRepository('jobs').findOne({ filterByTk: jobId });
     if (job && !this.stopping) await this.workflow.resume(job);
   }

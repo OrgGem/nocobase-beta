@@ -4,7 +4,7 @@
   "displayName.zh-CN": "知识库向量化工作流",
   "displayName.vi-VN": "Luồng vector hóa kho tri thức",
   "description": "Durable native workflow orchestration for knowledge base vectorization.",
-  "version": "0.1.1",
+  "version": "0.1.3",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [

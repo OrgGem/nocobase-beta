@@ -495,7 +495,7 @@ async function guardManagedActions(ctx: Context, next: Next) {
   if (workflowResource === 'workflows' && resource === 'workflows') {
     if (action === 'create' && targetsManaged(values)) reject(ctx);
     if (WORKFLOW_MUTATIONS.has(action)) {
-      await assertManagedMutationRows(ctx, 'workflows');
+      if (action !== 'create') await assertManagedMutationRows(ctx, 'workflows');
       if (['create', 'update', 'firstOrCreate', 'updateOrCreate'].includes(action)) {
         if (targetsManaged(values)) reject(ctx);
       }
@@ -504,9 +504,13 @@ async function guardManagedActions(ctx: Context, next: Next) {
   }
 
   if (resource === 'flow_nodes' || resource?.startsWith('workflows.nodes')) {
-    if (NODE_MUTATIONS.has(action)) {
-      if (resource === 'flow_nodes') await assertManagedMutationRows(ctx, 'flow_nodes');
-      else if (await getManagedWorkflowById(ctx, ctx.action.sourceId)) reject(ctx);
+    if (action === 'test') {
+      // The test action executes the supplied instruction config, not persisted nodes selected by a filter.
+      if (isRecord(values) && typeof values.type === 'string' && values.type.startsWith('kb-vectorize-')) reject(ctx);
+      if (resource !== 'flow_nodes' && (await getManagedWorkflowById(ctx, ctx.action.sourceId))) reject(ctx);
+    } else if (NODE_MUTATIONS.has(action)) {
+      if (resource === 'flow_nodes' && action !== 'create') await assertManagedMutationRows(ctx, 'flow_nodes');
+      else if (resource !== 'flow_nodes' && (await getManagedWorkflowById(ctx, ctx.action.sourceId))) reject(ctx);
       if (
         ['create', 'update', 'firstOrCreate', 'updateOrCreate'].includes(action) &&
         resource === 'flow_nodes' &&
@@ -521,7 +525,7 @@ async function guardManagedActions(ctx: Context, next: Next) {
     if (READ_ACTIONS.has(action)) {
       await guardScopedRead(ctx, resource);
     } else {
-      await assertManagedMutationRows(ctx, resource);
+      if (action !== 'create') await assertManagedMutationRows(ctx, resource);
       if (['create', 'firstOrCreate', 'updateOrCreate'].includes(action)) await assertManagedCreate(ctx, resource);
     }
   }

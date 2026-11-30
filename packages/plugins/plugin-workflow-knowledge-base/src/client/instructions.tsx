@@ -7,40 +7,34 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import { Instruction } from '@nocobase/plugin-workflow/client';
+import { Instruction, type VariableOption } from '@nocobase/plugin-workflow/client';
+import { STAGE_META, buildStageVariables, createStageInspector, type KbStageKey } from '../client-v2/instructions';
+
 const t = (key: string) => `{{t(${JSON.stringify(key)}, { ns: "plugin-workflow-knowledge-base" })}}`;
 export type WorkflowClient = {
   registerInstructionGroup(key: string, group: { key: string; label: string }): void;
   registerInstruction(type: string, instruction: { new (): Instruction }): void;
 };
-const titles = {
-  prepare: 'Prepare vectorization',
-  extract: 'Extract document text',
-  split: 'Split document text',
-  batch: 'Embed and upsert batch',
-  activate: 'Activate index revision',
-  finalize: 'Finalize vectorization',
-};
 export function registerInstructions(workflow: WorkflowClient) {
   workflow.registerInstructionGroup('knowledge-base', { key: 'knowledge-base', label: t('Knowledge Base') });
-  for (const [stage, title] of Object.entries(titles)) {
+  for (const stage of Object.keys(STAGE_META) as KbStageKey[]) {
+    const meta = STAGE_META[stage];
+    const Inspector = createStageInspector(stage);
     workflow.registerInstruction(
       `kb-vectorize-${stage}`,
       class extends Instruction {
         type = `kb-vectorize-${stage}`;
-        title = t(title);
+        title = t(meta.title);
         description = t('Managed vectorization step. Configure the vector store in Knowledge Base settings.');
         group = 'knowledge-base';
+        icon = meta.icon;
         async = true;
+        FieldsetLoader = async () => ({ default: Inspector });
         isAvailable() {
           return false;
         }
-        useVariables({ key, title }: { key: string; title: string }) {
-          return {
-            value: key,
-            label: title,
-            children: stage === 'split' ? [{ value: 'batches', label: t('Batches') }] : [],
-          };
+        useVariables(node: { key: string; title: string }): VariableOption {
+          return buildStageVariables(stage, node);
         }
       },
     );

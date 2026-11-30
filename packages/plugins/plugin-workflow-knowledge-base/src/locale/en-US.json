@@ -10,5 +10,16 @@
   "Managed vectorization step. Configure the vector store in Knowledge Base settings.": "Managed vectorization step. Configure the vector store in Knowledge Base settings.",
   "Use Knowledge Base settings to manage this workflow": "Use Knowledge Base settings to manage this workflow",
   "Knowledge Base vectorization": "Knowledge Base vectorization",
-  "Process embedding batches": "Process embedding batches"
+  "Process embedding batches": "Process embedding batches",
+  "Stage I/O Contract": "Stage I/O Contract",
+  "Stage": "Stage",
+  "Stage Inputs": "Stage Inputs",
+  "Job Outputs": "Job Outputs",
+  "Batch": "Batch",
+  "Run ID": "Run ID",
+  "Batch Index": "Batch Index",
+  "Chunk Count": "Chunk Count",
+  "Duration (ms)": "Duration (ms)",
+  "Error Code": "Error Code",
+  "Error Message": "Error Message"
 }

@@ -10,5 +10,16 @@
   "Managed vectorization step. Configure the vector store in Knowledge Base settings.": "托管向量化步骤。请在知识库设置中配置向量存储。",
   "Use Knowledge Base settings to manage this workflow": "请使用知识库设置管理此工作流",
   "Knowledge Base vectorization": "知识库向量化",
-  "Process embedding batches": "处理嵌入批次"
+  "Process embedding batches": "处理嵌入批次",
+  "Stage I/O Contract": "阶段输入/输出契约",
+  "Stage": "阶段",
+  "Stage Inputs": "阶段输入",
+  "Job Outputs": "任务输出",
+  "Batch": "批次号",
+  "Run ID": "运行 ID",
+  "Batch Index": "批次索引",
+  "Chunk Count": "分块数量",
+  "Duration (ms)": "耗时 (ms)",
+  "Error Code": "错误码",
+  "Error Message": "错误信息"
 }
