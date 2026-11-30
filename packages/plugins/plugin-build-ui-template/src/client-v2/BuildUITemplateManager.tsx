@@ -444,6 +444,17 @@ export const BuildUITemplateManager: React.FC<{ embedded?: boolean }> = ({ embed
     window.location.assign(href);
   };
 
+  const handleOpenExecution = (executionId?: number | string | null) => {
+    if (executionId == null) return;
+    const routePath = `/admin/settings/workflow/executions/${encodeURIComponent(String(executionId))}`;
+    const router = (app as unknown as { router?: { navigate?: (to: string) => void } })?.router;
+    if (typeof router?.navigate === 'function') {
+      router.navigate(routePath);
+      return;
+    }
+    window.location.assign(routePath);
+  };
+
   const renderStatusTag = (status?: string, phase?: string) => {
     if (status === 'completed') {
       return (
@@ -559,7 +570,21 @@ export const BuildUITemplateManager: React.FC<{ embedded?: boolean }> = ({ embed
                     )}
                     <Tag color="cyan">{`${t('LLM')}: ${space.llmService || '-'} (${space.model || '-'})`}</Tag>
                     {space.executionId != null && (
-                      <Tag color="geekblue">{`${t('Workflow Execution')}: #${space.executionId}`}</Tag>
+                      <Tag
+                        color="geekblue"
+                        role="link"
+                        tabIndex={0}
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => handleOpenExecution(space.executionId)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleOpenExecution(space.executionId);
+                          }
+                        }}
+                      >
+                        {`${t('Workflow Execution')}: #${space.executionId}`}
+                      </Tag>
                     )}
                   </div>
                 </div>

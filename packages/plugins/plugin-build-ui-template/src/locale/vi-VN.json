@@ -66,5 +66,17 @@
   "Generate NocoBase v2 Block or Popup UI templates asynchronously via Workflow queue": "Tạo bất đồng bộ mẫu giao diện Block hoặc Popup NocoBase v2 qua hàng đợi Workflow",
   "This node is managed by Build UI Template to execute queued UI template generation runs across cluster workers. No manual configuration is required.": "Node này được Build UI Template quản lý để thực thi các lượt tạo mẫu giao diện trong hàng đợi trên các worker của cụm. Không cần cấu hình thủ công.",
   "Managed Build UI Template workflow is unavailable or disabled": "Workflow quản lý tạo mẫu giao diện hiện không khả dụng hoặc đang bị tắt",
-  "Workflow Execution": "Lượt chạy Workflow"
+  "Workflow Execution": "Lượt chạy Workflow",
+  "Space ID": "ID không gian",
+  "Run ID": "ID lượt chạy",
+  "Template UID": "UID mẫu giao diện",
+  "Target FlowModel UID": "UID FlowModel đích",
+  "Template Name": "Tên mẫu",
+  "FlowModel Class": "Lớp FlowModel",
+  "Data Source": "Nguồn dữ liệu",
+  "Duration (ms)": "Thời gian chạy (ms)",
+  "Error Message": "Thông báo lỗi",
+  "Node inputs": "Đầu vào node",
+  "Node outputs": "Đầu ra node",
+  "Trigger: aiBuildUiTemplateRuns": "Trigger: aiBuildUiTemplateRuns"
 }

@@ -66,5 +66,17 @@
   "Generate NocoBase v2 Block or Popup UI templates asynchronously via Workflow queue": "Generate NocoBase v2 Block or Popup UI templates asynchronously via Workflow queue",
   "This node is managed by Build UI Template to execute queued UI template generation runs across cluster workers. No manual configuration is required.": "This node is managed by Build UI Template to execute queued UI template generation runs across cluster workers. No manual configuration is required.",
   "Managed Build UI Template workflow is unavailable or disabled": "Managed Build UI Template workflow is unavailable or disabled",
-  "Workflow Execution": "Workflow Execution"
+  "Workflow Execution": "Workflow Execution",
+  "Space ID": "Space ID",
+  "Run ID": "Run ID",
+  "Template UID": "Template UID",
+  "Target FlowModel UID": "Target FlowModel UID",
+  "Template Name": "Template Name",
+  "FlowModel Class": "FlowModel Class",
+  "Data Source": "Data Source",
+  "Duration (ms)": "Duration (ms)",
+  "Error Message": "Error Message",
+  "Node inputs": "Node inputs",
+  "Node outputs": "Node outputs",
+  "Trigger: aiBuildUiTemplateRuns": "Trigger: aiBuildUiTemplateRuns"
 }

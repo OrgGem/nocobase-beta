@@ -94,6 +94,7 @@ vi.mock('@nocobase/client-v2', () => ({
 
 vi.mock('@nocobase/plugin-workflow/client-v2', () => ({
   Instruction: mocks.MockWorkflowInstruction,
+  NodeDefaultView: () => null,
 }));
 
 vi.mock('react-i18next', () => ({

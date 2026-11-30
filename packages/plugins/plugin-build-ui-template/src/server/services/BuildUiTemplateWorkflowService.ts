@@ -24,6 +24,7 @@ import {
   BUILD_TEMPLATE_HEARTBEAT_INTERVAL_MS,
   BUILD_TEMPLATE_QUEUE_TIMEOUT_MS,
   BUILD_TEMPLATE_STALE_HEARTBEAT_MS,
+  BuildStageError,
   BuildUiTemplateHttpError,
   executeBuild,
   StaleBuildRunError,
@@ -100,6 +101,39 @@ function extractRunIdFromExecution(node: FlowNodeModel, processor: Processor): s
   return null;
 }
 
+function formatBuildFailureResult(runId: string, error: unknown, startedAt: Date) {
+  const finishedAt = new Date();
+  const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
+  const message = error instanceof Error ? error.message : String(error);
+  const code =
+    error instanceof BuildStageError
+      ? error.code
+      : error instanceof StaleBuildRunError
+        ? 'STALE_BUILD_RUN'
+        : 'BUILD_EXECUTION_ERROR';
+  const stage = error instanceof BuildStageError ? error.stage : 'executing';
+  const details = error instanceof BuildStageError ? error.details : undefined;
+  const spaceId = details && typeof details.spaceId === 'string' ? details.spaceId : undefined;
+  return {
+    runId,
+    ...(spaceId ? { spaceId } : {}),
+    error: message,
+    ...(details ? { _input: details } : {}),
+    _meta: {
+      phase: 'failed',
+      startedAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      durationMs,
+    },
+    _error: {
+      code,
+      stage,
+      message,
+      ...(details ? { details } : {}),
+    },
+  };
+}
+
 class BuildUiTemplateInstruction extends Instruction {
   constructor(
     workflow: WorkflowPlugin,
@@ -109,29 +143,54 @@ class BuildUiTemplateInstruction extends Instruction {
   }
 
   async run(node: FlowNodeModel, prevJob: JobModel | null, processor: Processor, options?: { signal?: AbortSignal }) {
+    const startedAt = new Date();
     const runId = extractRunIdFromExecution(node, processor);
     if (!runId) {
+      const msg = 'Missing aiBuildUiTemplateRuns id in workflow execution context';
       return {
         status: JOB_STATUS.ERROR,
-        result: { error: 'Missing aiBuildUiTemplateRuns id in workflow execution context' },
+        result: {
+          error: msg,
+          _meta: {
+            phase: 'failed',
+            startedAt: startedAt.toISOString(),
+            finishedAt: startedAt.toISOString(),
+            durationMs: 0,
+          },
+          _error: { code: 'MISSING_RUN_ID', stage: 'resolve_input', message: msg },
+        },
+        log: `${startedAt.toISOString()} [ERROR:resolve_input] ${msg}`,
       };
     }
 
     const executionId = Number(processor.execution.id);
     const workflowId = Number(processor.execution.workflowId);
+    const logs: string[] = [`${startedAt.toISOString()} [START] Claiming UI template build runId=${runId}`];
 
     if (processor.isInstructionSync(node)) {
       try {
-        const outcome = await this.service.processRun(runId, executionId, workflowId, null, options?.signal);
+        const outcome = await this.service.processRun(
+          runId,
+          executionId,
+          workflowId,
+          null,
+          options?.signal,
+          (stage, message) => {
+            logs.push(`${new Date().toISOString()} [${stage}] ${message}`);
+          },
+        );
         return {
           status: JOB_STATUS.RESOLVED,
           result: outcome,
+          log: logs.join('\n'),
         };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        logs.push(`${new Date().toISOString()} [ERROR] ${message}`);
         return {
           status: JOB_STATUS.ERROR,
-          result: { runId, error: message },
+          result: formatBuildFailureResult(runId, error, startedAt),
+          log: logs.join('\n'),
         };
       }
     }
@@ -142,6 +201,12 @@ class BuildUiTemplateInstruction extends Instruction {
       nodeId: node.id,
       nodeKey: node.key,
       upstreamId,
+      result: {
+        runId,
+        _input: { runId, executionId, workflowId },
+        _meta: { phase: 'queued', startedAt: startedAt.toISOString() },
+      },
+      log: logs.join('\n'),
     });
     const abort = processor.createBackgroundAbortHandle();
 
@@ -152,19 +217,37 @@ class BuildUiTemplateInstruction extends Instruction {
       throw error;
     }
 
+    const appendJobLog = async (stage: string, message: string) => {
+      logs.push(`${new Date().toISOString()} [${stage}] ${message}`);
+      await this.workflow.db
+        .getCollection('jobs')
+        .model.update({ log: logs.join('\n') }, { where: { id: job.id, executionId, status: JOB_STATUS.PENDING } })
+        .catch(() => undefined);
+    };
+
     const finish = async () => {
       try {
-        const outcome = await this.service.processRun(runId, executionId, workflowId, Number(job.id), abort.signal);
+        const outcome = await this.service.processRun(
+          runId,
+          executionId,
+          workflowId,
+          Number(job.id),
+          abort.signal,
+          appendJobLog,
+        );
         await this.service.settleWorkflowJob(executionId, job.id, {
           status: JOB_STATUS.RESOLVED,
           result: outcome,
+          log: logs.join('\n'),
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        logs.push(`${new Date().toISOString()} [ERROR] ${message}`);
         processor.logger.error('Build UI Template workflow step failed', { runId, error: message });
         await this.service.settleWorkflowJob(executionId, job.id, {
           status: abort.signal.aborted ? JOB_STATUS.ABORTED : JOB_STATUS.ERROR,
-          result: { runId, error: message },
+          result: formatBuildFailureResult(runId, error, startedAt),
+          log: logs.join('\n'),
         });
       } finally {
         abort.dispose();
@@ -439,6 +522,7 @@ export class BuildUiTemplateWorkflowService {
     workflowId: number,
     jobId: number | null,
     signal?: AbortSignal,
+    onLog?: (stage: string, message: string) => Promise<void> | void,
   ): Promise<BuildExecutionOutcome> {
     if (this.stopping) {
       throw new Error('Build UI Template worker is stopping');
@@ -452,7 +536,7 @@ export class BuildUiTemplateWorkflowService {
     }
     const timeoutTimer = setTimeout(onAbort, BUILD_TEMPLATE_QUEUE_TIMEOUT_MS);
 
-    const work = this.executeClaimedRun(runId, executionId, workflowId, jobId, controller.signal);
+    const work = this.executeClaimedRun(runId, executionId, workflowId, jobId, controller.signal, onLog);
     this.activeControllers.set(controller, work);
     try {
       return await work;
@@ -469,6 +553,7 @@ export class BuildUiTemplateWorkflowService {
     workflowId: number,
     jobId: number | null,
     signal: AbortSignal,
+    onLog?: (stage: string, message: string) => Promise<void> | void,
   ): Promise<BuildExecutionOutcome> {
     const isSqlite = this.app.db.sequelize.getDialect() === 'sqlite';
     const runsRepo = this.app.db.getRepository(BUILD_UI_TEMPLATE_RUNS_COLLECTION);
@@ -561,12 +646,14 @@ export class BuildUiTemplateWorkflowService {
     heartbeatTimer.unref?.();
 
     try {
+      await onLog?.('CLAIMED', `Worker ${this.workerId} claimed runId=${runId} spaceId=${claimed.spaceId}`);
       return await executeBuild(
         this.app,
         {
           spaceId: claimed.spaceId,
           runId,
           workerId: this.workerId,
+          onLog,
         },
         signal,
       );
@@ -619,7 +706,11 @@ export class BuildUiTemplateWorkflowService {
     );
   }
 
-  async settleWorkflowJob(executionId: ID, jobId: ID, done: { status: number; result: unknown }): Promise<void> {
+  async settleWorkflowJob(
+    executionId: ID,
+    jobId: ID,
+    done: { status: number; result: unknown; log?: string },
+  ): Promise<void> {
     if (!this.workflow || this.stopping) {
       return;
     }
@@ -639,6 +730,7 @@ export class BuildUiTemplateWorkflowService {
         {
           status: done.status,
           result: done.result,
+          ...(done.log !== undefined ? { log: done.log } : {}),
         },
         {
           where: {

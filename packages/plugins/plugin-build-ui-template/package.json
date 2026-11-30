@@ -6,7 +6,7 @@
   "description": "Generate standard UI Block and Popup templates using AI via NocoBase Workflow queue, saving directly to plugin-ui-templates.",
   "description.vi-VN": "Tạo block và popup template bằng AI qua hàng đợi NocoBase Workflow, lưu trực tiếp vào plugin-ui-templates.",
   "description.zh-CN": "通过 NocoBase 工作流队列使用 AI 生成标准 UI 区块与弹窗模板，并直接保存到 plugin-ui-templates。",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "license": "Apache-2.0",
   "keywords": [
     "AI",

@@ -202,6 +202,23 @@ describe('plugin-build-ui-template NocoBase Workflow & HTTP integration', () => 
 
     const jobRow = await app.db.getRepository('jobs').findOne({ filter: { executionId } });
     expect(jobRow?.status).toBe(JOB_STATUS.RESOLVED);
+    expect(jobRow?.get('result')).toMatchObject({
+      spaceId,
+      runId,
+      useModel: 'CreateFormModel',
+      collectionName: 'orders',
+      _input: expect.objectContaining({
+        spaceId,
+        runId,
+        llmService: 'openai',
+        model: 'gpt-4o',
+      }),
+      _outputSummary: expect.objectContaining({
+        useModel: 'CreateFormModel',
+        collectionName: 'orders',
+      }),
+    });
+    expect(String(jobRow?.get('log') || '')).toContain('[COMPLETED]');
 
     const runRow = await app.db.getRepository(BUILD_UI_TEMPLATE_RUNS_COLLECTION).findById(runId);
     expect(runRow?.get('state')).toBe('completed');

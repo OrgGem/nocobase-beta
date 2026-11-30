@@ -29,6 +29,7 @@ export interface BuildRunContext {
   spaceId: string;
   runId: string;
   workerId: string;
+  onLog?: (stage: string, message: string) => Promise<void> | void;
 }
 
 export interface BuildExecutionOutcome {
@@ -36,6 +37,29 @@ export interface BuildExecutionOutcome {
   runId: string;
   templateUid: string;
   targetUid: string;
+  templateName?: string;
+  templateType?: 'block' | 'popup';
+  useModel?: string;
+  dataSourceKey?: string | null;
+  collectionName?: string | null;
+  llmService?: string;
+  model?: string;
+  durationMs?: number;
+  _input?: Record<string, unknown>;
+  _outputSummary?: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
+}
+
+export class BuildStageError extends Error {
+  constructor(
+    public readonly code: string,
+    public readonly stage: string,
+    message: string,
+    public readonly details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'BuildStageError';
+  }
 }
 
 interface ChatModelLike {
@@ -151,6 +175,7 @@ export async function executeBuild(
   run: BuildRunContext,
   signal?: AbortSignal,
 ): Promise<BuildExecutionOutcome> {
+  const startedAt = new Date();
   signal?.throwIfAborted();
   const spaceRepo = app.db.getRepository(BUILD_UI_TEMPLATE_SPACES_COLLECTION);
   const space = await assertRunStillActive(spaceRepo, run);
@@ -166,29 +191,67 @@ export async function executeBuild(
   const previousTemplateUid = typeof rawValues.templateUid === 'string' ? rawValues.templateUid.trim() : '';
 
   if (!llmService || !model) {
-    throw new Error('LLM Service or model is missing in space settings');
+    throw new BuildStageError(
+      'SPACE_CONFIG_INVALID',
+      'preparing',
+      'LLM Service or model is missing in space settings',
+      { spaceId: run.spaceId, llmService: llmService || null, model: model || null },
+    );
   }
 
   await updateSpacePhase(app, run, 'preparing', 'Loading target collection metadata...');
+  await run.onLog?.(
+    'PREPARING',
+    `Space "${title || run.spaceId}" type=${templateType} targetCollection=${String(
+      rawValues.targetCollection ?? 'standalone',
+    )} llm=${llmService}/${model}`,
+  );
 
   const parsedTarget = parseTargetCollectionRef(rawValues.targetCollection);
   const collectionInfo = parsedTarget
     ? extractCollectionInfo(app, parsedTarget.dataSourceKey, parsedTarget.collectionName)
     : null;
   if (parsedTarget && !collectionInfo) {
-    throw new Error(`Collection "${parsedTarget.collectionName}" is unavailable or cannot be used for UI templates`);
+    throw new BuildStageError(
+      'COLLECTION_UNAVAILABLE',
+      'preparing',
+      `Collection "${parsedTarget.collectionName}" is unavailable or cannot be used for UI templates`,
+      { dataSourceKey: parsedTarget.dataSourceKey, collectionName: parsedTarget.collectionName },
+    );
   }
+
+  const availableFields = collectionInfo ? collectionInfo.fields.filter((f) => !f.isForeignKey) : [];
+  const inputSummary: Record<string, unknown> = {
+    runId: run.runId,
+    spaceId: run.spaceId,
+    spaceTitle: title || null,
+    templateType,
+    dataSourceKey: collectionInfo?.dataSourceKey ?? null,
+    collectionName: collectionInfo?.collectionName ?? null,
+    availableFieldCount: availableFields.length,
+    llmService,
+    model,
+    hasCustomSystemPrompt: Boolean(systemPrompt),
+    promptRequirementsPreview: promptRequirements.slice(0, 240),
+    previousTemplateUid: previousTemplateUid || null,
+  };
 
   signal?.throwIfAborted();
   await updateSpacePhase(app, run, 'generating', 'AI is generating UI flow models...');
 
   const aiPlugin = (app.pm.get('ai') || app.pm.get('@nocobase/plugin-ai')) as unknown as AIPluginLike | undefined;
   if (!aiPlugin?.aiManager) {
-    throw new Error('Plugin AI is not available');
+    throw new BuildStageError('AI_PLUGIN_UNAVAILABLE', 'generating', 'Plugin AI is not available', inputSummary);
   }
 
-  const serviceData = await aiPlugin.aiManager.getLLMService({ llmService, model });
-  const provider = serviceData.provider;
+  let provider: { chatModel: ChatModelLike };
+  try {
+    const serviceData = await aiPlugin.aiManager.getLLMService({ llmService, model });
+    provider = serviceData.provider;
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    throw new BuildStageError('LLM_SERVICE_UNAVAILABLE', 'generating', msg, inputSummary);
+  }
 
   const messages: Array<SystemMessage | HumanMessage> = [new SystemMessage(systemPrompt || buildDefaultSystemPrompt())];
 
@@ -201,9 +264,8 @@ export async function executeBuild(
   prompt += `\nTemplate Title: ${title || 'Untitled Template'}`;
   prompt += `\nUser Requirements: ${promptRequirements || 'Create a clean, well-structured layout.'}`;
 
-  if (collectionInfo && collectionInfo.fields.length > 0) {
-    const fieldsLines = collectionInfo.fields
-      .filter((f) => !f.isForeignKey)
+  if (availableFields.length > 0) {
+    const fieldsLines = availableFields
       .map(
         (f) =>
           `- field: "${f.name}", type: "${f.type}", interface: "${f.interfaceName || f.type}", title: "${f.title}"`,
@@ -213,12 +275,28 @@ export async function executeBuild(
   }
 
   messages.push(new HumanMessage(prompt));
+  await run.onLog?.(
+    'GENERATING',
+    `Invoking ${llmService}/${model} (fields=${availableFields.length}, promptChars=${prompt.length})`,
+  );
 
-  const response = signal
-    ? await provider.chatModel.invoke(messages, { signal })
-    : await provider.chatModel.invoke(messages);
+  const llmStartMs = Date.now();
+  let response: { content: unknown };
+  try {
+    response = signal
+      ? await provider.chatModel.invoke(messages, { signal })
+      : await provider.chatModel.invoke(messages);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    throw new BuildStageError('LLM_INVOKE_FAILED', 'generating', msg, {
+      ...inputSummary,
+      llmDurationMs: Math.max(0, Date.now() - llmStartMs),
+    });
+  }
+  const llmDurationMs = Math.max(0, Date.now() - llmStartMs);
   signal?.throwIfAborted();
   const rawText = stripThink(toPlainText(response.content));
+  await run.onLog?.('LLM_RESPONSE', `Received AI output (${rawText.length} chars) in ${llmDurationMs}ms`);
 
   await assertRunStillActive(spaceRepo, run);
   await updateSpacePhase(app, run, 'saving', 'Validating and storing NocoBase v2 FlowModel...');
@@ -232,25 +310,52 @@ export async function executeBuild(
   try {
     parsedOutput = JSON.parse(jsonText);
   } catch {
-    throw new Error(`Failed to parse AI output as JSON: ${rawText.slice(0, 300)}`);
+    throw new BuildStageError(
+      'AI_JSON_PARSE_FAILED',
+      'saving',
+      `Failed to parse AI output as JSON: ${rawText.slice(0, 300)}`,
+      {
+        ...inputSummary,
+        rawOutputPreview: rawText.slice(0, 800),
+      },
+    );
   }
 
-  const artifact = buildTemplateArtifact({
-    parsedOutput,
-    templateType,
-    spaceTitle: title,
-    promptRequirements,
-    collection: collectionInfo,
-    app,
-  });
+  let artifact: ReturnType<typeof buildTemplateArtifact>;
+  try {
+    artifact = buildTemplateArtifact({
+      parsedOutput,
+      templateType,
+      spaceTitle: title,
+      promptRequirements,
+      collection: collectionInfo,
+      app,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    throw new BuildStageError('FLOW_MODEL_VALIDATION_FAILED', 'saving', msg, {
+      ...inputSummary,
+      rawOutputPreview: jsonText.slice(0, 800),
+    });
+  }
 
   const flowRepo = app.db.getRepository('flowModels') as unknown as FlowModelRepositoryLike | undefined;
   if (!flowRepo || typeof flowRepo.insertModel !== 'function') {
-    throw new Error('FlowModelRepository or insertModel is not available. Ensure plugin-flow-engine is enabled.');
+    throw new BuildStageError(
+      'FLOW_ENGINE_UNAVAILABLE',
+      'saving',
+      'FlowModelRepository or insertModel is not available. Ensure plugin-flow-engine is enabled.',
+      inputSummary,
+    );
   }
   const templateRepo = app.db.getRepository('flowModelTemplates');
   if (!templateRepo) {
-    throw new Error('flowModelTemplates repository is not available. Ensure plugin-ui-templates is enabled.');
+    throw new BuildStageError(
+      'UI_TEMPLATES_UNAVAILABLE',
+      'saving',
+      'flowModelTemplates repository is not available. Ensure plugin-ui-templates is enabled.',
+      inputSummary,
+    );
   }
 
   signal?.throwIfAborted();
@@ -258,6 +363,7 @@ export async function executeBuild(
 
   const tplUid = uid();
   let targetUid = artifact.model.uid;
+  const templateName = `${title || 'AI'} (${templateType === 'popup' ? 'Popup' : 'Block'})`;
 
   await app.db.sequelize.transaction(async (transaction: Transaction) => {
     const savedModel = await flowRepo.insertModel(artifact.model, { transaction });
@@ -268,7 +374,7 @@ export async function executeBuild(
     await templateRepo.create({
       values: {
         uid: tplUid,
-        name: `${title || 'AI'} (${templateType === 'popup' ? 'Popup' : 'Block'})`,
+        name: templateName,
         description: promptRequirements ? `AI-generated template: ${promptRequirements.slice(0, 160)}` : undefined,
         targetUid,
         useModel: artifact.templateMeta.useModel,
@@ -320,15 +426,50 @@ export async function executeBuild(
     }
   });
 
-  if (previousTemplateUid && previousTemplateUid !== tplUid) {
+  const replacedPrevious = Boolean(previousTemplateUid && previousTemplateUid !== tplUid);
+  if (replacedPrevious) {
     await cleanupUnusedGeneratedTemplate({ db: app.db, app }, previousTemplateUid);
   }
+
+  const finishedAt = new Date();
+  const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
+  await run.onLog?.(
+    'COMPLETED',
+    `Saved templateUid=${tplUid} targetUid=${targetUid} useModel=${artifact.templateMeta.useModel} in ${durationMs}ms`,
+  );
 
   return {
     spaceId: run.spaceId,
     runId: run.runId,
     templateUid: tplUid,
     targetUid,
+    templateName,
+    templateType,
+    useModel: artifact.templateMeta.useModel,
+    dataSourceKey: artifact.templateMeta.dataSourceKey ?? null,
+    collectionName: artifact.templateMeta.collectionName ?? null,
+    llmService,
+    model,
+    durationMs,
+    _input: inputSummary,
+    _outputSummary: {
+      templateUid: tplUid,
+      targetUid,
+      templateName,
+      templateType,
+      useModel: artifact.templateMeta.useModel,
+      dataSourceKey: artifact.templateMeta.dataSourceKey ?? null,
+      collectionName: artifact.templateMeta.collectionName ?? null,
+      replacedPreviousTemplate: replacedPrevious,
+      llmDurationMs,
+    },
+    _meta: {
+      phase: 'completed',
+      workerId: run.workerId,
+      startedAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      durationMs,
+    },
   };
 }
 

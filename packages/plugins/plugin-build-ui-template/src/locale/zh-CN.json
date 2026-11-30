@@ -66,5 +66,17 @@
   "Generate NocoBase v2 Block or Popup UI templates asynchronously via Workflow queue": "通过工作流队列异步生成 NocoBase v2 区块或弹窗模板",
   "This node is managed by Build UI Template to execute queued UI template generation runs across cluster workers. No manual configuration is required.": "此节点由构建 UI 模板插件托管，用于在集群工作节点上执行排队的 UI 模板生成任务，无需手动配置。",
   "Managed Build UI Template workflow is unavailable or disabled": "托管的构建 UI 模板工作流不可用或已禁用",
-  "Workflow Execution": "工作流执行"
+  "Workflow Execution": "工作流执行",
+  "Space ID": "空间 ID",
+  "Run ID": "运行 ID",
+  "Template UID": "模板 UID",
+  "Target FlowModel UID": "目标流模型 UID",
+  "Template Name": "模板名称",
+  "FlowModel Class": "流模型类型",
+  "Data Source": "数据源",
+  "Duration (ms)": "耗时 (毫秒)",
+  "Error Message": "错误信息",
+  "Node inputs": "节点输入",
+  "Node outputs": "节点输出",
+  "Trigger: aiBuildUiTemplateRuns": "触发源：aiBuildUiTemplateRuns"
 }
