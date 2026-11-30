@@ -1,0 +1,13 @@
+{
+  "Authorize application": "Authorize application",
+  "Loading": "Loading",
+  "Authorization failed. Start sign-in again from your application.": "Authorization failed. Start sign-in again from your application.",
+  "Requested permissions": "Requested permissions",
+  "Continue": "Continue",
+  "Cancel": "Cancel",
+  "The authorization request has expired.": "The authorization request has expired.",
+  "Sign out of applications?": "Sign out of applications?",
+  "Sign out": "Sign out",
+  "Signed out": "Signed out",
+  "Authorization request failed.": "Authorization request failed."
+}

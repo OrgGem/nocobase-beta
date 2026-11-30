@@ -1,0 +1,20 @@
+{
+  "name": "plugin-idp-oidc-provider",
+  "displayName": "OpenID Connect provider",
+  "displayName.zh-CN": "OpenID Connect 身份提供方",
+  "description": "Use NocoBase accounts as an OpenID Connect identity provider.",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "main": "dist/server/index.js",
+  "keywords": ["Authentication", "OIDC"],
+  "files": ["dist", "client.js", "client-v2.js", "server.js"],
+  "nocobase": { "supportedVersions": [">=2.2.52 <3"], "editionLevel": 1 },
+  "dependencies": { "oidc-provider": "9.12.2", "jose": "^6.2.1", "light-my-request": "^6.6.0" },
+  "peerDependencies": {
+    "@nocobase/client": "2.x",
+    "@nocobase/client-v2": "2.x",
+    "@nocobase/flow-engine": "2.x",
+    "@nocobase/plugin-auth": "2.x",
+    "@nocobase/server": "2.x"
+  }
+}

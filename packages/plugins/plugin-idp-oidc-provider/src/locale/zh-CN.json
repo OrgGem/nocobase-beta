@@ -1,0 +1,13 @@
+{
+  "Authorize application": "授权应用",
+  "Loading": "加载中",
+  "Authorization failed. Start sign-in again from your application.": "授权失败。请从您的应用重新登录。",
+  "Requested permissions": "请求的权限",
+  "Continue": "继续",
+  "Cancel": "取消",
+  "The authorization request has expired.": "授权请求已过期。",
+  "Sign out of applications?": "退出应用？",
+  "Sign out": "退出登录",
+  "Signed out": "已退出登录",
+  "Authorization request failed.": "授权请求失败。"
+}

@@ -1,0 +1,13 @@
+{
+  "Authorize application": "Cấp quyền cho ứng dụng",
+  "Loading": "Đang tải",
+  "Authorization failed. Start sign-in again from your application.": "Không thể cấp quyền. Hãy bắt đầu đăng nhập lại từ ứng dụng của bạn.",
+  "Requested permissions": "Quyền được yêu cầu",
+  "Continue": "Tiếp tục",
+  "Cancel": "Hủy",
+  "The authorization request has expired.": "Yêu cầu cấp quyền đã hết hạn.",
+  "Sign out of applications?": "Đăng xuất khỏi các ứng dụng?",
+  "Sign out": "Đăng xuất",
+  "Signed out": "Đã đăng xuất",
+  "Authorization request failed.": "Yêu cầu cấp quyền thất bại."
+}
