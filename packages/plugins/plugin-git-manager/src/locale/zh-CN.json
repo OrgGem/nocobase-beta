@@ -89,6 +89,10 @@
   "Review new commits automatically": "自动审查新提交",
   "Only applies to automatic merge request reviews": "仅适用于自动合并请求审查",
   "Edit the AI employee, model and prompt in the bound workflow": "在绑定的工作流中编辑 AI 员工、模型和提示词",
+  "Saving changes to AI employee, model, or post mode updates the bound workflow automatically": "保存对 AI 员工、模型或发布模式的更改会自动更新绑定的工作流",
+  "Flow updated. Check Git Review Workflows settings to activate the draft workflow revision.": "流程已更新。请在 Git 审查工作流设置中检查并启用草稿版本。",
+  "Select an LLM service first": "请先选择 LLM 服务",
+  "Please select a model": "请选择模型",
   "Reconfigure the workflow after changing post mode": "更改发布模式后请重新配置工作流",
   "Use the workflow approval task for this review": "请使用工作流审批任务处理此审查",
   "Open workflow": "打开工作流",
@@ -235,5 +239,11 @@
   "canceled": "已取消",
   "failed": "失败",
   "running": "运行中",
-  "No": "否"
+  "No": "否",
+  "Starter template": "审查模板",
+  "Quick": "快速",
+  "Full": "完整",
+  "Quick runs correctness + synthesis; Full adds security and change impact passes.": "快速模板执行正确性与汇总；完整模板额外包含安全性与变更影响审查。",
+  "Leave empty to default to the flow creator, or select specific approvers": "留空则默认使用流程创建人，或选择指定的审批人",
+  "Flow created. Check Git Review Workflows settings to complete workflow activation.": "流程已创建。请在 Git 审查工作流设置中检查并完成工作流启用。"
 }

@@ -13,6 +13,21 @@ export default defineCollection({
   fields: [
     { type: 'bigInt', name: 'workflowId' },
     { type: 'string', name: 'workflowKey' },
+    {
+      type: 'string',
+      name: 'template',
+      interface: 'select',
+      uiSchema: {
+        title: 'Starter template',
+        type: 'string',
+        'x-component': 'Select',
+        enum: [
+          { value: 'quick', label: 'Quick' },
+          { value: 'full', label: 'Full' },
+        ],
+      },
+    },
+    { type: 'json', name: 'approverIds' },
     { type: 'boolean', name: 'reviewOnNewCommits', defaultValue: false },
     {
       type: 'string',

@@ -58,6 +58,7 @@
   "View Diff": "View Diff",
   "File Content": "File Content",
   "Edit": "Edit",
+  "Delete": "Delete",
   "Deleted": "Deleted",
   "Repository updated": "Repository updated",
   "Repository added": "Repository added",
@@ -114,6 +115,8 @@
   "Override flow LLM service": "Override flow LLM service",
   "Model (optional)": "Model (optional)",
   "Override LLM model": "Override LLM model",
+  "Select an LLM service first": "Select an LLM service first",
+  "Please select a model": "Please select a model",
   "Trigger Mode": "Trigger Mode",
   "Manual": "Manual",
   "On Merge Request Created (Phase 2)": "On Merge Request Created (Phase 2)",
@@ -335,6 +338,8 @@
   "Review new commits automatically": "Review new commits automatically",
   "Only applies to automatic merge request reviews": "Only applies to automatic merge request reviews",
   "Edit the AI employee, model and prompt in the bound workflow": "Edit the AI employee, model and prompt in the bound workflow",
+  "Saving changes to AI employee, model, or post mode updates the bound workflow automatically": "Saving changes to AI employee, model, or post mode updates the bound workflow automatically",
+  "Flow updated. Check Git Review Workflows settings to activate the draft workflow revision.": "Flow updated. Check Git Review Workflows settings to activate the draft workflow revision.",
   "Reconfigure the workflow after changing post mode": "Reconfigure the workflow after changing post mode",
   "Use the workflow approval task for this review": "Use the workflow approval task for this review",
   "Open workflow": "Open workflow",
@@ -478,5 +483,11 @@
   "canceled": "Canceled",
   "failed": "Failed",
   "running": "Running",
-  "No": "No"
+  "No": "No",
+  "Starter template": "Starter template",
+  "Quick": "Quick",
+  "Full": "Full",
+  "Quick runs correctness + synthesis; Full adds security and change impact passes.": "Quick runs correctness + synthesis; Full adds security and change impact passes.",
+  "Leave empty to default to the flow creator, or select specific approvers": "Leave empty to default to the flow creator, or select specific approvers",
+  "Flow created. Check Git Review Workflows settings to complete workflow activation.": "Flow created. Check Git Review Workflows settings to complete workflow activation."
 }

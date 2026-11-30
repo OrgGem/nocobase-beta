@@ -58,6 +58,7 @@
   "View Diff": "Xem khác biệt",
   "File Content": "Nội dung tệp",
   "Edit": "Sửa",
+  "Delete": "Xóa",
   "Deleted": "Đã xóa",
   "Repository updated": "Đã cập nhật kho",
   "Repository added": "Đã thêm kho",
@@ -114,6 +115,8 @@
   "Override flow LLM service": "Ghi đè dịch vụ LLM của luồng",
   "Model (optional)": "Mô hình (tùy chọn)",
   "Override LLM model": "Ghi đè mô hình LLM",
+  "Select an LLM service first": "Chọn dịch vụ LLM trước",
+  "Please select a model": "Vui lòng chọn mô hình",
   "Trigger Mode": "Chế độ kích hoạt",
   "Manual": "Thủ công",
   "On Merge Request Created (Phase 2)": "Khi Merge Request được tạo (Giai đoạn 2)",
@@ -323,6 +326,8 @@
   "Review new commits automatically": "Tự động đánh giá commit mới",
   "Only applies to automatic merge request reviews": "Chỉ áp dụng cho đánh giá yêu cầu hợp nhất tự động",
   "Edit the AI employee, model and prompt in the bound workflow": "Chỉnh sửa cấu hình AI, mô hình và prompt trong workflow đã liên kết",
+  "Saving changes to AI employee, model, or post mode updates the bound workflow automatically": "Khi lưu thay đổi AI employee, mô hình hoặc chế độ đăng, workflow đã liên kết sẽ tự động được cập nhật",
+  "Flow updated. Check Git Review Workflows settings to activate the draft workflow revision.": "Đã cập nhật luồng. Hãy kiểm tra phần thiết lập Luồng đánh giá Git để kích hoạt phiên bản workflow nháp.",
   "Reconfigure the workflow after changing post mode": "Cấu hình lại workflow sau khi thay đổi chế độ đăng",
   "Use the workflow approval task for this review": "Sử dụng tác vụ phê duyệt trong workflow cho lần đánh giá này",
   "Open workflow": "Mở workflow",
@@ -466,5 +471,11 @@
   "canceled": "Đã hủy",
   "failed": "Thất bại",
   "running": "Đang chạy",
-  "No": "Không"
+  "No": "Không",
+  "Starter template": "Mẫu quy trình review",
+  "Quick": "Nhanh (Quick)",
+  "Full": "Đầy đủ (Full)",
+  "Quick runs correctness + synthesis; Full adds security and change impact passes.": "Quick chạy kiểm tra tính đúng đắn + tổng hợp; Full bổ sung bước kiểm tra bảo mật và đánh giá tác động thay đổi.",
+  "Leave empty to default to the flow creator, or select specific approvers": "Để trống để mặc định là người tạo luồng, hoặc chọn người phê duyệt cụ thể",
+  "Flow created. Check Git Review Workflows settings to complete workflow activation.": "Đã tạo luồng. Vui lòng kiểm tra cấu hình Luồng đánh giá Git để hoàn tất kích hoạt workflow."
 }

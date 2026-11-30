@@ -204,15 +204,16 @@ export class PluginGitManagerServer extends Plugin {
 
     for (const action of ['list', 'get', 'create', 'update', 'destroy'] as const) {
       this.app.acl.allow('gitReviewFlows', action, (ctx: Context) => {
+        const acl = ctx.app?.acl ?? this.app.acl;
         const roles = ctx.state?.currentRoles;
-        if (!ctx.state?.currentUser?.id || !Array.isArray(roles)) return false;
+        if (!acl || !ctx.state?.currentUser?.id || !Array.isArray(roles)) return false;
         const gitAction = action === 'list' || action === 'get' ? 'fileContent' : 'triggerReview';
         return roles.some((role) => {
           if (typeof role !== 'string') return false;
-          const collection = ctx.app.acl.getRole(role)?.getResource('gitReviewFlows');
-          const permission = ctx.app.acl.can({ role, resource: 'gitReviewFlows', action });
+          const collection = acl.getRole(role)?.getResource('gitReviewFlows');
+          const permission = acl.can({ role, resource: 'gitReviewFlows', action });
           if (collection && !permission) return false;
-          return Boolean(ctx.app.acl.can({ role, resource: 'gitManager', action: gitAction }));
+          return Boolean(acl.can({ role, resource: 'gitManager', action: gitAction }));
         });
       });
     }
