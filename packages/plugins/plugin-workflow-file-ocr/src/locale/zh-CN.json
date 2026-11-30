@@ -3,5 +3,16 @@
   "File OCR": "文件 OCR",
   "Process an authenticated OCR request": "处理已授权的 OCR 请求",
   "OCR is unavailable. Check worker dependencies.": "OCR 不可用，请检查工作节点依赖。",
-  "OCR processing failed. Check the server logs and retry.": "OCR 处理失败，请检查服务器日志后重试。"
+  "OCR processing failed. Check the server logs and retry.": "OCR 处理失败，请检查服务器日志后重试。",
+  "Node I/O Contract": "节点输入/输出契约",
+  "Trigger Input": "触发器输入",
+  "fileOcrRequests record ID": "fileOcrRequests 记录 ID",
+  "Job Outputs": "任务输出",
+  "Trigger": "触发源",
+  "OCR Request ID": "OCR 请求 ID",
+  "Attachment ID": "附件 ID",
+  "Filename": "文件名",
+  "Page Count": "页数",
+  "Duration (ms)": "耗时 (ms)",
+  "Error Message": "错误信息"
 }

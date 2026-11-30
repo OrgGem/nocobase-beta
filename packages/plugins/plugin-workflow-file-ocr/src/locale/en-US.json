@@ -3,5 +3,16 @@
   "File OCR": "File OCR",
   "Process an authenticated OCR request": "Process an authenticated OCR request",
   "OCR is unavailable. Check worker dependencies.": "OCR is unavailable. Check worker dependencies.",
-  "OCR processing failed. Check the server logs and retry.": "OCR processing failed. Check the server logs and retry."
+  "OCR processing failed. Check the server logs and retry.": "OCR processing failed. Check the server logs and retry.",
+  "Node I/O Contract": "Node I/O Contract",
+  "Trigger Input": "Trigger Input",
+  "fileOcrRequests record ID": "fileOcrRequests record ID",
+  "Job Outputs": "Job Outputs",
+  "Trigger": "Trigger",
+  "OCR Request ID": "OCR Request ID",
+  "Attachment ID": "Attachment ID",
+  "Filename": "Filename",
+  "Page Count": "Page Count",
+  "Duration (ms)": "Duration (ms)",
+  "Error Message": "Error Message"
 }

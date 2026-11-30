@@ -3,7 +3,7 @@
   "displayName": "File OCR Workflows",
   "displayName.zh-CN": "\u6587\u4ef6 OCR \u5de5\u4f5c\u6d41",
   "description": "Native workflow execution for authenticated attachment OCR.",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [

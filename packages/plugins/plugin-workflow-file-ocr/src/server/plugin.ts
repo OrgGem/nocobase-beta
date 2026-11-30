@@ -46,6 +46,26 @@ export function byteLimit(max = 200 * 1024 * 1024) {
   });
 }
 
+interface OcrExecutionSummary {
+  requestId: ID;
+  attachmentId?: ID;
+  filename?: string;
+  size?: number | null;
+  pageCount?: number;
+  stage: string;
+  startedAtIso: string;
+  logs: string[];
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function formatErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  return String(error || 'OCR processing failed');
+}
+
 class FileOcrInstruction extends Instruction {
   constructor(
     workflow: WorkflowPlugin,
@@ -53,11 +73,37 @@ class FileOcrInstruction extends Instruction {
   ) {
     super(workflow);
   }
-  async run(_node: FlowNodeModel, _input: unknown, processor: Processor, options?: { signal?: AbortSignal }) {
-    const context = processor.execution.context as { data?: { id?: ID } };
-    const id = context?.data?.id;
-    if (id == null) return { status: JOB_STATUS.ERROR };
-    const job = processor.saveJob({ status: JOB_STATUS.PENDING, nodeId: _node.id, nodeKey: _node.key });
+  async run(_node: FlowNodeModel, _input: unknown, processor: Processor, _options?: { signal?: AbortSignal }) {
+    const startedAt = Date.now();
+    const startedAtIso = nowIso();
+    const context = processor.execution.context as { data?: { id?: ID } | ID };
+    const id =
+      typeof context?.data === 'object' && context.data !== null ? context.data.id : (context?.data as ID | undefined);
+    if (id == null) {
+      const message = 'Missing fileOcrRequests id in workflow execution context';
+      return {
+        status: JOB_STATUS.ERROR,
+        result: {
+          error: message,
+          _input: { requestId: null },
+          _meta: { startedAt: startedAtIso, completedAt: nowIso(), durationMs: 0 },
+          _error: { code: 'OCR_REQUEST_MISSING', stage: 'resolve_input', message },
+        },
+        log: `[${startedAtIso}] [ERROR] ${message}`,
+      };
+    }
+    const initialLog = `[${startedAtIso}] [START] file-ocr queued (requestId=${String(id)})`;
+    const job = processor.saveJob({
+      status: JOB_STATUS.PENDING,
+      nodeId: _node.id,
+      nodeKey: _node.key,
+      result: {
+        requestId: id,
+        _input: { requestId: id },
+        _meta: { startedAt: startedAtIso },
+      },
+      log: initialLog,
+    });
     const abort = processor.createBackgroundAbortHandle();
     try {
       await processor.exit();
@@ -72,17 +118,57 @@ class FileOcrInstruction extends Instruction {
           processor.execution.id,
           processor.execution.workflowId,
           abort.signal,
-          async (error) => {
+          async (error, summary) => {
             if (error) processor.logger.error('OCR request failed', { requestId: id, error });
             const execution = await this.workflow.db
               .getRepository('executions')
               .findOne({ filterByTk: processor.execution.id });
             if (execution?.status !== 0) return;
+            const completedAtIso = nowIso();
+            const durationMs = Math.max(0, Date.now() - startedAt);
+            const errorMsg = error ? formatErrorMessage(error) : undefined;
+            const stage = summary?.stage ?? 'ocr';
+            const logs = summary?.logs?.length ? [...summary.logs] : [initialLog];
+            logs.push(
+              errorMsg
+                ? `[${completedAtIso}] [ERROR] stage=${stage} (${durationMs}ms): ${errorMsg}`
+                : `[${completedAtIso}] [RESOLVED] completed (${durationMs}ms) pages=${summary?.pageCount ?? 0}`,
+            );
             await this.workflow.db.getRepository('jobs').update({
               filter: { id: job.id, status: JOB_STATUS.PENDING },
               values: {
                 status: error ? JOB_STATUS.ERROR : JOB_STATUS.RESOLVED,
-                result: { requestId: id },
+                result: {
+                  requestId: id,
+                  ...(summary?.attachmentId != null ? { attachmentId: summary.attachmentId } : {}),
+                  ...(summary?.filename ? { filename: summary.filename } : {}),
+                  ...(summary?.pageCount != null ? { pageCount: summary.pageCount } : {}),
+                  durationMs,
+                  _input: {
+                    requestId: id,
+                    attachmentId: summary?.attachmentId ?? null,
+                    filename: summary?.filename ?? null,
+                    size: summary?.size ?? null,
+                  },
+                  ...(errorMsg
+                    ? {
+                        error: errorMsg,
+                        _error: { code: 'OCR_FAILED', stage, message: errorMsg },
+                      }
+                    : {
+                        _outputSummary: {
+                          attachmentId: summary?.attachmentId ?? null,
+                          filename: summary?.filename ?? null,
+                          pageCount: summary?.pageCount ?? 0,
+                        },
+                      }),
+                  _meta: {
+                    startedAt: summary?.startedAtIso ?? startedAtIso,
+                    completedAt: completedAtIso,
+                    durationMs,
+                  },
+                },
+                log: logs.join('\n'),
               },
             });
             const saved = await this.workflow.db.getRepository('jobs').findOne({ filterByTk: job.id });
@@ -234,18 +320,25 @@ export default class FileOcrPlugin extends Plugin {
     executionId: ID,
     workflowId: ID,
     signal?: AbortSignal,
-    complete?: (error?: unknown) => Promise<void>,
+    complete?: (error?: unknown, summary?: OcrExecutionSummary) => Promise<void>,
   ) {
     if (this.stopping) throw new Error('OCR worker is stopping');
+    const startedAtIso = nowIso();
+    const summary: OcrExecutionSummary = {
+      requestId: id,
+      stage: 'claim_request',
+      startedAtIso,
+      logs: [`[${startedAtIso}] [START] file-ocr started (requestId=${String(id)})`],
+    };
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
     const timer = setTimeout(abort, TIMEOUT);
-    const work = this.run(id, executionId, workflowId, controller.signal).then(
-      () => complete?.(),
+    const work = this.run(id, executionId, workflowId, controller.signal, summary).then(
+      () => complete?.(undefined, summary),
       (error: unknown) => {
-        if (complete) return complete(error);
+        if (complete) return complete(error, summary);
         throw error;
       },
     );
@@ -259,7 +352,7 @@ export default class FileOcrPlugin extends Plugin {
     }
   }
 
-  private async run(id: ID, executionId: ID, workflowId: ID, signal: AbortSignal) {
+  private async run(id: ID, executionId: ID, workflowId: ID, signal: AbortSignal, summary: OcrExecutionSummary) {
     const requests = this.db.getRepository('fileOcrRequests');
     const claimed = await this.db.sequelize.transaction(async (transaction) => {
       const request = await requests.findOne({ filterByTk: id, transaction, lock: transaction.LOCK.UPDATE });
@@ -268,9 +361,12 @@ export default class FileOcrPlugin extends Plugin {
       return request;
     });
     if (!claimed) throw new Error('OCR request is already owned or not bound to this workflow');
+    summary.attachmentId = claimed.attachmentId as ID;
+    summary.logs.push(`[${nowIso()}] [CLAIM] claimed request attachmentId=${String(claimed.attachmentId)}`);
     let directory: string | undefined;
     let release: (() => void | Promise<void>) | undefined;
     try {
+      summary.stage = 'acquire_capacity';
       // One OCR process per application across cluster nodes. Waiting is bounded by the execution deadline.
       while (!release) {
         signal.throwIfAborted();
@@ -282,19 +378,32 @@ export default class FileOcrPlugin extends Plugin {
         }
       }
       signal.throwIfAborted();
+      summary.stage = 'check_dependencies';
       await this.checkDependencies(signal);
+      summary.stage = 'load_attachment';
       const file = await this.db.getRepository('attachments').findOne({ filterByTk: claimed.attachmentId });
       if (!file || sourceVersion(file) !== claimed.source) throw new Error('OCR source changed');
+      summary.filename = String(file.filename || '');
+      summary.size = typeof file.size === 'number' ? file.size : null;
+      summary.logs.push(
+        `[${nowIso()}] [DOWNLOAD] streaming attachment "${summary.filename}" (size=${summary.size ?? 'unknown'})`,
+      );
       directory = await fs.mkdtemp(path.join(os.tmpdir(), 'workflow-file-ocr-'));
       const target = path.join(
         directory,
         String(file.filename).toLowerCase().endsWith('.pdf') ? 'input.pdf' : 'input.image',
       );
+      summary.stage = 'download_file';
       const manager = this.app.pm.get<PluginFileManagerServer>('file-manager');
       const { stream } = await openStream(manager, file as AttachmentModel, signal);
       await pipeline(stream, byteLimit(), createWriteStream(target), { signal });
+      summary.stage = 'run_ocr';
+      summary.logs.push(`[${nowIso()}] [OCR] executing Tesseract OCR`);
       const result = await new TesseractRunner().runOcr(target, claimed.attachmentId, signal);
+      const pages = (result as { pages?: unknown[] } | null)?.pages;
+      summary.pageCount = Array.isArray(pages) ? pages.length : 0;
       signal.throwIfAborted();
+      summary.stage = 'settle';
       if (!(await this.settle(id, executionId, result))) throw new Error('OCR source or execution changed');
     } catch (error) {
       await this.settle(id, executionId, null);
@@ -372,11 +481,34 @@ export default class FileOcrPlugin extends Plugin {
           .getRepository('jobs')
           .findOne({ filter: { executionId: request.executionId, nodeId: node.id }, sort: ['-id'] });
         if (!job) continue;
-        if (job.status === JOB_STATUS.PENDING)
+        if (job.status === JOB_STATUS.PENDING) {
+          const completed = request.state === 'completed';
+          const settledAtIso = nowIso();
+          const reconcileError = completed
+            ? undefined
+            : `OCR request ended in state "${String(request.state)}" during reconciliation`;
           await job.update({
-            status: request.state === 'completed' ? JOB_STATUS.RESOLVED : JOB_STATUS.ERROR,
-            result: { requestId: request.id },
+            status: completed ? JOB_STATUS.RESOLVED : JOB_STATUS.ERROR,
+            result: {
+              requestId: request.id,
+              ...(request.attachmentId != null ? { attachmentId: request.attachmentId } : {}),
+              _input: { requestId: request.id, attachmentId: request.attachmentId ?? null },
+              ...(reconcileError
+                ? {
+                    error: reconcileError,
+                    _error: { code: 'OCR_RECONCILED_FAILED', stage: 'reconcile', message: reconcileError },
+                  }
+                : { _outputSummary: { attachmentId: request.attachmentId ?? null, reconciled: true } }),
+              _meta: { completedAt: settledAtIso, reconciled: true },
+            },
+            log: [
+              typeof job.log === 'string' && job.log ? job.log : null,
+              `[${settledAtIso}] [RECONCILE] settled from request state=${String(request.state)}`,
+            ]
+              .filter(Boolean)
+              .join('\n'),
           });
+        }
         await this.workflow.resume(job);
       } else if (Date.now() - new Date(request.createdAt).getTime() > 60_000) {
         const revision = (await this.db

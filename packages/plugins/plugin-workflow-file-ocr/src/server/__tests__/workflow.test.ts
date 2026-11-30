@@ -125,7 +125,18 @@ it('runs through the native collection trigger and persists a real workflow job'
     await vi.waitFor(async () => {
       const jobs = await app.db.getRepository('jobs').find({ filter: { executionId: request.executionId } });
       expect(jobs).toHaveLength(1);
-      expect(jobs[0].result).toEqual({ requestId: request.id });
+      expect(jobs[0].result).toMatchObject({
+        requestId: request.id,
+        attachmentId: attachment.id,
+        filename: 'native.png',
+        pageCount: 1,
+        _outputSummary: {
+          attachmentId: attachment.id,
+          filename: 'native.png',
+          pageCount: 1,
+        },
+      });
+      expect(jobs[0].log).toContain('[RESOLVED]');
     });
     await vi.waitFor(() => expect(resume).toHaveBeenCalledOnce());
     resume.mockRestore();
