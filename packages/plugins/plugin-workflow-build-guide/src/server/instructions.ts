@@ -293,6 +293,32 @@ async function claimStep(
   });
 }
 
+type FailureDiagnostics = {
+  stage: string;
+  error?: unknown;
+  input?: PlainRecord;
+  details?: PlainRecord;
+  logs?: string[];
+  startedAt?: Date;
+};
+
+function redactSafeMessage(error: unknown, fallback: string): string {
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : fallback;
+  const cleaned = raw
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]')
+    .replace(/((?:api[_-]?key|token|secret|password|key)\s*[:=]\s*)[^\s,&"']+/gi, '$1[REDACTED]')
+    .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1[REDACTED]@')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 400);
+  return cleaned || fallback;
+}
+
+function logLine(stage: string, message: string): string {
+  return `${new Date().toISOString()} [${stage}] ${message}`;
+}
+
 async function savePrivateResult(
   workflow: WorkflowPlugin,
   run: WorkflowRun,
@@ -306,6 +332,7 @@ async function savePrivateResult(
   result: unknown,
   stage: string,
   progress?: number,
+  log?: string,
 ) {
   await withRunLock(workflow, run.id, async (transaction) => {
     const { run: current, space } = await assertCurrentOwner(workflow, run.id, processor.execution.id, transaction);
@@ -321,7 +348,7 @@ async function savePrivateResult(
     const [jobUpdated] = await workflow.db
       .getCollection('jobs')
       .model.update(
-        { status: JOB_STATUS.RESOLVED, result },
+        { status: JOB_STATUS.RESOLVED, result, ...(log !== undefined ? { log } : {}) },
         { where: { id: jobId, executionId: processor.execution.id, status: JOB_STATUS.PENDING }, transaction },
       );
     if (!jobUpdated) throw new Error('WORKFLOW_JOB_NOT_PENDING');
@@ -341,8 +368,19 @@ async function failRun(
   code: string,
   stepId?: ID,
   jobId?: ID,
+  diagnostics?: FailureDiagnostics,
 ) {
   const errorCode = ERROR_CODES.has(code) ? code : 'BUILD_FAILED';
+  const finishedAt = new Date();
+  const startedAt = diagnostics?.startedAt ?? finishedAt;
+  const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
+  const stageName = diagnostics?.stage ?? 'executing';
+  const safeMessage = redactSafeMessage(diagnostics?.error, errorCode);
+  const status = errorCode === 'UNKNOWN_OUTCOME' ? 'unknown' : 'failed';
+  const logEntries = [
+    ...(diagnostics?.logs ?? []),
+    `${finishedAt.toISOString()} [ERROR:${stageName}] code=${errorCode} message=${safeMessage}`,
+  ];
   await workflow.db.sequelize.transaction(async (transaction) => {
     const current = await workflow.db.getCollection('aiBuildGuideRuns').model.findOne({
       where: { id: run.id, executionId: String(executionId), status: 'running' },
@@ -353,31 +391,51 @@ async function failRun(
     if (stepId) {
       await workflow.db.getCollection('aiBuildGuideRunSteps').model.update(
         {
-          status: errorCode === 'UNKNOWN_OUTCOME' ? 'unknown' : 'failed',
+          status,
           errorCode,
-          finishedAt: new Date(),
+          finishedAt,
           ownerToken: null,
         },
         { where: { id: stepId, runId: run.id, executionId: String(executionId), status: 'running' }, transaction },
       );
     }
     if (jobId) {
-      await workflow.db
-        .getCollection('jobs')
-        .model.update(
-          { status: JOB_STATUS.ERROR, result: { runId: run.id, errorCode } },
-          { where: { id: jobId, executionId, status: JOB_STATUS.PENDING }, transaction },
-        );
+      await workflow.db.getCollection('jobs').model.update(
+        {
+          status: JOB_STATUS.ERROR,
+          result: {
+            runId: run.id,
+            spaceId: run.spaceId,
+            errorCode,
+            error: safeMessage,
+            ...(diagnostics?.input ? { _input: diagnostics.input } : {}),
+            _meta: {
+              phase: status,
+              startedAt: startedAt.toISOString(),
+              finishedAt: finishedAt.toISOString(),
+              durationMs,
+            },
+            _error: {
+              code: errorCode,
+              stage: stageName,
+              message: safeMessage,
+              ...(diagnostics?.details ? { details: diagnostics.details } : {}),
+            },
+          },
+          log: logEntries.join('\n'),
+        },
+        { where: { id: jobId, executionId, status: JOB_STATUS.PENDING }, transaction },
+      );
     }
-    const status = errorCode === 'UNKNOWN_OUTCOME' ? 'unknown' : 'failed';
     await current.update(
-      { status, stage: status, errorCode, finishedAt: status === 'failed' ? new Date() : null },
+      { status, stage: status, errorCode, finishedAt: status === 'failed' ? finishedAt : null },
       { transaction },
     );
+    const spaceLog = safeMessage && safeMessage !== errorCode ? `${errorCode}: ${safeMessage}` : errorCode;
     await workflow.db
       .getCollection('aiBuildGuideSpaces')
       .model.update(
-        { status: 'error', buildPhase: status, buildLog: errorCode, activeRunId: null, buildHeartbeatAt: new Date() },
+        { status: 'error', buildPhase: status, buildLog: spaceLog, activeRunId: null, buildHeartbeatAt: finishedAt },
         { where: { id: run.spaceId, activeRunId: run.id, buildRunId: run.id }, transaction },
       );
   });
@@ -579,15 +637,42 @@ async function publishRun(
       },
       { transaction },
     );
-    const [jobUpdated] = await workflow.db
-      .getCollection('jobs')
-      .model.update(
-        { status: JOB_STATUS.RESOLVED, result: { runId: run.id, stage: 'completed', pageCount: chapters.length } },
-        { where: { id: jobId, executionId: processor.execution.id, status: JOB_STATUS.PENDING }, transaction },
-      );
+    const finishedAt = new Date();
+    const publishedSlugs = chapters.map((chapter) => String(chapter.slug ?? ''));
+    const publishLog = logLine(
+      'PUBLISHED',
+      `Published ${chapters.length} chapters (replaced=${previousPages.length}, totalChars=${combinedMarkdown.length})`,
+    );
+    const [jobUpdated] = await workflow.db.getCollection('jobs').model.update(
+      {
+        status: JOB_STATUS.RESOLVED,
+        result: {
+          runId: run.id,
+          spaceId: run.spaceId,
+          stage: 'completed',
+          pageCount: chapters.length,
+          previousPageCountReplaced: previousPages.length,
+          totalMarkdownChars: combinedMarkdown.length,
+          publishedSlugs,
+          _input: { runId: run.id, spaceId: run.spaceId, expectedChapters: chapters.length },
+          _outputSummary: {
+            pageCount: chapters.length,
+            previousPageCountReplaced: previousPages.length,
+            totalMarkdownChars: combinedMarkdown.length,
+            publishedSlugs,
+          },
+          _meta: {
+            phase: 'completed',
+            finishedAt: finishedAt.toISOString(),
+          },
+        },
+        log: publishLog,
+      },
+      { where: { id: jobId, executionId: processor.execution.id, status: JOB_STATUS.PENDING }, transaction },
+    );
     if (!jobUpdated) throw new Error('WORKFLOW_JOB_NOT_PENDING');
     await step.update(
-      { status: 'completed', artifactKey: 'publish', finishedAt: new Date(), leaseExpiresAt: null },
+      { status: 'completed', artifactKey: 'publish', finishedAt, leaseExpiresAt: null },
       { transaction },
     );
     return workflow.db.getRepository('jobs').findOne({ filterByTk: jobId, transaction });
@@ -602,29 +687,52 @@ async function publishCheckpoint(
   stepId: ID,
   ownerToken: string,
 ) {
+  const startedAt = new Date();
+  const logs: string[] = [logLine('PUBLISH_START', `Validating chapter artifacts for runId=${run.id}`)];
+  let stage = 'load_plan';
   try {
     const planArtifact = await workflow.db.getRepository('aiBuildGuideRunArtifacts').findOne({
       filter: { runId: run.id, artifactKey: 'plan' },
     });
     const planPayload: unknown = planArtifact?.get('payload');
     const plan = readPlan(isRecord(planPayload) ? planPayload.plan : null);
-    const domain = guideDomain(workflow.app);
+    guideDomain(workflow.app);
     const keys = plan.chapters.map((_chapter, index) => chapterKey(index));
+    stage = 'verify_chapters';
     const savedArtifacts = (await workflow.db.getRepository('aiBuildGuideRunArtifacts').find({
       filter: { runId: run.id },
       appends: [],
     })) as unknown as Array<{ get: (field: string) => unknown }>;
+    const missingChapterKeys: string[] = [];
     const chapters = keys.map((key) => {
       const artifact = savedArtifacts.find((item) => modelValue(item, 'artifactKey') === `chapter:${key}`);
       const chapter: unknown = modelValue(artifact, 'payload');
-      return isRecord(chapter) && chapter.status === 'completed' ? chapter : null;
+      if (isRecord(chapter) && chapter.status === 'completed') return chapter;
+      missingChapterKeys.push(key);
+      return null;
     });
-    if (chapters.some((chapter) => !chapter)) throw new Error('INVALID_PLAN');
+    if (missingChapterKeys.length > 0) {
+      const err = new Error('INVALID_PLAN') as Error & { missingChapterKeys?: string[] };
+      err.missingChapterKeys = missingChapterKeys;
+      throw err;
+    }
+    stage = 'publish_pages';
     const job = await publishRun(workflow, run, processor, jobId, stepId, ownerToken, plan, chapters as PlainRecord[]);
     if (job) await resumeSavedJob(workflow, jobId, processor);
   } catch (error) {
     const code = error instanceof Error && error.message === 'INVALID_PLAN' ? 'INVALID_PLAN' : 'PUBLISH_FAILED';
-    await failRun(workflow, run, processor.execution.id, code, stepId, jobId);
+    const missingKeys =
+      isRecord(error) && Array.isArray(error.missingChapterKeys)
+        ? { missingChapterKeys: error.missingChapterKeys }
+        : undefined;
+    await failRun(workflow, run, processor.execution.id, code, stepId, jobId, {
+      stage,
+      error,
+      input: { runId: run.id, spaceId: run.spaceId },
+      details: missingKeys,
+      logs,
+      startedAt,
+    });
     await resumeSavedJob(workflow, jobId, processor);
   }
 }
@@ -644,25 +752,47 @@ async function resumeSavedJob(workflow: WorkflowPlugin, jobId: ID, processor?: P
 
 export class GuidePrepareInstruction extends Instruction {
   async run(_node: FlowNodeModel, input: unknown, processor: Processor) {
+    const startedAt = new Date();
     const run = await loadRun(this.workflow, processor);
     if (!(await claimRun(this.workflow, processor, run))) {
       await processor.exit();
       return;
     }
+    const startLog = logLine('START', `Claimed prepare step for runId=${run.id} spaceId=${run.spaceId}`);
     const job = processor.saveJob({
       status: JOB_STATUS.PENDING,
       nodeId: _node.id,
       nodeKey: _node.key,
       upstreamId: isRecord(input) && id(input.id) ? input.id : null,
-      result: { runId: run.id, stage: 'preparing' },
+      result: {
+        runId: run.id,
+        spaceId: run.spaceId,
+        stage: 'preparing',
+        _input: { runId: run.id, spaceId: run.spaceId },
+        _meta: { phase: 'preparing', startedAt: startedAt.toISOString() },
+      },
+      log: startLog,
     });
     const step = await claimStep(this.workflow, run, processor, 'prepare', job);
     if (step.kind === 'completed') {
-      job.set({ status: JOB_STATUS.RESOLVED, result: { runId: run.id, stage: 'preparing' } });
+      job.set({
+        status: JOB_STATUS.RESOLVED,
+        result: { runId: run.id, spaceId: run.spaceId, stage: 'preparing' },
+        log: `${startLog}\n${logLine('REUSED', 'Reused completed prepare checkpoint')}`,
+      });
       return job;
     }
     if (step.kind !== 'owned') {
-      job.set({ status: JOB_STATUS.ERROR, result: { runId: run.id, errorCode: 'BUILD_FAILED' } });
+      job.set({
+        status: JOB_STATUS.ERROR,
+        result: {
+          runId: run.id,
+          spaceId: run.spaceId,
+          errorCode: 'BUILD_FAILED',
+          _error: { code: 'BUILD_FAILED', stage: 'claim_step', message: 'Prepare step is already blocked or owned' },
+        },
+        log: `${startLog}\n${logLine('ERROR', 'Prepare step claim was blocked')}`,
+      });
       return job;
     }
     const existingInput = await this.workflow.db.getRepository('aiBuildGuideRunArtifacts').findOne({
@@ -671,10 +801,27 @@ export class GuidePrepareInstruction extends Instruction {
     const rawDescriptor: unknown = existingInput?.get('payload');
     if (!isRecord(rawDescriptor)) {
       await processor.exit();
-      await failRun(this.workflow, run, processor.execution.id, 'SOURCE_ACCESS_DENIED', step.stepId, job.id);
+      await failRun(this.workflow, run, processor.execution.id, 'SOURCE_ACCESS_DENIED', step.stepId, job.id, {
+        stage: 'load_descriptor',
+        error: new Error('Immutable input descriptor artifact is missing'),
+        input: { runId: run.id, spaceId: run.spaceId },
+        logs: [startLog],
+        startedAt,
+      });
       await resumeSavedJob(this.workflow, job.id, processor);
       return;
     }
+    const descriptorDocs = Array.isArray(rawDescriptor.documents) ? rawDescriptor.documents : [];
+    const safeInputSummary: PlainRecord = {
+      runId: run.id,
+      spaceId: run.spaceId,
+      llmService: typeof rawDescriptor.llmService === 'string' ? rawDescriptor.llmService : null,
+      model: typeof rawDescriptor.model === 'string' ? rawDescriptor.model : null,
+      outputFormat: typeof rawDescriptor.outputFormat === 'string' ? rawDescriptor.outputFormat : null,
+      targetChapterCount:
+        typeof rawDescriptor.targetChapterCount === 'number' ? rawDescriptor.targetChapterCount : null,
+      documentCount: descriptorDocs.length,
+    };
     await this.workflow.db.getRepository('aiBuildGuideRunSteps').update({
       filterByTk: step.stepId,
       values: { artifactKey: 'input' },
@@ -682,6 +829,7 @@ export class GuidePrepareInstruction extends Instruction {
     const abort = createRunAbortHandle(this.workflow, run.id, processor);
     await processor.exit();
     const finish = async () => {
+      const logs = [startLog, logLine('SNAPSHOT', `Materializing ${descriptorDocs.length} pinned source document(s)`)];
       try {
         const domain = guideDomain(this.workflow.app);
         const snapshot = await domain.materializeBuildGuideInputSnapshot(
@@ -697,6 +845,16 @@ export class GuidePrepareInstruction extends Instruction {
               { transaction },
             );
         });
+        const finishedAt = new Date();
+        const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
+        logs.push(
+          logLine(
+            'READY',
+            `Prepared snapshot sourceHash=${snapshot.sourceHash.slice(0, 12)} docs=${
+              descriptorDocs.length
+            } extractedChars=${snapshot.documentsText.length} in ${durationMs}ms`,
+          ),
+        );
         await savePrivateResult(
           this.workflow,
           run,
@@ -707,8 +865,35 @@ export class GuidePrepareInstruction extends Instruction {
           job.id,
           'prepare',
           { ready: true },
-          { runId: run.id, stage: 'preparing' },
+          {
+            runId: run.id,
+            spaceId: run.spaceId,
+            stage: 'preparing',
+            llmService: snapshot.llmService,
+            model: snapshot.model,
+            outputFormat: snapshot.outputFormat,
+            targetChapterCount: snapshot.targetChapterCount,
+            documentCount: descriptorDocs.length,
+            extractedTextChars: snapshot.documentsText.length,
+            sourceHash: snapshot.sourceHash,
+            durationMs,
+            _input: safeInputSummary,
+            _outputSummary: {
+              documentCount: descriptorDocs.length,
+              extractedTextChars: snapshot.documentsText.length,
+              sourceHash: snapshot.sourceHash,
+              targetChapterCount: snapshot.targetChapterCount,
+            },
+            _meta: {
+              phase: 'completed',
+              startedAt: startedAt.toISOString(),
+              finishedAt: finishedAt.toISOString(),
+              durationMs,
+            },
+          },
           'planning',
+          undefined,
+          logs.join('\n'),
         );
         await resumeSavedJob(this.workflow, job.id, processor);
       } catch (error) {
@@ -719,7 +904,13 @@ export class GuidePrepareInstruction extends Instruction {
             : sourceCode === 'SOURCE_NO_USABLE_TEXT'
               ? sourceCode
               : 'SOURCE_ACCESS_DENIED';
-        await failRun(this.workflow, run, processor.execution.id, code, step.stepId, job.id);
+        await failRun(this.workflow, run, processor.execution.id, code, step.stepId, job.id, {
+          stage: 'materialize_snapshot',
+          error,
+          input: safeInputSummary,
+          logs,
+          startedAt,
+        });
         await resumeSavedJob(this.workflow, job.id, processor);
       } finally {
         abort.dispose();
@@ -748,6 +939,7 @@ export class GuidePrepareInstruction extends Instruction {
 
 export class GuideLlmInstruction extends Instruction {
   async run(node: FlowNodeModel, input: unknown, processor: Processor) {
+    const startedAt = new Date();
     const run = await loadRun(this.workflow, processor);
     const mode = node.config.mode;
     if (mode !== 'plan' && mode !== 'chapter') throw new Error('Invalid managed LLM instruction mode');
@@ -756,30 +948,70 @@ export class GuideLlmInstruction extends Instruction {
     const requestedChapterKey = typeof chapterKeyValue === 'string' ? chapterKeyValue : null;
     if (mode === 'chapter' && !requestedChapterKey) throw new Error('Invalid chapter key');
     const stepKey = mode === 'plan' ? 'plan' : `chapter:${requestedChapterKey}`;
+    const startLog = logLine('START', `Claiming LLM step=${stepKey} mode=${mode} for runId=${run.id}`);
     const job = processor.saveJob({
       status: JOB_STATUS.PENDING,
       nodeId: node.id,
       nodeKey: node.key,
       upstreamId: isRecord(input) && id(input.id) ? input.id : null,
-      result: { runId: run.id, stage: mode, ...(requestedChapterKey ? { chapterKey: requestedChapterKey } : {}) },
+      result: {
+        runId: run.id,
+        spaceId: run.spaceId,
+        stage: mode,
+        ...(requestedChapterKey ? { chapterKey: requestedChapterKey } : {}),
+        _input: {
+          runId: run.id,
+          spaceId: run.spaceId,
+          mode,
+          ...(requestedChapterKey ? { chapterKey: requestedChapterKey } : {}),
+        },
+        _meta: { phase: mode, startedAt: startedAt.toISOString() },
+      },
+      log: startLog,
     });
     const claim = await claimStep(this.workflow, run, processor, stepKey, job);
     if (claim.kind === 'completed') {
       const result =
         mode === 'plan' && isRecord(claim.payload)
-          ? { runId: run.id, chapterKeys: claim.payload.chapterKeys }
-          : { runId: run.id, chapterKey: requestedChapterKey };
-      job.set({ status: JOB_STATUS.RESOLVED, result });
+          ? { runId: run.id, spaceId: run.spaceId, chapterKeys: claim.payload.chapterKeys }
+          : { runId: run.id, spaceId: run.spaceId, chapterKey: requestedChapterKey };
+      job.set({
+        status: JOB_STATUS.RESOLVED,
+        result,
+        log: `${startLog}\n${logLine('REUSED', `Reused completed checkpoint for ${stepKey}`)}`,
+      });
       return job;
     }
     if (claim.kind !== 'owned') {
-      job.set({ status: JOB_STATUS.ERROR, result: { runId: run.id, errorCode: 'UNKNOWN_OUTCOME' } });
+      job.set({
+        status: JOB_STATUS.ERROR,
+        result: {
+          runId: run.id,
+          spaceId: run.spaceId,
+          errorCode: 'UNKNOWN_OUTCOME',
+          _error: {
+            code: 'UNKNOWN_OUTCOME',
+            stage: 'claim_step',
+            message: `Step ${stepKey} is already blocked or owned`,
+          },
+        },
+        log: `${startLog}\n${logLine('ERROR', `Step ${stepKey} claim was blocked`)}`,
+      });
       await failRun(this.workflow, run, processor.execution.id, 'UNKNOWN_OUTCOME');
       return job;
     }
     const abort = createRunAbortHandle(this.workflow, run.id, processor);
     await processor.exit();
     const finish = async () => {
+      const logs = [startLog];
+      let stage = 'load_snapshot';
+      let safeInput: PlainRecord = {
+        runId: run.id,
+        spaceId: run.spaceId,
+        mode,
+        ...(requestedChapterKey ? { chapterKey: requestedChapterKey } : {}),
+      };
+      let errorDetails: PlainRecord | undefined;
       try {
         const domain = guideDomain(this.workflow.app);
         const inputArtifact = await this.workflow.db.getRepository('aiBuildGuideRunArtifacts').findOne({
@@ -787,14 +1019,34 @@ export class GuideLlmInstruction extends Instruction {
         });
         const snapshot = inputArtifact?.get('payload') as InputSnapshot | undefined;
         if (!snapshot || typeof snapshot.documentsText !== 'string') throw new Error('SOURCE_ACCESS_DENIED');
+        safeInput = {
+          ...safeInput,
+          llmService: snapshot.llmService,
+          model: snapshot.model,
+          targetChapterCount: snapshot.targetChapterCount,
+          sourceChars: snapshot.documentsText.length,
+        };
+        stage = 'init_provider';
         let provider: Provider;
         try {
           provider = (await domain.getLLMProvider(this.workflow.app, snapshot.llmService, snapshot.model)) as Provider;
-        } catch (_error) {
+        } catch (providerErr) {
+          errorDetails = {
+            llmService: snapshot.llmService,
+            model: snapshot.model,
+            providerReason: redactSafeMessage(providerErr, 'Provider initialization failed'),
+          };
           throw new Error('PROVIDER_UNAVAILABLE');
         }
         const promptSpace = { get: (key?: string) => (key ? snapshot[key as keyof InputSnapshot] : snapshot) };
         if (mode === 'plan') {
+          stage = 'invoke_plan_llm';
+          logs.push(
+            logLine(
+              'PLAN_LLM',
+              `Invoking ${snapshot.llmService}/${snapshot.model} targetChapters=${snapshot.targetChapterCount} sourceChars=${snapshot.documentsText.length}`,
+            ),
+          );
           const response = await provider.chatModel.invoke(
             [
               new SystemMessage(snapshot.systemPrompt),
@@ -805,14 +1057,23 @@ export class GuideLlmInstruction extends Instruction {
             { signal: abort.signal },
           );
           abort.throwIfAborted();
+          stage = 'normalize_plan';
           const plan = domain.normalizePlan(
             domain.toPlainText(isRecord(response) ? response.content : response),
             snapshot.title || 'User guide',
             snapshot.targetChapterCount,
           );
-          if (!plan.chapters.length || plan.chapters.length !== snapshot.targetChapterCount)
+          if (!plan.chapters.length || plan.chapters.length !== snapshot.targetChapterCount) {
+            errorDetails = {
+              expectedChapterCount: snapshot.targetChapterCount,
+              actualChapterCount: plan.chapters.length,
+            };
             throw new Error('INVALID_PLAN');
+          }
           const keys = plan.chapters.map((_chapter, index) => chapterKey(index));
+          const finishedAt = new Date();
+          const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
+          logs.push(logLine('PLAN_READY', `Generated outline with ${keys.length} chapter(s) in ${durationMs}ms`));
           await savePrivateResult(
             this.workflow,
             run,
@@ -823,15 +1084,37 @@ export class GuideLlmInstruction extends Instruction {
             job.id,
             'plan',
             { plan, chapterKeys: keys },
-            { runId: run.id, chapterKeys: keys },
+            {
+              runId: run.id,
+              spaceId: run.spaceId,
+              chapterKeys: keys,
+              chapterCount: keys.length,
+              llmService: snapshot.llmService,
+              model: snapshot.model,
+              durationMs,
+              _input: safeInput,
+              _outputSummary: {
+                chapterCount: keys.length,
+                chapterKeys: keys,
+                chapterTitles: plan.chapters.map((c) => c.title),
+              },
+              _meta: {
+                phase: 'completed',
+                startedAt: startedAt.toISOString(),
+                finishedAt: finishedAt.toISOString(),
+                durationMs,
+              },
+            },
             'writing_chapter',
             0,
+            logs.join('\n'),
           );
           await this.workflow.db.getRepository('aiBuildGuideRuns').update({
             filterByTk: run.id,
             values: { expectedCount: keys.length },
           });
         } else {
+          stage = 'load_plan_artifact';
           const planArtifact = await this.workflow.db.getRepository('aiBuildGuideRunArtifacts').findOne({
             filter: { runId: run.id, artifactKey: 'plan' },
           });
@@ -845,9 +1128,19 @@ export class GuideLlmInstruction extends Instruction {
             index >= plan.chapters.length ||
             requestedChapterKey !== chapterKeyFor(index)
           ) {
+            errorDetails = { requestedChapterKey, totalPlannedChapters: plan.chapters.length };
             throw new Error('INVALID_PLAN');
           }
           const chapter = plan.chapters[index];
+          stage = 'invoke_chapter_llm';
+          logs.push(
+            logLine(
+              'CHAPTER_LLM',
+              `Writing ${requestedChapterKey} (${index + 1}/${plan.chapters.length}) via ${snapshot.llmService}/${
+                snapshot.model
+              }`,
+            ),
+          );
           const markdown = await domain.buildPageMarkdown(
             provider,
             promptSpace,
@@ -857,6 +1150,7 @@ export class GuideLlmInstruction extends Instruction {
             { signal: abort.signal },
           );
           abort.throwIfAborted();
+          stage = 'render_html';
           const html = await domain.markdownToCleanHtml(markdown);
           const slug = domain.slugify(chapter.title, `chapter-${index + 1}`);
           const { metadata, searchText } = domain.createGuideSearchMetadata({
@@ -881,6 +1175,14 @@ export class GuideLlmInstruction extends Instruction {
           const completedCount = await this.workflow.db.getRepository('aiBuildGuideRunArtifacts').count({
             filter: { runId: run.id, artifactKey: { $like: 'chapter:%' } },
           });
+          const finishedAt = new Date();
+          const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
+          logs.push(
+            logLine(
+              'CHAPTER_READY',
+              `Completed ${requestedChapterKey} slug=${slug} markdownChars=${markdown.length} htmlChars=${html.length} in ${durationMs}ms`,
+            ),
+          );
           await savePrivateResult(
             this.workflow,
             run,
@@ -891,9 +1193,35 @@ export class GuideLlmInstruction extends Instruction {
             job.id,
             `chapter:${requestedChapterKey}`,
             payload,
-            { runId: run.id, chapterKey: requestedChapterKey },
+            {
+              runId: run.id,
+              spaceId: run.spaceId,
+              chapterKey: requestedChapterKey,
+              sort: index + 1,
+              title: chapter.title,
+              slug,
+              markdownChars: markdown.length,
+              htmlChars: html.length,
+              durationMs,
+              _input: { ...safeInput, chapterIndex: index + 1, totalChapters: plan.chapters.length },
+              _outputSummary: {
+                chapterKey: requestedChapterKey,
+                sort: index + 1,
+                title: chapter.title,
+                slug,
+                markdownChars: markdown.length,
+                htmlChars: html.length,
+              },
+              _meta: {
+                phase: 'completed',
+                startedAt: startedAt.toISOString(),
+                finishedAt: finishedAt.toISOString(),
+                durationMs,
+              },
+            },
             'writing_chapter',
             Number(completedCount) + 1,
+            logs.join('\n'),
           );
         }
         await resumeSavedJob(this.workflow, job.id, processor);
@@ -906,7 +1234,14 @@ export class GuideLlmInstruction extends Instruction {
               : error instanceof Error && error.message === 'SOURCE_ACCESS_DENIED'
                 ? 'SOURCE_ACCESS_DENIED'
                 : 'UNKNOWN_OUTCOME';
-        await failRun(this.workflow, run, processor.execution.id, code, claim.stepId, job.id);
+        await failRun(this.workflow, run, processor.execution.id, code, claim.stepId, job.id, {
+          stage,
+          error,
+          input: safeInput,
+          details: errorDetails,
+          logs,
+          startedAt,
+        });
         await resumeSavedJob(this.workflow, job.id, processor);
       } finally {
         abort.dispose();
@@ -993,21 +1328,43 @@ export class GuideLlmInstruction extends Instruction {
 
 export class GuidePublishInstruction extends Instruction {
   async run(node: FlowNodeModel, input: unknown, processor: Processor) {
+    const startedAt = new Date();
     const run = await loadRun(this.workflow, processor);
+    const startLog = logLine('START', `Claiming publish step for runId=${run.id} spaceId=${run.spaceId}`);
     const job = processor.saveJob({
       status: JOB_STATUS.PENDING,
       nodeId: node.id,
       nodeKey: node.key,
       upstreamId: isRecord(input) && id(input.id) ? input.id : null,
-      result: { runId: run.id, stage: 'publishing' },
+      result: {
+        runId: run.id,
+        spaceId: run.spaceId,
+        stage: 'publishing',
+        _input: { runId: run.id, spaceId: run.spaceId },
+        _meta: { phase: 'publishing', startedAt: startedAt.toISOString() },
+      },
+      log: startLog,
     });
     const claim = await claimStep(this.workflow, run, processor, 'publish', job);
     if (claim.kind === 'completed') {
-      job.set({ status: JOB_STATUS.RESOLVED, result: { runId: run.id, stage: 'completed' } });
+      job.set({
+        status: JOB_STATUS.RESOLVED,
+        result: { runId: run.id, spaceId: run.spaceId, stage: 'completed' },
+        log: `${startLog}\n${logLine('REUSED', 'Reused completed publish checkpoint')}`,
+      });
       return job;
     }
     if (claim.kind !== 'owned') {
-      job.set({ status: JOB_STATUS.ERROR, result: { runId: run.id, errorCode: 'PUBLISH_FAILED' } });
+      job.set({
+        status: JOB_STATUS.ERROR,
+        result: {
+          runId: run.id,
+          spaceId: run.spaceId,
+          errorCode: 'PUBLISH_FAILED',
+          _error: { code: 'PUBLISH_FAILED', stage: 'claim_step', message: 'Publish step claim was blocked' },
+        },
+        log: `${startLog}\n${logLine('ERROR', 'Publish step claim was blocked')}`,
+      });
       await failRun(this.workflow, run, processor.execution.id, 'PUBLISH_FAILED');
       return job;
     }

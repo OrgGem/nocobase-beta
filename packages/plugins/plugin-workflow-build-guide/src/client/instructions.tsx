@@ -2,47 +2,16 @@
 
 import React from 'react';
 import { FileTextOutlined, RobotOutlined, UploadOutlined } from '@ant-design/icons';
-import { Form, Select, Typography } from 'antd';
 import { Instruction } from '@nocobase/plugin-workflow/client';
-import { tExpr, useT } from '../client-v2/locale';
-
-function PrepareFields() {
-  const t = useT();
-  return (
-    <Typography.Paragraph>
-      {t('This managed step claims the build run and prepares its pinned source documents.')}
-    </Typography.Paragraph>
-  );
-}
-
-function LLMFields() {
-  const t = useT();
-  return (
-    <>
-      <Form.Item name={['config', 'mode']} label={t('Step mode')}>
-        <Select
-          disabled
-          options={[
-            { value: 'plan', label: t('Plan outline') },
-            { value: 'chapter', label: t('Write chapter') },
-          ]}
-        />
-      </Form.Item>
-      <Typography.Paragraph type="secondary">
-        {t('The AI provider, model, and prompts are managed in the Build Guide space settings.')}
-      </Typography.Paragraph>
-    </>
-  );
-}
-
-function PublishFields() {
-  const t = useT();
-  return (
-    <Typography.Paragraph>
-      {t('This managed step validates and publishes the complete guide for its current run.')}
-    </Typography.Paragraph>
-  );
-}
+import {
+  buildLlmVariableOptions,
+  buildPrepareVariableOptions,
+  buildPublishVariableOptions,
+  LLMFields,
+  PrepareFields,
+  PublishFields,
+} from '../client-v2/instructions';
+import { tExpr } from '../client-v2/locale';
 
 export class GuideBuildPrepareInstruction extends Instruction {
   type = 'guide-build-prepare';
@@ -57,7 +26,7 @@ export class GuideBuildPrepareInstruction extends Instruction {
   }
 
   useVariables({ key, title }: { key: string; title: string }) {
-    return { value: key, label: title };
+    return buildPrepareVariableOptions(key, title);
   }
 }
 
@@ -78,12 +47,8 @@ export class GuideBuildLLMInstruction extends Instruction {
     return false;
   }
 
-  useVariables({ key, title }: { key: string; title: string }) {
-    return {
-      value: key,
-      label: title,
-      children: [{ value: 'chapterKeys', label: tExpr('Chapter keys') }],
-    };
+  useVariables({ key, title, config }: { key: string; title: string; config?: { mode?: string } }) {
+    return buildLlmVariableOptions(key, title, config?.mode);
   }
 }
 
@@ -100,7 +65,7 @@ export class GuideBuildPublishInstruction extends Instruction {
   }
 
   useVariables({ key, title }: { key: string; title: string }) {
-    return { value: key, label: title };
+    return buildPublishVariableOptions(key, title);
   }
 }
 

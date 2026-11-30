@@ -17,7 +17,10 @@ import {
 vi.mock('@nocobase/client-v2', () => ({ useApp: () => ({ i18n: { t: (key: string) => key } }) }));
 const runtime = vi.hoisted(() => ({ Instruction: class V2Instruction {} }));
 
-vi.mock('@nocobase/plugin-workflow/client-v2', () => ({ Instruction: runtime.Instruction }));
+vi.mock('@nocobase/plugin-workflow/client-v2', () => ({
+  Instruction: runtime.Instruction,
+  NodeDefaultView: () => null,
+}));
 vi.mock('@ant-design/icons', () => ({
   FileTextOutlined: () => null,
   RobotOutlined: () => null,

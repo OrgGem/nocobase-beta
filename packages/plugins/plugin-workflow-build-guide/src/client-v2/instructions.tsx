@@ -1,28 +1,118 @@
-/**
- * This file is part of the NocoBase (R) project.
- * Copyright (c) 2020-2024 NocoBase Co., Ltd.
- * Authors: NocoBase Team.
- *
- * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
- * For more information, please refer to: https://www.nocobase.com/agreement.
- */
+// SPDX-License-Identifier: Apache-2.0
 
 import React from 'react';
 import { FileTextOutlined, RobotOutlined, UploadOutlined } from '@ant-design/icons';
-import { Form, Select, Typography } from 'antd';
-import { Instruction } from '@nocobase/plugin-workflow/client-v2';
+import { Alert, Descriptions, Form, Input, Select, Space, Tag, Typography } from 'antd';
+import { Instruction, NodeDefaultView, type CanvasNode } from '@nocobase/plugin-workflow/client-v2';
 import { tExpr, useT } from './locale';
 
-function PrepareFields() {
+function ContractTable({ inputs, outputs }: { inputs: Array<[string, string]>; outputs: Array<[string, string]> }) {
   const t = useT();
   return (
-    <Typography.Paragraph>
-      {t('This managed step claims the build run and prepares its pinned source documents.')}
-    </Typography.Paragraph>
+    <Descriptions bordered size="small" column={1} style={{ marginTop: 8 }}>
+      <Descriptions.Item label={t('Node inputs')}>
+        <Space size={[4, 4]} wrap>
+          {inputs.map(([name, labelKey]) => (
+            <Tag key={name}>
+              <code>{name}</code>: {t(labelKey)}
+            </Tag>
+          ))}
+        </Space>
+      </Descriptions.Item>
+      <Descriptions.Item label={t('Node outputs')}>
+        <Space size={[4, 4]} wrap>
+          {outputs.map(([name, labelKey]) => (
+            <Tag key={name} color="blue">
+              <code>{name}</code>: {t(labelKey)}
+            </Tag>
+          ))}
+        </Space>
+      </Descriptions.Item>
+    </Descriptions>
   );
 }
 
-function LLMFields() {
+const cardMetaStyle: React.CSSProperties = {
+  marginTop: 6,
+  display: 'flex',
+  flexWrap: 'wrap',
+  gap: 4,
+};
+
+function PrepareCard({ data }: { data: CanvasNode }) {
+  const t = useT();
+  return (
+    <NodeDefaultView
+      data={data}
+      cardExtra={
+        <div style={cardMetaStyle}>
+          <Tag bordered={false}>{t('Trigger: aiBuildGuideRuns')}</Tag>
+        </div>
+      }
+    />
+  );
+}
+
+function GuideLLMCard({ data }: { data: CanvasNode }) {
+  const t = useT();
+  const config = (data.config ?? {}) as { mode?: string; chapterKey?: string };
+  const isChapter = config.mode === 'chapter';
+  return (
+    <NodeDefaultView
+      data={data}
+      cardExtra={
+        <div style={cardMetaStyle}>
+          <Tag bordered={false} color={isChapter ? 'processing' : 'purple'}>
+            {isChapter ? t('Write chapter') : t('Plan outline')}
+          </Tag>
+        </div>
+      }
+    />
+  );
+}
+
+function PublishCard({ data }: { data: CanvasNode }) {
+  const t = useT();
+  return (
+    <NodeDefaultView
+      data={data}
+      cardExtra={
+        <div style={cardMetaStyle}>
+          <Tag bordered={false} color="green">
+            {t('Validate & publish pages')}
+          </Tag>
+        </div>
+      }
+    />
+  );
+}
+
+export function PrepareFields() {
+  const t = useT();
+  return (
+    <Space direction="vertical" size="small" style={{ width: '100%' }}>
+      <Alert
+        type="info"
+        showIcon
+        message={t('This managed step claims the build run and prepares its pinned source documents.')}
+      />
+      <ContractTable
+        inputs={[
+          ['$context.data.id', 'Run ID'],
+          ['input artifact', 'Pinned source documents'],
+        ]}
+        outputs={[
+          ['sourceHash', 'Source hash'],
+          ['documentCount', 'Document count'],
+          ['extractedTextChars', 'Extracted characters'],
+          ['targetChapterCount', 'Target chapter count'],
+        ]}
+      />
+    </Space>
+  );
+}
+
+export function LLMFields() {
   const t = useT();
   return (
     <>
@@ -35,20 +125,110 @@ function LLMFields() {
           ]}
         />
       </Form.Item>
+      <Form.Item name={['config', 'chapterKey']} label={t('Chapter key')}>
+        <Input disabled />
+      </Form.Item>
       <Typography.Paragraph type="secondary">
         {t('The AI provider, model, and prompts are managed in the Build Guide space settings.')}
       </Typography.Paragraph>
+      <ContractTable
+        inputs={[
+          ['source-snapshot', 'Pinned source documents'],
+          ['llmService / model', 'Build Guide'],
+        ]}
+        outputs={[
+          ['chapterKeys', 'Chapter keys'],
+          ['chapterKey / slug', 'Chapter slug'],
+          ['markdownChars', 'Markdown length'],
+          ['durationMs', 'Duration (ms)'],
+        ]}
+      />
     </>
   );
 }
 
-function PublishFields() {
+export function PublishFields() {
   const t = useT();
   return (
-    <Typography.Paragraph>
-      {t('This managed step validates and publishes the complete guide for its current run.')}
-    </Typography.Paragraph>
+    <Space direction="vertical" size="small" style={{ width: '100%' }}>
+      <Alert
+        type="info"
+        showIcon
+        message={t('This managed step validates and publishes the complete guide for its current run.')}
+      />
+      <ContractTable
+        inputs={[
+          ['plan artifact', 'Plan outline'],
+          ['chapter:* artifacts', 'Write chapter'],
+        ]}
+        outputs={[
+          ['pageCount', 'Published page count'],
+          ['publishedSlugs', 'Published slugs'],
+          ['totalMarkdownChars', 'Markdown length'],
+        ]}
+      />
+    </Space>
   );
+}
+
+export function buildPrepareVariableOptions(key: string, title: string) {
+  return {
+    value: key,
+    label: title,
+    children: [
+      { value: 'runId', label: tExpr('Run ID') },
+      { value: 'spaceId', label: tExpr('Space ID') },
+      { value: 'sourceHash', label: tExpr('Source hash') },
+      { value: 'documentCount', label: tExpr('Document count') },
+      { value: 'extractedTextChars', label: tExpr('Extracted characters') },
+      { value: 'targetChapterCount', label: tExpr('Target chapter count') },
+      { value: 'durationMs', label: tExpr('Duration (ms)') },
+    ],
+  };
+}
+
+export function buildLlmVariableOptions(key: string, title: string, mode?: string) {
+  if (mode === 'chapter') {
+    return {
+      value: key,
+      label: title,
+      children: [
+        { value: 'runId', label: tExpr('Run ID') },
+        { value: 'spaceId', label: tExpr('Space ID') },
+        { value: 'chapterKey', label: tExpr('Chapter key') },
+        { value: 'title', label: tExpr('Chapter title') },
+        { value: 'slug', label: tExpr('Chapter slug') },
+        { value: 'markdownChars', label: tExpr('Markdown length') },
+        { value: 'durationMs', label: tExpr('Duration (ms)') },
+      ],
+    };
+  }
+  return {
+    value: key,
+    label: title,
+    children: [
+      { value: 'runId', label: tExpr('Run ID') },
+      { value: 'spaceId', label: tExpr('Space ID') },
+      { value: 'chapterKeys', label: tExpr('Chapter keys') },
+      { value: 'chapterCount', label: tExpr('Target chapter count') },
+      { value: 'durationMs', label: tExpr('Duration (ms)') },
+    ],
+  };
+}
+
+export function buildPublishVariableOptions(key: string, title: string) {
+  return {
+    value: key,
+    label: title,
+    children: [
+      { value: 'runId', label: tExpr('Run ID') },
+      { value: 'spaceId', label: tExpr('Space ID') },
+      { value: 'stage', label: tExpr('Publish guide') },
+      { value: 'pageCount', label: tExpr('Published page count') },
+      { value: 'totalMarkdownChars', label: tExpr('Markdown length') },
+      { value: 'publishedSlugs', label: tExpr('Published slugs') },
+    ],
+  };
 }
 
 export class GuideBuildPrepareInstruction extends Instruction {
@@ -57,6 +237,7 @@ export class GuideBuildPrepareInstruction extends Instruction {
   description = tExpr('Claim the run and load its pinned source documents.');
   group = 'workflow-build-guide';
   icon = (<FileTextOutlined />);
+  ComponentLoader: Instruction['ComponentLoader'] = async () => ({ default: PrepareCard });
   FieldsetLoader = async () => ({ default: PrepareFields });
 
   isAvailable() {
@@ -64,7 +245,7 @@ export class GuideBuildPrepareInstruction extends Instruction {
   }
 
   useVariables({ key, title }: { key: string; title: string }) {
-    return { value: key, label: title };
+    return buildPrepareVariableOptions(key, title);
   }
 }
 
@@ -75,6 +256,7 @@ export class GuideBuildLLMInstruction extends Instruction {
   group = 'workflow-build-guide';
   async = true;
   icon = (<RobotOutlined />);
+  ComponentLoader: Instruction['ComponentLoader'] = async () => ({ default: GuideLLMCard });
   FieldsetLoader = async () => ({ default: LLMFields });
 
   createDefaultConfig() {
@@ -85,12 +267,8 @@ export class GuideBuildLLMInstruction extends Instruction {
     return false;
   }
 
-  useVariables({ key, title }: { key: string; title: string }) {
-    return {
-      value: key,
-      label: title,
-      children: [{ value: 'chapterKeys', label: tExpr('Chapter keys') }],
-    };
+  useVariables({ key, title, config }: { key: string; title: string; config?: { mode?: string } }) {
+    return buildLlmVariableOptions(key, title, config?.mode);
   }
 }
 
@@ -100,6 +278,7 @@ export class GuideBuildPublishInstruction extends Instruction {
   description = tExpr('Validate and publish the complete guide.');
   group = 'workflow-build-guide';
   icon = (<UploadOutlined />);
+  ComponentLoader: Instruction['ComponentLoader'] = async () => ({ default: PublishCard });
   FieldsetLoader = async () => ({ default: PublishFields });
 
   isAvailable() {
@@ -107,7 +286,7 @@ export class GuideBuildPublishInstruction extends Instruction {
   }
 
   useVariables({ key, title }: { key: string; title: string }) {
-    return { value: key, label: title };
+    return buildPublishVariableOptions(key, title);
   }
 }
 

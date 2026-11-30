@@ -20,15 +20,23 @@ vi.mock('@nocobase/client-v2', () => ({
   useApp: () => ({ i18n: { t: (key: string) => key } }),
 }));
 vi.mock('@nocobase/plugin-workflow/client', () => ({ Instruction: runtimes.V1Instruction }));
-vi.mock('@nocobase/plugin-workflow/client-v2', () => ({ Instruction: runtimes.V2Instruction }));
+vi.mock('@nocobase/plugin-workflow/client-v2', () => ({
+  Instruction: runtimes.V2Instruction,
+  NodeDefaultView: () => null,
+}));
 vi.mock('@ant-design/icons', () => ({
   FileTextOutlined: () => null,
   RobotOutlined: () => null,
   UploadOutlined: () => null,
 }));
 vi.mock('antd', () => ({
+  Alert: () => null,
+  Descriptions: Object.assign(() => null, { Item: () => null }),
   Form: { Item: () => null },
+  Input: () => null,
   Select: () => null,
+  Space: () => null,
+  Tag: () => null,
   Typography: { Paragraph: () => null },
 }));
 
