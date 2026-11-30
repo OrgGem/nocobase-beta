@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React from 'react';
+
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import * as ClientV2 from '@nocobase/client-v2';
@@ -65,7 +66,7 @@ function makeToolbar(className: string, includeSearch = true) {
   return toolbar;
 }
 
-function attachRoot(runtime: ChatBoxRuntime, root: HTMLElement) {
+function attachRoot(runtime: ChatBoxRuntime, root: HTMLDivElement) {
   runtime.chatBoxModel.setChatBoxRef({ current: root });
 }
 
@@ -93,7 +94,7 @@ function setRuntimeCalls(
       content: {
         content: '',
         messageId,
-        metadata: { interruptId: `interrupt-${sessionId}` },
+        metadata: { model: 'test', provider: 'test', ...{ interruptId: `interrupt-${sessionId}` } },
         ...(from ? { from } : {}),
         tool_calls: calls.map((call) => ({ ...call })),
       },
@@ -287,17 +288,73 @@ afterEach(() => {
 });
 
 describe('session automatic approval UI and native approval bridge', () => {
+  it('recovers a plain-text 400 message refresh through one GET, preserving scope and cancellation', async () => {
+    const saved = { data: [{ role: 'atlas', content: { messageId: 'saved', content: 'total=35' } }] };
+    app.apiMock.onPost(/aiConversations:getMessages/).reply(400, 'Error');
+    app.apiMock.onGet(/aiConversations:getMessages/).reply(200, saved);
+    const view = render(<InterceptorScope requests={new AutoApprovalRequests()}>{null}</InterceptorScope>);
+    const controller = new AbortController();
+    const response = await app.apiClient
+      .resource('aiConversations')
+      .getMessages({ sessionId: 's', paginate: false, updateRead: true }, { signal: controller.signal });
+    expect(response.data).toEqual(saved);
+    expect(app.apiMock.history.post).toHaveLength(1);
+    expect(app.apiMock.history.get).toHaveLength(1);
+    expect(app.apiMock.history.get[0].params).toEqual(app.apiMock.history.post[0].params);
+    expect(app.apiMock.history.get[0].signal).toBe(controller.signal);
+    expect(app.apiMock.history.get[0].data).toBeUndefined();
+    view.unmount();
+    await expect(app.apiClient.resource('aiConversations').getMessages({ sessionId: 's' })).rejects.toMatchObject({
+      response: { status: 400 },
+    });
+    expect(app.apiMock.history.get).toHaveLength(1);
+  });
+
+  it('does not retry validation errors, permission failures, or tool execution', async () => {
+    render(<InterceptorScope requests={new AutoApprovalRequests()}>{null}</InterceptorScope>);
+    app.apiMock.onPost(/aiConversations:getMessages/).replyOnce(400, { errors: [{ message: 'Invalid session' }] });
+    app.apiMock.onPost(/aiConversations:getMessages/).replyOnce(403, 'Forbidden');
+    app.apiMock.onPost(/aiConversations:resumeToolCall/).reply(400, 'Error');
+    await expect(app.apiClient.resource('aiConversations').getMessages({ sessionId: 's' })).rejects.toMatchObject({
+      response: { status: 400 },
+    });
+    await expect(app.apiClient.resource('aiConversations').getMessages({ sessionId: 's' })).rejects.toMatchObject({
+      response: { status: 403 },
+    });
+    await expect(
+      app.apiClient.request({ url: 'aiConversations:resumeToolCall', method: 'post', data: { sessionId: 's' } }),
+    ).rejects.toMatchObject({ response: { status: 400 } });
+    expect(app.apiMock.history.post).toHaveLength(3);
+    expect(app.apiMock.history.get).toHaveLength(0);
+  });
+
+  it('propagates a failed GET without another retry', async () => {
+    render(<InterceptorScope requests={new AutoApprovalRequests()}>{null}</InterceptorScope>);
+    app.apiMock.onPost(/aiConversations:getMessages/).reply(400, 'Error');
+    app.apiMock.onGet(/aiConversations:getMessages/).reply(400, 'Error');
+    await expect(app.apiClient.resource('aiConversations').getMessages({ sessionId: 's' })).rejects.toMatchObject({
+      response: { status: 400 },
+    });
+    expect(app.apiMock.history.post).toHaveLength(1);
+    expect(app.apiMock.history.get).toHaveLength(1);
+  });
+
   it('registers the provider from both client plugin entries', async () => {
     const use = vi.spyOn(app, 'use');
     const v2Manager = new AIManager();
-    vi.mocked(app.pm.get).mockReturnValue({ aiManager: v2Manager, toolsManager: { registerTools: vi.fn() } } as never);
+    const workflow = { getInstruction: vi.fn(() => ({})), registerInstruction: vi.fn(), registerTaskType: vi.fn() };
+    vi.mocked(app.pm.get).mockReturnValue({
+      ...workflow,
+      aiManager: v2Manager,
+      toolsManager: { registerTools: vi.fn() },
+    } as never);
     await new V2PluginAgentOrchestratorClient({}, app).load();
     expect(use).toHaveBeenCalledWith(AutoApprovalProvider);
     expect(v2Manager.getWorkContext('agent-auto-approval')?.menu?.Component).toBe(AutoApprovalMenu);
 
     const legacyUse = vi.fn();
     const legacyManager = new AIManager();
-    const legacyAIPlugin = { aiManager: legacyManager, toolsManager: { registerTools: vi.fn() } };
+    const legacyAIPlugin = { ...workflow, aiManager: legacyManager, toolsManager: { registerTools: vi.fn() } };
     const legacyApp = {
       use: legacyUse,
       pm: { get: vi.fn().mockReturnValue(legacyAIPlugin) },
@@ -305,6 +362,12 @@ describe('session automatic approval UI and native approval bridge', () => {
       eventBus: { addEventListener: vi.fn() },
       aiManager: legacyManager,
       apiClient: { auth: { getToken: () => '' } },
+      dataSourceManager: {
+        getDataSource: () => ({
+          collectionManager: { getCollection: vi.fn(() => ({})), addCollections: vi.fn() },
+          addReloadCallback: vi.fn(),
+        }),
+      },
     } as unknown as ConstructorParameters<typeof V1PluginAgentOrchestratorClient>[1];
     const legacyPlugin = Object.assign(Object.create(V1PluginAgentOrchestratorClient.prototype), {
       app: legacyApp,
@@ -1595,7 +1658,7 @@ describe('session automatic approval UI and native approval bridge', () => {
           content: {
             content: '',
             messageId,
-            metadata: { interruptId },
+            metadata: { model: 'test', provider: 'test', ...{ interruptId } },
             tool_calls: calls.map((call) => ({ ...call })),
           },
         },

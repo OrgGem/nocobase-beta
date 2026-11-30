@@ -4,6 +4,18 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { useApp } from '@nocobase/client-v2';
 import { observer } from '@nocobase/flow-engine';
 import type { ChatBoxRuntime } from '@nocobase/plugin-ai/client-v2';
+import { isAxiosError } from 'axios';
+
+function isRetryableMessageRefresh(error: unknown) {
+  return (
+    isAxiosError(error) &&
+    error.config?.url?.split('?')[0].split('/').pop() === 'aiConversations:getMessages' &&
+    error.config.method?.toLowerCase() === 'post' &&
+    error.response?.status === 400 &&
+    typeof error.response.data === 'string' &&
+    !error.config.signal?.aborted
+  );
+}
 
 export type ApprovalIdentity = { sessionId: string; messageId: string; toolCallId: string };
 export const approvalIdentityKey = (identity: ApprovalIdentity) => JSON.stringify(Object.values(identity));
@@ -229,6 +241,14 @@ export function useAutoApprovalInterceptor(requests: AutoApprovalRequests) {
       { identity: ApprovalIdentity; automatic: boolean; origin?: ChatBoxRuntime; runtimes: ChatBoxRuntime[] }
     >();
     const interceptor = apiClient.axios.interceptors.request.use((config) => {
+      if (config.url?.split('?')[0].split('/').pop() === 'aiConversations:getMessages' && config.method === 'post') {
+        const notificationConfig: typeof config & { skipNotify?: boolean | ((error: unknown) => boolean) } = config;
+        const skipNotify = notificationConfig.skipNotify;
+        notificationConfig.skipNotify = (error: unknown) =>
+          isRetryableMessageRefresh(error) ||
+          skipNotify === true ||
+          (typeof skipNotify === 'function' && skipNotify(error));
+      }
       if (!config.url?.split('?')[0].endsWith('aiConversations:updateUserDecision')) return config;
       const data = config.data;
       if (!data || typeof data !== 'object' || Array.isArray(data)) return config;
@@ -312,6 +332,16 @@ export function useAutoApprovalInterceptor(requests: AutoApprovalRequests) {
         return response;
       },
       (error) => {
+        // The HA gateway can reject the body-bearing message refresh with a plain-text 400.
+        // Retry this read once as GET; native chat still owns hydration, cancellation and errors.
+        const config = error?.config;
+        if (isRetryableMessageRefresh(error)) {
+          const headers = config.headers?.toJSON ? config.headers.toJSON() : { ...config.headers };
+          for (const key of Object.keys(headers)) {
+            if (['content-type', 'content-length'].includes(key.toLowerCase())) delete headers[key];
+          }
+          return apiClient.request({ ...config, method: 'get', data: undefined, headers });
+        }
         const request = error?.config && outgoing.get(error.config);
         if (request) {
           if (request.automatic) requests.reject(request.identity);
