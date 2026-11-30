@@ -1,9 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
+export interface DataSourceCapabilities {
+  supportsSql: boolean;
+  supportsIndexes: boolean;
+  supportsKeyset: boolean;
+  supportsAggregate: boolean;
+}
+
 export interface SqlDataSourceOption {
   key: string;
   displayName: string;
   dialect: string;
+  type?: string;
+  isSql?: boolean;
+  status?: string;
+  capabilities?: DataSourceCapabilities;
 }
 
 export interface CollectionFieldMeta {
@@ -60,6 +71,8 @@ export interface OverviewStatisticsResult {
   views?: unknown[];
   dataSources?: SqlDataSourceOption[];
   currentDataSource?: string;
+  isSql?: boolean;
+  capabilities?: DataSourceCapabilities;
 }
 
 export interface CollectionStatisticsResult {
@@ -115,7 +128,12 @@ export interface PaginationSettingsData {
 }
 
 export interface ApiRequest {
-  request(config: { url: string; method: string; data?: unknown }): Promise<unknown>;
+  request(config: {
+    url: string;
+    method: string;
+    data?: unknown;
+    responseType?: 'blob' | 'json' | 'text';
+  }): Promise<unknown>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

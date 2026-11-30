@@ -2,7 +2,7 @@
 
 import { useFlowContext } from '@nocobase/flow-engine';
 import { useRequest } from 'ahooks';
-import { Button, Card, Checkbox, Form, Input, Popconfirm, Select, Space, Table, Tag, message } from 'antd';
+import { Alert, Button, Card, Checkbox, Form, Input, Popconfirm, Select, Space, Table, Tag, message } from 'antd';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   createIndex,
@@ -21,6 +21,8 @@ import { useT } from '../locale';
 interface IndexesPaneProps {
   dataSource?: string;
   collections?: CollectionSummary[];
+  initialCollection?: string;
+  isSqlSupported?: boolean;
 }
 
 function buildSuggestedIndexName(tableName: string, columns: string[], unique: boolean): string {
@@ -30,7 +32,12 @@ function buildSuggestedIndexName(tableName: string, columns: string[], unique: b
   return raw.slice(0, 63);
 }
 
-export default function IndexesPane({ dataSource = 'main', collections }: IndexesPaneProps) {
+export default function IndexesPane({
+  dataSource = 'main',
+  collections,
+  initialCollection,
+  isSqlSupported = true,
+}: IndexesPaneProps) {
   const ctx = useFlowContext();
   const t = useT();
   const api = ctx.api;
@@ -91,6 +98,18 @@ export default function IndexesPane({ dataSource = 'main', collections }: Indexe
     setColumnOrders({});
     setUnique(false);
   }, [dataSource]);
+
+  useEffect(() => {
+    if (initialCollection && collectionList.length > 0) {
+      const target = collectionList.find(
+        (item) => item.name === initialCollection || item.tableName === initialCollection,
+      );
+      if (target) {
+        setSelectedCollectionName(target.name);
+        loadIndexes(target.tableName);
+      }
+    }
+  }, [initialCollection, collectionList, loadIndexes]);
 
   useEffect(() => {
     if (!nameTouched && selectedTableName) {
@@ -163,6 +182,12 @@ export default function IndexesPane({ dataSource = 'main', collections }: Indexe
       }
       return updated;
     });
+  }
+
+  if (!isSqlSupported) {
+    return (
+      <Alert type="info" showIcon message={t('SQL Index DDL management is only available for SQL data sources.')} />
+    );
   }
 
   return (

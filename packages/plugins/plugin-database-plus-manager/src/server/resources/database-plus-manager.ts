@@ -5,11 +5,12 @@ import type { Repository } from '@nocobase/database';
 import { ResourceOptions } from '@nocobase/resourcer';
 import { aggregate } from '../controllers/aggregate';
 import { addIndex, listIndexes, removeIndex } from '../controllers/indexes';
+import { logsActions } from '../controllers/logs';
 import { runSql } from '../controllers/sql-console';
 import { statistics } from '../controllers/statistics';
 import { findKeysetPage, supportsKeysetPagination } from '../services/keyset-repository';
 import { createCursor, parseCursor } from '../utils/cursor';
-import { getDialect, resolveDatabase } from '../utils/datasource';
+import { buildCollectionOverrideKey, getDialect, resolveDatabase } from '../utils/datasource';
 import { buildSeekFilter } from '../utils/keyset';
 import { hashFilter, normalizeSort } from '../utils/sort';
 
@@ -212,12 +213,20 @@ export async function cursorPaginationAction(ctx, next) {
 
   let requestedMode: PaginationMode;
   let fallbackLimit = DEFAULT_LIMIT;
+  const effectiveDsKey =
+    resolvedDs?.key ||
+    (typeof ctx.dataSource?.name === 'string' && ctx.dataSource.name
+      ? ctx.dataSource.name
+      : ctx.get?.('x-data-source')) ||
+    'main';
   if (isPaginationMode(params.paginationMode)) {
     requestedMode = params.paginationMode;
   } else {
-    const settings = await loadStoredPaginationSettings(ctx.db);
+    const settings = await loadStoredPaginationSettings(ctx.app?.db ?? ctx.db);
     fallbackLimit = settings.defaultLimit;
-    const configured = settings.collectionModes[collection] ?? settings.paginationMode;
+    const scopedKey = buildCollectionOverrideKey(effectiveDsKey, collection);
+    const configured =
+      settings.collectionModes[scopedKey] ?? settings.collectionModes[collection] ?? settings.paginationMode;
     requestedMode = configured === 'offset' && standalone ? 'cursor' : configured;
   }
 
@@ -375,6 +384,7 @@ const resource: ResourceOptions = {
     removeIndex,
     runSql,
     aggregate,
+    ...logsActions,
   },
 };
 

@@ -1,35 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { listSqlDataSources, resolveDatabase } from '../utils/datasource';
+import { listConnectedDataSources, resolveDataSource } from '../utils/datasource';
 import { readParam } from '../utils/params';
-import { getStats, getTableDefinition, getViews, listCollections, type StatsDatabase } from '../utils/stats';
+import {
+  getStats,
+  getTableDefinition,
+  getViews,
+  listCollections,
+  type CollectionsDatabase,
+  type StatsDatabase,
+} from '../utils/stats';
 
 export async function statistics(ctx, next) {
-  const { key, db } = resolveDatabase(ctx);
-  const statsDb = db as unknown as StatsDatabase;
-  const dataSources = listSqlDataSources(ctx);
+  const resolved = resolveDataSource(ctx);
+  const statsTarget = (resolved.db ?? resolved.collectionManager ?? {}) as unknown as StatsDatabase &
+    CollectionsDatabase;
+  const mainDb = (ctx.app?.db ?? ctx.db) as CollectionsDatabase | undefined;
+  const dataSources = await listConnectedDataSources(ctx);
   const collectionName = readParam<string>(ctx, 'collection')?.trim();
   const includeSystem = Boolean(readParam<unknown>(ctx, 'includeSystem', false));
   const exactParam = readParam<unknown>(ctx, 'exact', true);
   const exact = exactParam !== false && exactParam !== 'false';
 
   let views: unknown[] = [];
-  try {
-    views = (await getViews(statsDb)) ?? [];
-  } catch {
-    views = [];
+  if (resolved.isSql) {
+    try {
+      views = (await getViews(statsTarget)) ?? [];
+    } catch {
+      views = [];
+    }
   }
 
   if (collectionName) {
-    if (!db.getCollection(collectionName)) {
+    const exists =
+      typeof statsTarget.getCollection === 'function' ? Boolean(statsTarget.getCollection(collectionName)) : false;
+    if (!exists) {
       ctx.throw(400, `Collection "${collectionName}" does not exist`);
     }
-    const stats = await getStats(statsDb, collectionName, { exact });
+    const stats = await getStats(statsTarget, collectionName, { exact });
     let tableDefinition: unknown = null;
-    try {
-      tableDefinition = await getTableDefinition(statsDb, stats.tableName);
-    } catch {
-      tableDefinition = null;
+    if (resolved.isSql) {
+      try {
+        tableDefinition = await getTableDefinition(statsTarget, stats.tableName, stats.schema);
+      } catch {
+        tableDefinition = null;
+      }
     }
 
     ctx.body = {
@@ -37,15 +52,23 @@ export async function statistics(ctx, next) {
       tableDefinition,
       views,
       dataSources,
-      currentDataSource: key,
+      currentDataSource: resolved.key,
+      isSql: resolved.isSql,
+      capabilities: resolved.capabilities,
     };
   } else {
-    const collections = await listCollections(db, { includeSystem });
+    const collections = await listCollections(statsTarget, {
+      includeSystem,
+      dataSourceKey: resolved.key,
+      mainDb: mainDb ?? null,
+    });
     ctx.body = {
       collections,
       views,
       dataSources,
-      currentDataSource: key,
+      currentDataSource: resolved.key,
+      isSql: resolved.isSql,
+      capabilities: resolved.capabilities,
     };
   }
 

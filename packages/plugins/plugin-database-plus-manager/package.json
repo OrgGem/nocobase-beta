@@ -3,21 +3,24 @@
   "displayName": "Database Plus Manager",
   "displayName.zh-CN": "数据库增强管理器",
   "displayName.vi-VN": "Database Plus Manager",
-  "description": "Advanced database tooling: keyset/cursor pagination, collection statistics, index management, a read-only SQL console, and aggregate queries.",
-  "description.zh-CN": "数据库增强工具：键集/游标分页、数据表统计、索引管理、只读 SQL 控制台与聚合查询。",
-  "description.vi-VN": "Công cụ cơ sở dữ liệu nâng cao: phân trang keyset/cursor, thống kê bảng, quản lý chỉ mục, bảng điều khiển SQL chỉ đọc và truy vấn tổng hợp.",
-  "version": "1.1.0",
+  "description": "Advanced multi-datasource database tooling, streaming log console, slow SQL monitor, audit diff trail, request tracing, alerting, and AI diagnostics.",
+  "description.zh-CN": "多数据源数据库增强工具：键集/游标分页、数据表统计、索引管理、只读 SQL 控制台、聚合查询、实时日志控制台、慢 SQL 监控、操作审计 Diff、全链路追踪、告警与 AI 诊断。",
+  "description.vi-VN": "Công cụ cơ sở dữ liệu đa nguồn nâng cao: phân trang keyset/cursor, thống kê bảng, quản lý chỉ mục, SQL Console chỉ đọc, truy vấn tổng hợp, nhật ký thời gian thực, giám sát Slow SQL, kiểm toán Diff, truy vết request, cảnh báo và chẩn đoán AI.",
+  "version": "1.2.0",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [
     "Data model tools",
+    "Logging and monitoring",
     "nocobase",
     "plugin",
     "database",
     "pagination",
     "index",
     "sql",
-    "aggregate"
+    "aggregate",
+    "logs",
+    "audit"
   ],
   "publishConfig": {
     "access": "public"
@@ -33,14 +36,18 @@
     "client-v2.d.ts"
   ],
   "peerDependencies": {
+    "@ant-design/icons": "^5.0.0",
     "@nocobase/acl": "2.x",
     "@nocobase/client": "2.x",
     "@nocobase/client-v2": "2.x",
     "@nocobase/database": "2.x",
     "@nocobase/flow-engine": "2.x",
+    "@nocobase/logger": "2.x",
     "@nocobase/resourcer": "2.x",
     "@nocobase/server": "2.x",
     "ahooks": "*",
+    "antd": "5.x",
+    "react": "^18.x",
     "sequelize": "6.x"
   },
   "nocobase": {

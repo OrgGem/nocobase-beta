@@ -23,13 +23,18 @@ const LIMIT_OPTIONS = [10, 20, 50, 100, 200];
 interface PaginationSettingsProps {
   dataSource?: string;
   collections?: CollectionSummary[];
+  isSqlSupported?: boolean;
 }
 
 interface RowRecord {
   [key: string]: unknown;
 }
 
-export default function PaginationSettingsPage({ dataSource = 'main', collections }: PaginationSettingsProps) {
+export default function PaginationSettingsPage({
+  dataSource = 'main',
+  collections,
+  isSqlSupported = true,
+}: PaginationSettingsProps) {
   const ctx = useFlowContext();
   const t = useT();
   const [form] = Form.useForm<{ paginationMode: PaginationMode; defaultLimit?: number }>();
@@ -127,7 +132,8 @@ export default function PaginationSettingsPage({ dataSource = 'main', collection
   function addOverride() {
     if (!overrideCollection) return;
     setHasExtendedSettings(true);
-    setCollectionModes((prev) => ({ ...prev, [overrideCollection]: overrideMode }));
+    const scopedKey = dataSource && dataSource !== 'main' ? `${dataSource}:${overrideCollection}` : overrideCollection;
+    setCollectionModes((prev) => ({ ...prev, [scopedKey]: overrideMode }));
     setOverrideCollection(undefined);
   }
 
@@ -247,6 +253,16 @@ export default function PaginationSettingsPage({ dataSource = 'main', collection
       render: (value: unknown) => formatCellValue(value),
     }));
   }, [playPage]);
+
+  if (!isSqlSupported) {
+    return (
+      <Alert
+        type="info"
+        showIcon
+        message={t('Keyset and Cursor SQL pagination overrides apply to SQL data sources.')}
+      />
+    );
+  }
 
   return (
     <Space direction="vertical" size="large" style={{ width: '100%' }}>

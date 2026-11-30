@@ -24,6 +24,8 @@ interface Row {
 interface SqlConsolePaneProps {
   dataSource?: string;
   collections?: CollectionSummary[];
+  initialSql?: string;
+  isSqlSupported?: boolean;
 }
 
 const SQL_LIMIT_OPTIONS = [20, 50, 100, 200];
@@ -33,7 +35,12 @@ function quoteSqlIdentifier(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
 }
 
-export default function SqlConsolePane({ dataSource = 'main', collections }: SqlConsolePaneProps) {
+export default function SqlConsolePane({
+  dataSource = 'main',
+  collections,
+  initialSql,
+  isSqlSupported = true,
+}: SqlConsolePaneProps) {
   const ctx = useFlowContext();
   const t = useT();
   const api = ctx.api;
@@ -66,6 +73,12 @@ export default function SqlConsolePane({ dataSource = 'main', collections }: Sql
     setMeta(undefined);
     setError(undefined);
   }, [dataSource]);
+
+  useEffect(() => {
+    if (initialSql) {
+      setSql(initialSql);
+    }
+  }, [initialSql]);
 
   const selectedSummary = useMemo(
     () => collectionList.find((item) => item.name === helperCollection),
@@ -119,6 +132,18 @@ export default function SqlConsolePane({ dataSource = 'main', collections }: Sql
         : [],
     [rows],
   );
+
+  if (!isSqlSupported) {
+    return (
+      <Alert
+        type="info"
+        showIcon
+        message={t(
+          'Raw SQL Console is only available for SQL data sources. Switch to Statistics, Aggregate, or Logs & Audit for this non-SQL data source.',
+        )}
+      />
+    );
+  }
 
   return (
     <Space direction="vertical" size="large" style={{ width: '100%' }}>

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { NoPermissionError } from '@nocobase/acl';
-import { resolveDatabase } from '../utils/datasource';
+import { resolveDataSource } from '../utils/datasource';
 import { readParam } from '../utils/params';
 
 const ALLOWED_AGGREGATIONS = new Set(['count', 'sum', 'avg', 'min', 'max']);
@@ -128,12 +128,21 @@ export async function aggregate(ctx, next) {
     ctx.throw(400, 'A valid collection name is required');
   }
 
-  const { db, acl } = resolveDatabase(ctx);
-  const collectionDef = db.getCollection(collection) as CollectionModelLike | undefined;
+  const resolvedDs = resolveDataSource(ctx);
+  const collectionStore = resolvedDs.db ?? resolvedDs.collectionManager;
+  if (
+    !collectionStore ||
+    typeof collectionStore.getCollection !== 'function' ||
+    typeof collectionStore.getRepository !== 'function'
+  ) {
+    ctx.throw(400, `Data source "${resolvedDs.key}" does not support aggregate queries`);
+  }
+  const acl = resolvedDs.acl;
+  const collectionDef = collectionStore.getCollection(collection) as CollectionModelLike | undefined;
   if (!collectionDef) {
     ctx.throw(400, `Collection "${collection}" does not exist`);
   }
-  const repository = db.getRepository(collection) as QueryableRepository | undefined;
+  const repository = collectionStore.getRepository(collection) as QueryableRepository | undefined;
   if (!repository || typeof repository.query !== 'function') {
     ctx.throw(400, `Collection "${collection}" does not support aggregate queries`);
   }

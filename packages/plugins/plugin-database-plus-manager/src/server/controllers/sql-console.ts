@@ -21,12 +21,14 @@ export async function runSql(ctx, next) {
       type: QueryTypes.SELECT,
       transaction,
     });
-    const list = Array.isArray(rows) ? rows : [];
+    const all = Array.isArray(rows) ? rows : [];
+    // Defensive cap for statements limitRows cannot rewrite; never return more than the limit.
+    const list = all.slice(0, limit);
     ctx.body = {
       rows: list,
       rowCount: list.length,
       limit,
-      truncated: list.length >= limit,
+      truncated: all.length >= limit,
       dataSource: key,
     };
   } finally {

@@ -3,15 +3,29 @@
 import { resolve } from 'node:path';
 import { Plugin } from '@nocobase/server';
 import settings from './collections/database-plus-manager-settings';
+import { DPM_LOG_COLLECTION_LIST } from './collections/dpm-log-collections';
+import { logsActions, registerLogsRuntime, type LogsRuntimeServices } from './controllers/logs';
+import { createAuditLogMiddleware } from './middlewares/audit-log';
+import { SlowQueryMonitor } from './middlewares/slow-query';
 import {
   cursorPaginationAction,
   loadStoredPaginationSettings,
   resetPaginationSettingsCache,
   default as resource,
 } from './resources/database-plus-manager';
+import { AIAnalyzerService } from './services/ai-analyzer.service';
+import { AlertService } from './services/alert.service';
+import { AuditExportService } from './services/audit-export.service';
+import { LogConfigService } from './services/log-config.service';
+import { LogReaderService } from './services/log-reader.service';
+import { LogRetentionService } from './services/log-retention.service';
+import { LogsDashboardService } from './services/logs-dashboard.service';
+import { TraceService } from './services/trace.service';
+import { buildCollectionOverrideKey, type DataSourceEntryLike } from './utils/datasource';
 
 const PAGINATION_ACL_SNIPPET = 'pm.plugin-database-plus-manager';
 const CURSOR_ACL_SNIPPET = 'pm.plugin-database-plus-manager.cursor';
+const LIST_HOOKED_MANAGERS = new WeakSet<object>();
 
 function isCursorMode(value: unknown): value is 'keyset' | 'cursor' {
   return value === 'keyset' || value === 'cursor';
@@ -32,8 +46,14 @@ export async function listPaginationOverride(ctx, next) {
   let effectiveMode = params.paginationMode;
   let defaultLimit: number | undefined;
   if (effectiveMode === 'auto' || effectiveMode === 'default') {
-    const stored = await loadStoredPaginationSettings(ctx.db);
-    effectiveMode = stored.collectionModes[ctx.action.resourceName] ?? stored.paginationMode;
+    const stored = await loadStoredPaginationSettings(ctx.app?.db ?? ctx.db);
+    const dsKey =
+      (typeof ctx.dataSource?.name === 'string' && ctx.dataSource.name
+        ? ctx.dataSource.name
+        : ctx.get?.('x-data-source')) || 'main';
+    const scopedKey = buildCollectionOverrideKey(dsKey, ctx.action.resourceName);
+    effectiveMode =
+      stored.collectionModes[scopedKey] ?? stored.collectionModes[ctx.action.resourceName] ?? stored.paginationMode;
     defaultLimit = stored.defaultLimit;
   }
 
@@ -51,6 +71,19 @@ export async function listPaginationOverride(ctx, next) {
 }
 
 export class PluginDatabasePlusManagerServer extends Plugin {
+  public logsRuntime?: LogsRuntimeServices;
+
+  private handleAfterStart = async () => {
+    if (!this.logsRuntime) return;
+    await this.logsRuntime.configService.init();
+    this.logsRuntime.retentionService.startScheduler();
+  };
+
+  private handleBeforeStop = async () => {
+    this.logsRuntime?.retentionService.stopScheduler();
+    await this.logsRuntime?.slowQueryMonitor.stop();
+  };
+
   async beforeLoad() {
     resetPaginationSettingsCache();
     this.db.addMigrations({
@@ -61,12 +94,48 @@ export class PluginDatabasePlusManagerServer extends Plugin {
   }
 
   async load() {
+    this.db.collection(settings);
+    for (const col of DPM_LOG_COLLECTION_LIST) {
+      this.db.collection(col);
+    }
+
+    const configService = new LogConfigService(this.app);
+    const readerService = new LogReaderService(this.app);
+    const retentionService = new LogRetentionService(this.app, configService);
+    const alertService = new AlertService(this.app);
+    const aiAnalyzerService = new AIAnalyzerService(this.app, configService);
+    alertService.setAIAnalyzer(aiAnalyzerService);
+
+    const slowQueryMonitor = new SlowQueryMonitor(this.app, configService, readerService, alertService);
+    const traceService = new TraceService(this.app, readerService);
+    const dashboardService = new LogsDashboardService(this.app, readerService, slowQueryMonitor);
+    const auditExportService = new AuditExportService(this.app);
+
+    configService.setScheduleChangeListener(() => {
+      retentionService.startScheduler();
+    });
+
+    this.logsRuntime = {
+      configService,
+      readerService,
+      retentionService,
+      slowQueryMonitor,
+      traceService,
+      dashboardService,
+      auditExportService,
+      alertService,
+      aiAnalyzerService,
+    };
+    registerLogsRuntime(this.app, this.logsRuntime);
+
     this.app.resourceManager.define(resource);
     this.app.acl.allow('databasePlusManager', 'cursor', 'loggedIn');
     this.app.acl.registerSnippet({
       name: CURSOR_ACL_SNIPPET,
       actions: ['databasePlusManager:cursor'],
     });
+
+    const logActionNames = Object.keys(logsActions).map((name) => `databasePlusManager:${name}`);
     this.app.acl.registerSnippet({
       name: PAGINATION_ACL_SNIPPET,
       actions: [
@@ -79,12 +148,49 @@ export class PluginDatabasePlusManagerServer extends Plugin {
         'databasePlusManager:removeIndex',
         'databasePlusManager:runSql',
         'databasePlusManager:aggregate',
+        ...logActionNames,
       ],
     });
-    this.app.resourceManager.registerPreActionHandler('list', listPaginationOverride, {
-      after: 'acl',
-    });
-    this.db.collection(settings);
+
+    this.attachPaginationOverrideToResourceManager(this.app.resourceManager);
+    if (this.app.dataSourceManager?.afterAddDataSource) {
+      this.app.dataSourceManager.afterAddDataSource((ds) => {
+        const entry = ds as unknown as DataSourceEntryLike;
+        if (entry.resourceManager) {
+          this.attachPaginationOverrideToResourceManager(entry.resourceManager);
+        }
+      });
+    }
+
+    const auditMiddleware = createAuditLogMiddleware(
+      this.app,
+      configService,
+      readerService,
+      () => this.logsRuntime?.alertService,
+    );
+    if (this.app.dataSourceManager?.use) {
+      this.app.dataSourceManager.use(auditMiddleware, { tag: 'dpmAuditLog', after: 'acl' });
+    }
+    this.app.resourcer.use(auditMiddleware, { tag: 'dpmAuditLogMain', after: 'acl' });
+
+    slowQueryMonitor.install();
+
+    this.app.on('afterStart', this.handleAfterStart);
+    this.app.on('beforeStop', this.handleBeforeStop);
+  }
+
+  private attachPaginationOverrideToResourceManager(rm: {
+    registerPreActionHandler?: (
+      actionName: string,
+      handler: (ctx: unknown, next: () => Promise<unknown>) => Promise<unknown>,
+      options?: Record<string, unknown>,
+    ) => void;
+  }) {
+    if (!rm || typeof rm.registerPreActionHandler !== 'function' || LIST_HOOKED_MANAGERS.has(rm)) {
+      return;
+    }
+    LIST_HOOKED_MANAGERS.add(rm);
+    rm.registerPreActionHandler('list', listPaginationOverride, { after: 'acl' });
   }
 
   async install() {
@@ -92,6 +198,20 @@ export class PluginDatabasePlusManagerServer extends Plugin {
     if (!(await repo.findOne())) {
       await repo.create({ values: { paginationMode: 'offset', defaultLimit: 50, collectionModes: {} } });
     }
+    await this.logsRuntime?.configService.init();
+  }
+
+  async afterEnable() {
+    await this.logsRuntime?.configService.init();
+    this.logsRuntime?.retentionService.startScheduler();
+  }
+
+  async afterDisable() {
+    this.logsRuntime?.retentionService.stopScheduler();
+  }
+
+  async remove() {
+    this.logsRuntime?.retentionService.stopScheduler();
   }
 }
 
