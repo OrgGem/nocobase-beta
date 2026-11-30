@@ -53,6 +53,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import { useApp } from '@nocobase/client-v2';
 import { useTranslation } from 'react-i18next';
+import { filePreviewTypes } from '@nocobase/plugin-file-manager/client-v2';
 import { useFileBrowser, FileItem } from '../hooks/useFileBrowser';
 
 const { Sider, Content } = Layout;
@@ -716,6 +717,25 @@ export const FileBrowser: React.FC = () => {
             const isVideo = ['mp4', 'webm', 'ogg'].includes(ext);
             const isAudio = ['mp3', 'wav', 'oga', 'm4a'].includes(ext);
             const close = () => setPreviewOpen(false);
+            // Keep native media controls; document previewers attach authentication and render Office/PDF/text.
+            const Previewer = !isVideo && !isAudio ? filePreviewTypes.getTypeByFile(previewFile)?.Previewer : null;
+            if (Previewer) {
+              return (
+                <Previewer
+                  open={previewOpen}
+                  file={previewFile}
+                  index={previewIndex}
+                  list={previewFiles}
+                  onOpenChange={(open) => !open && close()}
+                  onClose={close}
+                  onSwitchIndex={(index) => {
+                    if (index == null || index < 0 || index >= previewFiles.length) close();
+                    else setPreviewIndex(index);
+                  }}
+                  onDownload={() => downloadFile(previewFile.path)}
+                />
+              );
+            }
             if (isImage) {
               return (
                 <Image
