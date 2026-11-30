@@ -45,28 +45,34 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   BucketAggType,
   CalendarIntervalOption,
+  ChartStackMode,
   EsConnectionSummary,
   EsDataViewRecord,
   EsFieldCapability,
   EsReportRecord,
+  FieldFormatType,
   FilterOperator,
   ID,
   MetricAggType,
+  RecordContextBinding,
   ReportExecutionResult,
   ReportFilterItem,
   ReportRuntimeOverrides,
   ReportSortItem,
   ReportSpec,
   ReportVisualizationType,
+  RoleSummary,
   TimeRangePreset,
 } from '../../shared/types';
 import {
   executeReportPreview,
   fetchAllReports,
+  fetchAvailableRoles,
   fetchDataViewFields,
   fetchDataViews,
   fetchEsConnections,
   fetchEsIndices,
+  fetchFieldTopValues,
   fetchMcpInfo,
   persistReport,
   removeDataView,
@@ -80,28 +86,40 @@ import { useT } from '../locale';
 
 const { Paragraph, Text } = Typography;
 
+interface FilterFormRow {
+  field: string;
+  operator: FilterOperator;
+  value?: string;
+  valueTo?: string;
+}
+
 interface ReportEditorFormValues {
   title: string;
   description?: string;
   dataViewId: ID;
   published: boolean;
+  allowedRoles?: string[];
   visualization: ReportVisualizationType;
   query?: string;
   timePreset: TimeRangePreset;
-  filters?: Array<{
-    field: string;
-    operator: FilterOperator;
-    value?: string;
-    valueTo?: string;
-  }>;
+  timeFrom?: string;
+  timeTo?: string;
+  filters?: FilterFormRow[];
+  lockedFilters?: FilterFormRow[];
   sort?: Array<{
     field: string;
     order: 'asc' | 'desc';
   }>;
   columns?: string[];
+  fieldFormats?: Array<{
+    field: string;
+    format: FieldFormatType;
+  }>;
+  contextBindings?: RecordContextBinding[];
   pageSize: number;
   showHistogram: boolean;
   allowInteractiveControls: boolean;
+  allowExport: boolean;
   bucketType: BucketAggType;
   bucketField?: string;
   calendarInterval: CalendarIntervalOption;
@@ -109,6 +127,9 @@ interface ReportEditorFormValues {
   metricType: MetricAggType;
   metricField?: string;
   metricLabel?: string;
+  splitSeriesField?: string;
+  stackMode?: ChartStackMode;
+  comparePreviousPeriod?: boolean;
 }
 
 interface DataViewFormValues {
@@ -117,6 +138,7 @@ interface DataViewFormValues {
   indexPattern: string;
   timeField?: string;
   description?: string;
+  allowedRoles?: string[];
 }
 
 const FILTER_OPERATOR_ITEMS: Array<{ label: string; value: FilterOperator }> = [
@@ -134,17 +156,22 @@ const FILTER_OPERATOR_ITEMS: Array<{ label: string; value: FilterOperator }> = [
   { label: 'does not exist', value: 'not_exists' },
 ];
 
-function formValuesToSpec(values: ReportEditorFormValues): ReportSpec {
-  const filters: ReportFilterItem[] = (values.filters ?? [])
+function mapFilterRows(rows: FilterFormRow[] | undefined, prefix: string): ReportFilterItem[] {
+  return (rows ?? [])
     .filter((f) => Boolean(f?.field))
     .map((f, idx) => ({
-      id: `flt-${idx}`,
+      id: `${prefix}-${idx}`,
       field: f.field,
       operator: f.operator || 'eq',
       ...(f.value !== undefined && f.value !== '' ? { value: f.value } : {}),
       ...(f.valueTo !== undefined && f.valueTo !== '' ? { valueTo: f.valueTo } : {}),
       enabled: true,
     }));
+}
+
+function formValuesToSpec(values: ReportEditorFormValues): ReportSpec {
+  const filters = mapFilterRows(values.filters, 'flt');
+  const lockedFilters = mapFilterRows(values.lockedFilters, 'locked');
 
   const sort: ReportSortItem[] = (values.sort ?? [])
     .filter((s) => Boolean(s?.field))
@@ -153,16 +180,40 @@ function formValuesToSpec(values: ReportEditorFormValues): ReportSpec {
       order: s.order === 'asc' ? 'asc' : 'desc',
     }));
 
+  const preset = values.timePreset || 'last_24h';
+  const timeRange =
+    preset === 'custom'
+      ? {
+          preset: 'custom' as const,
+          ...(values.timeFrom?.trim() ? { from: values.timeFrom.trim() } : {}),
+          ...(values.timeTo?.trim() ? { to: values.timeTo.trim() } : {}),
+        }
+      : { preset };
+
+  const fieldFormatsMap: Record<string, FieldFormatType> = {};
+  for (const row of values.fieldFormats ?? []) {
+    if (row?.field && row.format && row.format !== 'auto') {
+      fieldFormatsMap[row.field] = row.format;
+    }
+  }
+  const contextBindings = (values.contextBindings ?? []).filter(
+    (b) => Boolean(b?.esField?.trim()) && Boolean(b?.recordFieldPath?.trim()),
+  );
+
   return {
     visualization: values.visualization || 'table',
     query: values.query?.trim() ?? '',
     queryMode: 'kql',
     filters,
+    lockedFilters,
     sort,
-    timeRange: { preset: values.timePreset || 'last_24h' },
+    timeRange,
     columns: values.columns ?? [],
+    ...(Object.keys(fieldFormatsMap).length > 0 ? { fieldFormats: fieldFormatsMap } : {}),
+    ...(contextBindings.length > 0 ? { contextBindings } : {}),
     pageSize: values.pageSize || 20,
     allowInteractiveControls: values.allowInteractiveControls !== false,
+    allowExport: values.allowExport !== false,
     chart: {
       bucketType: values.bucketType || 'date_histogram',
       ...(values.bucketField ? { bucketField: values.bucketField } : {}),
@@ -172,6 +223,9 @@ function formValuesToSpec(values: ReportEditorFormValues): ReportSpec {
       ...(values.metricField ? { metricField: values.metricField } : {}),
       ...(values.metricLabel ? { metricLabel: values.metricLabel } : {}),
       showHistogram: values.showHistogram !== false,
+      ...(values.splitSeriesField ? { splitSeriesField: values.splitSeriesField } : {}),
+      ...(values.stackMode && values.stackMode !== 'none' ? { stackMode: values.stackMode } : {}),
+      ...(values.comparePreviousPeriod === true ? { comparePreviousPeriod: true } : {}),
     },
   };
 }
@@ -183,6 +237,7 @@ export const ElasticReportManager: React.FC = () => {
   const { message } = App.useApp();
 
   const [connections, setConnections] = useState<EsConnectionSummary[]>([]);
+  const [roles, setRoles] = useState<RoleSummary[]>([]);
   const [dataViews, setDataViews] = useState<EsDataViewRecord[]>([]);
   const [reports, setReports] = useState<EsReportRecord[]>([]);
   const [mcpInfo, setMcpInfo] = useState<McpInfoPayload | null>(null);
@@ -209,19 +264,31 @@ export const ElasticReportManager: React.FC = () => {
 
   const watchedVisualization = Form.useWatch('visualization', reportForm) ?? 'table';
   const watchedDataViewId = Form.useWatch('dataViewId', reportForm);
+  const watchedTimePreset = Form.useWatch('timePreset', reportForm) ?? 'last_24h';
   const watchedBucketType = Form.useWatch('bucketType', reportForm) ?? 'date_histogram';
   const watchedMetricType = Form.useWatch('metricType', reportForm) ?? 'count';
+
+  const roleOptions = useMemo(
+    () =>
+      roles.map((r) => ({
+        label: r.title && r.title !== r.name ? `${r.title} (${r.name})` : r.name,
+        value: r.name,
+      })),
+    [roles],
+  );
 
   const loadAll = useCallback(async () => {
     setLoadingList(true);
     try {
-      const [connList, dvList, reportList, mcpData] = await Promise.all([
+      const [connList, roleList, dvList, reportList, mcpData] = await Promise.all([
         fetchEsConnections(api).catch(() => []),
+        fetchAvailableRoles(api).catch(() => []),
         fetchDataViews(api).catch(() => []),
         fetchAllReports(api).catch(() => []),
         fetchMcpInfo(api).catch(() => null),
       ]);
       setConnections(connList);
+      setRoles(roleList);
       setDataViews(dvList);
       setReports(reportList);
       setMcpInfo(mcpData);
@@ -278,6 +345,7 @@ export const ElasticReportManager: React.FC = () => {
       dataSourceKey: connections[0]?.key,
       indexPattern: '*',
       timeField: '@timestamp',
+      allowedRoles: [],
     });
     setDvModalOpen(true);
   };
@@ -291,6 +359,7 @@ export const ElasticReportManager: React.FC = () => {
       indexPattern: record.indexPattern,
       timeField: record.timeField ?? '',
       description: record.description ?? '',
+      allowedRoles: record.allowedRoles ?? [],
     });
     setDvModalOpen(true);
   };
@@ -321,6 +390,7 @@ export const ElasticReportManager: React.FC = () => {
         indexPattern: values.indexPattern,
         timeField: values.timeField || null,
         description: values.description || null,
+        allowedRoles: values.allowedRoles ?? [],
       });
       message.success(t('Saved successfully'));
       setDvModalOpen(false);
@@ -343,30 +413,41 @@ export const ElasticReportManager: React.FC = () => {
       title: '',
       dataViewId: dataViews[0]?.id,
       published: true,
+      allowedRoles: [],
       visualization: 'table',
       query: '',
       timePreset: 'last_24h',
+      timeFrom: '',
+      timeTo: '',
       filters: [],
+      lockedFilters: [],
       sort: [],
       columns: [],
+      fieldFormats: [],
+      contextBindings: [],
       pageSize: 20,
       showHistogram: true,
       allowInteractiveControls: true,
+      allowExport: true,
       bucketType: 'date_histogram',
       calendarInterval: 'auto',
       topN: 10,
       metricType: 'count',
+      stackMode: 'none',
+      comparePreviousPeriod: false,
     });
     setStudioPreviewSpec({
       visualization: 'table',
       query: '',
       queryMode: 'kql',
       filters: [],
+      lockedFilters: [],
       sort: [],
       timeRange: { preset: 'last_24h' },
       columns: [],
       pageSize: 20,
       allowInteractiveControls: true,
+      allowExport: true,
       chart: {
         bucketType: 'date_histogram',
         calendarInterval: 'auto',
@@ -389,10 +470,19 @@ export const ElasticReportManager: React.FC = () => {
       description: record.description ?? '',
       dataViewId: record.dataViewId,
       published: record.published !== false,
+      allowedRoles: record.allowedRoles ?? [],
       visualization: spec.visualization ?? 'table',
       query: spec.query ?? '',
       timePreset: spec.timeRange?.preset ?? 'last_24h',
+      timeFrom: spec.timeRange?.from ?? '',
+      timeTo: spec.timeRange?.to ?? '',
       filters: (spec.filters ?? []).map((f) => ({
+        field: f.field,
+        operator: f.operator,
+        value: Array.isArray(f.value) ? f.value.join(', ') : f.value !== undefined ? String(f.value) : '',
+        valueTo: f.valueTo !== undefined ? String(f.valueTo) : '',
+      })),
+      lockedFilters: (spec.lockedFilters ?? []).map((f) => ({
         field: f.field,
         operator: f.operator,
         value: Array.isArray(f.value) ? f.value.join(', ') : f.value !== undefined ? String(f.value) : '',
@@ -400,9 +490,12 @@ export const ElasticReportManager: React.FC = () => {
       })),
       sort: spec.sort ?? [],
       columns: spec.columns ?? [],
+      fieldFormats: Object.entries(spec.fieldFormats ?? {}).map(([field, format]) => ({ field, format })),
+      contextBindings: spec.contextBindings ?? [],
       pageSize: spec.pageSize ?? 20,
       showHistogram: spec.chart?.showHistogram !== false,
       allowInteractiveControls: spec.allowInteractiveControls !== false,
+      allowExport: spec.allowExport !== false,
       bucketType: spec.chart?.bucketType ?? 'date_histogram',
       bucketField: spec.chart?.bucketField,
       calendarInterval: spec.chart?.calendarInterval ?? 'auto',
@@ -410,6 +503,9 @@ export const ElasticReportManager: React.FC = () => {
       metricType: spec.chart?.metricType ?? 'count',
       metricField: spec.chart?.metricField,
       metricLabel: spec.chart?.metricLabel,
+      splitSeriesField: spec.chart?.splitSeriesField,
+      stackMode: spec.chart?.stackMode ?? 'none',
+      comparePreviousPeriod: spec.chart?.comparePreviousPeriod === true,
     });
     setStudioOpen(true);
   };
@@ -446,6 +542,7 @@ export const ElasticReportManager: React.FC = () => {
         description: values.description || null,
         dataViewId: values.dataViewId,
         published: values.published !== false,
+        allowedRoles: values.allowedRoles ?? [],
         spec,
       });
       message.success(t('Saved successfully'));
@@ -488,6 +585,21 @@ export const ElasticReportManager: React.FC = () => {
       key: 'dataView',
       render: (_: unknown, row) =>
         row.dataView ? `${row.dataView.title} (${row.dataView.indexPattern})` : String(row.dataViewId),
+    },
+    {
+      title: t('Allowed Roles'),
+      key: 'allowedRoles',
+      width: 180,
+      render: (_: unknown, row) =>
+        row.allowedRoles && row.allowedRoles.length > 0 ? (
+          <Space wrap size={[4, 4]}>
+            {row.allowedRoles.map((r) => (
+              <Tag key={r}>{r}</Tag>
+            ))}
+          </Space>
+        ) : (
+          <Text type="secondary">{t('All roles')}</Text>
+        ),
     },
     {
       title: t('Published'),
@@ -533,6 +645,21 @@ export const ElasticReportManager: React.FC = () => {
     },
     { title: t('Time Field'), dataIndex: 'timeField', key: 'timeField', render: (v?: string | null) => v || '—' },
     {
+      title: t('Allowed Roles'),
+      key: 'allowedRoles',
+      width: 180,
+      render: (_: unknown, row) =>
+        row.allowedRoles && row.allowedRoles.length > 0 ? (
+          <Space wrap size={[4, 4]}>
+            {row.allowedRoles.map((r) => (
+              <Tag key={r}>{r}</Tag>
+            ))}
+          </Space>
+        ) : (
+          <Text type="secondary">{t('All roles')}</Text>
+        ),
+    },
+    {
       title: t('Fields'),
       key: 'fieldCount',
       width: 110,
@@ -574,7 +701,7 @@ export const ElasticReportManager: React.FC = () => {
   ];
 
   return (
-    <Card bordered={false}>
+    <Card variant="borderless">
       <Tabs
         items={[
           {
@@ -592,7 +719,13 @@ export const ElasticReportManager: React.FC = () => {
                     </Button>
                   </Space>
                 </div>
-                <Table<EsReportRecord> rowKey="id" loading={loadingList} columns={reportColumns} dataSource={reports} />
+                <Table<EsReportRecord>
+                  rowKey="id"
+                  scroll={{ x: 'max-content' }}
+                  loading={loadingList}
+                  columns={reportColumns}
+                  dataSource={reports}
+                />
               </div>
             ),
           },
@@ -613,6 +746,7 @@ export const ElasticReportManager: React.FC = () => {
                 </div>
                 <Table<EsDataViewRecord>
                   rowKey="id"
+                  scroll={{ x: 'max-content' }}
                   loading={loadingList}
                   columns={dataViewColumns}
                   dataSource={dataViews}
@@ -687,6 +821,8 @@ export const ElasticReportManager: React.FC = () => {
         onCancel={() => setDvModalOpen(false)}
         onOk={handleSaveDataView}
         width={600}
+        style={{ maxWidth: 'calc(100vw - 32px)' }}
+        centered
       >
         <Form form={dvForm} layout="vertical">
           <Form.Item name="title" label={t('Title')} rules={[{ required: true }]}>
@@ -721,6 +857,14 @@ export const ElasticReportManager: React.FC = () => {
           <Form.Item name="timeField" label={t('Time Field')}>
             <Input placeholder="@timestamp" />
           </Form.Item>
+          <Form.Item name="allowedRoles" label={t('Allowed Roles')}>
+            <Select
+              mode="tags"
+              allowClear
+              placeholder={t('Leave empty to allow all authenticated users')}
+              options={roleOptions}
+            />
+          </Form.Item>
           <Form.Item name="description" label={t('Description')}>
             <Input.TextArea rows={2} />
           </Form.Item>
@@ -732,7 +876,7 @@ export const ElasticReportManager: React.FC = () => {
         title={editingReport ? t('Edit Report') : t('New Report')}
         open={studioOpen}
         onClose={() => setStudioOpen(false)}
-        width={1080}
+        width="min(1080px, 96vw)"
         extra={
           <Space>
             <Button icon={<PlayCircleOutlined />} loading={previewLoading} onClick={() => handleRunStudioPreview()}>
@@ -778,7 +922,7 @@ export const ElasticReportManager: React.FC = () => {
           </Row>
 
           <Row gutter={16}>
-            <Col xs={24} md={14}>
+            <Col xs={24} md={10}>
               <Form.Item name="query" label={t('KQL / Search Query')}>
                 <Input placeholder={t('Search KQL, e.g. status >= 500 AND service: "api"')} />
               </Form.Item>
@@ -794,16 +938,76 @@ export const ElasticReportManager: React.FC = () => {
                     { label: t('Last 30 days'), value: 'last_30d' },
                     { label: t('Last 90 days'), value: 'last_90d' },
                     { label: t('All time'), value: 'all' },
+                    { label: t('Custom range'), value: 'custom' },
                   ]}
                 />
               </Form.Item>
             </Col>
-            <Col xs={12} md={5}>
+            <Col xs={12} md={6}>
+              <Form.Item name="allowedRoles" label={t('Allowed Roles')}>
+                <Select
+                  mode="tags"
+                  allowClear
+                  placeholder={t('Leave empty to allow all authenticated users')}
+                  options={roleOptions}
+                />
+              </Form.Item>
+            </Col>
+            <Col xs={12} md={3}>
               <Form.Item name="published" label={t('Published')} valuePropName="checked">
                 <Switch />
               </Form.Item>
             </Col>
           </Row>
+
+          {watchedTimePreset === 'custom' && (
+            <Row gutter={16}>
+              <Col xs={12} md={6}>
+                <Form.Item name="timeFrom" label={t('From')}>
+                  <Input placeholder="2026-11-29T00:00:00Z / now-24h" />
+                </Form.Item>
+              </Col>
+              <Col xs={12} md={6}>
+                <Form.Item name="timeTo" label={t('To')}>
+                  <Input placeholder="2026-11-30T00:00:00Z / now" />
+                </Form.Item>
+              </Col>
+            </Row>
+          )}
+
+          {/* Mandatory Server-Enforced Locked Filters Builder */}
+          <Card size="small" title={t('Locked Security Filters (Server-enforced)')} style={{ marginBottom: 12 }}>
+            <Form.List name="lockedFilters">
+              {(lockedList, { add, remove }) => (
+                <Space direction="vertical" style={{ width: '100%' }}>
+                  {lockedList.map(({ key, name }) => (
+                    <Space key={key} wrap align="baseline">
+                      <Form.Item name={[name, 'field']} style={{ marginBottom: 0, minWidth: 190 }}>
+                        <Select
+                          showSearch
+                          placeholder={t('Field')}
+                          options={studioFields.map((f) => ({ label: `${f.name} (${f.type})`, value: f.name }))}
+                        />
+                      </Form.Item>
+                      <Form.Item name={[name, 'operator']} style={{ marginBottom: 0, minWidth: 160 }}>
+                        <Select options={FILTER_OPERATOR_ITEMS} />
+                      </Form.Item>
+                      <Form.Item name={[name, 'value']} style={{ marginBottom: 0 }}>
+                        <Input placeholder={t('Value')} />
+                      </Form.Item>
+                      <Form.Item name={[name, 'valueTo']} style={{ marginBottom: 0 }}>
+                        <Input placeholder={t('To Value')} style={{ width: 120 }} />
+                      </Form.Item>
+                      <Button size="small" danger icon={<DeleteOutlined />} onClick={() => remove(name)} />
+                    </Space>
+                  ))}
+                  <Button size="small" type="dashed" icon={<PlusOutlined />} onClick={() => add({ operator: 'eq' })}>
+                    {t('Add Locked Filter')}
+                  </Button>
+                </Space>
+              )}
+            </Form.List>
+          </Card>
 
           {/* Structured Filters Builder */}
           <Card size="small" title={t('Add Filter')} style={{ marginBottom: 12 }}>
@@ -892,12 +1096,12 @@ export const ElasticReportManager: React.FC = () => {
               </Col>
               <Col xs={24} md={12}>
                 <Row gutter={12}>
-                  <Col span={8}>
+                  <Col span={6}>
                     <Form.Item name="pageSize" label={t('Page Size')}>
                       <InputNumber min={5} max={200} style={{ width: '100%' }} />
                     </Form.Item>
                   </Col>
-                  <Col span={8}>
+                  <Col span={6}>
                     <Form.Item
                       name="showHistogram"
                       label={t('Show time histogram above table')}
@@ -906,7 +1110,7 @@ export const ElasticReportManager: React.FC = () => {
                       <Switch />
                     </Form.Item>
                   </Col>
-                  <Col span={8}>
+                  <Col span={6}>
                     <Form.Item
                       name="allowInteractiveControls"
                       label={t('Allow interactive search/filter on block')}
@@ -915,7 +1119,54 @@ export const ElasticReportManager: React.FC = () => {
                       <Switch />
                     </Form.Item>
                   </Col>
+                  <Col span={6}>
+                    <Form.Item name="allowExport" label={t('Allow data export on block')} valuePropName="checked">
+                      <Switch />
+                    </Form.Item>
+                  </Col>
                 </Row>
+                <Card size="small" title={t('Field Formats')} style={{ marginBottom: 12 }}>
+                  <Form.List name="fieldFormats">
+                    {(fmtList, { add, remove }) => (
+                      <Space direction="vertical" style={{ width: '100%' }}>
+                        {fmtList.map(({ key, name }) => (
+                          <Space key={key} align="baseline">
+                            <Form.Item name={[name, 'field']} style={{ marginBottom: 0, minWidth: 170 }}>
+                              <Select
+                                showSearch
+                                placeholder={t('Field')}
+                                options={studioFields
+                                  .filter((f) => !f.isSubfield)
+                                  .map((f) => ({ label: f.name, value: f.name }))}
+                              />
+                            </Form.Item>
+                            <Form.Item name={[name, 'format']} style={{ marginBottom: 0, minWidth: 160 }}>
+                              <Select
+                                options={[
+                                  { label: t('Duration (ms)'), value: 'duration_ms' },
+                                  { label: t('Bytes'), value: 'bytes' },
+                                  { label: t('Percent (%)'), value: 'percent' },
+                                  { label: t('Number'), value: 'number' },
+                                  { label: t('Status Badge'), value: 'status_badge' },
+                                  { label: t('URL Link'), value: 'url' },
+                                ]}
+                              />
+                            </Form.Item>
+                            <Button size="small" danger icon={<DeleteOutlined />} onClick={() => remove(name)} />
+                          </Space>
+                        ))}
+                        <Button
+                          size="small"
+                          type="dashed"
+                          icon={<PlusOutlined />}
+                          onClick={() => add({ format: 'status_badge' })}
+                        >
+                          {t('Add Field Format')}
+                        </Button>
+                      </Space>
+                    )}
+                  </Form.List>
+                </Card>
                 <Form.Item name="description" label={t('Description')}>
                   <Input.TextArea rows={2} />
                 </Form.Item>
@@ -972,6 +1223,33 @@ export const ElasticReportManager: React.FC = () => {
                         </Form.Item>
                       </Col>
                     )}
+                    {watchedVisualization !== 'pie' && (
+                      <>
+                        <Col xs={12} md={4}>
+                          <Form.Item name="splitSeriesField" label={t('Split Series Field')}>
+                            <Select
+                              showSearch
+                              allowClear
+                              options={aggregatableStudioFields.map((f) => ({
+                                label: f.keywordSubfield ? `${f.name} → ${f.keywordSubfield}` : f.name,
+                                value: f.keywordSubfield || f.name,
+                              }))}
+                            />
+                          </Form.Item>
+                        </Col>
+                        <Col xs={12} md={4}>
+                          <Form.Item name="stackMode" label={t('Stack Mode')}>
+                            <Select
+                              options={[
+                                { label: t('Grouped'), value: 'none' },
+                                { label: t('Stacked'), value: 'stacked' },
+                                { label: t('100% Stacked'), value: 'percent' },
+                              ]}
+                            />
+                          </Form.Item>
+                        </Col>
+                      </>
+                    )}
                   </>
                 )}
                 <Col xs={12} md={4}>
@@ -983,6 +1261,9 @@ export const ElasticReportManager: React.FC = () => {
                         { label: 'Average', value: 'avg' },
                         { label: 'Min', value: 'min' },
                         { label: 'Max', value: 'max' },
+                        { label: 'P50 (Median)', value: 'p50' },
+                        { label: 'P95', value: 'p95' },
+                        { label: 'P99', value: 'p99' },
                         { label: 'Unique (Cardinality)', value: 'cardinality' },
                       ]}
                     />
@@ -1011,7 +1292,18 @@ export const ElasticReportManager: React.FC = () => {
                     <Input placeholder="Requests / Latency (ms)" />
                   </Form.Item>
                 </Col>
-                <Col xs={12} md={6}>
+                {watchedVisualization === 'metric' && (
+                  <Col xs={12} md={5}>
+                    <Form.Item
+                      name="comparePreviousPeriod"
+                      label={t('Compare previous period')}
+                      valuePropName="checked"
+                    >
+                      <Switch />
+                    </Form.Item>
+                  </Col>
+                )}
+                <Col xs={12} md={5}>
                   <Form.Item
                     name="allowInteractiveControls"
                     label={t('Allow interactive search/filter on block')}
@@ -1023,6 +1315,33 @@ export const ElasticReportManager: React.FC = () => {
               </Row>
             </Card>
           )}
+
+          <Card size="small" title={t('Record Context Bindings')} style={{ marginBottom: 12 }}>
+            <Form.List name="contextBindings">
+              {(ctxList, { add, remove }) => (
+                <Space direction="vertical" style={{ width: '100%' }}>
+                  {ctxList.map(({ key, name }) => (
+                    <Space key={key} wrap align="baseline">
+                      <Form.Item name={[name, 'esField']} style={{ marginBottom: 0, minWidth: 200 }}>
+                        <Select
+                          showSearch
+                          placeholder={t('Field')}
+                          options={studioFields.map((f) => ({ label: `${f.name} (${f.type})`, value: f.name }))}
+                        />
+                      </Form.Item>
+                      <Form.Item name={[name, 'recordFieldPath']} style={{ marginBottom: 0, minWidth: 220 }}>
+                        <Input placeholder={t('Record Field Path')} />
+                      </Form.Item>
+                      <Button size="small" danger icon={<DeleteOutlined />} onClick={() => remove(name)} />
+                    </Space>
+                  ))}
+                  <Button size="small" type="dashed" icon={<PlusOutlined />} onClick={() => add()}>
+                    {t('Add Context Binding')}
+                  </Button>
+                </Space>
+              )}
+            </Form.List>
+          </Card>
         </Form>
 
         <Divider orientation="left">{t('Preview')}</Divider>
@@ -1038,6 +1357,17 @@ export const ElasticReportManager: React.FC = () => {
           onExecute={(overrides) => {
             handleRunStudioPreview(overrides);
           }}
+          onInspectTopValues={
+            watchedDataViewId !== undefined && watchedDataViewId !== null
+              ? (field, overrides) =>
+                  fetchFieldTopValues(api, {
+                    dataViewId: watchedDataViewId,
+                    field,
+                    size: 8,
+                    overrides,
+                  })
+              : undefined
+          }
         />
       </Drawer>
     </Card>

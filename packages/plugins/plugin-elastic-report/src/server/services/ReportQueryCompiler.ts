@@ -12,28 +12,44 @@ import {
   HIGHLIGHT_POST_TAG,
   HIGHLIGHT_PRE_TAG,
   MAX_RESULT_WINDOW,
+  MAX_SPLIT_SERIES,
   MAX_TERMS_BUCKETS,
   MAX_UI_PAGE_SIZE,
 } from '../../shared/constants';
 import type {
   BucketAggType,
   CalendarIntervalOption,
+  ChartStackMode,
   EsFieldCapability,
+  FieldFormatType,
   FilterOperator,
+  ID,
   MetricAggType,
+  RecordContextBinding,
   ReportExecutionResult,
   ReportFilterItem,
   ReportHistogramBucket,
   ReportRowHit,
   ReportRuntimeOverrides,
   ReportSeriesPoint,
+  ReportShardStats,
   ReportSortItem,
   ReportSpec,
+  ReportSubSeriesPoint,
   ReportTimeRange,
   ReportVisualizationType,
   ScalarFilterValue,
   TimeRangePreset,
 } from '../../shared/types';
+
+export class KqlSyntaxError extends Error {
+  public readonly status = 400;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'KqlSyntaxError';
+  }
+}
 
 const VALID_VISUALIZATIONS: ReadonlySet<ReportVisualizationType> = new Set([
   'table',
@@ -70,7 +86,27 @@ const VALID_PRESETS: ReadonlySet<TimeRangePreset> = new Set([
   'custom',
 ]);
 
-const VALID_METRICS: ReadonlySet<MetricAggType> = new Set(['count', 'sum', 'avg', 'min', 'max', 'cardinality']);
+const VALID_METRICS: ReadonlySet<MetricAggType> = new Set([
+  'count',
+  'sum',
+  'avg',
+  'min',
+  'max',
+  'cardinality',
+  'p50',
+  'p95',
+  'p99',
+]);
+const VALID_STACK_MODES: ReadonlySet<ChartStackMode> = new Set(['none', 'stacked', 'percent']);
+const VALID_FIELD_FORMATS: ReadonlySet<FieldFormatType> = new Set([
+  'auto',
+  'duration_ms',
+  'bytes',
+  'percent',
+  'number',
+  'status_badge',
+  'url',
+]);
 const VALID_BUCKETS: ReadonlySet<BucketAggType> = new Set(['date_histogram', 'terms']);
 const VALID_INTERVALS: ReadonlySet<CalendarIntervalOption> = new Set([
   'auto',
@@ -83,6 +119,9 @@ const VALID_INTERVALS: ReadonlySet<CalendarIntervalOption> = new Set([
   '1M',
 ]);
 
+// Elasticsearch calendar_interval only accepts single calendar units; multi-unit durations require fixed_interval.
+const CALENDAR_UNIT_INTERVALS: ReadonlySet<CalendarIntervalOption> = new Set(['1m', '1h', '1d', '1w', '1M']);
+
 const PRESET_TO_ES_EXPR: Record<Exclude<TimeRangePreset, 'all' | 'custom'>, string> = {
   last_15m: 'now-15m',
   last_1h: 'now-1h',
@@ -91,6 +130,26 @@ const PRESET_TO_ES_EXPR: Record<Exclude<TimeRangePreset, 'all' | 'custom'>, stri
   last_30d: 'now-30d',
   last_90d: 'now-90d',
 };
+
+const PRESET_TO_PREV_ES_EXPR: Record<Exclude<TimeRangePreset, 'all' | 'custom'>, { gte: string; lt: string }> = {
+  last_15m: { gte: 'now-30m', lt: 'now-15m' },
+  last_1h: { gte: 'now-2h', lt: 'now-1h' },
+  last_24h: { gte: 'now-48h', lt: 'now-24h' },
+  last_7d: { gte: 'now-14d', lt: 'now-7d' },
+  last_30d: { gte: 'now-60d', lt: 'now-30d' },
+  last_90d: { gte: 'now-180d', lt: 'now-90d' },
+};
+
+export function sanitizeTimeZone(raw?: unknown): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  const candidate = raw.trim();
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: candidate });
+    return candidate;
+  } catch {
+    return undefined;
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -246,11 +305,101 @@ export function normalizeTimeRange(raw: unknown): ReportTimeRange | undefined {
       : 'last_24h';
   const from = typeof raw.from === 'string' && raw.from.trim() ? raw.from.trim() : undefined;
   const to = typeof raw.to === 'string' && raw.to.trim() ? raw.to.trim() : undefined;
+  const timeZone = sanitizeTimeZone(raw.timeZone);
   return {
     preset,
     ...(from ? { from } : {}),
     ...(to ? { to } : {}),
+    ...(timeZone ? { timeZone } : {}),
   };
+}
+
+function normalizeFieldFormats(raw: unknown): Record<string, FieldFormatType> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Record<string, FieldFormatType> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const fieldName = k.trim();
+    if (fieldName && typeof v === 'string' && VALID_FIELD_FORMATS.has(v as FieldFormatType) && v !== 'auto') {
+      out[fieldName] = v as FieldFormatType;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeContextBindings(raw: unknown): RecordContextBinding[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: RecordContextBinding[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const esField = typeof item.esField === 'string' ? item.esField.trim() : '';
+    const recordFieldPath = typeof item.recordFieldPath === 'string' ? item.recordFieldPath.trim() : '';
+    if (esField && recordFieldPath) {
+      out.push({ esField, recordFieldPath });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export interface ServerUserTokenContext {
+  userId?: ID;
+  username?: string;
+  email?: string;
+  role?: string;
+}
+
+function resolveTokenScalar(val: ScalarFilterValue, userCtx: ServerUserTokenContext): ScalarFilterValue {
+  if (typeof val !== 'string') return val;
+  const trimmed = val.trim();
+  const tokenMatch = trimmed.match(/^\{\{\s*\$(user\.(?:id|username|email)|role)\s*\}\}$/);
+  if (!tokenMatch) return val;
+  const tokenName = tokenMatch[1];
+  let resolved: ScalarFilterValue | undefined;
+  if (
+    tokenName === 'user.id' &&
+    userCtx.userId !== undefined &&
+    userCtx.userId !== null &&
+    String(userCtx.userId) !== ''
+  ) {
+    resolved = userCtx.userId;
+  } else if (tokenName === 'user.username' && userCtx.username?.trim()) {
+    resolved = userCtx.username.trim();
+  } else if (tokenName === 'user.email' && userCtx.email?.trim()) {
+    resolved = userCtx.email.trim();
+  } else if (tokenName === 'role' && userCtx.role?.trim()) {
+    resolved = userCtx.role.trim();
+  }
+  if (resolved === undefined) {
+    const err = new Error(
+      `Permission denied: missing authenticated value for locked filter token "$${tokenName}"`,
+    ) as Error & {
+      status?: number;
+    };
+    err.status = 403;
+    throw err;
+  }
+  return resolved;
+}
+
+export function resolveServerLockedFilters(
+  lockedFilters: ReportFilterItem[] | undefined,
+  userCtx?: ServerUserTokenContext,
+): ReportFilterItem[] {
+  if (!lockedFilters || lockedFilters.length === 0) return [];
+  const ctx = userCtx ?? {};
+  return lockedFilters.map((item) => {
+    const nextVal = Array.isArray(item.value)
+      ? item.value.map((v) => resolveTokenScalar(v, ctx))
+      : item.value !== undefined
+        ? resolveTokenScalar(item.value, ctx)
+        : undefined;
+    const nextValTo = item.valueTo !== undefined ? resolveTokenScalar(item.valueTo, ctx) : undefined;
+    return {
+      ...item,
+      ...(nextVal !== undefined ? { value: nextVal } : {}),
+      ...(nextValTo !== undefined ? { valueTo: nextValTo } : {}),
+      enabled: true,
+    };
+  });
 }
 
 export function normalizeReportSpec(raw: unknown, fallbackVisualization?: unknown): ReportSpec {
@@ -264,6 +413,10 @@ export function normalizeReportSpec(raw: unknown, fallbackVisualization?: unknow
   const query = typeof obj.query === 'string' ? obj.query.trim() : '';
   const queryMode = obj.queryMode === 'simple' ? 'simple' : 'kql';
   const filters = normalizeReportFilters(obj.filters);
+  const lockedFilters = normalizeReportFilters(obj.lockedFilters).map((item) => ({
+    ...item,
+    enabled: true,
+  }));
   const sort = normalizeReportSort(obj.sort);
   const timeRange = normalizeTimeRange(obj.timeRange);
   const columns = Array.isArray(obj.columns)
@@ -271,6 +424,8 @@ export function normalizeReportSpec(raw: unknown, fallbackVisualization?: unknow
         .filter((col): col is string => typeof col === 'string' && col.trim().length > 0)
         .map((col) => col.trim())
     : [];
+  const fieldFormats = normalizeFieldFormats(obj.fieldFormats);
+  const contextBindings = normalizeContextBindings(obj.contextBindings);
   const pageSize = clamp(typeof obj.pageSize === 'number' ? obj.pageSize : DEFAULT_PAGE_SIZE, 1, MAX_UI_PAGE_SIZE);
 
   const rawChart = isRecord(obj.chart) ? obj.chart : {};
@@ -287,14 +442,21 @@ export function normalizeReportSpec(raw: unknown, fallbackVisualization?: unknow
     VALID_INTERVALS.has(rawChart.calendarInterval as CalendarIntervalOption)
       ? (rawChart.calendarInterval as CalendarIntervalOption)
       : 'auto';
+  const stackMode: ChartStackMode =
+    typeof rawChart.stackMode === 'string' && VALID_STACK_MODES.has(rawChart.stackMode as ChartStackMode)
+      ? (rawChart.stackMode as ChartStackMode)
+      : 'none';
 
   return {
     query,
     queryMode,
     filters,
+    lockedFilters,
     sort,
     ...(timeRange ? { timeRange } : {}),
     columns,
+    ...(fieldFormats ? { fieldFormats } : {}),
+    ...(contextBindings ? { contextBindings } : {}),
     pageSize,
     visualization,
     chart: {
@@ -312,9 +474,63 @@ export function normalizeReportSpec(raw: unknown, fallbackVisualization?: unknow
         ? { metricLabel: rawChart.metricLabel.trim() }
         : {}),
       showHistogram: rawChart.showHistogram !== false,
+      ...(typeof rawChart.splitSeriesField === 'string' && rawChart.splitSeriesField.trim()
+        ? { splitSeriesField: rawChart.splitSeriesField.trim() }
+        : {}),
+      ...(typeof rawChart.splitSeriesTopN === 'number'
+        ? { splitSeriesTopN: clamp(rawChart.splitSeriesTopN, 1, MAX_SPLIT_SERIES) }
+        : {}),
+      ...(stackMode !== 'none' ? { stackMode } : {}),
+      ...(rawChart.comparePreviousPeriod === true ? { comparePreviousPeriod: true } : {}),
     },
     allowInteractiveControls: obj.allowInteractiveControls !== false,
+    allowExport: obj.allowExport !== false,
   };
+}
+
+function assertBalancedKqlDelimiters(input: string): void {
+  let inQuotes = false;
+  let quoteChar = '';
+  const openParenPositions: number[] = [];
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inQuotes) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === quoteChar) {
+        inQuotes = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuotes = true;
+      quoteChar = ch;
+      continue;
+    }
+    if (ch === '(') {
+      openParenPositions.push(i);
+      continue;
+    }
+    if (ch === ')') {
+      const openIdx = openParenPositions.pop();
+      if (openIdx === undefined) {
+        throw new KqlSyntaxError('Invalid KQL syntax: unexpected closing parenthesis ")"');
+      }
+      if (!input.slice(openIdx + 1, i).trim()) {
+        throw new KqlSyntaxError('Invalid KQL syntax: empty parentheses "()"');
+      }
+    }
+  }
+
+  if (inQuotes) {
+    throw new KqlSyntaxError('Invalid KQL syntax: unclosed quotation mark');
+  }
+  if (openParenPositions.length > 0) {
+    throw new KqlSyntaxError('Invalid KQL syntax: unclosed parenthesis "("');
+  }
 }
 
 /**
@@ -327,6 +543,7 @@ function splitTopLevelBoolean(input: string, keyword: 'AND' | 'OR'): string[] {
   let inQuotes = false;
   let quoteChar = '';
   let lastIdx = 0;
+  let splitFound = false;
 
   for (let i = 0; i < input.length; i++) {
     const ch = input[i];
@@ -354,18 +571,22 @@ function splitTopLevelBoolean(input: string, keyword: 'AND' | 'OR'): string[] {
       continue;
     }
     if (depth === 0) {
-      const prevBoundary = i === 0 || /\s/.test(input[i - 1]);
+      const prevBoundary = i === 0 || /[\s)]/.test(input[i - 1]);
       const slice = input.slice(i, i + keyword.length);
       const nextChar = input[i + keyword.length];
-      const nextBoundary = nextChar !== undefined && /\s/.test(nextChar);
+      const nextBoundary = nextChar === undefined || /[\s(]/.test(nextChar);
       if (prevBoundary && nextBoundary && slice.toUpperCase() === keyword) {
+        splitFound = true;
         parts.push(input.slice(lastIdx, i).trim());
-        i += keyword.length;
-        lastIdx = i;
+        i += keyword.length - 1;
+        lastIdx = i + 1;
       }
     }
   }
   parts.push(input.slice(lastIdx).trim());
+  if (splitFound && parts.some((part) => !part)) {
+    throw new KqlSyntaxError(`Invalid KQL syntax: missing operand around "${keyword}"`);
+  }
   return parts.filter(Boolean);
 }
 
@@ -412,6 +633,189 @@ function unquote(raw: string): { value: string; wasQuoted: boolean } {
   return { value: trimmed, wasQuoted: false };
 }
 
+function compileSingleFieldValue(
+  rawField: string,
+  rawVal: string,
+  fieldMap: Map<string, EsFieldCapability>,
+): Record<string, unknown> {
+  const trimmed = rawVal.trim();
+  if (!trimmed) {
+    throw new KqlSyntaxError(`Invalid KQL syntax: missing value for field "${rawField}"`);
+  }
+
+  const inlineRangeMatch = trimmed.match(/^(>=|<=|>|<)\s*(.+)$/);
+  if (inlineRangeMatch) {
+    const [, op, rangeRhs] = inlineRangeMatch;
+    const { value } = unquote(rangeRhs);
+    if (!value) {
+      throw new KqlSyntaxError(`Invalid KQL syntax: missing range bound for field "${rawField}"`);
+    }
+    const coerced = coerceLiteral(value, fieldMap.get(rawField));
+    const opKey = op === '>=' ? 'gte' : op === '<=' ? 'lte' : op === '>' ? 'gt' : 'lt';
+    return { range: { [rawField]: { [opKey]: coerced } } };
+  }
+
+  const { value, wasQuoted } = unquote(trimmed);
+  if (!wasQuoted) {
+    if (/^[[{].*[\]}]$/.test(value)) {
+      throw new KqlSyntaxError('Lucene range brackets [a TO b] are not valid KQL; use >= and <= instead');
+    }
+    if (/^\/.*\/$/.test(value)) {
+      throw new KqlSyntaxError('Regular expressions /.../ are not valid KQL; use * or ? wildcards instead');
+    }
+    if (value.includes('(') || value.includes(')')) {
+      throw new KqlSyntaxError(`Unsupported KQL field value syntax near "${value}"`);
+    }
+    if (value.includes(':')) {
+      throw new KqlSyntaxError(`Unexpected ":" in unquoted KQL value "${value}"; wrap values containing ":" in quotes`);
+    }
+    if (value === '*') {
+      return { exists: { field: rawField } };
+    }
+  }
+
+  const fieldMeta = fieldMap.get(rawField);
+  if (!wasQuoted && (value.includes('*') || value.includes('?'))) {
+    const wildcardField = resolveAggregatableField(rawField, fieldMap);
+    return {
+      wildcard: {
+        [wildcardField]: {
+          value,
+          case_insensitive: true,
+        },
+      },
+    };
+  }
+
+  if (wasQuoted) {
+    if (fieldMeta?.type === 'keyword' || fieldMeta?.type === 'constant_keyword') {
+      return { term: { [rawField]: value } };
+    }
+    return { match_phrase: { [rawField]: value } };
+  }
+
+  const coerced = coerceLiteral(value, fieldMeta);
+  if (typeof coerced === 'number' || typeof coerced === 'boolean') {
+    return { term: { [rawField]: coerced } };
+  }
+  if (fieldMeta?.type === 'keyword' || fieldMeta?.type === 'constant_keyword') {
+    return { term: { [rawField]: coerced } };
+  }
+  return { match_phrase: { [rawField]: String(coerced) } };
+}
+
+function compileFieldGroupClause(
+  fieldName: string,
+  groupBody: string,
+  fieldMap: Map<string, EsFieldCapability>,
+): Record<string, unknown> {
+  const expr = groupBody.trim();
+  if (!expr) {
+    throw new KqlSyntaxError(`Invalid KQL syntax: empty value group for field "${fieldName}"`);
+  }
+  if (/^NOT$/i.test(expr)) {
+    throw new KqlSyntaxError(`Invalid KQL syntax: incomplete "NOT" inside "${fieldName}: (...)"`);
+  }
+
+  if (hasBalancedOuterParens(expr)) {
+    return compileFieldGroupClause(fieldName, expr.slice(1, -1), fieldMap);
+  }
+
+  const orParts = splitTopLevelBoolean(expr, 'OR');
+  if (orParts.length > 1) {
+    const should = orParts.map((part) => compileFieldGroupClause(fieldName, part, fieldMap));
+    return should.length === 1 ? should[0] : { bool: { should, minimum_should_match: 1 } };
+  }
+
+  const andParts = splitTopLevelBoolean(expr, 'AND');
+  if (andParts.length > 1) {
+    const must = andParts.map((part) => compileFieldGroupClause(fieldName, part, fieldMap));
+    return must.length === 1 ? must[0] : { bool: { must } };
+  }
+
+  if (/^NOT\s+/i.test(expr)) {
+    const inner = compileFieldGroupClause(fieldName, expr.replace(/^NOT\s+/i, ''), fieldMap);
+    return { bool: { must_not: [inner] } };
+  }
+
+  return compileSingleFieldValue(fieldName, expr, fieldMap);
+}
+
+function compileKqlAst(exprInput: string, fieldMap: Map<string, EsFieldCapability>): Record<string, unknown> | null {
+  const expr = exprInput.trim();
+  if (!expr) return null;
+  if (/^NOT$/i.test(expr)) {
+    throw new KqlSyntaxError('Invalid KQL syntax: incomplete "NOT" operator');
+  }
+
+  if (hasBalancedOuterParens(expr)) {
+    return compileKqlAst(expr.slice(1, -1), fieldMap);
+  }
+
+  const orParts = splitTopLevelBoolean(expr, 'OR');
+  if (orParts.length > 1) {
+    const should = orParts
+      .map((part) => compileKqlAst(part, fieldMap))
+      .filter((item): item is Record<string, unknown> => item !== null);
+    if (should.length === 0) return null;
+    if (should.length === 1) return should[0];
+    return { bool: { should, minimum_should_match: 1 } };
+  }
+
+  const andParts = splitTopLevelBoolean(expr, 'AND');
+  if (andParts.length > 1) {
+    const must = andParts
+      .map((part) => compileKqlAst(part, fieldMap))
+      .filter((item): item is Record<string, unknown> => item !== null);
+    if (must.length === 0) return null;
+    if (must.length === 1) return must[0];
+    return { bool: { must } };
+  }
+
+  if (/^NOT\s+/i.test(expr)) {
+    const rest = expr.replace(/^NOT\s+/i, '').trim();
+    if (!rest) {
+      throw new KqlSyntaxError('Invalid KQL syntax: incomplete "NOT" operator');
+    }
+    const inner = compileKqlAst(rest, fieldMap);
+    return inner ? { bool: { must_not: [inner] } } : null;
+  }
+
+  if (/^[A-Za-z0-9_@.-]+\s*(:|>=|<=|>|<)\s*$/.test(expr)) {
+    throw new KqlSyntaxError('Invalid KQL syntax: missing value after field operator');
+  }
+
+  // Range expression: field >= value, field > value, field <= value, field < value
+  const rangeMatch = expr.match(/^([A-Za-z0-9_@.-]+)\s*(>=|<=|>|<)\s*(.+)$/);
+  if (rangeMatch) {
+    const [, rawField, op, rawVal] = rangeMatch;
+    return compileSingleFieldValue(rawField, `${op} ${rawVal}`, fieldMap);
+  }
+
+  // Field-value or field-group expression: field : value  OR  field : (a OR b)
+  const colonMatch = expr.match(/^([A-Za-z0-9_@.-]+)\s*:\s*(.+)$/);
+  if (colonMatch) {
+    const [, rawField, rawVal] = colonMatch;
+    const rhs = rawVal.trim();
+    if (hasBalancedOuterParens(rhs)) {
+      return compileFieldGroupClause(rawField, rhs.slice(1, -1), fieldMap);
+    }
+    return compileSingleFieldValue(rawField, rhs, fieldMap);
+  }
+
+  if (!unquote(expr).wasQuoted && (/^[[{].*[\]}]$/.test(expr) || /^\/.*\/$/.test(expr))) {
+    throw new KqlSyntaxError(`Unsupported KQL expression "${expr}"`);
+  }
+
+  return {
+    simple_query_string: {
+      query: expr,
+      default_operator: 'and',
+      lenient: true,
+    },
+  };
+}
+
 /**
  * Compile a KQL-compatible search string into universal Elasticsearch Query DSL
  * so queries run reliably across ES 7.x, 8.x, 9.x, and OpenSearch.
@@ -422,93 +826,8 @@ export function compileKqlToQueryDsl(
 ): Record<string, unknown> | null {
   const expr = rawQuery.trim();
   if (!expr) return null;
-
-  if (hasBalancedOuterParens(expr)) {
-    return compileKqlToQueryDsl(expr.slice(1, -1), fieldMap);
-  }
-
-  const orParts = splitTopLevelBoolean(expr, 'OR');
-  if (orParts.length > 1) {
-    const should = orParts
-      .map((part) => compileKqlToQueryDsl(part, fieldMap))
-      .filter((item): item is Record<string, unknown> => item !== null);
-    if (should.length === 0) return null;
-    if (should.length === 1) return should[0];
-    return { bool: { should, minimum_should_match: 1 } };
-  }
-
-  const andParts = splitTopLevelBoolean(expr, 'AND');
-  if (andParts.length > 1) {
-    const must = andParts
-      .map((part) => compileKqlToQueryDsl(part, fieldMap))
-      .filter((item): item is Record<string, unknown> => item !== null);
-    if (must.length === 0) return null;
-    if (must.length === 1) return must[0];
-    return { bool: { must } };
-  }
-
-  if (/^NOT\s+/i.test(expr)) {
-    const inner = compileKqlToQueryDsl(expr.replace(/^NOT\s+/i, ''), fieldMap);
-    return inner ? { bool: { must_not: [inner] } } : null;
-  }
-
-  // Range expression: field >= value, field > value, field <= value, field < value
-  const rangeMatch = expr.match(/^([A-Za-z0-9_@.-]+)\s*(>=|<=|>|<)\s*(.+)$/);
-  if (rangeMatch) {
-    const [, rawField, op, rawVal] = rangeMatch;
-    const { value } = unquote(rawVal);
-    const coerced = coerceLiteral(value, fieldMap.get(rawField));
-    const opKey = op === '>=' ? 'gte' : op === '<=' ? 'lte' : op === '>' ? 'gt' : 'lt';
-    return { range: { [rawField]: { [opKey]: coerced } } };
-  }
-
-  // Field-value expression: field : value
-  const colonMatch = expr.match(/^([A-Za-z0-9_@.-]+)\s*:\s*(.+)$/);
-  if (colonMatch) {
-    const [, rawField, rawVal] = colonMatch;
-    const { value, wasQuoted } = unquote(rawVal);
-
-    if (!wasQuoted && value === '*') {
-      return { exists: { field: rawField } };
-    }
-
-    const fieldMeta = fieldMap.get(rawField);
-    if (!wasQuoted && (value.includes('*') || value.includes('?'))) {
-      const wildcardField = resolveAggregatableField(rawField, fieldMap);
-      return {
-        wildcard: {
-          [wildcardField]: {
-            value,
-            case_insensitive: true,
-          },
-        },
-      };
-    }
-
-    if (wasQuoted) {
-      if (fieldMeta?.type === 'keyword' || fieldMeta?.type === 'constant_keyword') {
-        return { term: { [rawField]: value } };
-      }
-      return { match_phrase: { [rawField]: value } };
-    }
-
-    const coerced = coerceLiteral(value, fieldMeta);
-    if (typeof coerced === 'number' || typeof coerced === 'boolean') {
-      return { term: { [rawField]: coerced } };
-    }
-    if (fieldMeta?.type === 'keyword' || fieldMeta?.type === 'constant_keyword') {
-      return { term: { [rawField]: coerced } };
-    }
-    return { match_phrase: { [rawField]: String(coerced) } };
-  }
-
-  return {
-    simple_query_string: {
-      query: expr,
-      default_operator: 'and',
-      lenient: true,
-    },
-  };
+  assertBalancedKqlDelimiters(expr);
+  return compileKqlAst(expr, fieldMap);
 }
 
 export function compileFilterItem(
@@ -596,15 +915,19 @@ export function compileFilterItem(
 export function compileTimeRange(
   timeRange: ReportTimeRange | undefined,
   timeField: string | null | undefined,
+  fallbackTimeZone?: string,
 ): Record<string, unknown> | null {
   const cleanField = typeof timeField === 'string' ? timeField.trim() : '';
   if (!cleanField || !timeRange || timeRange.preset === 'all') return null;
+
+  const tz = sanitizeTimeZone(timeRange.timeZone ?? fallbackTimeZone);
 
   if (timeRange.preset === 'custom') {
     const bounds: Record<string, string> = {};
     if (timeRange.from) bounds.gte = timeRange.from;
     if (timeRange.to) bounds.lte = timeRange.to;
     if (Object.keys(bounds).length === 0) return null;
+    if (tz) bounds.time_zone = tz;
     return { range: { [cleanField]: bounds } };
   }
 
@@ -615,9 +938,89 @@ export function compileTimeRange(
       [cleanField]: {
         gte: expr,
         lte: 'now',
+        ...(tz ? { time_zone: tz } : {}),
       },
     },
   };
+}
+
+export function compilePreviousTimeRange(
+  timeRange: ReportTimeRange | undefined,
+  timeField: string | null | undefined,
+  fallbackTimeZone?: string,
+): Record<string, unknown> | null {
+  const cleanField = typeof timeField === 'string' ? timeField.trim() : '';
+  if (!cleanField || !timeRange || timeRange.preset === 'all') return null;
+  const tz = sanitizeTimeZone(timeRange.timeZone ?? fallbackTimeZone);
+
+  if (timeRange.preset === 'custom') {
+    const fromMs = timeRange.from ? Date.parse(timeRange.from) : NaN;
+    const toMs = timeRange.to ? Date.parse(timeRange.to) : NaN;
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) {
+      return null;
+    }
+    const duration = toMs - fromMs;
+    return {
+      range: {
+        [cleanField]: {
+          gte: new Date(fromMs - duration).toISOString(),
+          lt: new Date(fromMs).toISOString(),
+          ...(tz ? { time_zone: tz } : {}),
+        },
+      },
+    };
+  }
+
+  const prev = PRESET_TO_PREV_ES_EXPR[timeRange.preset];
+  if (!prev) return null;
+  return {
+    range: {
+      [cleanField]: {
+        gte: prev.gte,
+        lt: prev.lt,
+        ...(tz ? { time_zone: tz } : {}),
+      },
+    },
+  };
+}
+
+function buildMetricAggDefinition(
+  metricType: MetricAggType,
+  metricField: string | undefined,
+  fieldMap: Map<string, EsFieldCapability>,
+): Record<string, unknown> | undefined {
+  if (metricType === 'count' || !metricField?.trim()) return undefined;
+  const targetField = resolveAggregatableField(metricField, fieldMap);
+  if (metricType === 'p50' || metricType === 'p95' || metricType === 'p99') {
+    const pct = metricType === 'p50' ? 50 : metricType === 'p95' ? 95 : 99;
+    return {
+      percentiles: {
+        field: targetField,
+        percents: [pct],
+      },
+    };
+  }
+  return {
+    [metricType]: {
+      field: targetField,
+    },
+  };
+}
+
+function extractMetricValue(aggNode: unknown, metricType: MetricAggType, fallbackCount: number): number | null {
+  if (metricType === 'count') {
+    return fallbackCount;
+  }
+  if (!isRecord(aggNode)) return null;
+  if (metricType === 'p50' || metricType === 'p95' || metricType === 'p99') {
+    const values = isRecord(aggNode.values) ? aggNode.values : undefined;
+    if (!values) return null;
+    const exactKey = metricType === 'p50' ? '50.0' : metricType === 'p95' ? '95.0' : '99.0';
+    const shortKey = metricType === 'p50' ? '50' : metricType === 'p95' ? '95' : '99';
+    const raw = values[exactKey] ?? values[shortKey];
+    return typeof raw === 'number' && Number.isFinite(raw) ? Number(raw.toFixed(4)) : null;
+  }
+  return typeof aggNode.value === 'number' && Number.isFinite(aggNode.value) ? Number(aggNode.value.toFixed(4)) : null;
 }
 
 export interface CompileSearchOptions {
@@ -626,6 +1029,8 @@ export interface CompileSearchOptions {
   timeField?: string | null;
   fields?: EsFieldCapability[] | null;
   maxRowsCap?: number;
+  userContext?: ServerUserTokenContext;
+  usePit?: boolean;
 }
 
 export function mergeSpecWithOverrides(
@@ -633,6 +1038,8 @@ export function mergeSpecWithOverrides(
   overrides?: ReportRuntimeOverrides,
 ): {
   effectiveSpec: ReportSpec;
+  extraRuntimeFilters: ReportFilterItem[];
+  effectiveTimeZone?: string;
   page: number;
   pageSize: number;
   searchAfter?: Array<string | number | boolean | null>;
@@ -640,18 +1047,33 @@ export function mergeSpecWithOverrides(
   if (!overrides) {
     return {
       effectiveSpec: spec,
+      extraRuntimeFilters: [],
+      effectiveTimeZone: sanitizeTimeZone(spec.timeRange?.timeZone),
       page: 1,
       pageSize: spec.pageSize ?? DEFAULT_PAGE_SIZE,
     };
   }
 
+  const effectiveTimeRange =
+    overrides.timeRange !== undefined ? normalizeTimeRange(overrides.timeRange) : spec.timeRange;
+  const effectiveTimeZone = sanitizeTimeZone(
+    overrides.timeZone ?? effectiveTimeRange?.timeZone ?? spec.timeRange?.timeZone,
+  );
+
   const effectiveSpec: ReportSpec = {
     ...spec,
     query: overrides.query !== undefined ? overrides.query.trim() : spec.query,
     filters: overrides.filters !== undefined ? normalizeReportFilters(overrides.filters) : spec.filters,
+    // Security invariant: lockedFilters are server-owned and can never be replaced or cleared by runtime overrides.
+    lockedFilters: spec.lockedFilters,
     sort: overrides.sort !== undefined ? normalizeReportSort(overrides.sort) : spec.sort,
-    timeRange: overrides.timeRange !== undefined ? normalizeTimeRange(overrides.timeRange) : spec.timeRange,
+    timeRange: effectiveTimeRange,
   };
+
+  const extraRuntimeFilters: ReportFilterItem[] = [
+    ...normalizeReportFilters(overrides.sharedFilters),
+    ...normalizeReportFilters(overrides.contextFilters),
+  ];
 
   const page = clamp(typeof overrides.page === 'number' ? overrides.page : 1, 1, 10000);
   const pageSize = clamp(
@@ -664,6 +1086,8 @@ export function mergeSpecWithOverrides(
 
   return {
     effectiveSpec,
+    extraRuntimeFilters,
+    ...(effectiveTimeZone ? { effectiveTimeZone } : {}),
     page,
     pageSize,
     ...(searchAfter ? { searchAfter } : {}),
@@ -675,7 +1099,10 @@ export function compileSearchRequest(options: CompileSearchOptions): {
   effectiveSpec: ReportSpec;
 } {
   const fieldMap = buildFieldCapabilityMap(options.fields);
-  const { effectiveSpec, page, pageSize, searchAfter } = mergeSpecWithOverrides(options.spec, options.overrides);
+  const { effectiveSpec, extraRuntimeFilters, effectiveTimeZone, page, pageSize, searchAfter } = mergeSpecWithOverrides(
+    options.spec,
+    options.overrides,
+  );
   const maxCap = options.maxRowsCap ? clamp(options.maxRowsCap, 1, MAX_UI_PAGE_SIZE) : MAX_UI_PAGE_SIZE;
   const effectivePageSize = Math.min(pageSize, maxCap);
   const timeField = options.timeField?.trim() || null;
@@ -701,7 +1128,13 @@ export function compileSearchRequest(options: CompileSearchOptions): {
     }
   }
 
-  for (const item of effectiveSpec.filters ?? []) {
+  const resolvedLockedFilters = resolveServerLockedFilters(effectiveSpec.lockedFilters, options.userContext);
+  const combinedFilters: ReportFilterItem[] = [
+    ...resolvedLockedFilters,
+    ...extraRuntimeFilters,
+    ...(effectiveSpec.filters ?? []),
+  ];
+  for (const item of combinedFilters) {
     const compiled = compileFilterItem(item, fieldMap);
     if (!compiled) continue;
     if (compiled.negated) {
@@ -711,9 +1144,15 @@ export function compileSearchRequest(options: CompileSearchOptions): {
     }
   }
 
-  const timeClause = compileTimeRange(effectiveSpec.timeRange, timeField);
-  if (timeClause) {
-    filter.push(timeClause);
+  const currentTimeClause = compileTimeRange(effectiveSpec.timeRange, timeField, effectiveTimeZone);
+  const previousTimeClause =
+    effectiveSpec.visualization === 'metric' && effectiveSpec.chart?.comparePreviousPeriod === true
+      ? compilePreviousTimeRange(effectiveSpec.timeRange, timeField, effectiveTimeZone)
+      : null;
+  const useDualPeriodMetric = Boolean(currentTimeClause && previousTimeClause);
+
+  if (currentTimeClause && !useDualPeriodMetric) {
+    filter.push(currentTimeClause);
   }
 
   let queryDsl: Record<string, unknown>;
@@ -731,7 +1170,7 @@ export function compileSearchRequest(options: CompileSearchOptions): {
 
   const body: Record<string, unknown> = {
     query: queryDsl,
-    track_total_hits: MAX_RESULT_WINDOW,
+    track_total_hits: effectiveSpec.visualization === 'metric' ? true : MAX_RESULT_WINDOW,
   };
 
   // Build sort clauses
@@ -746,7 +1185,7 @@ export function compileSearchRequest(options: CompileSearchOptions): {
     body.size = effectivePageSize;
 
     if (requestedSorts.length > 0) {
-      body.sort = requestedSorts.map((sortItem) => {
+      const sortClauses: Array<Record<string, unknown>> = requestedSorts.map((sortItem) => {
         const targetField = resolveAggregatableField(sortItem.field, fieldMap);
         const unmappedType = resolveUnmappedSortType(targetField, fieldMap);
         return {
@@ -756,6 +1195,14 @@ export function compileSearchRequest(options: CompileSearchOptions): {
           },
         };
       });
+      const hasTieBreaker = requestedSorts.some((s) => s.field === '_id' || s.field === '_shard_doc');
+      const legacyCursorMatchesUserSortOnly =
+        searchAfter !== undefined && searchAfter.length === requestedSorts.length && !hasTieBreaker;
+      if (!hasTieBreaker && !legacyCursorMatchesUserSortOnly) {
+        const tieBreakerField = options.usePit ? '_shard_doc' : '_id';
+        sortClauses.push({ [tieBreakerField]: { order: 'asc' } });
+      }
+      body.sort = sortClauses;
     }
 
     if (searchAfter && body.sort) {
@@ -787,6 +1234,7 @@ export function compileSearchRequest(options: CompileSearchOptions): {
           auto_date_histogram: {
             field: timeField,
             buckets: 24,
+            ...(effectiveTimeZone ? { time_zone: effectiveTimeZone } : {}),
           },
         },
       };
@@ -794,15 +1242,22 @@ export function compileSearchRequest(options: CompileSearchOptions): {
   } else if (effectiveSpec.visualization === 'metric') {
     body.size = 0;
     const metricType = effectiveSpec.chart?.metricType ?? 'count';
-    const metricField = effectiveSpec.chart?.metricField?.trim();
-    if (metricType !== 'count' && metricField) {
-      const targetMetricField = resolveAggregatableField(metricField, fieldMap);
+    const metricDef = buildMetricAggDefinition(metricType, effectiveSpec.chart?.metricField, fieldMap);
+
+    if (useDualPeriodMetric && currentTimeClause && previousTimeClause) {
       body.aggs = {
-        es_metric: {
-          [metricType]: {
-            field: targetMetricField,
-          },
+        es_current_window: {
+          filter: currentTimeClause,
+          ...(metricDef ? { aggs: { es_metric: metricDef } } : {}),
         },
+        es_previous_window: {
+          filter: previousTimeClause,
+          ...(metricDef ? { aggs: { es_metric: metricDef } } : {}),
+        },
+      };
+    } else if (metricDef) {
+      body.aggs = {
+        es_metric: metricDef,
       };
     }
   } else {
@@ -822,39 +1277,54 @@ export function compileSearchRequest(options: CompileSearchOptions): {
 
     const bucketField = resolveAggregatableField(rawBucketField, fieldMap);
     const metricType = chartCfg.metricType ?? 'count';
-    const rawMetricField = chartCfg.metricField?.trim();
-    const subAggs =
-      metricType !== 'count' && rawMetricField
-        ? {
-            es_metric: {
-              [metricType]: {
-                field: resolveAggregatableField(rawMetricField, fieldMap),
-              },
-            },
-          }
-        : undefined;
+    const metricDef = buildMetricAggDefinition(metricType, chartCfg.metricField, fieldMap);
+    const canOrderByMetric = Boolean(metricDef) && metricType !== 'p50' && metricType !== 'p95' && metricType !== 'p99';
+
+    const rawSplitField = chartCfg.splitSeriesField?.trim();
+    const splitField = rawSplitField ? resolveAggregatableField(rawSplitField, fieldMap) : undefined;
+    const splitTopN = clamp(chartCfg.splitSeriesTopN ?? 5, 1, MAX_SPLIT_SERIES);
+
+    const bucketChildAggs: Record<string, unknown> = {};
+    if (metricDef) {
+      bucketChildAggs.es_metric = metricDef;
+    }
+    if (splitField) {
+      bucketChildAggs.es_split = {
+        terms: {
+          field: splitField,
+          size: splitTopN,
+          ...(canOrderByMetric ? { order: { es_metric: 'desc' } } : {}),
+        },
+        ...(metricDef ? { aggs: { es_metric: metricDef } } : {}),
+      };
+    }
+    const hasChildAggs = Object.keys(bucketChildAggs).length > 0;
 
     if (defaultBucketType === 'date_histogram') {
       const interval = chartCfg.calendarInterval ?? 'auto';
+      const intervalKey =
+        interval !== 'auto' && CALENDAR_UNIT_INTERVALS.has(interval) ? 'calendar_interval' : 'fixed_interval';
       const bucketAgg =
         interval === 'auto'
           ? {
               auto_date_histogram: {
                 field: bucketField,
                 buckets: 24,
+                ...(effectiveTimeZone ? { time_zone: effectiveTimeZone } : {}),
               },
             }
           : {
               date_histogram: {
                 field: bucketField,
-                calendar_interval: interval,
+                [intervalKey]: interval,
                 min_doc_count: 0,
+                ...(effectiveTimeZone ? { time_zone: effectiveTimeZone } : {}),
               },
             };
       body.aggs = {
         es_buckets: {
           ...bucketAgg,
-          ...(subAggs ? { aggs: subAggs } : {}),
+          ...(hasChildAggs ? { aggs: bucketChildAggs } : {}),
         },
       };
     } else {
@@ -864,9 +1334,9 @@ export function compileSearchRequest(options: CompileSearchOptions): {
           terms: {
             field: bucketField,
             size: topN,
-            ...(subAggs ? { order: { es_metric: 'desc' } } : {}),
+            ...(canOrderByMetric ? { order: { es_metric: 'desc' } } : {}),
           },
-          ...(subAggs ? { aggs: subAggs } : {}),
+          ...(hasChildAggs ? { aggs: bucketChildAggs } : {}),
         },
       };
     }
@@ -913,6 +1383,22 @@ export function parseSearchResponse(
 ): ReportExecutionResult {
   const res = isRecord(rawResponse) ? rawResponse : {};
   const tookMs = typeof res.took === 'number' ? res.took : 0;
+  const timedOut = res.timed_out === true;
+  const shards: ReportShardStats | undefined = isRecord(res._shards)
+    ? {
+        total: typeof res._shards.total === 'number' ? res._shards.total : 0,
+        successful: typeof res._shards.successful === 'number' ? res._shards.successful : 0,
+        skipped: typeof res._shards.skipped === 'number' ? res._shards.skipped : 0,
+        failed: typeof res._shards.failed === 'number' ? res._shards.failed : 0,
+      }
+    : undefined;
+  const warnings: string[] = [];
+  if (timedOut) {
+    warnings.push('Elasticsearch query timed out; displayed results may be incomplete.');
+  }
+  if (shards && shards.failed > 0) {
+    warnings.push(`Partial results: ${shards.failed} of ${shards.total} Elasticsearch shards failed.`);
+  }
 
   const hitsContainer = isRecord(res.hits) ? res.hits : {};
   const rawTotal = hitsContainer.total;
@@ -970,47 +1456,94 @@ export function parseSearchResponse(
     }
   }
 
+  const metricType = spec.chart?.metricType ?? 'count';
   const series: ReportSeriesPoint[] = [];
+  const seenSeriesKeys = new Set<string>();
   if (isRecord(aggs.es_buckets) && Array.isArray(aggs.es_buckets.buckets)) {
     for (const bucket of aggs.es_buckets.buckets) {
       if (!isRecord(bucket)) continue;
       const label = typeof bucket.key_as_string === 'string' ? bucket.key_as_string : String(bucket.key ?? '');
       const docCount = typeof bucket.doc_count === 'number' ? bucket.doc_count : 0;
-      const subMetric = isRecord(bucket.es_metric) ? bucket.es_metric : undefined;
-      const metricVal =
-        subMetric && typeof subMetric.value === 'number' && Number.isFinite(subMetric.value)
-          ? Number(subMetric.value.toFixed(4))
-          : docCount;
+      const extracted = extractMetricValue(bucket.es_metric, metricType, docCount);
+      const metricVal = extracted ?? docCount;
+
+      let breakdown: ReportSubSeriesPoint[] | undefined;
+      if (isRecord(bucket.es_split) && Array.isArray(bucket.es_split.buckets)) {
+        breakdown = [];
+        for (const sub of bucket.es_split.buckets) {
+          if (!isRecord(sub)) continue;
+          const sKey = typeof sub.key_as_string === 'string' ? sub.key_as_string : String(sub.key ?? '');
+          const sCount = typeof sub.doc_count === 'number' ? sub.doc_count : 0;
+          const sVal = extractMetricValue(sub.es_metric, metricType, sCount) ?? sCount;
+          seenSeriesKeys.add(sKey);
+          breakdown.push({
+            seriesKey: sKey,
+            value: sVal,
+            count: sCount,
+          });
+        }
+      }
+
       series.push({
         key: String(bucket.key ?? label),
         label,
         value: metricVal,
         count: docCount,
+        ...(breakdown ? { breakdown } : {}),
       });
     }
   }
 
   let metricValue: number | null = null;
+  let previousMetricValue: number | null | undefined;
+  let deltaPercent: number | null | undefined;
+
   if (spec.visualization === 'metric') {
-    const metricType = spec.chart?.metricType ?? 'count';
-    if (metricType === 'count' || !spec.chart?.metricField) {
+    if (isRecord(aggs.es_current_window) && isRecord(aggs.es_previous_window)) {
+      const curCount = typeof aggs.es_current_window.doc_count === 'number' ? aggs.es_current_window.doc_count : 0;
+      const prevCount = typeof aggs.es_previous_window.doc_count === 'number' ? aggs.es_previous_window.doc_count : 0;
+      total = curCount;
+      totalRelation = 'eq';
+      metricValue =
+        metricType === 'count' || !spec.chart?.metricField
+          ? curCount
+          : extractMetricValue(aggs.es_current_window.es_metric, metricType, curCount);
+      previousMetricValue =
+        metricType === 'count' || !spec.chart?.metricField
+          ? prevCount
+          : extractMetricValue(aggs.es_previous_window.es_metric, metricType, prevCount);
+      if (metricValue !== null && previousMetricValue !== null && previousMetricValue !== 0) {
+        deltaPercent = Number((((metricValue - previousMetricValue) / Math.abs(previousMetricValue)) * 100).toFixed(2));
+      } else {
+        deltaPercent = null;
+      }
+    } else if (metricType === 'count' || !spec.chart?.metricField) {
       metricValue = total;
-    } else if (isRecord(aggs.es_metric) && typeof aggs.es_metric.value === 'number') {
-      metricValue = Number.isFinite(aggs.es_metric.value) ? Number(aggs.es_metric.value.toFixed(4)) : null;
+    } else {
+      metricValue = extractMetricValue(aggs.es_metric, metricType, total);
     }
   }
+
+  const responsePitId = typeof res.pit_id === 'string' && res.pit_id ? res.pit_id : undefined;
 
   return {
     total,
     totalRelation,
     tookMs,
+    ...(timedOut ? { timedOut: true } : {}),
+    ...(shards ? { shards } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     visualization: spec.visualization,
     rows,
     columns,
     ...(nextSearchAfter ? { nextSearchAfter } : {}),
+    ...(responsePitId ? { pitId: responsePitId } : {}),
     series,
+    ...(seenSeriesKeys.size > 0 ? { seriesKeys: Array.from(seenSeriesKeys) } : {}),
     histogram,
     metricValue,
+    ...(previousMetricValue !== undefined ? { previousMetricValue } : {}),
+    ...(deltaPercent !== undefined ? { deltaPercent } : {}),
     metricLabel: buildDefaultMetricLabel(spec),
     compiledDsl,
   };

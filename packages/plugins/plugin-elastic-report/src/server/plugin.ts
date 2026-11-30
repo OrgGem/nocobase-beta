@@ -9,6 +9,7 @@
 
 import { resolve } from 'path';
 import type { Context, Next } from '@nocobase/actions';
+import type WorkflowPlugin from '@nocobase/plugin-workflow';
 import { Plugin, type InstallOptions } from '@nocobase/server';
 import {
   ACL_SNIPPET,
@@ -18,13 +19,22 @@ import {
   MCP_SERVER_NAME,
   REPORTS_COLLECTION,
   SERVICE_RESOURCE,
+  WORKFLOW_INSTRUCTION_TYPE,
 } from '../shared/constants';
-import type { ID, ReportRuntimeOverrides } from '../shared/types';
-import { canManageReports } from './acl-guard';
+import type { ExportFormat, ID, ReportRuntimeOverrides } from '../shared/types';
+import {
+  assertCanAccessDataView,
+  assertCanAccessReport,
+  assertCanManageReports,
+  canAccessReport,
+  normalizeRoleList,
+} from './acl-guard';
 import { ElasticReportMcpServer } from './mcp/ElasticReportMcpServer';
 import { createElasticReportToolCatalog, type ElasticReportToolDefinition } from './mcp/ElasticReportToolCatalog';
 import { ElasticsearchConnectionService } from './services/ElasticsearchConnectionService';
-import { ElasticReportService, extractCurrentUserId } from './services/ElasticReportService';
+import { ElasticReportService, extractCurrentUserId, extractServerUserContext } from './services/ElasticReportService';
+import { ReportExportService } from './services/ReportExportService';
+import { ElasticReportQueryInstruction } from './workflow/ElasticReportQueryInstruction';
 
 interface AIToolsManagerLike {
   registerTools: (
@@ -68,9 +78,25 @@ function parseIdParam(value: unknown, label: string): ID {
   throw err;
 }
 
+function parseOverridesParam(raw: unknown): ReportRuntimeOverrides | undefined {
+  if (isRecord(raw)) {
+    return raw as ReportRuntimeOverrides;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      return isRecord(parsed) ? (parsed as ReportRuntimeOverrides) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 export class PluginElasticReportServer extends Plugin {
   public connectionService!: ElasticsearchConnectionService;
   public reportService!: ElasticReportService;
+  public exportService!: ReportExportService;
   public mcpServer!: ElasticReportMcpServer;
   private toolsCatalog: ElasticReportToolDefinition[] = [];
   private readonly schemaCollections = [DATA_VIEWS_COLLECTION, REPORTS_COLLECTION];
@@ -81,9 +107,10 @@ export class PluginElasticReportServer extends Plugin {
     });
     this.connectionService = new ElasticsearchConnectionService(this.app);
     this.reportService = new ElasticReportService(this.app, this.connectionService);
+    this.exportService = new ReportExportService(this.connectionService, this.reportService);
     this.toolsCatalog = createElasticReportToolCatalog(this.app, this.reportService);
     this.mcpServer = new ElasticReportMcpServer({
-      version: this.options?.version || '0.1.0',
+      version: this.options?.version || '0.5.0',
       tools: this.toolsCatalog,
       logger: this.app.logger,
     });
@@ -93,12 +120,24 @@ export class PluginElasticReportServer extends Plugin {
     this.registerServiceResource();
     this.registerMcpEndpoint();
     this.registerAclRules();
+    this.registerWorkflowInstructions();
     this.registerAITools();
     await this.registerPluginMcpClientEntry();
 
     this.app.on('beforeStop', async () => {
       await this.connectionService?.close();
     });
+  }
+
+  private registerWorkflowInstructions() {
+    const workflow = this.app.pm.get('workflow') as WorkflowPlugin | undefined;
+    if (!workflow || typeof workflow.registerInstruction !== 'function') {
+      return;
+    }
+    workflow.registerInstruction(
+      WORKFLOW_INSTRUCTION_TYPE,
+      new ElasticReportQueryInstruction(workflow, this.reportService),
+    );
   }
 
   async install(_options?: InstallOptions) {
@@ -130,11 +169,19 @@ export class PluginElasticReportServer extends Plugin {
       name: SERVICE_RESOURCE,
       actions: {
         listConnections: async (ctx: Context, next: Next) => {
+          assertCanManageReports(this.app, ctx);
           ctx.body = await this.reportService.listConnections();
           await next();
         },
 
+        listRoles: async (ctx: Context, next: Next) => {
+          assertCanManageReports(this.app, ctx);
+          ctx.body = await this.reportService.listAvailableRoles();
+          await next();
+        },
+
         listIndices: async (ctx: Context, next: Next) => {
+          assertCanManageReports(this.app, ctx);
           const payload = getActionPayload(ctx);
           const dataSourceKey = typeof payload.dataSourceKey === 'string' ? payload.dataSourceKey.trim() : '';
           if (!dataSourceKey) {
@@ -154,12 +201,17 @@ export class PluginElasticReportServer extends Plugin {
           const payload = getActionPayload(ctx);
           try {
             if (payload.dataViewId !== undefined && payload.dataViewId !== null && String(payload.dataViewId).trim()) {
+              const dvId = parseIdParam(payload.dataViewId, 'dataViewId');
               const refresh = payload.refresh === true || payload.refresh === 'true';
-              ctx.body = await this.reportService.inspectDataViewFields(
-                parseIdParam(payload.dataViewId, 'dataViewId'),
-                refresh,
-              );
+              if (refresh) {
+                assertCanManageReports(this.app, ctx);
+              } else {
+                const dv = await this.reportService.getDataView(dvId);
+                assertCanAccessDataView(this.app, ctx, dv);
+              }
+              ctx.body = await this.reportService.inspectDataViewFields(dvId, refresh);
             } else {
+              assertCanManageReports(this.app, ctx);
               const dataSourceKey = typeof payload.dataSourceKey === 'string' ? payload.dataSourceKey.trim() : '';
               const indexPattern = typeof payload.indexPattern === 'string' ? payload.indexPattern.trim() : '';
               if (!dataSourceKey || !indexPattern) {
@@ -176,6 +228,7 @@ export class PluginElasticReportServer extends Plugin {
         },
 
         upsertDataView: async (ctx: Context, next: Next) => {
+          assertCanManageReports(this.app, ctx);
           const payload = getActionPayload(ctx);
           try {
             ctx.body = await this.reportService.upsertDataView(
@@ -188,23 +241,29 @@ export class PluginElasticReportServer extends Plugin {
                 indexPattern: typeof payload.indexPattern === 'string' ? payload.indexPattern : '',
                 timeField: typeof payload.timeField === 'string' ? payload.timeField : null,
                 description: typeof payload.description === 'string' ? payload.description : null,
+                ...(payload.allowedRoles !== undefined
+                  ? { allowedRoles: normalizeRoleList(payload.allowedRoles) }
+                  : {}),
               },
               extractCurrentUserId(ctx),
             );
           } catch (error) {
-            ctx.throw(400, error instanceof Error ? error.message : String(error));
+            const status = (error as { status?: number } | undefined)?.status ?? 400;
+            ctx.throw(status, error instanceof Error ? error.message : String(error));
           }
           await next();
         },
 
         previewReport: async (ctx: Context, next: Next) => {
+          assertCanManageReports(this.app, ctx);
           const payload = getActionPayload(ctx);
           try {
             const dataViewId = parseIdParam(payload.dataViewId, 'dataViewId');
             ctx.body = await this.reportService.previewReport({
               dataViewId,
               spec: payload.spec,
-              overrides: isRecord(payload.overrides) ? (payload.overrides as ReportRuntimeOverrides) : undefined,
+              overrides: parseOverridesParam(payload.overrides),
+              userContext: extractServerUserContext(ctx),
             });
           } catch (error) {
             const status = (error as { status?: number } | undefined)?.status ?? 400;
@@ -214,6 +273,7 @@ export class PluginElasticReportServer extends Plugin {
         },
 
         saveReport: async (ctx: Context, next: Next) => {
+          assertCanManageReports(this.app, ctx);
           const payload = getActionPayload(ctx);
           try {
             ctx.body = await this.reportService.saveReport(
@@ -226,11 +286,15 @@ export class PluginElasticReportServer extends Plugin {
                 dataViewId: parseIdParam(payload.dataViewId, 'dataViewId'),
                 spec: payload.spec,
                 published: payload.published !== false,
+                ...(payload.allowedRoles !== undefined
+                  ? { allowedRoles: normalizeRoleList(payload.allowedRoles) }
+                  : {}),
               },
               extractCurrentUserId(ctx),
             );
           } catch (error) {
-            ctx.throw(400, error instanceof Error ? error.message : String(error));
+            const status = (error as { status?: number } | undefined)?.status ?? 400;
+            ctx.throw(status, error instanceof Error ? error.message : String(error));
           }
           await next();
         },
@@ -238,10 +302,11 @@ export class PluginElasticReportServer extends Plugin {
         listPublishedReports: async (ctx: Context, next: Next) => {
           const payload = getActionPayload(ctx);
           const search = typeof payload.search === 'string' ? payload.search : undefined;
-          ctx.body = await this.reportService.listReports({
+          const publishedReports = await this.reportService.listReports({
             publishedOnly: true,
             search,
           });
+          ctx.body = publishedReports.filter((report) => canAccessReport(this.app, ctx, report, report.dataView));
           await next();
         },
 
@@ -251,11 +316,8 @@ export class PluginElasticReportServer extends Plugin {
           try {
             const reportId = parseIdParam(rawId, 'reportId');
             const report = await this.reportService.getReport(reportId);
-            const isManager = canManageReports(this.app, ctx);
-            if (!isManager && !report.published) {
-              ctx.throw(404, 'Report not found');
-            }
             const { dataView, fields } = await this.reportService.inspectDataViewFields(report.dataViewId, false);
+            assertCanAccessReport(this.app, ctx, report, dataView);
             ctx.body = { report, dataView, fields };
           } catch (error) {
             const status = (error as { status?: number } | undefined)?.status ?? 400;
@@ -269,12 +331,97 @@ export class PluginElasticReportServer extends Plugin {
           const rawId = payload.reportId ?? ctx.action?.params?.filterByTk;
           try {
             const reportId = parseIdParam(rawId, 'reportId');
-            const isManager = canManageReports(this.app, ctx);
+            const report = await this.reportService.getReport(reportId);
+            const dataView = report.dataView ?? (await this.reportService.getDataView(report.dataViewId));
+            assertCanAccessReport(this.app, ctx, report, dataView);
             ctx.body = await this.reportService.runSavedReport({
               reportId,
-              overrides: isRecord(payload.overrides) ? (payload.overrides as ReportRuntimeOverrides) : undefined,
-              requirePublished: !isManager,
+              overrides: parseOverridesParam(payload.overrides),
+              requirePublished: false,
+              userContext: extractServerUserContext(ctx),
             });
+          } catch (error) {
+            const status = (error as { status?: number } | undefined)?.status ?? 400;
+            ctx.throw(status, error instanceof Error ? error.message : String(error));
+          }
+          await next();
+        },
+
+        inspectTopValues: async (ctx: Context, next: Next) => {
+          const payload = getActionPayload(ctx);
+          try {
+            const field = typeof payload.field === 'string' ? payload.field.trim() : '';
+            if (!field) {
+              ctx.throw(400, 'field is required');
+            }
+            let dataViewId: ID;
+            let reportId: ID | undefined;
+            if (payload.reportId !== undefined && payload.reportId !== null && String(payload.reportId).trim() !== '') {
+              reportId = parseIdParam(payload.reportId, 'reportId');
+              const report = await this.reportService.getReport(reportId);
+              const dataView = report.dataView ?? (await this.reportService.getDataView(report.dataViewId));
+              assertCanAccessReport(this.app, ctx, report, dataView);
+              dataViewId = report.dataViewId;
+            } else {
+              dataViewId = parseIdParam(payload.dataViewId, 'dataViewId');
+              const dataView = await this.reportService.getDataView(dataViewId);
+              assertCanAccessDataView(this.app, ctx, dataView);
+            }
+
+            ctx.body = await this.reportService.inspectFieldTopValues({
+              dataViewId,
+              ...(reportId !== undefined ? { reportId } : {}),
+              field,
+              size: typeof payload.size === 'number' ? payload.size : Number(payload.size) || 10,
+              overrides: parseOverridesParam(payload.overrides),
+              userContext: extractServerUserContext(ctx),
+            });
+          } catch (error) {
+            const status = (error as { status?: number } | undefined)?.status ?? 400;
+            ctx.throw(status, error instanceof Error ? error.message : String(error));
+          }
+          await next();
+        },
+
+        exportReport: async (ctx: Context, next: Next) => {
+          const payload = getActionPayload(ctx);
+          const rawId = payload.reportId ?? ctx.action?.params?.filterByTk;
+          try {
+            const reportId = parseIdParam(rawId, 'reportId');
+            const report = await this.reportService.getReport(reportId);
+            const dataView = report.dataView ?? (await this.reportService.getDataView(report.dataViewId));
+            assertCanAccessReport(this.app, ctx, report, dataView);
+
+            const format: ExportFormat = payload.format === 'ndjson' ? 'ndjson' : 'csv';
+            const columns = Array.isArray(payload.columns)
+              ? payload.columns.filter((c): c is string => typeof c === 'string' && Boolean(c.trim()))
+              : typeof payload.columns === 'string' && payload.columns.trim()
+                ? payload.columns
+                    .split(',')
+                    .map((c) => c.trim())
+                    .filter(Boolean)
+                : undefined;
+            const maxRows =
+              typeof payload.maxRows === 'number'
+                ? payload.maxRows
+                : payload.maxRows !== undefined
+                  ? Number(payload.maxRows)
+                  : undefined;
+
+            const { stream, filename, contentType } = await this.exportService.createExportStream({
+              reportId,
+              format,
+              overrides: parseOverridesParam(payload.overrides),
+              ...(columns ? { columns } : {}),
+              ...(maxRows !== undefined && Number.isFinite(maxRows) ? { maxRows } : {}),
+              userContext: extractServerUserContext(ctx),
+            });
+
+            ctx.withoutDataWrapping = true;
+            ctx.status = 200;
+            ctx.type = contentType;
+            ctx.set('Content-Disposition', `attachment; filename="${filename}"`);
+            ctx.body = stream;
           } catch (error) {
             const status = (error as { status?: number } | undefined)?.status ?? 400;
             ctx.throw(status, error instanceof Error ? error.message : String(error));
@@ -312,8 +459,12 @@ export class PluginElasticReportServer extends Plugin {
   }
 
   private registerAclRules() {
-    // Viewers on pages can list published reports, inspect report metadata, and run published reports.
-    this.app.acl.allow(SERVICE_RESOURCE, ['listPublishedReports', 'getReportMeta', 'runReport'], 'loggedIn');
+    // Viewers on pages can list published reports, inspect report metadata/top-values, run, and export published reports.
+    this.app.acl.allow(
+      SERVICE_RESOURCE,
+      ['listPublishedReports', 'getReportMeta', 'runReport', 'inspectTopValues', 'exportReport'],
+      'loggedIn',
+    );
     // Dedicated MCP endpoint requires authentication; tool-level ACL enforces read vs manage permissions.
     this.app.acl.allow(MCP_RESOURCE_NAME, '*', 'loggedIn');
 

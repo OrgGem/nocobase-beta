@@ -20,13 +20,23 @@ import type {
   EsDataViewRecord,
   EsFieldCapability,
   EsReportRecord,
+  FieldTopValuesResult,
   ID,
   ReportExecutionResult,
   ReportRuntimeOverrides,
-  ReportSpec,
+  RoleSummary,
 } from '../../shared/types';
+import { getEffectiveRoles, normalizeRoleList } from '../acl-guard';
 import type { ElasticsearchConnectionService } from './ElasticsearchConnectionService';
-import { compileSearchRequest, normalizeReportSpec, parseSearchResponse } from './ReportQueryCompiler';
+import {
+  type ServerUserTokenContext,
+  buildFieldCapabilityMap,
+  compileKqlToQueryDsl,
+  compileSearchRequest,
+  normalizeReportSpec,
+  parseSearchResponse,
+  resolveAggregatableField,
+} from './ReportQueryCompiler';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -49,6 +59,7 @@ function serializeDataView(row: unknown): EsDataViewRecord {
     indexPattern: typeof plain.indexPattern === 'string' ? plain.indexPattern : '',
     timeField: typeof plain.timeField === 'string' && plain.timeField.trim() ? plain.timeField.trim() : null,
     description: typeof plain.description === 'string' ? plain.description : null,
+    allowedRoles: normalizeRoleList(plain.allowedRoles),
     cachedFields: Array.isArray(plain.cachedFields) ? (plain.cachedFields as EsFieldCapability[]) : null,
     ...(typeof plain.createdAt === 'string' ? { createdAt: plain.createdAt } : {}),
     ...(typeof plain.updatedAt === 'string' ? { updatedAt: plain.updatedAt } : {}),
@@ -67,6 +78,7 @@ function serializeReport(row: unknown): EsReportRecord {
     visualization: spec.visualization,
     spec,
     published: plain.published !== false,
+    allowedRoles: normalizeRoleList(plain.allowedRoles),
     ...(typeof plain.createdAt === 'string' ? { createdAt: plain.createdAt } : {}),
     ...(typeof plain.updatedAt === 'string' ? { updatedAt: plain.updatedAt } : {}),
   };
@@ -79,6 +91,7 @@ export interface UpsertDataViewInput {
   indexPattern: string;
   timeField?: string | null;
   description?: string | null;
+  allowedRoles?: string[];
   refreshFields?: boolean;
 }
 
@@ -89,6 +102,7 @@ export interface SaveReportInput {
   dataViewId: ID;
   spec: unknown;
   published?: boolean;
+  allowedRoles?: string[];
 }
 
 export class ElasticReportService {
@@ -99,6 +113,24 @@ export class ElasticReportService {
 
   async listConnections(): Promise<EsConnectionSummary[]> {
     return this.connections.listConnections();
+  }
+
+  async listAvailableRoles(): Promise<RoleSummary[]> {
+    if (!this.app.db.hasCollection('roles')) {
+      return [];
+    }
+    const rows = await this.app.db.getRepository('roles').find({
+      sort: ['name'],
+    });
+    return rows
+      .map((row) => {
+        const plain = toPlainObject(row);
+        const name = typeof plain.name === 'string' ? plain.name.trim() : '';
+        const rawTitle = typeof plain.title === 'string' && plain.title.trim() ? plain.title.trim() : name;
+        const title = rawTitle.replace(/^\{\{\s*t\(\s*['"](.+?)['"]\s*\)\s*\}\}$/, '$1');
+        return { name, title };
+      })
+      .filter((r) => Boolean(r.name) && r.name !== 'anonymous');
   }
 
   async listIndices(dataSourceKey: string, indexPattern = '*'): Promise<string[]> {
@@ -176,6 +208,7 @@ export class ElasticReportService {
       timeField,
       description: input.description ?? null,
       cachedFields: fields,
+      ...(input.allowedRoles !== undefined ? { allowedRoles: normalizeRoleList(input.allowedRoles) } : {}),
     };
 
     if (input.id !== undefined && input.id !== null && String(input.id).trim() !== '') {
@@ -186,6 +219,9 @@ export class ElasticReportService {
       return this.getDataView(input.id);
     }
 
+    if (values.allowedRoles === undefined) {
+      values.allowedRoles = [];
+    }
     if (userId !== undefined) {
       values.createdById = userId;
     }
@@ -229,6 +265,9 @@ export class ElasticReportService {
     }
     const dataView = await this.getDataView(input.dataViewId);
     const spec = normalizeReportSpec(input.spec);
+    if (spec.queryMode !== 'simple' && spec.query && spec.query.trim()) {
+      compileKqlToQueryDsl(spec.query);
+    }
     const repo = this.app.db.getRepository(REPORTS_COLLECTION);
 
     const values: Record<string, unknown> = {
@@ -238,6 +277,7 @@ export class ElasticReportService {
       visualization: spec.visualization,
       spec,
       published: input.published !== false,
+      ...(input.allowedRoles !== undefined ? { allowedRoles: normalizeRoleList(input.allowedRoles) } : {}),
       ...(userId !== undefined ? { updatedById: userId } : {}),
     };
 
@@ -249,6 +289,9 @@ export class ElasticReportService {
       return this.getReport(input.id);
     }
 
+    if (values.allowedRoles === undefined) {
+      values.allowedRoles = [];
+    }
     if (userId !== undefined) {
       values.createdById = userId;
     }
@@ -262,23 +305,45 @@ export class ElasticReportService {
     spec: unknown;
     overrides?: ReportRuntimeOverrides;
     forMcp?: boolean;
+    userContext?: ServerUserTokenContext;
   }): Promise<{
     dataView: EsDataViewRecord;
     result: ReportExecutionResult;
   }> {
     const { dataView, fields } = await this.inspectDataViewFields(params.dataViewId, false);
     const normalizedSpec = normalizeReportSpec(params.spec);
+    const client = await this.connections.getClient(dataView.dataSourceKey);
+
+    let activePitId = params.overrides?.pitId;
+    const needsDeepCursor =
+      normalizedSpec.visualization === 'table' &&
+      !activePitId &&
+      ((params.overrides?.page ?? 1) * (params.overrides?.pageSize ?? normalizedSpec.pageSize ?? 20) > 10000 ||
+        Boolean(params.overrides?.searchAfter));
+
+    if (needsDeepCursor && !params.overrides?.searchAfter) {
+      activePitId = (await client.openPit(dataView.indexPattern, '1m')) ?? undefined;
+    }
+
     const { body, effectiveSpec } = compileSearchRequest({
       spec: normalizedSpec,
       overrides: params.overrides,
       timeField: dataView.timeField,
       fields,
       maxRowsCap: params.forMcp ? MAX_MCP_PREVIEW_SIZE : MAX_UI_PAGE_SIZE,
+      userContext: params.userContext,
+      usePit: Boolean(activePitId),
     });
 
-    const client = await this.connections.getClient(dataView.dataSourceKey);
-    const rawSearch = await client.search(dataView.indexPattern, body);
+    const rawSearch = await client.search(
+      dataView.indexPattern,
+      body,
+      activePitId ? { pitId: activePitId } : undefined,
+    );
     const result = parseSearchResponse(rawSearch, body, effectiveSpec, dataView.timeField);
+    if (activePitId && !result.pitId) {
+      result.pitId = activePitId;
+    }
     return { dataView, result };
   }
 
@@ -287,6 +352,7 @@ export class ElasticReportService {
     overrides?: ReportRuntimeOverrides;
     requirePublished?: boolean;
     forMcp?: boolean;
+    userContext?: ServerUserTokenContext;
   }): Promise<{
     report: EsReportRecord;
     dataView: EsDataViewRecord;
@@ -297,12 +363,16 @@ export class ElasticReportService {
       throw new Error(`Report "${report.title}" is not published`);
     }
 
-    const runtimeOverrides =
+    const runtimeOverrides: ReportRuntimeOverrides | undefined =
       report.spec.allowInteractiveControls === false
         ? {
+            contextFilters: params.overrides?.contextFilters,
+            sharedFilters: params.overrides?.sharedFilters,
+            timeZone: params.overrides?.timeZone,
             page: params.overrides?.page,
             pageSize: params.overrides?.pageSize,
             searchAfter: params.overrides?.searchAfter,
+            pitId: params.overrides?.pitId,
           }
         : params.overrides;
 
@@ -311,9 +381,72 @@ export class ElasticReportService {
       spec: report.spec,
       overrides: runtimeOverrides,
       forMcp: params.forMcp,
+      userContext: params.userContext,
     });
 
     return { report, dataView, result };
+  }
+
+  async inspectFieldTopValues(params: {
+    dataViewId: ID;
+    reportId?: ID;
+    field: string;
+    size?: number;
+    overrides?: ReportRuntimeOverrides;
+    userContext?: ServerUserTokenContext;
+  }): Promise<FieldTopValuesResult> {
+    const rawField = params.field.trim();
+    if (!rawField) {
+      throw new Error('field is required');
+    }
+
+    let baseSpec = normalizeReportSpec({ visualization: 'bar' });
+    let targetDataViewId = params.dataViewId;
+    if (params.reportId !== undefined && params.reportId !== null && String(params.reportId).trim() !== '') {
+      const report = await this.getReport(params.reportId);
+      targetDataViewId = report.dataViewId;
+      baseSpec = report.spec;
+    }
+
+    const { dataView, fields } = await this.inspectDataViewFields(targetDataViewId, false);
+    const fieldMap = buildFieldCapabilityMap(fields);
+    const resolvedField = resolveAggregatableField(rawField, fieldMap);
+    const topSize = Math.max(1, Math.min(25, Math.trunc(params.size ?? 10)));
+
+    const probeSpec = normalizeReportSpec({
+      ...baseSpec,
+      visualization: 'bar',
+      chart: {
+        bucketType: 'terms',
+        bucketField: resolvedField,
+        topN: topSize,
+        metricType: 'count',
+      },
+    });
+
+    const { body, effectiveSpec } = compileSearchRequest({
+      spec: probeSpec,
+      overrides: params.overrides,
+      timeField: dataView.timeField,
+      fields,
+      userContext: params.userContext,
+    });
+
+    const client = await this.connections.getClient(dataView.dataSourceKey);
+    const rawSearch = await client.search(dataView.indexPattern, body);
+    const parsed = parseSearchResponse(rawSearch, body, effectiveSpec, dataView.timeField);
+    const totalDocs = parsed.total;
+
+    return {
+      field: rawField,
+      resolvedField,
+      totalDocs,
+      buckets: parsed.series.map((pt) => ({
+        value: pt.label,
+        count: pt.count,
+        percentage: totalDocs > 0 ? Number(((pt.count / totalDocs) * 100).toFixed(1)) : 0,
+      })),
+    };
   }
 }
 
@@ -323,4 +456,25 @@ export function extractCurrentUserId(ctx?: Partial<Context>): ID | undefined {
   const authUser = (ctx?.auth as { user?: { id?: ID } } | undefined)?.user?.id;
   if (authUser !== undefined && authUser !== null) return authUser;
   return undefined;
+}
+
+export function extractServerUserContext(ctx?: Partial<Context>): ServerUserTokenContext {
+  const stateUser = (
+    ctx?.state as
+      | {
+          currentUser?: {
+            id?: ID;
+            username?: string;
+            email?: string;
+          };
+        }
+      | undefined
+  )?.currentUser;
+  const effectiveRole = getEffectiveRoles(ctx)[0];
+  return {
+    userId: extractCurrentUserId(ctx),
+    ...(typeof stateUser?.username === 'string' ? { username: stateUser.username } : {}),
+    ...(typeof stateUser?.email === 'string' ? { email: stateUser.email } : {}),
+    ...(effectiveRole ? { role: effectiveRole } : {}),
+  };
 }

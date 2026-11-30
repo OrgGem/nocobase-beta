@@ -9,9 +9,22 @@
 
 import type { Context } from '@nocobase/actions';
 import type { Application } from '@nocobase/server';
-import type { ID } from '../../shared/types';
-import { assertAuthenticated, assertCanManageReports, canManageReports } from '../acl-guard';
-import { extractCurrentUserId, type ElasticReportService } from '../services/ElasticReportService';
+import type { ID, ReportRuntimeOverrides } from '../../shared/types';
+import {
+  assertAuthenticated,
+  assertCanAccessDataView,
+  assertCanAccessReport,
+  assertCanManageReports,
+  canAccessDataView,
+  canAccessReport,
+  canManageReports,
+  normalizeRoleList,
+} from '../acl-guard';
+import {
+  extractCurrentUserId,
+  extractServerUserContext,
+  type ElasticReportService,
+} from '../services/ElasticReportService';
 
 export interface ElasticReportToolDefinition {
   name: string;
@@ -82,7 +95,9 @@ export function createElasticReportToolCatalog(
       async execute(_args, ctx) {
         assertAuthenticated(ctx);
         const dataViews = await reportService.listDataViews();
-        return { dataViews };
+        return {
+          dataViews: dataViews.filter((dv) => canAccessDataView(app, ctx, dv)),
+        };
       },
     },
     {
@@ -119,6 +134,12 @@ export function createElasticReportToolCatalog(
             type: 'string',
             description: 'Optional description of the dataset.',
           },
+          allowedRoles: {
+            type: 'array',
+            items: { type: 'string' },
+            description:
+              'Optional role names allowed to access this Data View (empty means all authenticated viewers).',
+          },
         },
       },
       async execute(args, ctx) {
@@ -131,6 +152,7 @@ export function createElasticReportToolCatalog(
             indexPattern: typeof args.indexPattern === 'string' ? args.indexPattern : '',
             timeField: typeof args.timeField === 'string' ? args.timeField : null,
             description: typeof args.description === 'string' ? args.description : null,
+            ...(args.allowedRoles !== undefined ? { allowedRoles: normalizeRoleList(args.allowedRoles) } : {}),
           },
           extractCurrentUserId(ctx),
         );
@@ -166,6 +188,9 @@ export function createElasticReportToolCatalog(
         const refresh = args.refresh === true;
         if (refresh) {
           assertCanManageReports(app, ctx);
+        } else {
+          const dv = await reportService.getDataView(dataViewId);
+          assertCanAccessDataView(app, ctx, dv);
         }
         const { dataView, fields } = await reportService.inspectDataViewFields(dataViewId, refresh);
         return {
@@ -240,6 +265,37 @@ export function createElasticReportToolCatalog(
                   },
                 },
               },
+              lockedFilters: {
+                type: 'array',
+                description:
+                  'Mandatory server-enforced filters (e.g. tenant or department isolation) that viewer interactive overrides can never remove or replace.',
+                items: {
+                  type: 'object',
+                  required: ['field', 'operator'],
+                  properties: {
+                    field: { type: 'string' },
+                    operator: {
+                      type: 'string',
+                      enum: [
+                        'eq',
+                        'ne',
+                        'in',
+                        'not_in',
+                        'gt',
+                        'gte',
+                        'lt',
+                        'lte',
+                        'between',
+                        'contains',
+                        'exists',
+                        'not_exists',
+                      ],
+                    },
+                    value: {},
+                    valueTo: {},
+                  },
+                },
+              },
               sort: {
                 type: 'array',
                 items: {
@@ -281,14 +337,24 @@ export function createElasticReportToolCatalog(
                   topN: { type: 'number' },
                   metricType: {
                     type: 'string',
-                    enum: ['count', 'sum', 'avg', 'min', 'max', 'cardinality'],
+                    enum: ['count', 'sum', 'avg', 'min', 'max', 'cardinality', 'p50', 'p95', 'p99'],
                   },
                   metricField: { type: 'string' },
                   metricLabel: { type: 'string' },
                   showHistogram: { type: 'boolean' },
+                  splitSeriesField: { type: 'string' },
+                  splitSeriesTopN: { type: 'number' },
+                  stackMode: { type: 'string', enum: ['none', 'stacked', 'percent'] },
+                  comparePreviousPeriod: { type: 'boolean' },
                 },
               },
+              fieldFormats: {
+                type: 'object',
+                description:
+                  'Optional map of fieldName -> format ("duration_ms" | "bytes" | "percent" | "number" | "status_badge" | "url").',
+              },
               allowInteractiveControls: { type: 'boolean' },
+              allowExport: { type: 'boolean' },
             },
           },
         },
@@ -300,6 +366,7 @@ export function createElasticReportToolCatalog(
           dataViewId,
           spec: isRecord(args.spec) ? args.spec : { visualization: 'table' },
           forMcp: true,
+          userContext: extractServerUserContext(ctx),
         });
         return {
           dataView: {
@@ -310,12 +377,18 @@ export function createElasticReportToolCatalog(
           total: result.total,
           totalRelation: result.totalRelation,
           tookMs: result.tookMs,
+          ...(result.timedOut ? { timedOut: true } : {}),
+          ...(result.shards ? { shards: result.shards } : {}),
+          ...(result.warnings && result.warnings.length > 0 ? { warnings: result.warnings } : {}),
           visualization: result.visualization,
           columns: result.columns,
           sampleRows: result.rows.slice(0, 10),
           series: result.series,
+          ...(result.seriesKeys ? { seriesKeys: result.seriesKeys } : {}),
           histogram: result.histogram,
           metricValue: result.metricValue,
+          ...(result.previousMetricValue !== undefined ? { previousMetricValue: result.previousMetricValue } : {}),
+          ...(result.deltaPercent !== undefined ? { deltaPercent: result.deltaPercent } : {}),
           metricLabel: result.metricLabel,
           compiledDsl: result.compiledDsl,
         };
@@ -351,6 +424,11 @@ export function createElasticReportToolCatalog(
             type: 'boolean',
             description: 'Whether the report is published for selection in page blocks (default true).',
           },
+          allowedRoles: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional role names allowed to view/run this report (empty means all authenticated viewers).',
+          },
           spec: {
             type: 'object',
             description: 'Validated ReportSpec object (same schema as es_preview_report.spec).',
@@ -366,6 +444,7 @@ export function createElasticReportToolCatalog(
             description: typeof args.description === 'string' ? args.description : null,
             dataViewId: requireId(args.dataViewId, 'dataViewId'),
             published: args.published !== false,
+            ...(args.allowedRoles !== undefined ? { allowedRoles: normalizeRoleList(args.allowedRoles) } : {}),
             spec: isRecord(args.spec) ? args.spec : { visualization: 'table' },
           },
           extractCurrentUserId(ctx),
@@ -401,16 +480,183 @@ export function createElasticReportToolCatalog(
         const isManager = canManageReports(app, ctx);
         if (args.reportId !== undefined && args.reportId !== null && String(args.reportId).trim() !== '') {
           const report = await reportService.getReport(requireId(args.reportId, 'reportId'));
-          if (!isManager && !report.published) {
-            throw new Error('Report not found');
-          }
+          const dataView = report.dataView ?? (await reportService.getDataView(report.dataViewId));
+          assertCanAccessReport(app, ctx, report, dataView);
           return { report };
         }
         const reports = await reportService.listReports({
           publishedOnly: !isManager,
           search: typeof args.search === 'string' ? args.search : undefined,
         });
-        return { reports };
+        return {
+          reports: reports.filter((r) => canAccessReport(app, ctx, r, r.dataView)),
+        };
+      },
+    },
+    {
+      name: 'es_analyze_report',
+      title: 'Execute & Analyze Saved Elasticsearch Report (Viewer-Safe)',
+      description:
+        "Execute a published Saved Elasticsearch Report under the caller's effective NocoBase role and mandatory server lockedFilters, optionally narrowing with KQL or timeRange overrides, to summarize anomalies, top buckets, KPI deltas, or sample logs.",
+      defaultPermission: 'ALLOW',
+      inputSchema: {
+        type: 'object',
+        required: ['reportId'],
+        properties: {
+          reportId: {
+            type: ['number', 'string'],
+            description: 'ID of the Saved Report from es_list_reports.',
+          },
+          query: {
+            type: 'string',
+            description: 'Optional KQL override when the report allows interactive controls.',
+          },
+          timePreset: {
+            type: 'string',
+            enum: ['last_15m', 'last_1h', 'last_24h', 'last_7d', 'last_30d', 'last_90d', 'all'],
+            description: 'Optional time preset override.',
+          },
+        },
+      },
+      async execute(args, ctx) {
+        assertAuthenticated(ctx);
+        const reportId = requireId(args.reportId, 'reportId');
+        const report = await reportService.getReport(reportId);
+        const dataView = report.dataView ?? (await reportService.getDataView(report.dataViewId));
+        assertCanAccessReport(app, ctx, report, dataView);
+
+        const overrides: ReportRuntimeOverrides = {};
+        if (typeof args.query === 'string') {
+          overrides.query = args.query;
+        }
+        if (typeof args.timePreset === 'string' && args.timePreset.trim()) {
+          overrides.timeRange = {
+            preset: args.timePreset as NonNullable<ReportRuntimeOverrides['timeRange']>['preset'],
+          };
+        }
+
+        const { result } = await reportService.runSavedReport({
+          reportId,
+          overrides: Object.keys(overrides).length > 0 ? overrides : undefined,
+          requirePublished: false,
+          forMcp: true,
+          userContext: extractServerUserContext(ctx),
+        });
+
+        return {
+          report: {
+            id: report.id,
+            title: report.title,
+            visualization: report.visualization,
+            dataViewTitle: dataView.title,
+            indexPattern: dataView.indexPattern,
+          },
+          total: result.total,
+          totalRelation: result.totalRelation,
+          tookMs: result.tookMs,
+          ...(result.warnings ? { warnings: result.warnings } : {}),
+          metricLabel: result.metricLabel,
+          metricValue: result.metricValue,
+          ...(result.previousMetricValue !== undefined ? { previousMetricValue: result.previousMetricValue } : {}),
+          ...(result.deltaPercent !== undefined ? { deltaPercent: result.deltaPercent } : {}),
+          series: result.series.slice(0, 15),
+          ...(result.seriesKeys ? { seriesKeys: result.seriesKeys } : {}),
+          histogram: result.histogram.slice(0, 24),
+          sampleRows: result.rows.slice(0, 15).map((r) => r.source),
+        };
+      },
+    },
+    {
+      name: 'es_create_dashboard_bundle',
+      title: 'Create Multi-Panel Elasticsearch Dashboard Bundle',
+      description:
+        'Create a coordinated set of Saved Elasticsearch Reports (e.g. KPI with previous-period delta, trend line/area chart, stacked/grouped breakdown bar chart, and Discover table) sharing common Data View, lockedFilters, and allowedRoles, ready to combine with an Elastic Filter Bar on a NocoBase page.',
+      defaultPermission: 'ALLOW',
+      inputSchema: {
+        type: 'object',
+        required: ['dataViewId', 'panels'],
+        properties: {
+          dataViewId: {
+            type: ['number', 'string'],
+            description: 'Target Data View ID.',
+          },
+          allowedRoles: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional role names applied to every report in the bundle.',
+          },
+          lockedFilters: {
+            type: 'array',
+            description: 'Optional mandatory server-enforced filters applied to every report in the bundle.',
+            items: {
+              type: 'object',
+              required: ['field', 'operator'],
+              properties: {
+                field: { type: 'string' },
+                operator: { type: 'string' },
+                value: {},
+                valueTo: {},
+              },
+            },
+          },
+          panels: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 8,
+            items: {
+              type: 'object',
+              required: ['title', 'spec'],
+              properties: {
+                title: { type: 'string' },
+                description: { type: 'string' },
+                spec: { type: 'object' },
+              },
+            },
+          },
+        },
+      },
+      async execute(args, ctx) {
+        assertCanManageReports(app, ctx);
+        const dataViewId = requireId(args.dataViewId, 'dataViewId');
+        const panels = Array.isArray(args.panels) ? args.panels : [];
+        if (panels.length === 0 || panels.length > 8) {
+          throw new Error('"panels" must contain between 1 and 8 report definitions');
+        }
+        const sharedRoles = args.allowedRoles !== undefined ? normalizeRoleList(args.allowedRoles) : undefined;
+        const sharedLockedFilters = Array.isArray(args.lockedFilters) ? args.lockedFilters : undefined;
+        const userId = extractCurrentUserId(ctx);
+
+        const createdReports = [];
+        for (const panel of panels) {
+          if (!isRecord(panel)) continue;
+          const rawSpec = isRecord(panel.spec) ? { ...panel.spec } : { visualization: 'table' };
+          if (sharedLockedFilters && !Array.isArray(rawSpec.lockedFilters)) {
+            rawSpec.lockedFilters = sharedLockedFilters;
+          }
+          const saved = await reportService.saveReport(
+            {
+              title: typeof panel.title === 'string' ? panel.title : 'Dashboard Panel',
+              description: typeof panel.description === 'string' ? panel.description : null,
+              dataViewId,
+              published: true,
+              ...(sharedRoles !== undefined ? { allowedRoles: sharedRoles } : {}),
+              spec: rawSpec,
+            },
+            userId,
+          );
+          createdReports.push({
+            id: saved.id,
+            title: saved.title,
+            visualization: saved.visualization,
+          });
+        }
+
+        return {
+          createdCount: createdReports.length,
+          reports: createdReports,
+          usageHint:
+            'Add an "Elastic Filter Bar" block at the top of a NocoBase /v/ page, then add an "Elastic Report" block for each created report so all panels cross-filter together.',
+        };
       },
     },
   ];

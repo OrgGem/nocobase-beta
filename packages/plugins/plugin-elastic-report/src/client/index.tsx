@@ -8,11 +8,26 @@
  */
 
 import { Plugin } from '@nocobase/client';
+import { ElasticFilterBarBlockModel } from '../client-v2/models/ElasticFilterBarBlockModel';
 import { ElasticReportBlockModel } from '../client-v2/models/ElasticReportBlockModel';
+import type { WorkflowClientRegistry } from '../client-v2/workflow/instructions';
 
 export class PluginElasticReportLegacyClient extends Plugin {
   async load() {
-    this.flowEngine?.registerModels?.({ ElasticReportBlockModel });
+    this.flowEngine?.registerModels?.({
+      ElasticReportBlockModel,
+      ElasticFilterBarBlockModel,
+    });
+
+    const workflow = (
+      this.app as unknown as {
+        pm?: { get?: (name: string) => WorkflowClientRegistry | undefined };
+      }
+    ).pm?.get?.('workflow');
+    if (workflow && typeof workflow.registerInstruction === 'function') {
+      const { registerLegacyWorkflowInstructions } = await import('./workflow-instructions');
+      registerLegacyWorkflowInstructions(workflow);
+    }
   }
 }
 

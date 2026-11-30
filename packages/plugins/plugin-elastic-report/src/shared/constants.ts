@@ -27,3 +27,10 @@ export const MAX_UI_PAGE_SIZE = 200;
 export const MAX_MCP_PREVIEW_SIZE = 20;
 export const MAX_RESULT_WINDOW = 10000;
 export const MAX_TERMS_BUCKETS = 50;
+export const MAX_SPLIT_SERIES = 10;
+
+export const DEFAULT_MAX_EXPORT_ROWS = 50000;
+export const EXPORT_BATCH_SIZE = 500;
+
+export const WORKFLOW_GROUP_KEY = 'elastic-report';
+export const WORKFLOW_INSTRUCTION_TYPE = 'elastic-report-query';

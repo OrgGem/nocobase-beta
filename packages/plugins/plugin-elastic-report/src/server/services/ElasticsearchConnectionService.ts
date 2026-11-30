@@ -11,10 +11,17 @@ import { Client, type ClientOptions } from '@elastic/elasticsearch';
 import type { Application } from '@nocobase/server';
 import type { EsConnectionSummary, EsFieldCapability } from '../../shared/types';
 
+export interface EsSearchCallOptions {
+  pitId?: string;
+  keepAlive?: string;
+}
+
 export interface EsReadOnlyClient {
   readIndices(indexPattern?: string): Promise<string[]>;
   inspectFields(indexPattern: string): Promise<EsFieldCapability[]>;
-  search(indexPattern: string, body: Record<string, unknown>): Promise<unknown>;
+  openPit(indexPattern: string, keepAlive?: string): Promise<string | null>;
+  closePit(pitId: string): Promise<void>;
+  search(indexPattern: string, body: Record<string, unknown>, options?: EsSearchCallOptions): Promise<unknown>;
 }
 
 interface RawEsClientLike {
@@ -25,7 +32,9 @@ interface RawEsClientLike {
   indices?: {
     getMapping: (params: { index: string }) => Promise<unknown>;
   };
-  search: (params: { index: string; body?: Record<string, unknown>; [key: string]: unknown }) => Promise<unknown>;
+  openPointInTime?: (params: { index: string; keep_alive: string }) => Promise<unknown>;
+  closePointInTime?: (params: { id: string }) => Promise<unknown>;
+  search: (params: { index?: string; body?: Record<string, unknown>; [key: string]: unknown }) => Promise<unknown>;
   close?: () => Promise<void>;
 }
 
@@ -265,7 +274,46 @@ function wrapEsClient(rawClient: RawEsClientLike): EsReadOnlyClient {
       return [];
     },
 
-    async search(indexPattern: string, body: Record<string, unknown>): Promise<unknown> {
+    async openPit(indexPattern: string, keepAlive = '1m'): Promise<string | null> {
+      const safePattern = assertSafeIndexPattern(indexPattern);
+      if (typeof rawClient.openPointInTime !== 'function') {
+        return null;
+      }
+      try {
+        const raw = await rawClient.openPointInTime({
+          index: safePattern,
+          keep_alive: keepAlive,
+        });
+        const unwrapped = isRecord(raw) && isRecord(raw.body) ? raw.body : raw;
+        return isRecord(unwrapped) && typeof unwrapped.id === 'string' && unwrapped.id ? unwrapped.id : null;
+      } catch {
+        // Gracefully degrade when cluster/role/OpenSearch does not support _pit.
+        return null;
+      }
+    },
+
+    async closePit(pitId: string): Promise<void> {
+      if (!pitId || typeof rawClient.closePointInTime !== 'function') {
+        return;
+      }
+      try {
+        await rawClient.closePointInTime({ id: pitId });
+      } catch {
+        // Ignore already-expired PIT cleanup errors.
+      }
+    },
+
+    async search(indexPattern: string, body: Record<string, unknown>, options?: EsSearchCallOptions): Promise<unknown> {
+      if (options?.pitId) {
+        const response = await rawClient.search({
+          ...body,
+          pit: {
+            id: options.pitId,
+            keep_alive: options.keepAlive ?? '1m',
+          },
+        });
+        return isRecord(response) && isRecord(response.body) ? response.body : response;
+      }
       const safePattern = assertSafeIndexPattern(indexPattern);
       // Elasticsearch v8 client accepts top-level search params (`{ index, ...body }`).
       const response = await rawClient.search({

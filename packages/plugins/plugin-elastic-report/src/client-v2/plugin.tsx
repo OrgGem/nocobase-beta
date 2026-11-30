@@ -9,13 +9,23 @@
 
 import { Application, Plugin } from '@nocobase/client-v2';
 import { ACL_SNIPPET, PLUGIN_NAME, SETTINGS_MENU_KEY } from '../shared/constants';
+import { ReportSelect } from './components/ReportSelect';
+import type { WorkflowClientRegistry } from './workflow/instructions';
 
 export class PluginElasticReportClient extends Plugin<Record<string, never>, Application> {
   async load() {
+    this.flowEngine.flowSettings?.registerComponents?.({
+      ElasticReportSelect: ReportSelect,
+    });
+
     this.flowEngine.registerModelLoaders({
       ElasticReportBlockModel: {
         extends: 'BlockModel',
         loader: () => import('./models/ElasticReportBlockModel'),
+      },
+      ElasticFilterBarBlockModel: {
+        extends: 'BlockModel',
+        loader: () => import('./models/ElasticFilterBarBlockModel'),
       },
     });
 
@@ -45,6 +55,16 @@ export class PluginElasticReportClient extends Plugin<Record<string, never>, App
       for (const pluginName of names) {
         this.pluginSettingsManager.setPluginSettingsLink(pluginName, SETTINGS_MENU_KEY);
       }
+    }
+
+    const workflow = (
+      this.app as unknown as {
+        pm?: { get?: (name: string) => WorkflowClientRegistry | undefined };
+      }
+    ).pm?.get?.('workflow');
+    if (workflow && typeof workflow.registerInstruction === 'function') {
+      const { registerElasticReportWorkflowInstructions } = await import('./workflow/instructions');
+      registerElasticReportWorkflowInstructions(workflow);
     }
   }
 }

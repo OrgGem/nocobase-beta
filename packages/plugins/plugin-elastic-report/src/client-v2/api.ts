@@ -13,10 +13,13 @@ import type {
   EsDataViewRecord,
   EsFieldCapability,
   EsReportRecord,
+  ExportFormat,
+  FieldTopValuesResult,
   ID,
   ReportExecutionResult,
   ReportRuntimeOverrides,
   ReportSpec,
+  RoleSummary,
 } from '../shared/types';
 
 export interface ApiClientLike {
@@ -25,6 +28,7 @@ export interface ApiClientLike {
     method?: 'get' | 'post';
     params?: Record<string, unknown>;
     data?: Record<string, unknown>;
+    responseType?: 'blob' | 'text' | 'json';
   }) => Promise<unknown>;
 }
 
@@ -62,6 +66,15 @@ export async function fetchEsConnections(api: ApiClientLike): Promise<EsConnecti
   return Array.isArray(data) ? (data as EsConnectionSummary[]) : [];
 }
 
+export async function fetchAvailableRoles(api: ApiClientLike): Promise<RoleSummary[]> {
+  const res = await api.request({
+    url: `${SERVICE_RESOURCE}:listRoles`,
+    method: 'get',
+  });
+  const data = unwrapApiData<unknown>(res);
+  return Array.isArray(data) ? (data as RoleSummary[]) : [];
+}
+
 export async function fetchEsIndices(api: ApiClientLike, dataSourceKey: string, indexPattern = '*'): Promise<string[]> {
   const res = await api.request({
     url: `${SERVICE_RESOURCE}:listIndices`,
@@ -91,6 +104,7 @@ export async function saveDataView(
     indexPattern: string;
     timeField?: string | null;
     description?: string | null;
+    allowedRoles?: string[];
   },
 ): Promise<EsDataViewRecord> {
   const res = await api.request({
@@ -151,6 +165,7 @@ export async function persistReport(
     dataViewId: ID;
     spec: ReportSpec;
     published: boolean;
+    allowedRoles?: string[];
   },
 ): Promise<EsReportRecord> {
   const res = await api.request({
@@ -221,4 +236,71 @@ export async function fetchMcpInfo(api: ApiClientLike): Promise<McpInfoPayload> 
     method: 'get',
   });
   return unwrapApiData<McpInfoPayload>(res);
+}
+
+export async function fetchFieldTopValues(
+  api: ApiClientLike,
+  params: {
+    dataViewId?: ID;
+    reportId?: ID;
+    field: string;
+    size?: number;
+    overrides?: ReportRuntimeOverrides;
+  },
+): Promise<FieldTopValuesResult> {
+  const res = await api.request({
+    url: `${SERVICE_RESOURCE}:inspectTopValues`,
+    method: 'post',
+    data: params as unknown as Record<string, unknown>,
+  });
+  return unwrapApiData<FieldTopValuesResult>(res);
+}
+
+export async function downloadReportExport(
+  api: ApiClientLike,
+  params: {
+    reportId: ID;
+    reportTitle?: string;
+    format: ExportFormat;
+    overrides?: ReportRuntimeOverrides;
+    columns?: string[];
+  },
+): Promise<void> {
+  const res = await api.request({
+    url: `${SERVICE_RESOURCE}:exportReport`,
+    method: 'post',
+    responseType: 'blob',
+    data: {
+      reportId: params.reportId,
+      format: params.format,
+      ...(params.overrides ? { overrides: params.overrides } : {}),
+      ...(params.columns && params.columns.length > 0 ? { columns: params.columns } : {}),
+    },
+  });
+
+  const rawPayload = isRecord(res) && 'data' in res ? res.data : res;
+  const mime = params.format === 'ndjson' ? 'application/x-ndjson;charset=utf-8' : 'text/csv;charset=utf-8';
+  const blob =
+    typeof Blob !== 'undefined' && rawPayload instanceof Blob
+      ? rawPayload
+      : new Blob([typeof rawPayload === 'string' ? rawPayload : JSON.stringify(rawPayload ?? '')], { type: mime });
+
+  if (typeof window === 'undefined' || typeof document === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return;
+  }
+
+  const slug =
+    (params.reportTitle || `report-${String(params.reportId)}`)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'report';
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = `${slug}.${params.format}`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(objectUrl);
 }

@@ -49,6 +49,12 @@ export default defineCollection({
       allowNull: true,
     },
     {
+      type: 'json',
+      name: 'allowedRoles',
+      allowNull: true,
+      defaultValue: [],
+    },
+    {
       type: 'context',
       name: 'createdById',
       dataIndex: 'state.currentUser.id',

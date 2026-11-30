@@ -10,6 +10,8 @@ tools:
   - elastic-report-es_preview_report
   - elastic-report-es_save_report
   - elastic-report-es_list_reports
+  - elastic-report-es_analyze_report
+  - elastic-report-es_create_dashboard_bundle
 ---
 
 # Elasticsearch Report Builder Guide
@@ -27,6 +29,6 @@ Use these tools (or their `mcp-elastic-report-*` equivalents) whenever a user as
 3. **Preview Before Saving**:
    - Call `es_preview_report` with your proposed `spec` (`visualization`: `'table' | 'bar' | 'line' | 'area' | 'pie' | 'metric'`, `query` in KQL, `filters`, `sort`, `timeRange`, `columns` or `chart`).
    - Verify `total` hits and sample rows/series look accurate; adjust filters or field names if `total` is unexpectedly 0 or an error occurs.
-4. **Save the Report**:
-   - Call `es_save_report` with `published: true` and a clear `title`.
-   - Tell the user the saved report title so they can click **Add Block -> Elastic Report** on any `/v/` page and select it immediately.
+4. **Save Single Reports, Dashboard Bundles, or Analyze Existing Reports**:
+   - Call `es_save_report` for a single report, or `es_create_dashboard_bundle` to generate a coordinated multi-panel dashboard (KPI with `comparePreviousPeriod`, `p95`/`p99` line chart, stacked `splitSeriesField` breakdown, and Discover table) with optional `allowedRoles` and `lockedFilters` (supports server tokens `{{$user.id}}`, `{{$user.username}}`, `{{$role}}`).
+   - When a user asks to analyze or explain data from an already published report, call `es_analyze_report` (respects the caller's role and `lockedFilters`).
