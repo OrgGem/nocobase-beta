@@ -19,15 +19,23 @@ vi.mock('@nocobase/client-v2', () => ({
 vi.mock('@nocobase/plugin-workflow/client', () => ({ Instruction: runtimes.V1Instruction }));
 vi.mock('@nocobase/plugin-workflow/client-v2', () => ({
   Instruction: runtimes.V2Instruction,
+  NodeDefaultView: () => null,
   WorkflowTypedVariableInput: () => null,
 }));
 vi.mock('@ant-design/icons', () => ({
+  BranchesOutlined: () => null,
+  CloudUploadOutlined: () => null,
+  FileDoneOutlined: () => null,
   RobotOutlined: () => null,
   SafetyCertificateOutlined: () => null,
 }));
 vi.mock('antd', () => ({
+  Alert: () => null,
+  Descriptions: Object.assign(() => null, { Item: () => null }),
   Form: { Item: () => null },
   Input: () => null,
+  Space: () => null,
+  Tag: () => null,
   Typography: { Text: () => null },
 }));
 vi.mock('../Approvals', () => ({ reviewApprovalTaskType: { key: 'git-review-approval' } }));
@@ -124,6 +132,35 @@ describe('Git Review workflow instruction runtime registration', () => {
       'diff',
       'instructions',
       'headSha',
+      'baseSha',
+      'branch',
+      'targetType',
+      'postMode',
+      'repositoryId',
+      'reviewId',
+    ]);
+    const v1ResultVars = (
+      workflow.entries.get('git-review-result') as {
+        useVariables: (node: { key: string; title: string }) => { children?: Array<{ value: string }> };
+      }
+    ).useVariables({ key: 'gr_result', title: 'Result' });
+    expect(v1ResultVars.children?.map((item) => item.value)).toEqual([
+      'markdown',
+      'fingerprint',
+      'verdict',
+      'findingsCount',
+      'limitationsCount',
+    ]);
+    const v1PublishVars = (
+      workflow.entries.get('git-review-publish') as {
+        useVariables: (node: { key: string; title: string }) => { children?: Array<{ value: string }> };
+      }
+    ).useVariables({ key: 'gr_publish', title: 'Publish' });
+    expect(v1PublishVars.children?.map((item) => item.value)).toEqual([
+      'fingerprint',
+      'postMode',
+      'publicationStatus',
+      'postedNoteId',
     ]);
     expect(workflow.groups.get('git-review')).toEqual({
       key: 'git-review',
@@ -153,17 +190,26 @@ describe('Git Review workflow instruction runtime registration', () => {
     for (const type of ['git-review-llm', 'git-review-context', 'git-review-result', 'git-review-publish', 'manual']) {
       expect(workflow.entries.get(type)).toBeInstanceOf(runtimes.V2Instruction);
     }
+    for (const type of ['git-review-llm', 'git-review-context', 'git-review-result', 'git-review-publish']) {
+      expect(typeof (workflow.entries.get(type) as { ComponentLoader?: unknown }).ComponentLoader).toBe('function');
+    }
     expect((workflow.entries.get('git-review-llm') as typeof nativeLLM).FieldsetLoader).toBe(nativeFieldset);
-    const v1ContextVars = (
+    const v2ContextVars = (
       workflow.entries.get('git-review-context') as {
         useVariables: (node: { key: string; title: string }) => { children?: Array<{ value: string }> };
       }
     ).useVariables({ key: 'gr_context', title: 'Context' });
-    expect(v1ContextVars.children?.map((item) => item.value)).toEqual([
+    expect(v2ContextVars.children?.map((item) => item.value)).toEqual([
       'approverIds',
       'diff',
       'instructions',
       'headSha',
+      'baseSha',
+      'branch',
+      'targetType',
+      'postMode',
+      'repositoryId',
+      'reviewId',
     ]);
     expect(workflow.registerTaskType).toHaveBeenCalledWith('git-review-approval', expect.any(Object));
   });

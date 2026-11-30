@@ -3,9 +3,19 @@
 import type { Context, Next } from '@nocobase/actions';
 import { Plugin } from '@nocobase/server';
 import WorkflowPlugin, { type ExecutionModel } from '@nocobase/plugin-workflow';
-import { isRecord, reviewService, type ID } from './contracts';
+import { isRecord, reviewService, scopeAllowsRepository, type ID } from './contracts';
 import { ReviewContextInstruction, ReviewPublishInstruction, ReviewResultInstruction } from './instructions';
-import { getStatus, normalizeLegacyApprovalNodes, provision, restoreActiveBinding, type SetupInput } from './provision';
+import {
+  activeWorkflowNeedsSync,
+  backfillFlowWorkflowColumns,
+  cleanupUnusedRevisions,
+  getStatus,
+  normalizeLegacyApprovalNodes,
+  provision,
+  restoreActiveBinding,
+  supportsRuntime,
+  type SetupInput,
+} from './provision';
 import { reconcileRequests } from './reconcile';
 import {
   assertEligibleApprover,
@@ -28,34 +38,6 @@ import { allowedWorkflowGitReviewMethods } from '../common/review-request-collec
 
 const NAMESPACE = 'plugin-workflow-git-review';
 
-function scopeMatchesRepository(filter: unknown, repositoryId: unknown): boolean | undefined {
-  if (filter == null) return true;
-  if (!isRecord(filter)) return undefined;
-  const keys = Object.keys(filter);
-  if (!keys.length) return true;
-  const operator = keys.find((key) => key === '$and' || key === '$or');
-  if (operator) {
-    if (keys.length !== 1 || !Array.isArray(filter[operator])) return undefined;
-    const branches = filter[operator].map((branch: unknown) => scopeMatchesRepository(branch, repositoryId));
-    if (branches.some((branch: boolean | undefined) => branch === undefined)) return undefined;
-    return operator === '$and' ? branches.every(Boolean) : branches.some(Boolean);
-  }
-  if (keys.length !== 1 || !('id' in filter)) return undefined;
-  const match = (id: unknown) => repositoryId != null && String(id) === String(repositoryId);
-  const condition = filter.id;
-  if (typeof condition === 'string' || typeof condition === 'number') return match(condition);
-  if (!isRecord(condition) || Object.keys(condition).length !== 1) return undefined;
-  if (typeof condition.$eq === 'string' || typeof condition.$eq === 'number') return match(condition.$eq);
-  if (Array.isArray(condition.$in) && condition.$in.every((id) => typeof id === 'string' || typeof id === 'number')) {
-    return condition.$in.some(match);
-  }
-  return undefined;
-}
-
-function scopeAllowsRepository(filter: unknown, repositoryId: unknown) {
-  return scopeMatchesRepository(filter, repositoryId) === true;
-}
-
 function validId(value: unknown): value is ID {
   return (
     (typeof value === 'string' && /^\d+$/.test(value)) ||
@@ -70,7 +52,7 @@ function setupInput(values: unknown, createRevision: boolean): SetupInput | null
     return null;
   return {
     flowId: values.flowId,
-    template: values.template === 'full' ? 'full' : 'quick',
+    template: values.template === 'full' ? 'full' : values.template === 'quick' ? 'quick' : undefined,
     approverIds: values.approverIds as ID[] | undefined,
     createRevision,
   };
@@ -145,8 +127,15 @@ export default class PluginWorkflowGitReviewServer extends Plugin {
     const flows = await this.db.getRepository('gitReviewFlows').find({ sort: ['id'] });
     for (const flow of flows) {
       try {
-        if (!flow.workflowId) await provision(this.app, { flowId: flow.id });
-        else if (restoreBindings) await restoreActiveBinding(this.app, flow.id);
+        if (!flow.workflowId) {
+          await provision(this.app, { flowId: flow.id });
+        } else {
+          if (restoreBindings) await restoreActiveBinding(this.app, flow.id);
+          await backfillFlowWorkflowColumns(this.app, flow);
+          if (typeof flow.workflowKey === 'string' && flow.workflowKey) {
+            await cleanupUnusedRevisions(this.app, flow.workflowKey, flow.workflowId);
+          }
+        }
       } catch (error) {
         this.log.warn('Unable to provision Git review workflow', { flowId: flow.id, error });
       }
@@ -195,6 +184,7 @@ export default class PluginWorkflowGitReviewServer extends Plugin {
       if (flows) return;
       const revisions = await this.db.getRepository('workflows').find({ filter: { key: workflowKey, enabled: true } });
       for (const revision of revisions) await revision.update({ enabled: false });
+      await cleanupUnusedRevisions(this.app, workflowKey, null, 0);
     };
     if (options.transaction) {
       options.transaction.afterCommit(() => {
@@ -362,6 +352,108 @@ export default class PluginWorkflowGitReviewServer extends Plugin {
     this.app.resourceManager.use((ctx, next) => rewriteApprovalTaskStatsResponse(ctx as unknown as Context, next));
     this.app.resourceManager.use((ctx, next) => guardReviewReads(ctx as unknown as Context, next));
     this.app.resourceManager.use((ctx, next) => guardReviewWorkflows(ctx as unknown as Context, next));
+    this.app.resourceManager.use(async (ctx, next) => {
+      if (ctx.action?.resourceName !== 'gitReviewFlows') {
+        return next();
+      }
+      const actionName = ctx.action?.actionName;
+      if (actionName === 'create') {
+        await next();
+        if (!supportsRuntime(this.app)) return;
+        const target = Array.isArray(ctx.body) ? ctx.body[0] : ctx.body;
+        const createdId =
+          target && typeof target === 'object' && 'id' in target ? (target as { id?: unknown }).id : null;
+        if (!validId(createdId)) return;
+        const created = await this.db.getRepository('gitReviewFlows').findOne({ filterByTk: createdId });
+        if (!created || created.enabled === false || created.workflowId || created.workflowKey) return;
+        if (!this.canAccessFlow(ctx as unknown as Context, created.repositoryId, 'setup')) return;
+        try {
+          const status = await provision(this.app, { flowId: created.id as ID }, (repositoryId) => {
+            if (!this.canAccessFlow(ctx as unknown as Context, repositoryId, 'setup')) {
+              ctx.throw(403, ctx.t('Permission denied', { ns: NAMESPACE }));
+            }
+          });
+          if (target && typeof target === 'object' && 'reload' in target && typeof target.reload === 'function') {
+            await target.reload();
+          }
+          if (
+            status.blockers.length > 0 &&
+            target &&
+            typeof target === 'object' &&
+            'setDataValue' in target &&
+            typeof target.setDataValue === 'function'
+          ) {
+            target.setDataValue('workflowBlockers', status.blockers);
+          }
+        } catch (error) {
+          this.log.warn('Unable to auto-provision Git review workflow after flow create', {
+            flowId: created.id,
+            error,
+          });
+        }
+        return;
+      }
+      if (actionName !== 'update') {
+        return next();
+      }
+      const rawFilterByTk = ctx.action.params?.filterByTk;
+      const before = validId(rawFilterByTk)
+        ? await this.db.getRepository('gitReviewFlows').findOne({ filterByTk: rawFilterByTk })
+        : null;
+      const beforeJson = before ? (before.toJSON() as Record<string, unknown>) : null;
+      await next();
+      if (!beforeJson || !validId(rawFilterByTk) || !supportsRuntime(this.app)) return;
+      const after = await this.db.getRepository('gitReviewFlows').findOne({ filterByTk: rawFilterByTk });
+      if (!after) return;
+      const hasBoundWorkflow = Boolean(after.workflowId || after.workflowKey);
+      const accessAction = after.workflowId ? 'repair' : 'setup';
+      if (!this.canAccessFlow(ctx as unknown as Context, after.repositoryId, accessAction)) {
+        return;
+      }
+      const afterJson = after.toJSON() as Record<string, unknown>;
+      if (afterJson.enabled === false) return;
+      const normalizeApprovers = (raw: unknown) =>
+        Array.isArray(raw) ? raw.filter(validId).map((item) => String(item).trim()) : [];
+      const bindingFieldsChanged =
+        String(beforeJson.aiEmployeeUsername ?? '').trim() !== String(afterJson.aiEmployeeUsername ?? '').trim() ||
+        String(beforeJson.llmService ?? '').trim() !== String(afterJson.llmService ?? '').trim() ||
+        String(beforeJson.model ?? '').trim() !== String(afterJson.model ?? '').trim() ||
+        String(beforeJson.postMode ?? 'manual') !== String(afterJson.postMode ?? 'manual') ||
+        String(beforeJson.template ?? '') !== String(afterJson.template ?? '') ||
+        JSON.stringify(normalizeApprovers(beforeJson.approverIds)) !==
+          JSON.stringify(normalizeApprovers(afterJson.approverIds));
+      const reEnabled = beforeJson.enabled === false && afterJson.enabled !== false;
+      const shouldSync = !hasBoundWorkflow
+        ? true
+        : (bindingFieldsChanged || reEnabled) && (await activeWorkflowNeedsSync(this.app, after.id as ID));
+      if (!shouldSync) return;
+      try {
+        const status = await provision(
+          this.app,
+          { flowId: after.id as ID, createRevision: hasBoundWorkflow },
+          (repositoryId) => {
+            if (!this.canAccessFlow(ctx as unknown as Context, repositoryId, accessAction)) {
+              ctx.throw(403, ctx.t('Permission denied', { ns: NAMESPACE }));
+            }
+          },
+        );
+        const target = Array.isArray(ctx.body) ? ctx.body[0] : ctx.body;
+        if (target && typeof target === 'object' && 'reload' in target && typeof target.reload === 'function') {
+          await target.reload();
+        }
+        if (
+          status.blockers.length > 0 &&
+          target &&
+          typeof target === 'object' &&
+          'setDataValue' in target &&
+          typeof target.setDataValue === 'function'
+        ) {
+          target.setDataValue('workflowBlockers', status.blockers);
+        }
+      } catch (error) {
+        this.log.warn('Unable to sync Git review workflow after flow update', { flowId: after.id, error });
+      }
+    });
     this.app.resourceManager.registerPreActionHandler('workflows:execute', (ctx, next) =>
       executeReviewTest(ctx as unknown as Context, next, (repoId) =>
         this.canAccessFlow(ctx as unknown as Context, repoId, 'repair'),

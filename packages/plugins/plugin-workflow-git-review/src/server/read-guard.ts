@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Context, Next } from '@nocobase/actions';
-import { hasRepositoryAccess } from 'plugin-git-manager/server';
 import { reviewTestContext } from './manual-test';
-import { isRecord, type ID } from './contracts';
+import { hasRepositoryAccess, isRecord, type ID } from './contracts';
 import {
   findReviewFlowBinding,
   findReviewRequest,
@@ -15,8 +14,21 @@ import {
 type Policy = 'unmanaged' | 'allowed' | 'denied';
 type WorkflowIdentityRow = { id: ID; key?: unknown; config?: unknown; options?: { gitReview?: unknown } | null };
 
-function id(value: unknown): value is ID {
-  return typeof value === 'string' || typeof value === 'number';
+function nonEmptyId(value: unknown): value is ID {
+  return (
+    (typeof value === 'string' && value.trim().length > 0) || (typeof value === 'number' && Number.isFinite(value))
+  );
+}
+
+function numericId(value: unknown): value is ID {
+  return (
+    (typeof value === 'string' && /^[1-9]\d*$/.test(value.trim())) ||
+    (typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
+  );
+}
+
+function normalizeId(value: ID): ID {
+  return typeof value === 'string' ? value.trim() : value;
 }
 
 function denied(ctx: Context): never {
@@ -107,7 +119,7 @@ export async function guardReviewReads(ctx: Context, next: Next) {
       request &&
       workflow &&
       String(request.workflowId) === String(execution.workflowId) &&
-      id(request.repositoryId)
+      numericId(request.repositoryId)
     ) {
       const review = await ctx.db.getRepository('gitCodeReviews').findOne({ filterByTk: request.reviewId });
       if (review && String(review.repositoryId) === String(request.repositoryId)) {
@@ -131,11 +143,13 @@ export async function guardReviewReads(ctx: Context, next: Next) {
   const jobPolicy = async (jobId: ID): Promise<Policy> => {
     const job = await ctx.db.getRepository('jobs').findOne({ filterByTk: jobId });
     if (!job) return 'unmanaged';
-    if (id(job.executionId)) {
-      const policy = await executionPolicy(job.executionId);
+    if (numericId(job.executionId)) {
+      const policy = await executionPolicy(normalizeId(job.executionId));
       if (policy !== 'unmanaged') return policy;
     }
-    const node = id(job.nodeId) ? await ctx.db.getRepository('flow_nodes').findOne({ filterByTk: job.nodeId }) : null;
+    const node = numericId(job.nodeId)
+      ? await ctx.db.getRepository('flow_nodes').findOne({ filterByTk: normalizeId(job.nodeId) })
+      : null;
     const workflow = node?.workflowId
       ? await ctx.db.getRepository('workflows').findOne({ filterByTk: node.workflowId })
       : null;
@@ -151,17 +165,37 @@ export async function guardReviewReads(ctx: Context, next: Next) {
 
   const tk = ctx.action.params.filterByTk;
   let rootIdentity: ID | undefined;
-  if (action === 'get') {
-    if (
-      (ctx.action.sourceId == null || ctx.action.sourceId === '_') &&
-      (!PROTECTED_TARGETS.has(target) || resource === target)
-    ) {
-      if (id(tk)) rootIdentity = tk;
+  if (
+    ['get', 'cancel'].includes(action) &&
+    (ctx.action.sourceId == null || ctx.action.sourceId === '_') &&
+    (!PROTECTED_TARGETS.has(target) || resource === target)
+  ) {
+    if (PROTECTED_TARGETS.has(target)) {
+      if (numericId(tk)) {
+        const normalized = normalizeId(tk);
+        ctx.action.params.filterByTk = normalized;
+        if (action === 'get') rootIdentity = normalized;
+      } else if (Object.prototype.hasOwnProperty.call(ctx.action.params, 'filterByTk')) {
+        // Normalize empty, whitespace, or non-numeric primary keys to '0' so downstream guards and PostgreSQL BIGINT queries return null instead of throwing 500 or matching arbitrary rows.
+        ctx.action.params.filterByTk = '0';
+      }
+    } else if (action === 'get' && nonEmptyId(tk)) {
+      rootIdentity = normalizeId(tk);
     }
+  }
+  if (
+    (resource === 'executions.jobs' || resource.startsWith('executions.') || resource.startsWith('jobs.')) &&
+    ctx.action.sourceId != null &&
+    ctx.action.sourceId !== '_' &&
+    !numericId(ctx.action.sourceId)
+  ) {
+    ctx.action.sourceId = '0';
+    ctx.action.params.sourceId = '0';
+    ctx.action.params.associatedIndex = '0';
   }
   if (target === 'jobs' && action === 'get' && rootIdentity != null && (await jobPolicy(rootIdentity)) === 'denied')
     denied(ctx);
-  const directExecutionId = action === 'cancel' && id(tk) ? tk : rootIdentity;
+  const directExecutionId = action === 'cancel' && numericId(tk) ? normalizeId(tk) : rootIdentity;
   if (
     target === 'executions' &&
     ['get', 'cancel'].includes(action) &&
@@ -171,16 +205,20 @@ export async function guardReviewReads(ctx: Context, next: Next) {
     denied(ctx);
   if (
     resource === 'executions.jobs' &&
-    id(ctx.action.sourceId) &&
-    (await executionPolicy(ctx.action.sourceId)) === 'denied'
+    numericId(ctx.action.sourceId) &&
+    (await executionPolicy(normalizeId(ctx.action.sourceId))) === 'denied'
   )
     denied(ctx);
-  if (resource.startsWith('jobs.') && id(ctx.action.sourceId) && (await jobPolicy(ctx.action.sourceId)) === 'denied')
+  if (
+    resource.startsWith('jobs.') &&
+    numericId(ctx.action.sourceId) &&
+    (await jobPolicy(normalizeId(ctx.action.sourceId))) === 'denied'
+  )
     denied(ctx);
   if (
     resource.startsWith('executions.') &&
-    id(ctx.action.sourceId) &&
-    (await executionPolicy(ctx.action.sourceId)) === 'denied'
+    numericId(ctx.action.sourceId) &&
+    (await executionPolicy(normalizeId(ctx.action.sourceId))) === 'denied'
   )
     denied(ctx);
 
@@ -188,7 +226,7 @@ export async function guardReviewReads(ctx: Context, next: Next) {
     const requests = await listReviewRequests(ctx.db);
     const keys = new Set(await listReviewFlowKeys(ctx.db));
     const requestWorkflows = new Set(
-      requests.filter((request) => id(request.workflowId)).map((request) => String(request.workflowId)),
+      requests.filter((request) => numericId(request.workflowId)).map((request) => String(request.workflowId)),
     );
     const workflows = (await ctx.db.getRepository('workflows').find({
       fields: ['id', 'key', 'options', 'config'],
@@ -207,8 +245,10 @@ export async function guardReviewReads(ctx: Context, next: Next) {
       : [];
     const candidates = new Map<string, ID>();
     for (const request of requests)
-      if (id(request.executionId)) candidates.set(String(request.executionId), request.executionId);
-    for (const execution of executions) if (id(execution.id)) candidates.set(String(execution.id), execution.id);
+      if (numericId(request.executionId))
+        candidates.set(String(normalizeId(request.executionId)), normalizeId(request.executionId));
+    for (const execution of executions)
+      if (numericId(execution.id)) candidates.set(String(normalizeId(execution.id)), normalizeId(execution.id));
     const excluded: ID[] = [];
     for (const executionId of candidates.values()) {
       if ((await executionPolicy(executionId)) === 'denied') excluded.push(executionId);
@@ -274,10 +314,17 @@ export async function guardReviewReads(ctx: Context, next: Next) {
       }
       return changed ? record : value;
     }
-    const recordId = id(record.id) ? record.id : identity;
     const isExecution = collectionName === 'executions';
     const isJob = collectionName === 'jobs';
-    const executionId = isExecution ? recordId : id(record.executionId) ? record.executionId : executionHint;
+    const validRecordId = isExecution || isJob ? numericId(record.id) : nonEmptyId(record.id);
+    const recordId = validRecordId ? normalizeId(record.id as ID) : identity;
+    const executionId = isExecution
+      ? numericId(recordId)
+        ? normalizeId(recordId)
+        : undefined
+      : numericId(record.executionId)
+        ? normalizeId(record.executionId)
+        : executionHint;
     if (isExecution && executionId != null && (await executionPolicy(executionId)) === 'denied') return null;
     if (isExecution && executionId == null && Object.prototype.hasOwnProperty.call(record, 'context')) {
       delete record.context;
@@ -285,8 +332,8 @@ export async function guardReviewReads(ctx: Context, next: Next) {
     }
     if (isJob) {
       const policy =
-        recordId != null
-          ? await jobPolicy(recordId)
+        recordId != null && numericId(recordId)
+          ? await jobPolicy(normalizeId(recordId))
           : executionId != null
             ? await executionPolicy(executionId)
             : 'denied';
@@ -308,7 +355,8 @@ export async function guardReviewReads(ctx: Context, next: Next) {
       ) {
         const foreignKey = modelAssociation.foreignKey;
         const foreignId: unknown = record[foreignKey];
-        if (id(foreignId)) relatedId = foreignId;
+        const validForeignId = PROTECTED_TARGETS.has(relation.target) ? numericId(foreignId) : nonEmptyId(foreignId);
+        if (validForeignId) relatedId = normalizeId(foreignId as ID);
       }
       const filtered = await scrub(nested, relation.target, relatedId);
       if (filtered !== nested) {
@@ -322,7 +370,7 @@ export async function guardReviewReads(ctx: Context, next: Next) {
     body,
     target,
     rootIdentity,
-    id(ctx.action.sourceId) && resource === 'executions.jobs' ? ctx.action.sourceId : undefined,
+    numericId(ctx.action.sourceId) && resource === 'executions.jobs' ? normalizeId(ctx.action.sourceId) : undefined,
   );
   // Data wrapping treats a root rows property as pagination and would spread Model internals into metadata.
   if (

@@ -168,5 +168,22 @@
   "Approver IDs": "批准人 ID",
   "Pinned diff": "固定差异",
   "Review instructions": "审查说明",
-  "Head SHA": "提交 SHA"
+  "Head SHA": "提交 SHA",
+  "Base SHA": "基准 SHA",
+  "Branch": "分支",
+  "Target type": "目标类型",
+  "Publish mode": "发布模式",
+  "Response metadata": "响应元数据",
+  "Rendered Markdown": "生成的 Markdown",
+  "Review verdict": "审查结论",
+  "Findings count": "发现问题数",
+  "Limitations count": "局限项数量",
+  "Publication status": "发布状态",
+  "Published comment ID": "已发布评论 ID",
+  "Node inputs": "节点输入",
+  "Node outputs": "节点输出",
+  "Trigger: gitReviewRequests": "触发源：gitReviewRequests",
+  "Diff & schema validation": "差异行号与结构校验",
+  "Approval": "审批节点",
+  "Auto / Save publish": "自动或仅保存发布"
 }

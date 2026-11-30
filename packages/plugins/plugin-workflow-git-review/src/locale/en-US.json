@@ -168,5 +168,22 @@
   "Approver IDs": "Approver IDs",
   "Pinned diff": "Pinned diff",
   "Review instructions": "Review instructions",
-  "Head SHA": "Head SHA"
+  "Head SHA": "Head SHA",
+  "Base SHA": "Base SHA",
+  "Branch": "Branch",
+  "Target type": "Target type",
+  "Publish mode": "Publish mode",
+  "Response metadata": "Response metadata",
+  "Rendered Markdown": "Rendered Markdown",
+  "Review verdict": "Review verdict",
+  "Findings count": "Findings count",
+  "Limitations count": "Limitations count",
+  "Publication status": "Publication status",
+  "Published comment ID": "Published comment ID",
+  "Node inputs": "Node inputs",
+  "Node outputs": "Node outputs",
+  "Trigger: gitReviewRequests": "Trigger: gitReviewRequests",
+  "Diff & schema validation": "Diff & schema validation",
+  "Approval": "Approval",
+  "Auto / Save publish": "Auto / Save publish"
 }

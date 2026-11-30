@@ -5,8 +5,7 @@ import type { Context, Next } from '@nocobase/actions';
 import type { Database, Transaction } from '@nocobase/database';
 import { EXECUTION_STATUS, type TaskStatsRow } from '@nocobase/plugin-workflow';
 import type { Application } from '@nocobase/server';
-import { hasRepositoryAccess } from 'plugin-git-manager/server';
-import { isRecord, type ID } from './contracts';
+import { hasRepositoryAccess, isRecord, type ID } from './contracts';
 import { targetsReviewCollection } from './review-schema';
 import { assertSafeWorkflow } from './safe-graph';
 

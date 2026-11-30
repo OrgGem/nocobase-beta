@@ -1,44 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React from 'react';
-import { RobotOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
-import { Form, Input, Typography } from 'antd';
+import { BranchesOutlined, CloudUploadOutlined, FileDoneOutlined, RobotOutlined } from '@ant-design/icons';
 import { Instruction } from '@nocobase/plugin-workflow/client';
-import { WorkflowTypedVariableInput } from '@nocobase/plugin-workflow/client-v2';
-import { tExpr, useT } from '../client-v2/locale';
-
-function ContextFields() {
-  const t = useT();
-  return <Typography.Text>{t('The request and pinned Git context are supplied by Git Manager.')}</Typography.Text>;
-}
-
-function ReviewLLMFallback() {
-  const t = useT();
-  return <Typography.Text>{t('The AI plugin is required to edit LLM settings.')}</Typography.Text>;
-}
-
-function ResultFields() {
-  const t = useT();
-  return (
-    <Form.Item name={['config', 'value']} label={t('Structured review')} rules={[{ required: true }]}>
-      <WorkflowTypedVariableInput />
-    </Form.Item>
-  );
-}
-
-function PublishFields() {
-  const t = useT();
-  return (
-    <>
-      <Form.Item name={['config', 'result']} label={t('Validated result')} rules={[{ required: true }]}>
-        <WorkflowTypedVariableInput />
-      </Form.Item>
-      <Form.Item name={['config', 'approvalNodeKey']} label={t('Human approval node key')}>
-        <Input />
-      </Form.Item>
-    </>
-  );
-}
+import {
+  buildContextVariableOptions,
+  buildLlmVariableOptions,
+  buildPublishVariableOptions,
+  buildResultVariableOptions,
+  ContextFields,
+  PublishFields,
+  ResultFields,
+  ReviewLLMFallback,
+} from '../client-v2/instructions';
+import { tExpr } from '../client-v2/locale';
 
 export class ReviewLLMInstruction extends Instruction {
   type = 'git-review-llm';
@@ -50,15 +25,7 @@ export class ReviewLLMInstruction extends Instruction {
   FieldsetLoader: Instruction['FieldsetLoader'] = async () => ({ default: ReviewLLMFallback });
 
   useVariables({ key, title }: { key: string; title: string }) {
-    return {
-      value: key,
-      label: title,
-      children: [
-        { value: 'content', label: tExpr('Content') },
-        { value: 'structuredContent', label: tExpr('Structured content') },
-        { value: 'additionalKwargs', label: tExpr('Additional Kwargs') },
-      ],
-    };
+    return buildLlmVariableOptions(key, title);
   }
 }
 
@@ -68,21 +35,12 @@ export class ContextInstruction extends Instruction {
   title = tExpr('Git review context');
   description = tExpr('Claim the request and load its pinned Git context.');
   group = 'git-review';
-  icon = (<SafetyCertificateOutlined />);
+  icon = (<BranchesOutlined />);
   FieldsetLoader = async () => ({ default: ContextFields });
 
   useVariables({ key, title }: { key: string; title: string }) {
     const tr = (label: string) => this.workflow?.app?.i18n?.t(label, { ns: 'plugin-workflow-git-review' }) ?? label;
-    return {
-      value: key,
-      label: title,
-      children: [
-        { value: 'approverIds', label: tr('Approver IDs') },
-        { value: 'diff', label: tr('Pinned diff') },
-        { value: 'instructions', label: tr('Review instructions') },
-        { value: 'headSha', label: tr('Head SHA') },
-      ],
-    };
+    return buildContextVariableOptions(key, title, tr);
   }
 }
 
@@ -91,11 +49,11 @@ export class ResultInstruction extends Instruction {
   title = tExpr('Validate Git review');
   description = tExpr('Validate structured findings and save the exact review.');
   group = 'git-review';
-  icon = (<SafetyCertificateOutlined />);
+  icon = (<FileDoneOutlined />);
   FieldsetLoader = async () => ({ default: ResultFields });
 
   useVariables({ key, title }: { key: string; title: string }) {
-    return { value: key, label: title };
+    return buildResultVariableOptions(key, title);
   }
 }
 
@@ -104,11 +62,11 @@ export class PublishInstruction extends Instruction {
   title = tExpr('Publish Git review');
   description = tExpr('Publish the saved result after any required human approval.');
   group = 'git-review';
-  icon = (<SafetyCertificateOutlined />);
+  icon = (<CloudUploadOutlined />);
   FieldsetLoader = async () => ({ default: PublishFields });
 
   useVariables({ key, title }: { key: string; title: string }) {
-    return { value: key, label: title };
+    return buildPublishVariableOptions(key, title);
   }
 }
 

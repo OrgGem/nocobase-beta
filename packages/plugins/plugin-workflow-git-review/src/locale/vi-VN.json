@@ -168,5 +168,22 @@
   "Approver IDs": "ID người phê duyệt",
   "Pinned diff": "Diff cố định",
   "Review instructions": "Hướng dẫn đánh giá",
-  "Head SHA": "Commit SHA"
+  "Head SHA": "Commit SHA",
+  "Base SHA": "SHA cơ sở",
+  "Branch": "Nhánh",
+  "Target type": "Loại mục tiêu",
+  "Publish mode": "Chế độ đăng",
+  "Response metadata": "Metadata phản hồi",
+  "Rendered Markdown": "Markdown hoàn chỉnh",
+  "Review verdict": "Kết luận đánh giá",
+  "Findings count": "Số lượng phát hiện",
+  "Limitations count": "Số lượng giới hạn",
+  "Publication status": "Trạng thái đăng",
+  "Published comment ID": "ID bình luận đã đăng",
+  "Node inputs": "Đầu vào node",
+  "Node outputs": "Đầu ra node",
+  "Trigger: gitReviewRequests": "Trigger: gitReviewRequests",
+  "Diff & schema validation": "Kiểm tra dòng diff & schema",
+  "Approval": "Phê duyệt",
+  "Auto / Save publish": "Tự động / Chỉ lưu"
 }

@@ -3,6 +3,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { vi } from 'vitest';
 import type { Context } from '@nocobase/actions';
 import { getApp } from '@nocobase/plugin-workflow-test';
 import PluginGitManagerServer from '../../../../plugin-git-manager/src/server/plugin';
@@ -128,5 +129,29 @@ describe('Git Review read guard integration', () => {
     await guardReviewReads(parent, async () => undefined);
     expect(parent.body).toEqual({ id: 1, jobs: [] });
     expect(JSON.stringify(parent.body)).not.toContain(hiddenJob);
+  });
+
+  it('normalizes empty or non-numeric filterByTk on executions and jobs to safe BIGINT 0 without querying guard tables', async () => {
+    const findOneSpy = vi.fn();
+    const db = {
+      getCollection: () => undefined,
+      getRepository: () => ({ findOne: findOneSpy }),
+    };
+
+    for (const invalidTk of ['', '   ', '0', 'not-a-bigint']) {
+      const params: Record<string, unknown> = { filterByTk: invalidTk, appends: ['jobs'] };
+      const ctx = createGuardContext(null, 'executions', 'get', params, db);
+      await guardReviewReads(ctx, async () => undefined);
+      expect(params.filterByTk).toBe('0');
+      expect(ctx.body).toBeNull();
+    }
+    expect(findOneSpy).not.toHaveBeenCalled();
+
+    const agent = await rootAgent();
+    for (const invalidTk of ['', '   ', 'not-a-number']) {
+      const res = await agent.resource('executions').get({ filterByTk: invalidTk, appends: ['jobs'] });
+      expect(res.status).toBe(200);
+      expect(res.body.data).toBeNull();
+    }
   });
 });

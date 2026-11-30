@@ -58,12 +58,27 @@ export async function listReviewFlowKeys(db: Database): Promise<string[]> {
   return flows.map((flow: { workflowKey?: unknown }) => String(flow.workflowKey));
 }
 
+function validNumericId(value: unknown): value is ID {
+  return (
+    (typeof value === 'string' && /^\d+$/.test(value.trim())) ||
+    (typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
+  );
+}
+
 export async function findReviewRequest(db: Database, filter: { executionId: ID } | { workflowId: ID }) {
+  const rawId = 'executionId' in filter ? filter.executionId : filter.workflowId;
+  if (!validNumericId(rawId)) return null;
+  const normalizedFilter =
+    'executionId' in filter
+      ? { executionId: typeof rawId === 'string' ? rawId.trim() : rawId }
+      : { workflowId: typeof rawId === 'string' ? rawId.trim() : rawId };
   return readExisting(
     db,
     'gitReviewRequests',
     () =>
-      db.getRepository('gitReviewRequests').findOne({ filter, ...('workflowId' in filter ? { fields: ['id'] } : {}) }),
+      db
+        .getRepository('gitReviewRequests')
+        .findOne({ filter: normalizedFilter, ...('workflowId' in filter ? { fields: ['id'] } : {}) }),
     null,
   );
 }

@@ -530,4 +530,174 @@ describe('Git review -> user approval end-to-end flow', () => {
       ]),
     );
   }, 60_000);
+
+  it('re-provisions a new workflow revision preserving template and approvers when a bound flow updates AI employee, model, or postMode', async () => {
+    const actor = await app.db.getRepository('users').findOne({ filterByTk: actorId });
+    if (!actor) throw new Error('Missing actor');
+    const agent = await app.agent().login(actor);
+
+    await app.db.getRepository('llmServices').update({
+      filter: { name: 'approval-test-llm' },
+      values: {
+        enabledModels: {
+          mode: 'custom',
+          models: [
+            { value: 'approval-model', label: 'Approval model' },
+            { value: 'upgraded-review-model', label: 'Upgraded review model' },
+          ],
+        },
+      },
+    });
+    await app.db.getRepository('aiEmployees').create({
+      values: {
+        username: 'sentinel-reviewer',
+        nickname: 'Sentinel Reviewer',
+        about: 'Security-focused reviewer persona.',
+        defaultPrompt: 'Audit auth boundaries.',
+        modelSettings: {
+          enabled: true,
+          llmService: 'approval-test-llm',
+          model: 'approval-model',
+        },
+        enabled: true,
+        builtIn: false,
+        category: 'business',
+      },
+    });
+
+    const editableFlow = await app.db.getRepository('gitReviewFlows').create({
+      values: {
+        name: 'editable-bound-flow',
+        repositoryId,
+        enabled: true,
+        triggerMode: 'manual',
+        postMode: 'manual',
+        aiEmployeeUsername: 'atlas-reviewer',
+        llmService: 'approval-test-llm',
+        model: 'approval-model',
+        instructions: 'Initial instructions',
+      },
+    });
+    const editableFlowId = numericId(editableFlow);
+    await app.db
+      .getCollection('gitReviewFlows')
+      .model.update({ createdById: actorId }, { where: { id: editableFlowId } });
+
+    const initialSetup = await agent.resource('workflowGitReview').setup({
+      values: { flowId: editableFlowId, template: 'full', approverIds: [String(actorId)] },
+    });
+    expect(initialSetup.status).toBe(200);
+    expect(initialSetup.body.data.enabled).toBe(true);
+    expect(initialSetup.body.data.template).toBe('full');
+    const initialWorkflowId = initialSetup.body.data.workflowId;
+
+    // Updating only instructions should NOT create a new workflow revision
+    const instructionsOnlyRes = await agent.resource('gitReviewFlows').update({
+      filterByTk: editableFlowId,
+      values: { instructions: 'Updated instructions only' },
+    });
+    expect(instructionsOnlyRes.status).toBe(200);
+    expect(instructionsOnlyRes.body.data[0].workflowId).toBe(initialWorkflowId);
+    expect(instructionsOnlyRes.body.data[0].instructions).toBe('Updated instructions only');
+
+    // Updating AI employee, model, and postMode via HTTP gitReviewFlows:update creates and activates a new revision
+    const updateRes = await agent.resource('gitReviewFlows').update({
+      filterByTk: editableFlowId,
+      values: {
+        aiEmployeeUsername: 'sentinel-reviewer',
+        llmService: 'approval-test-llm',
+        model: 'upgraded-review-model',
+        postMode: 'auto',
+        instructions: 'Focus on SQLi and SSRF',
+      },
+    });
+    expect(updateRes.status).toBe(200);
+    const updatedWorkflowId = updateRes.body.data[0].workflowId;
+    expect(updatedWorkflowId).toBeTruthy();
+    expect(updatedWorkflowId).not.toBe(initialWorkflowId);
+
+    const resourcerPrefix = app.resourcer.options.prefix || '';
+    const statusRes = await agent.get(`${resourcerPrefix}/workflowGitReview:status`);
+    expect(statusRes.status).toBe(200);
+    const flowStatus = statusRes.body.data.flows.find(
+      (item: { flowId: number }) => Number(item.flowId) === editableFlowId,
+    );
+    expect(flowStatus).toMatchObject({
+      workflowId: updatedWorkflowId,
+      enabled: true,
+      template: 'full',
+      approverIds: [actorId],
+      aiEmployeeUsername: 'sentinel-reviewer',
+      model: 'upgraded-review-model',
+      postMode: 'auto',
+      blockers: [],
+    });
+
+    const newNodes = await app.db
+      .getRepository('flow_nodes')
+      .find({ filter: { workflowId: updatedWorkflowId }, sort: ['id'] });
+    const llmNodes = newNodes.filter((node) => node.type === 'git-review-llm');
+    expect(llmNodes).toHaveLength(4);
+    for (const node of llmNodes) {
+      expect(node.config.model).toBe('upgraded-review-model');
+      expect(node.config.messages[0].message).toContain('Security-focused reviewer persona.');
+    }
+    expect(newNodes.some((node) => node.key === 'gr_approval')).toBe(false);
+
+    // Auto-provisions immediately on HTTP gitReviewFlows:create with template & approverIds, and prunes excess 0-execution revisions
+    const createdFlowRes = await agent.resource('gitReviewFlows').create({
+      values: {
+        name: 'auto-provisioned-on-create',
+        repositoryId,
+        enabled: true,
+        triggerMode: 'both',
+        postMode: 'manual',
+        template: 'full',
+        approverIds: [actorId],
+        aiEmployeeUsername: 'atlas-reviewer',
+        llmService: 'approval-test-llm',
+        model: 'approval-model',
+        instructions: 'Created directly from Git Manager UI',
+      },
+    });
+    expect(createdFlowRes.status).toBe(200);
+    const createdFlowData = Array.isArray(createdFlowRes.body.data)
+      ? createdFlowRes.body.data[0]
+      : createdFlowRes.body.data;
+    const createdFlowId = Number(createdFlowData.id);
+    const rev1Id = createdFlowData.workflowId;
+    const createdWorkflowKey = createdFlowData.workflowKey;
+    expect(rev1Id).toBeTruthy();
+    expect(createdWorkflowKey).toBe(`git-review-${createdFlowId}`);
+    const rev1 = await app.db.getRepository('workflows').findOne({ filterByTk: rev1Id });
+    expect(rev1?.enabled).toBe(true);
+    expect(rev1?.options?.gitReview?.template).toBe('full');
+    expect(rev1?.options?.gitReview?.approverIds).toEqual([actorId]);
+
+    // Trigger 2 consecutive template/model edits so 3 total revisions are created (0 executions each):
+    // rev3 stays active, rev2 stays as 1 fallback revision, and rev1 (oldest unused) is automatically pruned
+    const edit1Res = await agent.resource('gitReviewFlows').update({
+      filterByTk: createdFlowId,
+      values: { template: 'quick' },
+    });
+    expect(edit1Res.status).toBe(200);
+    const rev2Id = edit1Res.body.data[0].workflowId;
+    expect(rev2Id).not.toBe(rev1Id);
+
+    const edit2Res = await agent.resource('gitReviewFlows').update({
+      filterByTk: createdFlowId,
+      values: { model: 'upgraded-review-model' },
+    });
+    expect(edit2Res.status).toBe(200);
+    const rev3Id = edit2Res.body.data[0].workflowId;
+    expect(rev3Id).not.toBe(rev2Id);
+
+    const remainingRevisions = await app.db.getRepository('workflows').find({
+      filter: { key: createdWorkflowKey },
+      sort: ['-id'],
+    });
+    expect(remainingRevisions.map((item) => item.id)).toEqual([rev3Id, rev2Id]);
+    expect(await app.db.getRepository('workflows').findOne({ filterByTk: rev1Id })).toBeNull();
+    expect(await app.db.getRepository('flow_nodes').count({ filter: { workflowId: rev1Id } })).toBe(0);
+  }, 60_000);
 });

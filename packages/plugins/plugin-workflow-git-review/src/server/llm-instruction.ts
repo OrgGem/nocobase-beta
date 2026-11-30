@@ -224,9 +224,18 @@ function reviewRequestId(processor: Processor): ID {
   return id;
 }
 
+function countMessagesChars(messages: BaseMessage[]): number {
+  let total = 0;
+  for (const msg of messages) {
+    total += contentToText(msg.content).length;
+  }
+  return total;
+}
+
 /** A review-only LLM node that persists its pending job before any provider call begins. */
 export class GitReviewLLMInstruction extends Instruction {
   async run(node: FlowNodeModel, input: JobModel | { result: unknown } | undefined, processor: Processor) {
+    const startedAt = new Date();
     const requestId = reviewTestContext(processor.execution) ? null : reviewRequestId(processor);
     if (requestId !== null && !(await this.claimNode(requestId, processor.execution.id, node.id))) {
       await processor.exit();
@@ -238,10 +247,15 @@ export class GitReviewLLMInstruction extends Instruction {
     }
     const { llmService, messages, structuredOutput, ...modelOptions } = config;
     const parsedMessages = parseTextMessages(messages, structuredOutput.schema);
+    const promptChars = countMessagesChars(parsedMessages);
+    const schemaName =
+      typeof structuredOutput.name === 'string' && structuredOutput.name ? structuredOutput.name : 'review';
+    const modelName = typeof modelOptions.model === 'string' && modelOptions.model ? modelOptions.model : null;
     const service = await this.workflow.db.getRepository('llmServices').findOne({ filter: { name: llmService } });
     const ai = this.workflow.app.pm.get('ai') as unknown as AIPlugin | undefined;
     const providerMeta = service && ai?.aiManager?.llmProviders.get(service.provider);
     if (!service || service.enabled === false || !providerMeta) throw new Error('Review LLM service is unavailable');
+    const providerName = String(service.provider || '');
     const options: LLMProviderOptions = {
       app: this.workflow.app,
       serviceOptions: service.options,
@@ -251,17 +265,39 @@ export class GitReviewLLMInstruction extends Instruction {
     let provider: LLMProvider;
     try {
       provider = new providerMeta.provider(options);
-      configureProviderStructuredOutput(provider, String(service.provider || ''));
+      configureProviderStructuredOutput(provider, providerName);
     } catch (error) {
       const detail = formatProviderError(error);
       processor.logger.error('Git review LLM service initialization failed', { node: node.id, error: detail });
       throw new Error(detail ? `Review LLM service is unavailable: ${detail}` : 'Review LLM service is unavailable');
     }
+    const inputSummary = {
+      requestId,
+      nodeKey: node.key,
+      llmService,
+      provider: providerName,
+      model: modelName,
+      schemaName,
+      strict: structuredOutput.strict === true,
+      messageCount: parsedMessages.length,
+      promptChars,
+    };
+    const startLog = `${startedAt.toISOString()} [START] Invoking llmService=${llmService} provider=${providerName}${
+      modelName ? ` model=${modelName}` : ''
+    } schema=${schemaName} messages=${parsedMessages.length} promptChars=${promptChars}`;
     const job = processor.saveJob({
       status: JOB_STATUS.PENDING,
       nodeId: node.id,
       nodeKey: node.key,
       upstreamId: input && 'id' in input ? input.id : null,
+      result: {
+        _input: inputSummary,
+        _meta: {
+          phase: 'invoking_llm',
+          startedAt: startedAt.toISOString(),
+        },
+      },
+      log: startLog,
     });
     const abort = processor.createBackgroundAbortHandle();
     try {
@@ -311,10 +347,41 @@ export class GitReviewLLMInstruction extends Instruction {
         if (!started) return;
         let status: typeof JOB_STATUS.RESOLVED | typeof JOB_STATUS.ERROR;
         let result: unknown;
+        let finalLog = startLog;
         const outcome = await started.outcome;
+        const finishedAt = new Date();
+        const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
         if (outcome.ok) {
           status = JOB_STATUS.RESOLVED;
-          result = extractStructuredResult(outcome.response);
+          const extracted = extractStructuredResult(outcome.response);
+          const wrapper = isRecord(outcome.response) ? outcome.response : {};
+          const parsedVia =
+            wrapper.parsed != null ? 'native' : extracted.structuredContent !== undefined ? 'json_fallback' : 'none';
+          const structuredRecord = isRecord(extracted.structuredContent) ? extracted.structuredContent : null;
+          const findingsCount =
+            structuredRecord && Array.isArray(structuredRecord.findings) ? structuredRecord.findings.length : null;
+          const verdict =
+            structuredRecord && typeof structuredRecord.verdict === 'string' ? structuredRecord.verdict : null;
+          result = {
+            ...extracted,
+            _input: inputSummary,
+            _outputSummary: {
+              parsedVia,
+              verdict,
+              findingsCount,
+              hasStructuredContent: extracted.structuredContent !== undefined,
+              contentChars: typeof extracted.content === 'string' ? extracted.content.length : 0,
+            },
+            _meta: {
+              phase: 'completed',
+              startedAt: startedAt.toISOString(),
+              finishedAt: finishedAt.toISOString(),
+              durationMs,
+            },
+          };
+          finalLog = `${startLog}\n${finishedAt.toISOString()} [RESOLVED] Completed in ${durationMs}ms parsedVia=${parsedVia} verdict=${String(
+            verdict ?? 'unparsed',
+          )} findings=${String(findingsCount ?? 'n/a')}`;
         } else {
           const error = outcome.error;
           if (abort.signal.aborted || isWorkflowTimeoutError(error)) return;
@@ -322,10 +389,27 @@ export class GitReviewLLMInstruction extends Instruction {
           const detail = formatProviderError(error, provider);
           processor.logger.error('Git review LLM invocation failed', { node: node.id, errorName, error: detail });
           status = JOB_STATUS.ERROR;
-          result = detail ? `Review LLM invocation failed: ${detail}` : 'Review LLM invocation failed';
+          const message = detail ? `Review LLM invocation failed: ${detail}` : 'Review LLM invocation failed';
+          result = {
+            error: message,
+            _input: inputSummary,
+            _meta: {
+              phase: 'failed',
+              startedAt: startedAt.toISOString(),
+              finishedAt: finishedAt.toISOString(),
+              durationMs,
+            },
+            _error: {
+              code: 'GIT_REVIEW_LLM_ERROR',
+              stage: 'invoke',
+              errorName,
+              message,
+            },
+          };
+          finalLog = `${startLog}\n${finishedAt.toISOString()} [ERROR] Failed after ${durationMs}ms (${errorName}): ${message}`;
         }
         abort.throwIfAborted();
-        await this.settle(requestId, processor.execution.id, node.id, job.id, status, result, abort);
+        await this.settle(requestId, processor.execution.id, node.id, job.id, status, result, finalLog, abort);
       } finally {
         abort.dispose();
       }
@@ -402,6 +486,7 @@ export class GitReviewLLMInstruction extends Instruction {
     jobId: ID,
     status: typeof JOB_STATUS.RESOLVED | typeof JOB_STATUS.ERROR,
     result: unknown,
+    log: string,
     abort: BackgroundHandle,
   ) {
     const lock = await this.workflow.app.lockManager.tryAcquire(getExecutionLockKey(executionId), 60_000);
@@ -415,7 +500,7 @@ export class GitReviewLLMInstruction extends Instruction {
       abort.throwIfAborted();
       const [updated] = await this.workflow.db
         .getModel('jobs')
-        .update({ status, result }, { where: { id: jobId, executionId, nodeId, status: JOB_STATUS.PENDING } });
+        .update({ status, result, log }, { where: { id: jobId, executionId, nodeId, status: JOB_STATUS.PENDING } });
       if (updated !== 1) return;
       const job = await this.workflow.db.getRepository('jobs').findOne({ filterByTk: jobId });
       if (job) await this.workflow.resume(job);
