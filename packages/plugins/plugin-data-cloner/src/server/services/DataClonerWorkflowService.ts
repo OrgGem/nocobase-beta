@@ -9,7 +9,12 @@ import WorkflowPlugin, {
   type Processor,
   type WorkflowModel,
 } from '@nocobase/plugin-workflow';
-import { CloneEngineService, type CloneExecutionSummary, type CloneTaskRecord } from './CloneEngineService';
+import {
+  CloneEngineService,
+  type CloneExecutionSummary,
+  type CloneTaskRecord,
+  type CloneTaskTableRecord,
+} from './CloneEngineService';
 import { DataClonerValidationError } from './SchemaValidatorService';
 
 export const DATA_CLONER_WORKFLOW_KEY = 'data-cloner';
@@ -41,6 +46,10 @@ type AppWithLock = Application & {
   };
 };
 
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
 class DataClonerSyncInstruction extends Instruction {
   constructor(
     workflow: WorkflowPlugin,
@@ -50,17 +59,38 @@ class DataClonerSyncInstruction extends Instruction {
   }
 
   async run(node: FlowNodeModel, _input: unknown, processor: Processor) {
+    const startedAt = Date.now();
+    const startedAtIso = nowIso();
     const context = processor.execution.context as { data?: { id?: ID } | ID };
     const rawData = context?.data;
     const runId = typeof rawData === 'object' && rawData !== null ? rawData.id : rawData;
     if (runId == null) {
-      return { status: JOB_STATUS.ERROR, result: { reason: 'Missing clone_task_runs id in workflow context' } };
+      const reason = 'Missing clone_task_runs id in workflow context';
+      return {
+        status: JOB_STATUS.ERROR,
+        result: {
+          reason,
+          error: reason,
+          _input: { runId: null },
+          _meta: { startedAt: startedAtIso, completedAt: nowIso(), durationMs: 0 },
+          _error: { code: 'CLONE_RUN_MISSING', stage: 'resolve_input', message: reason },
+        },
+        log: `[${startedAtIso}] [ERROR] ${reason}`,
+      };
     }
 
+    const numericRunId = Number(runId);
+    const initialLog = `[${startedAtIso}] [START] data-cloner-sync queued (runId=${String(numericRunId)})`;
     const job = processor.saveJob({
       status: JOB_STATUS.PENDING,
       nodeId: node.id,
       nodeKey: node.key,
+      result: {
+        runId: numericRunId,
+        _input: { runId: numericRunId },
+        _meta: { startedAt: startedAtIso },
+      },
+      log: initialLog,
     });
     const abort = processor.createBackgroundAbortHandle();
 
@@ -74,13 +104,13 @@ class DataClonerSyncInstruction extends Instruction {
     const finish = async () => {
       try {
         await this.service.processRun(
-          Number(runId),
+          numericRunId,
           Number(processor.execution.id),
           Number(processor.execution.workflowId),
           abort.signal,
           async (summary, error) => {
             if (error) {
-              processor.logger.error('Data cloner workflow run failed', { runId, error });
+              processor.logger.error('Data cloner workflow run failed', { runId: numericRunId, error });
             }
             const execution = await this.workflow.db
               .getRepository('executions')
@@ -88,19 +118,82 @@ class DataClonerSyncInstruction extends Instruction {
             if (execution?.status !== 0) {
               return;
             }
+            const completedAtIso = nowIso();
+            const durationMs = Math.max(0, Date.now() - startedAt);
+            const diagnostics = await this.service.collectRunDiagnostics(numericRunId);
             const failed = Boolean(error) || summary?.finalStatus === 'error';
+            const firstTableError = diagnostics.failedTables[0]?.error;
+            const errorMessage = error
+              ? error instanceof Error
+                ? error.message
+                : String(error)
+              : failed
+                ? firstTableError || 'One or more tables failed during data cloning'
+                : undefined;
+
+            const logs: string[] = [
+              initialLog,
+              diagnostics.taskId != null
+                ? `[${startedAtIso}] [TASK] taskId=${String(diagnostics.taskId)} source=${
+                    diagnostics.sourceDataSource ?? 'unknown'
+                  } -> target=${diagnostics.targetDataSource ?? 'unknown'} chunkSize=${String(
+                    diagnostics.chunkSize ?? 'default',
+                  )}`
+                : null,
+              ...diagnostics.tableLines,
+              failed
+                ? `[${completedAtIso}] [ERROR] (${durationMs}ms) ${errorMessage ?? 'Clone run failed'}`
+                : `[${completedAtIso}] [RESOLVED] (${durationMs}ms) status=${
+                    summary?.finalStatus ?? 'completed'
+                  } tables=${String(summary?.completedTables ?? 0)}/${String(summary?.totalTables ?? 0)}`,
+            ].filter((line): line is string => Boolean(line));
+
             await this.workflow.db.getRepository('jobs').update({
               filter: { id: job.id, status: JOB_STATUS.PENDING },
               values: {
                 status: failed ? JOB_STATUS.ERROR : JOB_STATUS.RESOLVED,
-                result: summary
-                  ? {
-                      runId: Number(runId),
-                      status: summary.finalStatus,
-                      completedTables: summary.completedTables,
-                      totalTables: summary.totalTables,
-                    }
-                  : { runId: Number(runId), error: error instanceof Error ? error.message : String(error ?? '') },
+                result: {
+                  runId: numericRunId,
+                  ...(diagnostics.taskId != null ? { taskId: diagnostics.taskId } : {}),
+                  ...(diagnostics.sourceDataSource ? { sourceDataSource: diagnostics.sourceDataSource } : {}),
+                  ...(diagnostics.targetDataSource ? { targetDataSource: diagnostics.targetDataSource } : {}),
+                  status: summary?.finalStatus ?? 'error',
+                  completedTables: summary?.completedTables ?? diagnostics.completedTables,
+                  totalTables: summary?.totalTables ?? diagnostics.totalTables,
+                  durationMs,
+                  ...(diagnostics.failedTables.length > 0 ? { failedTables: diagnostics.failedTables } : {}),
+                  ...(errorMessage ? { error: errorMessage } : {}),
+                  _input: {
+                    runId: numericRunId,
+                    taskId: diagnostics.taskId,
+                    sourceDataSource: diagnostics.sourceDataSource,
+                    targetDataSource: diagnostics.targetDataSource,
+                    chunkSize: diagnostics.chunkSize,
+                  },
+                  ...(failed
+                    ? {
+                        _error: {
+                          code: 'DATA_CLONER_FAILED',
+                          stage: 'sync_tables',
+                          message: errorMessage ?? 'Clone run failed',
+                          failedTableCount: diagnostics.failedTables.length,
+                        },
+                      }
+                    : {
+                        _outputSummary: {
+                          status: summary?.finalStatus ?? 'completed',
+                          completedTables: summary?.completedTables ?? diagnostics.completedTables,
+                          totalTables: summary?.totalTables ?? diagnostics.totalTables,
+                          clonedRecords: diagnostics.clonedRecords,
+                        },
+                      }),
+                  _meta: {
+                    startedAt: startedAtIso,
+                    completedAt: completedAtIso,
+                    durationMs,
+                  },
+                },
+                log: logs.join('\n'),
               },
             });
             const savedJob = await this.workflow.db.getRepository('jobs').findOne({ filterByTk: job.id });
@@ -139,6 +232,86 @@ export class DataClonerWorkflowService {
 
   isWorkflowAvailable(): boolean {
     return Boolean(this.workflow);
+  }
+
+  async collectRunDiagnostics(runId: number): Promise<{
+    taskId: number | null;
+    sourceDataSource: string | null;
+    targetDataSource: string | null;
+    chunkSize: number | null;
+    completedTables: number;
+    totalTables: number;
+    clonedRecords: number;
+    failedTables: Array<{ tableName: string; clonedRecords: number; totalRecords: number; error: string }>;
+    tableLines: string[];
+  }> {
+    const runModel = (await this.app.db.getRepository('clone_task_runs').findOne({
+      filterByTk: runId,
+    })) as (Model & CloneTaskRunRecord) | null;
+    if (!runModel) {
+      return {
+        taskId: null,
+        sourceDataSource: null,
+        targetDataSource: null,
+        chunkSize: null,
+        completedTables: 0,
+        totalTables: 0,
+        clonedRecords: 0,
+        failedTables: [],
+        tableLines: [],
+      };
+    }
+    const taskId = Number(runModel.get('task_id'));
+    const chunkSize = Number(runModel.get('chunk_size')) || null;
+    const taskModel = (await this.app.db.getRepository('clone_tasks').findOne({
+      filterByTk: taskId,
+    })) as (Model & CloneTaskRecord) | null;
+    const tableModels = (await this.app.db.getRepository('clone_task_tables').find({
+      filter: { task_id: taskId },
+      sort: ['id'],
+    })) as Array<Model & CloneTaskTableRecord>;
+
+    let completedTables = 0;
+    let clonedRecords = 0;
+    const failedTables: Array<{ tableName: string; clonedRecords: number; totalRecords: number; error: string }> = [];
+    const tableLines: string[] = [];
+
+    for (const row of tableModels) {
+      const tableName = String(row.get('table_name') ?? '');
+      const status = String(row.get('status') ?? 'pending');
+      const cloned = Number(row.get('cloned_records') ?? 0);
+      const total = Number(row.get('total_records') ?? 0);
+      const errorMsg = row.get('error_message') ? String(row.get('error_message')) : '';
+      clonedRecords += cloned;
+      if (status === 'completed') {
+        completedTables += 1;
+      }
+      if (status === 'error' || errorMsg) {
+        failedTables.push({
+          tableName,
+          clonedRecords: cloned,
+          totalRecords: total,
+          error: errorMsg || 'Table sync failed',
+        });
+      }
+      tableLines.push(
+        `[${nowIso()}] [TABLE] ${tableName}: status=${status} records=${String(cloned)}/${String(total)}${
+          errorMsg ? ` error=${errorMsg}` : ''
+        }`,
+      );
+    }
+
+    return {
+      taskId,
+      sourceDataSource: taskModel ? String(taskModel.get('source_datasource_key') ?? '') || null : null,
+      targetDataSource: taskModel ? String(taskModel.get('target_datasource_key') ?? '') || null : null,
+      chunkSize,
+      completedTables,
+      totalTables: tableModels.length,
+      clonedRecords,
+      failedTables,
+      tableLines,
+    };
   }
 
   registerInstruction(): void {

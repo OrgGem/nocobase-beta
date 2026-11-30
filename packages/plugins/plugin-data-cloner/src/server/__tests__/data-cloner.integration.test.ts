@@ -202,6 +202,19 @@ describe('plugin-data-cloner NocoBase Workflow & HTTP integration', () => {
 
       const jobRow = await app.db.getRepository('jobs').findOne({ filter: { executionId: execId } });
       expect(jobRow?.status).toBe(JOB_STATUS.RESOLVED);
+      expect(jobRow?.result).toMatchObject({
+        sourceDataSource: 'mssql_src',
+        status: 'completed',
+        completedTables: 1,
+        totalTables: 1,
+        _outputSummary: {
+          status: 'completed',
+          completedTables: 1,
+          totalTables: 1,
+          clonedRecords: 5,
+        },
+      });
+      expect(jobRow?.log).toContain('[TABLE] customers: status=completed records=5/5');
     }
 
     // Verify both target databases received all 5 rows accurately

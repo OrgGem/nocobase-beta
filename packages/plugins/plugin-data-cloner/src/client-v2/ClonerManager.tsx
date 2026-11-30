@@ -298,7 +298,27 @@ export const ClonerManager: React.FC = () => {
       key: 'execution_id',
       render: (executionId: number | null | undefined, record: CloneTaskItem) => {
         if (executionId) {
-          return <Tag color="purple">#{executionId}</Tag>;
+          const openExecution = () => {
+            window.location.assign(`/admin/settings/workflow/executions/${executionId}`);
+          };
+          return (
+            <Tag
+              color="purple"
+              role="link"
+              tabIndex={0}
+              aria-label={`${t('Workflow Execution')} #${executionId}`}
+              style={{ cursor: 'pointer' }}
+              onClick={openExecution}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  openExecution();
+                }
+              }}
+            >
+              #{executionId}
+            </Tag>
+          );
         }
         if (record.status === 'queued') {
           return <Tag color="cyan">{t('queued')}</Tag>;

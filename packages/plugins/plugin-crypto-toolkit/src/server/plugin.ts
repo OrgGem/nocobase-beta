@@ -1,6 +1,18 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import path from 'path';
 import type { Model, Repository } from '@nocobase/database';
 import { Plugin } from '@nocobase/server';
+import type WorkflowPlugin from '@nocobase/plugin-workflow';
+import { CRYPTO_INSTRUCTION_TYPE } from '../shared/workflow';
+import { CryptoToolkitInstruction } from './workflow-instruction';
 import { createEnvGetter, resolveEnvValue } from './services/resolve-env';
 import {
   decryptGatewayPayload,
@@ -52,6 +64,10 @@ export class PluginCryptoToolkitServer extends Plugin {
     this.db.import({ directory: path.resolve(__dirname, 'collections') });
     registerCryptoKeysResource(this.app);
     registerCryptoOpsResource(this.app);
+    const workflow = this.app.pm.get<WorkflowPlugin>('workflow');
+    if (workflow) {
+      workflow.registerInstruction(CRYPTO_INSTRUCTION_TYPE, new CryptoToolkitInstruction(workflow));
+    }
 
     this.app.acl.registerSnippet({
       name: 'pm.plugin-crypto-toolkit',

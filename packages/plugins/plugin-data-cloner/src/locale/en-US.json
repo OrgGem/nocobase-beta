@@ -58,5 +58,15 @@
   "completed": "Completed",
   "error": "Error",
   "pending": "Pending",
-  "draft": "Draft"
+  "draft": "Draft",
+  "Node I/O Contract": "Node I/O Contract",
+  "Trigger Input": "Trigger Input",
+  "clone_task_runs record ID": "clone_task_runs record ID",
+  "Job Outputs": "Job Outputs",
+  "Trigger": "Trigger",
+  "Run ID": "Run ID",
+  "Task ID": "Task ID",
+  "Completed Tables": "Completed Tables",
+  "Total Tables": "Total Tables",
+  "Duration (ms)": "Duration (ms)"
 }

@@ -58,5 +58,15 @@
   "completed": "Hoàn tất",
   "error": "Lỗi",
   "pending": "Chờ chạy",
-  "draft": "Nháp"
+  "draft": "Nháp",
+  "Node I/O Contract": "Hợp đồng Đầu vào / Đầu ra (I/O)",
+  "Trigger Input": "Đầu vào Trigger",
+  "clone_task_runs record ID": "ID bản ghi clone_task_runs",
+  "Job Outputs": "Đầu ra Job",
+  "Trigger": "Nguồn kích hoạt",
+  "Run ID": "Run ID",
+  "Task ID": "Task ID",
+  "Completed Tables": "Số bảng hoàn tất",
+  "Total Tables": "Tổng số bảng",
+  "Duration (ms)": "Thời gian xử lý (ms)"
 }

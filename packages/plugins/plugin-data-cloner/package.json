@@ -4,7 +4,7 @@
   "displayName.zh-CN": "数据克隆",
   "displayName.vi-VN": "Đồng bộ dữ liệu (Data Cloner)",
   "description": "Gradually clone data from one SQL/MSSQL datasource to another via NocoBase Workflow queue with checkpoint resume.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [
