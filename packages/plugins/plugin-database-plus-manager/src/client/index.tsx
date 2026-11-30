@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Plugin } from '@nocobase/client';
-import { Spin } from 'antd';
 import React from 'react';
+import DatabasePlusPage from '../client-v2/pages/DatabasePlusPage';
 
 const PAGINATION_ACL_SNIPPET = 'pm.plugin-database-plus-manager';
-
-const DatabasePlusPage = React.lazy(() => import('../client-v2/pages/DatabasePlusPage'));
 
 export class PluginDatabasePlusManagerClient extends Plugin {
   async load() {
@@ -18,17 +16,7 @@ export class PluginDatabasePlusManagerClient extends Plugin {
 
     this.app.pluginSettingsManager.add('plugin-database-plus-manager.index', {
       title: this.t('Database Plus'),
-      Component: () => (
-        <React.Suspense
-          fallback={
-            <div style={{ padding: 40, textAlign: 'center' }}>
-              <Spin />
-            </div>
-          }
-        >
-          <DatabasePlusPage />
-        </React.Suspense>
-      ),
+      Component: () => <DatabasePlusPage />,
       aclSnippet: PAGINATION_ACL_SNIPPET,
     });
   }

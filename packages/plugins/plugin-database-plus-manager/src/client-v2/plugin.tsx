@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Application, Plugin } from '@nocobase/client-v2';
+import DatabasePlusPage from './pages/DatabasePlusPage';
 
 const PAGINATION_ACL_SNIPPET = 'pm.plugin-database-plus-manager';
 
@@ -17,7 +18,7 @@ export class PluginDatabasePlusManagerClient extends Plugin<Record<string, never
       key: 'index',
       title: this.t('Database Plus'),
       aclSnippet: PAGINATION_ACL_SNIPPET,
-      componentLoader: () => import('./pages/DatabasePlusPage'),
+      componentLoader: async () => ({ default: DatabasePlusPage }),
     });
     if (typeof this.pluginSettingsManager.setPluginSettingsLink === 'function') {
       this.pluginSettingsManager.setPluginSettingsLink('plugin-database-plus-manager', 'database-plus-manager');
