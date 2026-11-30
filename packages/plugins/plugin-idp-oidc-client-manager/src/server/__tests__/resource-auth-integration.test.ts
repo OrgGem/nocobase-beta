@@ -102,6 +102,27 @@ it('enforces OAuth scope and user ACL through the full NocoBase resource middlew
   expect((await request(await token('api', deniedId), 'oidc-denied')).status).toBe(403);
 });
 
+it('keeps built-in provider info when the custom provider issuer is misconfigured', async () => {
+  const plugin = app.pm.get(PluginIdpOidcClientManagerServer) as unknown as { customService?: object };
+  plugin.customService = {
+    getProviderContext: () => {
+      throw new Error('Configure APP_PUBLIC_ORIGIN or OIDC_PROVIDER_ISSUER before enabling OIDC');
+    },
+    getSupportedScopes: () => ['openid'],
+  };
+  try {
+    const root = await app.db.getRepository('users').findOne({ filter: { 'roles.name': 'root' } });
+    const agent = await app.agent().login(root, 'root');
+    const response = await agent.get('/api/oidcClientManager:providerInfo').set('Host', 'localhost');
+    expect(response.status).toBe(200);
+    expect(response.body.data.defaultProvider).toBe('builtin');
+    expect(response.body.data.providers.builtin.issuer).toBeTruthy();
+    expect(response.body.data.providers.custom).toBeUndefined();
+  } finally {
+    plugin.customService = undefined;
+  }
+});
+
 it('resolves the persisted public client and serves OIDC discovery through the app', async () => {
   const service = app.pm.get(PluginIdpOauthServer).service;
   expect(await service.resolveClient('integration-client')).toMatchObject({

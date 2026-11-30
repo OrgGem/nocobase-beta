@@ -100,5 +100,22 @@
   "Invalid OAuth access token.": "Invalid OAuth access token.",
   "OAuth access token has insufficient scope.": "OAuth access token has insufficient scope.",
   "The api scope is required only when calling NocoBase APIs.": "The api scope is required only when calling NocoBase APIs.",
-  "Do not use NocoBase email_verified claims to automatically link existing accounts.": "Do not use NocoBase email_verified claims to automatically link existing accounts."
+  "Do not use NocoBase email_verified claims to automatically link existing accounts.": "Do not use NocoBase email_verified claims to automatically link existing accounts.",
+  "Provider": "Provider",
+  "Custom OIDC provider": "Custom OIDC provider",
+  "Built-in provider": "Built-in provider",
+  "Failed to save OIDC application": "Failed to save OIDC application",
+  "Invalid OIDC provider": "Invalid OIDC provider",
+  "Invalid confidential client authentication method": "Invalid confidential client authentication method",
+  "Dynamic loopback ports require a public client": "Dynamic loopback ports require a public client",
+  "The custom provider supports identity scopes only": "The custom provider supports identity scopes only",
+  "The custom OIDC provider must be enabled": "The custom OIDC provider must be enabled",
+  "The built-in OIDC provider must be enabled": "The built-in OIDC provider must be enabled",
+  "Client ID and provider cannot be changed": "Client ID and provider cannot be changed",
+  "Logout endpoint": "Logout endpoint",
+  "Use discovery and UserInfo. Do not send an API resource parameter.": "Use discovery and UserInfo. Do not send an API resource parameter.",
+  "Request offline_access with prompt=consent. Replace the stored refresh token after every refresh.": "Request offline_access with prompt=consent. Replace the stored refresh token after every refresh.",
+  "For logout, send id_token_hint, a registered post_logout_redirect_uri and state to the logout endpoint.": "For logout, send id_token_hint, a registered post_logout_redirect_uri and state to the logout endpoint.",
+  "Identify users by issuer and subject. Email addresses are not verified by this provider.": "Identify users by issuer and subject. Email addresses are not verified by this provider.",
+  "UserInfo": "UserInfo"
 }

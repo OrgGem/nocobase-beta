@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { defineCollection } from '@nocobase/database';
 
 export default defineCollection({
@@ -6,6 +15,7 @@ export default defineCollection({
   filterTargetKey: 'id',
   fields: [
     { type: 'string', name: 'name', allowNull: false },
+    { type: 'string', name: 'provider', allowNull: false, defaultValue: 'builtin' },
     { type: 'string', name: 'clientId', allowNull: false, unique: true, index: true },
     { type: 'string', name: 'clientSecret', length: 512, allowNull: true, hidden: true },
     { type: 'json', name: 'redirectUris', allowNull: false, defaultValue: [] },

@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Repository } from '@nocobase/database';
 import { describe, expect, it, vi } from 'vitest';
 import { DatabaseOidcClientResolver, normalizeClientInput, serializeClient } from '../client-service';
@@ -130,6 +139,7 @@ describe('OIDC public client service', () => {
       name: 'Desktop app',
       clientId: 'desktop-app',
       clientSecret: 'must-not-leak',
+      autoApprove: false,
       redirectUris: ['https://desktop.example.com/callback'],
       postLogoutRedirectUris: [],
       scopes: ['openid'],

@@ -5,6 +5,8 @@ import { Alert, Descriptions, Divider, Modal, Space, Tabs, Tag, Typography } fro
 import type { ClientRecord } from './OidcClientsPage';
 
 export type GuideProviderInfo = {
+  defaultProvider?: 'builtin' | 'custom';
+  providers?: Partial<Record<'builtin' | 'custom', GuideProviderInfo>>;
   issuer?: string;
   discoveryUrl?: string;
   supportedScopes?: string[];
@@ -94,6 +96,7 @@ function CodeBlock({ value }: { value: string }) {
 }
 
 export function IntegrationGuide({ client, provider, t, onClose }: Props) {
+  if (client?.provider === 'custom') return <CustomGuide client={client} provider={provider} t={t} onClose={onClose} />;
   if (!client) return null;
   const values = buildIntegrationValues(client, provider);
   const tokenBody = [
@@ -260,3 +263,58 @@ export function IntegrationGuide({ client, provider, t, onClose }: Props) {
 }
 
 export default IntegrationGuide;
+
+function CustomGuide({ client, provider, t, onClose }: Props) {
+  const issuer = provider.issuer || '';
+  return (
+    <Modal open={Boolean(client)} title={t('Integration guide')} onCancel={onClose} footer={null} width={760}>
+      <Space direction="vertical" style={{ width: '100%' }}>
+        <Descriptions
+          column={1}
+          bordered
+          items={[
+            { key: 'issuer', label: t('Issuer'), children: <Typography.Text copyable>{issuer}</Typography.Text> },
+            {
+              key: 'discovery',
+              label: t('Discovery URL'),
+              children: <Typography.Text copyable>{`${issuer}/.well-known/openid-configuration`}</Typography.Text>,
+            },
+            {
+              key: 'id',
+              label: t('Client ID'),
+              children: <Typography.Text copyable>{client.clientId}</Typography.Text>,
+            },
+            { key: 'method', label: t('Token endpoint authentication'), children: client.tokenEndpointAuthMethod },
+            { key: 'callback', label: t('Callback URLs'), children: client.redirectUris.join('\n') },
+            { key: 'scopes', label: t('Scopes'), children: client.scopes.join(' ') },
+            { key: 'userinfo', label: t('UserInfo'), children: `${issuer}/userinfo` },
+            { key: 'logout', label: t('Logout endpoint'), children: `${issuer}/logout` },
+          ]}
+        />
+        <Alert
+          type="info"
+          showIcon
+          message={t('Use Authorization Code flow with PKCE S256.')}
+          description={t('Use discovery and UserInfo. Do not send an API resource parameter.')}
+        />
+        <Typography.Paragraph>
+          {t(
+            client.clientType === 'public'
+              ? 'Do not send a client secret for this public client.'
+              : 'Keep the client secret only on the backend.',
+          )}
+        </Typography.Paragraph>
+        <Typography.Paragraph>{t('Generate new state, nonce and PKCE values for every login.')}</Typography.Paragraph>
+        <Typography.Paragraph>
+          {t('Request offline_access with prompt=consent. Replace the stored refresh token after every refresh.')}
+        </Typography.Paragraph>
+        <Typography.Paragraph>
+          {t('For logout, send id_token_hint, a registered post_logout_redirect_uri and state to the logout endpoint.')}
+        </Typography.Paragraph>
+        <Typography.Paragraph>
+          {t('Identify users by issuer and subject. Email addresses are not verified by this provider.')}
+        </Typography.Paragraph>
+      </Space>
+    </Modal>
+  );
+}

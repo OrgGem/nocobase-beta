@@ -100,5 +100,22 @@
   "Invalid OAuth access token.": "无效的 OAuth 访问令牌。",
   "OAuth access token has insufficient scope.": "OAuth 访问令牌的权限范围不足。",
   "The api scope is required only when calling NocoBase APIs.": "仅在调用 NocoBase API 时才需要 api 权限范围。",
-  "Do not use NocoBase email_verified claims to automatically link existing accounts.": "不要使用 NocoBase 的 email_verified 声明自动关联现有账户。"
+  "Do not use NocoBase email_verified claims to automatically link existing accounts.": "不要使用 NocoBase 的 email_verified 声明自动关联现有账户。",
+  "Provider": "身份提供方",
+  "Custom OIDC provider": "自定义 OIDC 身份提供方",
+  "Built-in provider": "内置身份提供方",
+  "Failed to save OIDC application": "保存 OIDC 应用失败",
+  "Invalid OIDC provider": "无效的 OIDC 身份提供方",
+  "Invalid confidential client authentication method": "无效的机密客户端认证方式",
+  "Dynamic loopback ports require a public client": "动态回环端口仅适用于公共客户端",
+  "The custom provider supports identity scopes only": "自定义身份提供方仅支持身份范围",
+  "The custom OIDC provider must be enabled": "必须启用自定义 OIDC 提供方",
+  "The built-in OIDC provider must be enabled": "必须启用内置 OIDC 提供方",
+  "Client ID and provider cannot be changed": "不能更改客户端 ID 和身份提供方",
+  "Logout endpoint": "退出登录端点",
+  "Use discovery and UserInfo. Do not send an API resource parameter.": "使用发现文档和 UserInfo。不要发送 API resource 参数。",
+  "Request offline_access with prompt=consent. Replace the stored refresh token after every refresh.": "使用 prompt=consent 请求 offline_access。每次刷新后替换保存的刷新令牌。",
+  "For logout, send id_token_hint, a registered post_logout_redirect_uri and state to the logout endpoint.": "退出时向退出端点发送 id_token_hint、已注册的 post_logout_redirect_uri 和 state。",
+  "Identify users by issuer and subject. Email addresses are not verified by this provider.": "使用 issuer 和 subject 标识用户。此身份提供方不验证电子邮件地址。",
+  "UserInfo": "用户信息"
 }

@@ -1,8 +1,20 @@
 # plugin-idp-oidc-client-manager
 
-Admin UI and persistent public OIDC client registry for `@nocobase/plugin-idp-oauth`.
+Admin UI and persistent client registry for the built-in `@nocobase/plugin-idp-oauth` and the independent `plugin-idp-oidc-provider`. Version 1.1.0 adds provider selection and confidential clients for the custom provider.
 
-## Enable
+## Custom provider (recommended for standard identity integration)
+
+Install and enable `plugin-idp-oidc-provider` 1.0.0 first, then this manager. Configure `APP_PUBLIC_ORIGIN` and keep `APP_KEY` stable across replicas. See [the custom provider documentation](../plugin-idp-oidc-provider/README.md) for deployment, endpoints, refresh and logout semantics.
+
+In **OIDC applications**, choose **Custom OIDC provider**. Public clients use `none`; confidential clients use `client_secret_basic` or `client_secret_post`. Both require PKCE S256. Confidential secrets are generated server-side, encrypted in the database, and returned only on creation or reset. **Reset secret** revokes existing tokens; lists and ordinary edits never reveal the stored secret.
+
+The custom issuer supports standard discovery, UserInfo, refresh rotation, revocation and RP-initiated logout. Its allowed scopes are `openid profile email offline_access`. It does not accept `api` or the legacy `resource` parameter. The integration guide displays the selected client's issuer.
+
+Existing clients default to **Built-in provider** on upgrade and continue using their old issuer. Client ID and provider assignment cannot be changed after creation; create a separate client to move an application. Keep the built-in provider enabled while existing integrations need it. The manager also works with only the custom provider enabled.
+
+## Built-in provider (existing integrations)
+
+### Enable
 
 ```powershell
 yarn pm enable @nocobase/plugin-idp-oauth
@@ -21,7 +33,7 @@ Open **Settings → OIDC applications** and create a public application. Public 
 - RP-initiated logout callback registration
 - Per-application allowed scopes selected from the scopes advertised by the provider
 
-Confidential clients, client secrets, Client Credentials, and hybrid grants are intentionally disabled until a provider extension compatible with the standard NocoBase Docker image is available.
+Confidential clients are supported only with the custom provider above. This built-in profile remains public-only.
 
 Client IDs are stored exactly as entered. The manager does not automatically add the legacy `app:` prefix. Existing `app:` IDs remain valid and continue to receive the upstream consent behavior. IDs without that prefix use the normal consent screen.
 
@@ -56,7 +68,7 @@ This plugin uses the unchanged `@nocobase/plugin-idp-oauth` APIs. Its own middle
 
 External clients should send the exact API resource even for sign-in, validate the ID token, and disable UserInfo retrieval. This works with the stock provider's resource selection regardless of whether MCP is also enabled. API access requires separately allowing and requesting `api`. Native NocoBase session tokens and OAuth access tokens are not application identity documents.
 
-Implicit flow, password grant, client credentials, confidential clients, and wildcard non-loopback callbacks are intentionally not supported.
+Implicit flow, password grant, client credentials, and wildcard non-loopback callbacks are not supported. The built-in profile also excludes confidential clients.
 
 ## Regression tests
 

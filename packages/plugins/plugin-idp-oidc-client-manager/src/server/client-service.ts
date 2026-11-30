@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Repository } from '@nocobase/database';
 import type { OidcClientMetadata, OidcClientResolver } from '@nocobase/plugin-idp-oauth';
 
@@ -7,7 +16,9 @@ export const AUTHORIZATION_CODE_GRANT = 'authorization_code' as const;
 export const DEFAULT_SCOPES = ['openid', 'profile', 'email'] as const;
 export const PROVIDER_SCOPES = ['openid', 'profile', 'email', 'offline_access', 'api'] as const;
 
-export type OidcClientType = 'public';
+export type OidcClientType = 'public' | 'confidential';
+export type ProviderType = 'builtin' | 'custom';
+export type AuthMethod = 'none' | 'client_secret_basic' | 'client_secret_post';
 export type ClientInput = {
   name: string;
   clientId: string;
@@ -16,13 +27,14 @@ export type ClientInput = {
   scopes: string[];
   clientType: OidcClientType;
   allowDynamicLoopbackPort: boolean;
-  tokenEndpointAuthMethod: typeof PUBLIC_AUTH_METHOD;
+  tokenEndpointAuthMethod: AuthMethod;
+  provider?: ProviderType;
   autoApprove: boolean;
   enabled: boolean;
 };
 
 type ClientRecord = ClientInput & {
-  id: number;
+  id: number | string;
   clientSecret?: string | null;
   createdAt?: string;
   updatedAt?: string;
@@ -67,9 +79,14 @@ function isLoopbackUri(uri: string) {
   return parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsed.hostname);
 }
 
-function assertPublicOnly(input: Record<string, unknown>) {
-  if (input.clientType !== 'public') throw new Error('Only public clients are supported');
-  if (typeof input.tokenEndpointAuthMethod !== 'undefined' && input.tokenEndpointAuthMethod !== PUBLIC_AUTH_METHOD) {
+function assertClientProfile(input: Record<string, unknown>) {
+  const confidential = input.provider === 'custom' && input.clientType === 'confidential';
+  if (input.clientType !== 'public' && !confidential) throw new Error('Only public clients are supported');
+  if (
+    !confidential &&
+    typeof input.tokenEndpointAuthMethod !== 'undefined' &&
+    input.tokenEndpointAuthMethod !== PUBLIC_AUTH_METHOD
+  ) {
     throw new Error('Public clients must use token endpoint authentication none');
   }
   if (
@@ -86,7 +103,9 @@ function assertPublicOnly(input: Record<string, unknown>) {
 export function normalizeClientInput(value: unknown): ClientInput {
   if (!value || typeof value !== 'object') throw new Error('Client configuration is required');
   const input = value as Record<string, unknown>;
-  assertPublicOnly(input);
+  if (input.provider !== undefined && !['builtin', 'custom'].includes(String(input.provider)))
+    throw new Error('Invalid OIDC provider');
+  assertClientProfile(input);
   const name = String(input.name ?? '').trim();
   const clientId = String(input.clientId ?? '').trim();
   const allowDynamicLoopbackPort = input.allowDynamicLoopbackPort === true;
@@ -96,6 +115,14 @@ export function normalizeClientInput(value: unknown): ClientInput {
     throw new Error('clientId must contain 3-128 safe characters');
   }
   const redirectUris = normalizeUriList(input.redirectUris ?? [], 'redirectUris', false);
+  const confidential = input.clientType === 'confidential';
+  const method = confidential ? String(input.tokenEndpointAuthMethod || 'client_secret_basic') : 'none';
+  if (confidential && !['client_secret_basic', 'client_secret_post'].includes(method))
+    throw new Error('Invalid confidential client authentication method');
+  if (confidential && allowDynamicLoopbackPort) throw new Error('Dynamic loopback ports require a public client');
+  const scopes = normalizeScopes(input.scopes);
+  if (input.provider === 'custom' && scopes.includes('api'))
+    throw new Error('The custom provider supports identity scopes only');
   if (allowDynamicLoopbackPort && !redirectUris.every(isLoopbackUri)) {
     throw new Error('Dynamic loopback ports require HTTP loopback redirect URIs');
   }
@@ -104,17 +131,18 @@ export function normalizeClientInput(value: unknown): ClientInput {
     clientId,
     redirectUris,
     postLogoutRedirectUris: normalizeUriList(input.postLogoutRedirectUris ?? [], 'postLogoutRedirectUris', true),
-    scopes: normalizeScopes(input.scopes),
-    clientType: 'public',
+    scopes,
+    clientType: confidential ? 'confidential' : 'public',
+    ...(input.provider ? { provider: input.provider as ProviderType } : {}),
     allowDynamicLoopbackPort,
-    tokenEndpointAuthMethod: PUBLIC_AUTH_METHOD,
+    tokenEndpointAuthMethod: method as AuthMethod,
     autoApprove: false,
     enabled: input.enabled !== false,
   };
 }
 
 export function serializeClient(record: ClientRecord) {
-  if (record.clientType !== 'public') return null;
+  if (record.clientType !== 'public' && record.provider !== 'custom') return null;
   return {
     id: record.id,
     name: record.name,
@@ -122,9 +150,10 @@ export function serializeClient(record: ClientRecord) {
     redirectUris: record.redirectUris,
     postLogoutRedirectUris: record.postLogoutRedirectUris,
     scopes: record.scopes?.length ? record.scopes : [...DEFAULT_SCOPES],
-    clientType: 'public' as const,
+    clientType: record.clientType,
+    provider: record.provider || 'builtin',
     allowDynamicLoopbackPort: record.allowDynamicLoopbackPort === true,
-    tokenEndpointAuthMethod: PUBLIC_AUTH_METHOD,
+    tokenEndpointAuthMethod: record.tokenEndpointAuthMethod,
     enabled: record.enabled,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
@@ -132,11 +161,18 @@ export function serializeClient(record: ClientRecord) {
 }
 
 export class DatabaseOidcClientResolver implements OidcClientResolver {
-  constructor(private readonly repository: Repository) {}
+  constructor(
+    private readonly repository: Repository,
+    private readonly provider: ProviderType = 'builtin',
+    private readonly decryptSecret?: (secret: string, clientId: string) => string,
+  ) {}
 
   async resolveClient(clientId: string): Promise<OidcClientMetadata | undefined> {
     const record = (await this.repository.findOne({ filter: { clientId, enabled: true } })) as ClientRecord | null;
-    if (!record || record.clientType !== 'public') return undefined;
+    if (!record || (record.provider || 'builtin') !== this.provider) return undefined;
+    if (record.clientType !== 'public' && (this.provider !== 'custom' || record.clientType !== 'confidential'))
+      return undefined;
+    if (record.clientType === 'confidential' && (!record.clientSecret || !this.decryptSecret)) return undefined;
     return {
       client_id: record.clientId,
       client_name: record.name,
@@ -145,7 +181,10 @@ export class DatabaseOidcClientResolver implements OidcClientResolver {
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
       application_type: record.allowDynamicLoopbackPort ? 'native' : 'web',
-      token_endpoint_auth_method: PUBLIC_AUTH_METHOD,
+      token_endpoint_auth_method: record.tokenEndpointAuthMethod || PUBLIC_AUTH_METHOD,
+      ...(record.clientType === 'confidential'
+        ? { client_secret: this.decryptSecret(record.clientSecret, record.clientId) }
+        : {}),
       scope: (record.scopes?.length ? record.scopes : DEFAULT_SCOPES).join(' '),
     };
   }

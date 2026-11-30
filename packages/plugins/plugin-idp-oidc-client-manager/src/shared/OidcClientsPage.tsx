@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import React, { useCallback, useEffect, useState } from 'react';
 import { Alert, Button, Card, Form, Input, message, Modal, Select, Space, Switch, Table, Tag, Typography } from 'antd';
 import { BookOutlined, DeleteOutlined, EditOutlined, PlusOutlined } from '@ant-design/icons';
@@ -15,19 +17,23 @@ export type ApiClientLike = {
 };
 
 export type ClientRecord = {
-  id: number;
+  id: string | number;
   name: string;
   clientId: string;
   redirectUris: string[];
   postLogoutRedirectUris: string[];
   scopes: string[];
-  clientType: 'public';
+  clientType: 'public' | 'confidential';
+  provider?: 'builtin' | 'custom';
   allowDynamicLoopbackPort: boolean;
-  tokenEndpointAuthMethod: 'none';
+  tokenEndpointAuthMethod: 'none' | 'client_secret_basic' | 'client_secret_post';
   enabled: boolean;
 };
 
 type FormValues = {
+  provider: 'builtin' | 'custom';
+  clientType: 'public' | 'confidential';
+  tokenEndpointAuthMethod: 'none' | 'client_secret_basic' | 'client_secret_post';
   name: string;
   clientId: string;
   redirectUrisText: string;
@@ -47,9 +53,9 @@ function isClientRecord(value: unknown): value is ClientRecord {
   if (!value || typeof value !== 'object') return false;
   const record = value as Partial<ClientRecord>;
   return (
-    typeof record.id === 'number' &&
+    (typeof record.id === 'number' || typeof record.id === 'string') &&
     typeof record.clientId === 'string' &&
-    record.clientType === 'public' &&
+    ['public', 'confidential'].includes(record.clientType) &&
     Array.isArray(record.redirectUris)
   );
 }
@@ -69,6 +75,11 @@ export function OidcClientsPage({ api, t }: Props) {
   const [formOpen, setFormOpen] = useState(false);
   const [guideClient, setGuideClient] = useState<ClientRecord | null>(null);
   const [providerInfo, setProviderInfo] = useState<GuideProviderInfo>({});
+  const [secret, setSecret] = useState<string>();
+  const [saving, setSaving] = useState(false);
+  const selectedProvider = Form.useWatch('provider', form) || 'builtin';
+  const selectedType = Form.useWatch('clientType', form) || 'public';
+  const activeProvider = providerInfo.providers?.[selectedProvider] || providerInfo;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -96,6 +107,9 @@ export function OidcClientsPage({ api, t }: Props) {
     setEditing(null);
     form.setFieldsValue({
       name: '',
+      provider: providerInfo.defaultProvider || 'builtin',
+      clientType: 'public',
+      tokenEndpointAuthMethod: 'client_secret_basic',
       clientId: '',
       redirectUrisText: '',
       postLogoutRedirectUrisText: '',
@@ -110,6 +124,12 @@ export function OidcClientsPage({ api, t }: Props) {
     setEditing(record);
     form.setFieldsValue({
       name: record.name,
+      provider: record.provider || 'builtin',
+      clientType: record.clientType,
+      tokenEndpointAuthMethod:
+        record.tokenEndpointAuthMethod === 'none'
+          ? 'client_secret_basic'
+          : record.tokenEndpointAuthMethod || 'client_secret_basic',
       clientId: record.clientId,
       redirectUrisText: record.redirectUris.join('\n'),
       postLogoutRedirectUrisText: record.postLogoutRedirectUris.join('\n'),
@@ -128,20 +148,41 @@ export function OidcClientsPage({ api, t }: Props) {
       redirectUris: lines(values.redirectUrisText),
       postLogoutRedirectUris: lines(values.postLogoutRedirectUrisText),
       scopes: values.scopes,
-      clientType: 'public' as const,
+      provider: values.provider,
+      clientType: values.clientType,
       allowDynamicLoopbackPort: values.allowDynamicLoopbackPort,
-      tokenEndpointAuthMethod: 'none' as const,
+      tokenEndpointAuthMethod: values.clientType === 'public' ? 'none' : values.tokenEndpointAuthMethod,
       enabled: values.enabled,
     };
-    await api.request({
-      url: editing ? `oidcClientManager:update/${editing.id}` : 'oidcClientManager:create',
-      method: 'post',
-      data,
-    });
-    setFormOpen(false);
-    message.success(t(editing ? 'OIDC application updated' : 'OIDC application created'));
-    await load();
+    setSaving(true);
+    try {
+      const response = await api.request({
+        url: editing ? `oidcClientManager:update/${editing.id}` : 'oidcClientManager:create',
+        method: 'post',
+        data,
+      });
+      const result = readPayload(response) as { clientSecret?: string } | undefined;
+      if (result?.clientSecret) setSecret(result.clientSecret);
+      setFormOpen(false);
+      message.success(t(editing ? 'OIDC application updated' : 'OIDC application created'));
+      await load();
+    } catch {
+      message.error(t('Failed to save OIDC application'));
+    } finally {
+      setSaving(false);
+    }
   };
+
+  const resetSecret = (record: ClientRecord) =>
+    Modal.confirm({
+      title: t('Reset client secret?'),
+      content: t('The current secret will stop working immediately.'),
+      onOk: async () => {
+        const response = await api.request({ url: `oidcClientManager:resetSecret/${record.id}`, method: 'post' });
+        const result = readPayload(response) as { clientSecret?: string };
+        setSecret(result.clientSecret);
+      },
+    });
 
   const remove = (record: ClientRecord) =>
     Modal.confirm({
@@ -182,7 +223,8 @@ export function OidcClientsPage({ api, t }: Props) {
           loading={loading}
           dataSource={clients}
           pagination={false}
-          scroll={{ x: 900 }}
+          tableLayout="fixed"
+          scroll={{ x: 1590 }}
           columns={[
             { title: t('Name'), dataIndex: 'name', width: 180 },
             {
@@ -206,7 +248,13 @@ export function OidcClientsPage({ api, t }: Props) {
               title: t('Client type'),
               dataIndex: 'clientType',
               width: 130,
-              render: () => t('Public'),
+              render: (value: string) => t(value === 'confidential' ? 'Confidential' : 'Public'),
+            },
+            {
+              title: t('Provider'),
+              dataIndex: 'provider',
+              width: 200,
+              render: (value: string) => t(value === 'custom' ? 'Custom OIDC provider' : 'Built-in provider'),
             },
             {
               title: t('Status'),
@@ -226,10 +274,13 @@ export function OidcClientsPage({ api, t }: Props) {
               title: t('Actions'),
               key: 'actions',
               fixed: 'right',
-              width: 180,
+              width: 260,
               render: (_value, record) => (
                 <Space>
                   <Button aria-label={t('Edit')} icon={<EditOutlined />} onClick={() => openEdit(record)} />
+                  {record.clientType === 'confidential' && (
+                    <Button onClick={() => resetSecret(record)}>{t('Reset secret')}</Button>
+                  )}
                   <Button
                     aria-label={t('Integration guide')}
                     icon={<BookOutlined />}
@@ -246,19 +297,35 @@ export function OidcClientsPage({ api, t }: Props) {
         title={t(editing ? 'Edit OIDC application' : 'Add OIDC application')}
         open={formOpen}
         onOk={save}
+        confirmLoading={saving}
         onCancel={() => setFormOpen(false)}
         destroyOnClose
       >
-        <Alert type="info" showIcon message={t('Only public clients are supported. Client secrets are disabled.')} />
         <Form form={form} layout="vertical" style={{ marginTop: 16 }}>
+          <Form.Item name="provider" label={t('Provider')} rules={[{ required: true }]}>
+            <Select
+              disabled={Boolean(editing)}
+              options={Object.keys(providerInfo.providers || { builtin: {} }).map((value) => ({
+                value,
+                label: t(value === 'custom' ? 'Custom OIDC provider' : 'Built-in provider'),
+              }))}
+              onChange={() => form.setFieldsValue({ clientType: 'public', scopes: ['openid', 'profile', 'email'] })}
+            />
+          </Form.Item>
           <Form.Item name="name" label={t('Name')} rules={[{ required: true }]}>
             <Input />
           </Form.Item>
           <Form.Item name="clientId" label={t('Client ID')} rules={[{ required: true }]}>
             <Input disabled={Boolean(editing)} />
           </Form.Item>
-          <Form.Item label={t('Client type')}>
-            <Input value={t('Public')} disabled />
+          <Form.Item name="clientType" label={t('Client type')}>
+            <Select
+              options={[
+                { value: 'public', label: t('Public') },
+                ...(selectedProvider === 'custom' ? [{ value: 'confidential', label: t('Confidential') }] : []),
+              ]}
+              onChange={() => form.setFieldValue('allowDynamicLoopbackPort', false)}
+            />
           </Form.Item>
           <Form.Item
             name="redirectUrisText"
@@ -275,16 +342,24 @@ export function OidcClientsPage({ api, t }: Props) {
           >
             <Input.TextArea rows={3} />
           </Form.Item>
-          <Form.Item label={t('Token endpoint authentication')}>
-            <Input value="none" disabled />
-          </Form.Item>
+          {selectedType === 'confidential' ? (
+            <Form.Item name="tokenEndpointAuthMethod" label={t('Token endpoint authentication')}>
+              <Select
+                options={['client_secret_basic', 'client_secret_post'].map((value) => ({ value, label: value }))}
+              />
+            </Form.Item>
+          ) : (
+            <Form.Item label={t('Token endpoint authentication')}>
+              <Input value="none" disabled />
+            </Form.Item>
+          )}
           <Form.Item
             name="allowDynamicLoopbackPort"
             label={t('Allow dynamic loopback redirect port')}
             extra={t('The actual redirect URI may use any port, but its loopback host and path must match exactly.')}
             valuePropName="checked"
           >
-            <Switch />
+            <Switch disabled={selectedType === 'confidential'} />
           </Form.Item>
           <Form.Item
             name="scopes"
@@ -294,7 +369,7 @@ export function OidcClientsPage({ api, t }: Props) {
           >
             <Select
               mode="multiple"
-              options={(providerInfo.supportedScopes || ['openid', 'profile', 'email', 'offline_access', 'api']).map(
+              options={(activeProvider.supportedScopes || ['openid', 'profile', 'email', 'offline_access', 'api']).map(
                 (scope) => ({ value: scope, label: scope }),
               )}
             />
@@ -304,7 +379,33 @@ export function OidcClientsPage({ api, t }: Props) {
           </Form.Item>
         </Form>
       </Modal>
-      <IntegrationGuide client={guideClient} provider={providerInfo} t={t} onClose={() => setGuideClient(null)} />
+      <Modal
+        open={Boolean(secret)}
+        title={t('Client secret')}
+        destroyOnClose
+        closable={false}
+        maskClosable={false}
+        footer={
+          <Button type="primary" onClick={() => setSecret(undefined)}>
+            {t('I have saved the secret')}
+          </Button>
+        }
+      >
+        <Alert
+          type="warning"
+          showIcon
+          message={t('This secret is shown only once. Store it in the application secret manager now.')}
+        />
+        <Typography.Paragraph copyable style={{ marginTop: 16 }}>
+          {secret}
+        </Typography.Paragraph>
+      </Modal>
+      <IntegrationGuide
+        client={guideClient}
+        provider={providerInfo.providers?.[guideClient?.provider || 'builtin'] || providerInfo}
+        t={t}
+        onClose={() => setGuideClient(null)}
+      />
     </Space>
   );
 }
