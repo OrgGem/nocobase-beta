@@ -38,6 +38,7 @@
   "Slow query warning threshold (ms)": "慢查询告警阈值（毫秒）",
   "Log SQL queries exceeding this duration to help diagnose missing indexes (0 = disabled, default: 2000 ms)": "记录超过该耗时的 SQL 查询以辅助排查缺失索引（0 = 关闭，默认：2000 毫秒）",
   "This collection is read-only": "此数据表为只读",
+  "Computed columns cannot be written: {{columns}}": "无法写入计算列：{{columns}}",
   "Load tables": "加载数据表",
   "Select tables to load": "选择要加载的数据表",
   "Please select at least one table": "请至少选择一个数据表",

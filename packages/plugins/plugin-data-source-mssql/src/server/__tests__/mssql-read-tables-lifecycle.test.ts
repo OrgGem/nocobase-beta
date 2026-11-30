@@ -22,6 +22,7 @@ function createSelectionRuntimeSource(options: MssqlDataSourceOptions, initially
   type RuntimeCollection = {
     name: string;
     options: { name: string; title: string; tableName: string; schema: string; fields: Array<{ name: string }> };
+    tableName(): string;
     updateOptions(options: RuntimeCollection['options']): void;
     getFields(): Array<{ options: { name: string } }>;
   };
@@ -30,6 +31,9 @@ function createSelectionRuntimeSource(options: MssqlDataSourceOptions, initially
     loaded.set(name, {
       name,
       options: { name, title: name, tableName: name, schema: 'dbo', fields: [] },
+      tableName() {
+        return name;
+      },
       updateOptions(options) {
         this.options = options;
       },
@@ -43,6 +47,9 @@ function createSelectionRuntimeSource(options: MssqlDataSourceOptions, initially
     loaded.set(collection.name, {
       name: collection.name,
       options: collection,
+      tableName() {
+        return collection.tableName;
+      },
       updateOptions(options) {
         this.options = options;
       },

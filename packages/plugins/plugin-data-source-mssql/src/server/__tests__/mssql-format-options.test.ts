@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Database } from '@nocobase/database';
+import { createLogger } from '@nocobase/logger';
 import { Op } from 'sequelize';
 import {
   buildSessionInitSql,
@@ -62,14 +63,30 @@ describe('formatDatabaseOptions', () => {
   });
 
   it('logs slow queries exceeding threshold via benchmark logging', () => {
-    const warn = vi.fn();
-    const opts = formatDatabaseOptions({ slowQueryThresholdMs: 500, logger: { warn } });
-    expect(opts.benchmark).toBe(true);
-    expect(typeof opts.logging).toBe('function');
-    (opts.logging as (sql: string, timing?: number) => void)('SELECT 1', 100);
-    expect(warn).not.toHaveBeenCalled();
-    (opts.logging as (sql: string, timing?: number) => void)('SELECT * FROM BigTable', 1500);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('[MSSQL] Slow query (1500ms)'));
+    const logger = createLogger({ transports: [], silent: true });
+    const warn = vi.spyOn(logger, 'warn');
+    try {
+      const opts = formatDatabaseOptions({ slowQueryThresholdMs: 500, logger });
+      expect(opts.logger).toBe(logger);
+      expect(opts.benchmark).toBe(true);
+      expect(typeof opts.logging).toBe('function');
+      (opts.logging as (sql: string, timing?: number) => void)('SELECT 1', 100);
+      expect(warn).not.toHaveBeenCalled();
+      (opts.logging as (sql: string, timing?: number) => void)('SELECT * FROM BigTable', 1500);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('[MSSQL] Slow query (1500ms)'));
+    } finally {
+      warn.mockRestore();
+      logger.close();
+    }
+  });
+
+  it('accepts logger configuration without a warn method and still forwards benchmark logging', () => {
+    const logger = { silent: true };
+    const logging = vi.fn();
+    const opts = formatDatabaseOptions({ slowQueryThresholdMs: 500, logger, logging });
+    expect(opts.logger).toBe(logger);
+    (opts.logging as (sql: string, timing?: number) => void)('SELECT 1', 1500);
+    expect(logging).toHaveBeenCalledWith('SELECT 1', 1500);
   });
 
   it('creates lightweight probe options with min=0, max=1, and fast timeouts', () => {

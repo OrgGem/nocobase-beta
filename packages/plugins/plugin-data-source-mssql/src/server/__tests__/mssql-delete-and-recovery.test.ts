@@ -314,6 +314,9 @@ describe('MSSQL datasource delete, failed-connection recovery, and collection me
       expect(viewCol.options.template).toBe('view');
       expect(viewCol.options.repository).toBe('mssql-repo');
       expect(viewCol.getFields()).toHaveLength(1);
+      expect(manager.removeCollection('v_orders')).toBe(viewCol);
+      expect(manager.hasCollection('v_orders')).toBe(false);
+      expect(manager.removeCollection('v_orders')).toBeUndefined();
     } finally {
       await db.close();
     }

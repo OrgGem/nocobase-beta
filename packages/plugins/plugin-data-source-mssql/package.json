@@ -3,7 +3,7 @@
   "displayName": "Data source: MSSQL",
   "displayName.ru-RU": "Источник данных: MSSQL",
   "displayName.zh-CN": "数据源：MSSQL",
-  "version": "2.0.16",
+  "version": "2.0.19",
   "description": "External MSSQL data source support for NocoBase.",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
@@ -22,7 +22,10 @@
     "server.d.ts",
     "client-v2.js",
     "client-v2.d.ts",
-    "src"
+    "src",
+    "docs/mssql-live-integration-2026-12-01.md",
+    "docs/mssql-computed-response-2.0.18.md",
+    "docs/mssql-typecheck-2026-12-01.md"
   ],
   "nocobase": {
     "supportedVersions": [

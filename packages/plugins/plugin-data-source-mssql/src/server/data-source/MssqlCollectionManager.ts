@@ -17,11 +17,13 @@ function mergeFieldOptions(existing: FieldOptions | undefined, incoming: FieldOp
   const merged: FieldOptions = {
     ...existing,
     ...incoming,
+    ...(existing.mssqlComputed ? { mssqlComputed: true, readOnly: true, allowNull: true } : {}),
   };
   if (isRecord(existing.uiSchema) || isRecord(incoming.uiSchema)) {
     merged.uiSchema = {
       ...(isRecord(existing.uiSchema) ? existing.uiSchema : {}),
       ...(isRecord(incoming.uiSchema) ? incoming.uiSchema : {}),
+      ...(existing.mssqlComputed ? { 'x-read-pretty': true } : {}),
     };
   }
   return merged;
@@ -42,7 +44,7 @@ export class MssqlCollectionManager extends SequelizeCollectionManager {
     if (collection && typeof collection === 'object' && !patchedCollections.has(collection)) {
       const originalUpdateOptions = collection.updateOptions.bind(collection);
       collection.updateOptions = (incomingOptions: CollectionOptions, mergeOpts?: MergeOptions) => {
-        const previousOptions = collection.options || {};
+        const previousOptions = collection.options;
         const previousFields = new Map<string, FieldOptions>();
         for (const fieldInstance of collection.getFields()) {
           if (fieldInstance?.options?.name) {
@@ -100,6 +102,6 @@ export class MssqlCollectionManager extends SequelizeCollectionManager {
   }
 
   removeCollection(name: string) {
-    this.db.removeCollection(name);
+    return this.db.removeCollection(name);
   }
 }

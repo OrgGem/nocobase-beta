@@ -38,6 +38,7 @@
   "Slow query warning threshold (ms)": "Slow query warning threshold (ms)",
   "Log SQL queries exceeding this duration to help diagnose missing indexes (0 = disabled, default: 2000 ms)": "Log SQL queries exceeding this duration to help diagnose missing indexes (0 = disabled, default: 2000 ms)",
   "This collection is read-only": "This collection is read-only",
+  "Computed columns cannot be written: {{columns}}": "Computed columns cannot be written: {{columns}}",
   "Load tables": "Load tables",
   "Select tables to load": "Select tables to load",
   "Please select at least one table": "Please select at least one table",

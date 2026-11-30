@@ -45,7 +45,7 @@ const SAFE_DEFERRED_JOIN_PK_TYPES = new Set([
 interface ModelRawAttributeLike {
   field?: string;
   unique?: unknown;
-  type?: { key?: string; toString?: () => string };
+  type?: string | { key?: string };
 }
 
 interface StreamTargetModelLike {
@@ -556,7 +556,7 @@ function isSafeDeferredJoinPkType(
   if (!attrType) {
     return true;
   }
-  const typeKey = typeof attrType.key === 'string' ? attrType.key.toUpperCase() : '';
+  const typeKey = typeof attrType !== 'string' && typeof attrType.key === 'string' ? attrType.key.toUpperCase() : '';
   if (typeKey) {
     return SAFE_DEFERRED_JOIN_PK_TYPES.has(typeKey);
   }
@@ -836,7 +836,7 @@ export class MssqlRepository<
     const threshold = runtimeOpts.deferredJoinThreshold ?? DEFAULT_DEFERRED_JOIN_THRESHOLD;
     const rawOffset = Number(options.offset ?? 0);
     const rawLimit = options.limit !== undefined ? Number(options.limit) : undefined;
-    const model = this.collection.model;
+    const model = this.collection.model as typeof this.collection.model & { primaryKeyField?: string | null };
     const distinct = Boolean((options as { distinct?: boolean }).distinct);
     const hasTopLevelHaving = Boolean((options as { having?: unknown }).having);
 
@@ -966,9 +966,14 @@ export class MssqlRepository<
     return rows;
   }
 
-  public buildQueryOptions(options: Record<string, unknown>) {
+  public buildQueryOptions(
+    options: FindOptions & {
+      [PREBUILT_QUERY_OPTIONS]?: ReturnType<Repository['buildQueryOptions']>;
+      [DISABLE_FTS_FILTER]?: boolean;
+    },
+  ) {
     if (options?.[PREBUILT_QUERY_OPTIONS]) {
-      return options[PREBUILT_QUERY_OPTIONS] as ReturnType<Repository['buildQueryOptions']>;
+      return options[PREBUILT_QUERY_OPTIONS];
     }
     if (!options?.[DISABLE_FTS_FILTER]) {
       return super.buildQueryOptions(options);

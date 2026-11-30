@@ -426,7 +426,7 @@ export class PluginDataSourceMssqlServer extends Plugin {
             transaction,
             context: ctx,
           });
-          const matching = new Set(records.map((record) => String(record.get('name'))));
+          const matching = new Set<string>(records.map((record: Model) => String(record.get('name'))));
           for (const collection of dataSource.collectionManager.getCollections()) {
             if (!hasFilter || filterMatch(collection.options, filter)) {
               matching.add(collection.name);
@@ -539,6 +539,7 @@ export class PluginDataSourceMssqlServer extends Plugin {
     const existing = previous ?? dataSource.collectionManager.getCollection?.(merged.name);
     const previousOptions = existing && {
       ...existing.options,
+      tableName: existing.options.tableName ?? existing.tableName(),
       fields: existing.getFields().map((field) => field.options),
     };
     if (existing) {

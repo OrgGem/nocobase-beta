@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Database } from '@nocobase/database';
+import { Database, type IDatabaseOptions } from '@nocobase/database';
 import { SequelizeDataSource } from '@nocobase/data-source-manager';
 import type { CollectionOptions, LoadedCollections, LoadTablesOptions } from '@nocobase/data-source-manager';
 import { MssqlCollectionManager } from './MssqlCollectionManager';
@@ -14,6 +14,7 @@ import type { Context } from '@nocobase/actions';
 import { type Dialect } from 'sequelize';
 import fs from 'fs';
 import path from 'path';
+import { installMssqlDecimalSupport } from './mssql-decimal';
 
 const MSSQL_DRIVER_NAME = 'tedious';
 const DEFAULT_SLOW_QUERY_THRESHOLD_MS = 2000;
@@ -209,7 +210,9 @@ export const formatDatabaseOptions = (rawOptions: MssqlDataSourceOptions = {}) =
     ? (sql: string, timing?: number) => {
         if (typeof timing === 'number' && timing >= threshold) {
           const preview = typeof sql === 'string' && sql.length > 1000 ? `${sql.slice(0, 1000)}...` : sql;
-          targetLogger?.warn?.(`[MSSQL] Slow query (${timing}ms): ${preview}`);
+          if (targetLogger && 'warn' in targetLogger && typeof targetLogger.warn === 'function') {
+            targetLogger.warn(`[MSSQL] Slow query (${timing}ms): ${preview}`);
+          }
         }
         if (typeof logging === 'function') {
           logging(sql, timing);
@@ -302,8 +305,8 @@ export type MssqlDataSourceOptions = {
   logging?: boolean | ((...args: unknown[]) => void);
   pool?: Record<string, unknown>;
   underscored?: boolean;
-  sqlLogger?: { warn?: (...args: unknown[]) => void; [key: string]: unknown };
-  logger?: { warn?: (...args: unknown[]) => void; [key: string]: unknown };
+  sqlLogger?: IDatabaseOptions['logger'];
+  logger?: IDatabaseOptions['logger'];
   name?: string;
   cache?: unknown;
   storagePath?: string;
@@ -398,6 +401,7 @@ export class MssqlExternalDataSource extends SequelizeDataSource<MssqlIntrospect
       database.sequelize as unknown as Parameters<typeof registerMssqlUtcDateOnlyParser>[0],
     );
     installMssqlReadOnlyViewGuard(database);
+    installMssqlDecimalSupport(database);
 
     // For a reused Database (`reuseDB: true`), defer updating runtime options, hooks, and operators
     // until `load()` succeeds so a slow or failed refresh never wipes the live datasource's state.
@@ -491,6 +495,28 @@ export class MssqlExternalDataSource extends SequelizeDataSource<MssqlIntrospect
     const merged = super.mergeWithLoadedCollections(collections, loadedCollections);
     return merged.map((collection, index) => {
       const incoming = collections[index];
+      const fields = new Map((incoming?.fields || []).map((field) => [field.name, field]));
+      collection = {
+        ...collection,
+        fields: collection.fields?.map((field) => {
+          const physical = fields.get(field.name);
+          if (!physical) return field;
+          return {
+            ...field,
+            ...(physical.precision !== undefined ? { precision: physical.precision, scale: physical.scale } : {}),
+            ...(physical.mssqlComputed
+              ? {
+                  mssqlComputed: true,
+                  computedExpression: physical.computedExpression,
+                  computedPersisted: physical.computedPersisted,
+                  readOnly: true,
+                  allowNull: true,
+                  uiSchema: { ...field.uiSchema, 'x-read-pretty': true },
+                }
+              : {}),
+          };
+        }),
+      };
       if (!incoming?.view) {
         return collection;
       }

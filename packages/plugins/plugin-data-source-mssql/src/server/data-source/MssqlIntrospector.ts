@@ -2,7 +2,7 @@
 
 import { DatabaseIntrospector } from '@nocobase/data-source-manager';
 import { tableInfo } from '@nocobase/data-source-manager';
-import { QueryTypes } from 'sequelize';
+import { QueryTypes, type ColumnsDescription } from 'sequelize';
 import {
   buildBulkColumnsSql,
   buildBulkIndexesSql,
@@ -12,6 +12,7 @@ import {
   type MssqlBulkIndexRow,
   type MssqlShowIndexEntry,
   type MssqlTableColumns,
+  type MssqlDescribeColumn,
 } from './mssql-bulk-introspection';
 
 const ANSI_STRING_TYPE_RE = /^(?:VAR)?CHAR(?:\(|$)/i;
@@ -118,6 +119,26 @@ export class MssqlIntrospector extends DatabaseIntrospector {
 
   protected getFieldTypeMap(): Record<string, string | string[]> {
     return mssqlFieldTypeMap;
+  }
+
+  protected columnInfoToFieldOptions(columns: ColumnsDescription, name: string, indexes: unknown) {
+    const field = super.columnInfoToFieldOptions(columns, name, indexes);
+    const metadata = columns[name] as unknown as MssqlDescribeColumn;
+    const uiSchema = 'uiSchema' in field ? field.uiSchema : undefined;
+    return {
+      ...field,
+      ...(metadata.precision !== undefined ? { precision: metadata.precision, scale: metadata.scale } : {}),
+      ...(metadata.mssqlComputed
+        ? {
+            mssqlComputed: true,
+            computedExpression: metadata.computedExpression,
+            computedPersisted: metadata.computedPersisted,
+            readOnly: true,
+            allowNull: true,
+            uiSchema: { ...uiSchema, 'x-read-pretty': true },
+          }
+        : {}),
+    };
   }
 
   private recordAnsiStringColumns(tableName: string, columns: Record<string, { type?: string }>): void {
@@ -412,6 +433,9 @@ export class MssqlIntrospector extends DatabaseIntrospector {
     const tableName = typeof tableInfo === 'string' ? tableInfo : tableInfo.tableName;
     const defaultSchema = this.db.options?.schema || 'dbo';
     const schemaName = typeof tableInfo === 'string' ? defaultSchema : tableInfo.schema || defaultSchema;
+    if (this.columnsCacheSchema !== schemaName || !this.columnsCache?.has(tableName)) {
+      await this.preloadAllColumns(schemaName, [tableName]);
+    }
     const cached = this.columnsCacheSchema === schemaName ? this.columnsCache?.get(tableName) : undefined;
 
     // Serve from the bulk-preloaded cache when available (anti-N+1 path); otherwise

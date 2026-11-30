@@ -14,6 +14,11 @@ export interface MssqlBulkColumnRow {
   column_name: string;
   data_type: string;
   max_length: number;
+  precision?: number;
+  scale?: number;
+  is_computed?: boolean;
+  computed_definition?: string | null;
+  is_persisted?: boolean;
   is_nullable: boolean;
   is_identity: boolean;
   default_value: string | null;
@@ -31,6 +36,11 @@ export interface MssqlDescribeColumn {
   primaryKey: boolean;
   autoIncrement: boolean;
   comment: string | null;
+  precision?: number;
+  scale?: number;
+  mssqlComputed?: boolean;
+  computedExpression?: string | null;
+  computedPersisted?: boolean;
 }
 
 export type MssqlTableColumns = Record<string, MssqlDescribeColumn>;
@@ -78,6 +88,11 @@ SELECT
   c.name AS column_name,
   COALESCE(st.name, t.name) AS data_type,
   c.max_length AS max_length,
+  c.precision AS precision,
+  c.scale AS scale,
+  c.is_computed AS is_computed,
+  cc.definition AS computed_definition,
+  cc.is_persisted AS is_persisted,
   c.is_nullable AS is_nullable,
   c.is_identity AS is_identity,
   d.definition AS default_value,
@@ -93,6 +108,8 @@ INNER JOIN sys.schemas u
   ON u.schema_id = o.schema_id
 LEFT JOIN sys.default_constraints d
   ON c.default_object_id = d.object_id
+LEFT JOIN sys.computed_columns cc
+  ON cc.object_id = c.object_id AND cc.column_id = c.column_id
 LEFT JOIN sys.extended_properties ep
   ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.class = 1 AND ep.name = 'MS_Description'
 WHERE u.name = ${schema}
@@ -144,8 +161,11 @@ ORDER BY o.name, i.name, ic.key_ordinal
  * `describeTable()` convention: `nvarchar(255)`, `varchar(MAX)`, etc.
  * `n*` types store length as bytes, so the char count is `max_length / 2`.
  */
-export function formatColumnType(dataType: string, maxLength: number): string {
+export function formatColumnType(dataType: string, maxLength: number, precision?: number, scale?: number): string {
   const type = dataType.toUpperCase();
+  if (/^(DECIMAL|NUMERIC)$/.test(type) && precision !== undefined && scale !== undefined) {
+    return `${type}(${precision},${scale})`;
+  }
   const isCharOrBinary = /CHAR|BINARY/.test(type);
   if (!isCharOrBinary) {
     return type;
@@ -173,12 +193,22 @@ export function groupColumnsByTable(rows: MssqlBulkColumnRow[]): Map<string, Mss
     }
 
     table[row.column_name] = {
-      type: formatColumnType(row.data_type, row.max_length),
+      type: formatColumnType(row.data_type, row.max_length, row.precision, row.scale),
       allowNull: !!row.is_nullable,
       defaultValue: row.default_value ?? undefined,
       primaryKey: false, // resolved separately via the PK cache
       autoIncrement: !!row.is_identity,
       comment: row.column_comment ?? null,
+      ...(/^(decimal|numeric|money|smallmoney)$/i.test(row.data_type)
+        ? { precision: row.precision, scale: row.scale }
+        : {}),
+      ...(row.is_computed
+        ? {
+            mssqlComputed: true,
+            computedExpression: row.computed_definition,
+            computedPersisted: Boolean(row.is_persisted),
+          }
+        : {}),
     };
   }
 

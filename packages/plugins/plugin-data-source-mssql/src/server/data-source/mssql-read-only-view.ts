@@ -35,6 +35,7 @@ export interface ViewCollectionLike {
   };
   model?: {
     tableName?: string;
+    rawAttributes?: Record<string, { field?: string; mssqlComputed?: boolean }>;
   };
   collectionSchema?: () => string | undefined;
   getField?: (name: string) => { options?: { type?: string; target?: string; through?: string } } | undefined;
@@ -47,6 +48,16 @@ export class MssqlReadOnlyViewError extends Error {
   constructor(message = 'This collection is read-only') {
     super(message);
     this.name = 'MssqlReadOnlyViewError';
+  }
+}
+
+export class MssqlComputedColumnError extends Error {
+  status = 400;
+  statusCode = 400;
+
+  constructor(public readonly columns: string[]) {
+    super('Computed columns cannot be written: {{columns}}');
+    this.name = 'MssqlComputedColumnError';
   }
 }
 
@@ -145,6 +156,30 @@ function wrapQueryInterfaceWriteMethod(
   qi[methodName] = function (this: unknown, ...args: unknown[]) {
     const { modelCandidate, tableNameArg } = extractTarget(args);
     assertWritableWriteTarget(db, modelCandidate, tableNameArg);
+    const collection = resolveCollectionByModelOrTable(db, modelCandidate, tableNameArg);
+    const computed = Object.entries(collection?.model?.rawAttributes || {})
+      .filter(([, attribute]) => attribute.mssqlComputed)
+      .flatMap(([name, attribute]) => (attribute.field && attribute.field !== name ? [name, attribute.field] : [name]));
+    if (computed.length) {
+      const values =
+        methodName === 'insert' || methodName === 'update'
+          ? [args[2]]
+          : methodName === 'bulkInsert'
+            ? (args[1] as unknown[])
+            : methodName === 'bulkUpdate'
+              ? [args[1]]
+              : methodName === 'upsert'
+                ? [args[1], args[2]]
+                : methodName === 'increment' || methodName === 'decrement'
+                  ? [args[3], args[4]]
+                  : [];
+      const written = computed.filter((column) =>
+        values.some(
+          (value) => value && typeof value === 'object' && Object.prototype.hasOwnProperty.call(value, column),
+        ),
+      );
+      if (written.length) throw new MssqlComputedColumnError(written);
+    }
     return originalFn.apply(this, args);
   };
 }
@@ -271,6 +306,15 @@ export function createReadOnlyViewMiddleware(getCollectionManager: () => Collect
     try {
       await next();
     } catch (error) {
+      if (error instanceof MssqlComputedColumnError) {
+        ctx.throw(
+          400,
+          ctx.t('Computed columns cannot be written: {{columns}}', {
+            ns: 'plugin-data-source-mssql',
+            columns: error.columns.join(', '),
+          }),
+        );
+      }
       if (error instanceof MssqlReadOnlyViewError) {
         ctx.throw(403, translateReadOnlyError(ctx));
       }

@@ -73,7 +73,7 @@ describe('MssqlIntrospector safety guarantees', () => {
     const cols = await introspector.getTableColumnsInfo({ tableName: 'invoices', schema: 'dbo' });
     expect((cols.tenant_id as { primaryKey?: boolean }).primaryKey).toBe(true);
     expect((cols.invoice_no as { primaryKey?: boolean }).primaryKey).toBe(true);
-    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls.filter(([sql]) => sql.includes('i.is_primary_key = 1'))).toHaveLength(2);
   });
 
   it('falls back to filtered/disabled-aware sys.indexes query when an uncached table is loaded after a partial index preload', async () => {
@@ -118,7 +118,7 @@ describe('MssqlIntrospector safety guarantees', () => {
     expect(query.mock.calls[1][0]).toContain('AND i.is_disabled = 0');
   });
 
-  it('serves missing tables as empty from cache after a full-schema preload without extra queries', async () => {
+  it('serves missing PK/index metadata from the full-schema cache without extra constraint queries', async () => {
     const { introspector, query } = createIntrospectorHarness({
       queryImpl: async () => [{ table_name: 'orders', column_name: 'id' }],
     });
@@ -132,7 +132,7 @@ describe('MssqlIntrospector safety guarantees', () => {
 
     expect((cols.id as { primaryKey?: boolean }).primaryKey).toBe(false);
     expect(constraints).toEqual([]);
-    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls.filter(([sql]) => !sql.includes('FROM sys.columns'))).toHaveLength(2);
   });
 
   it('invalidates cached columns, PK, and indexes when refreshing a single table', async () => {
@@ -164,6 +164,20 @@ describe('MssqlIntrospector safety guarantees', () => {
               default_value: null,
               column_comment: null,
             },
+            ...(phase === 'altered'
+              ? [
+                  {
+                    table_name: 'orders',
+                    column_name: 'code',
+                    data_type: 'varchar',
+                    max_length: 32,
+                    is_nullable: false,
+                    is_identity: false,
+                    default_value: null,
+                    column_comment: null,
+                  },
+                ]
+              : []),
           ];
         }
         if (sql.includes('i.is_primary_key = 1')) {
@@ -205,7 +219,7 @@ describe('MssqlIntrospector safety guarantees', () => {
     const afterCols = await introspector.getTableColumnsInfo({ tableName: 'orders', schema: 'dbo' });
     const afterConstraints = await introspector.getTableConstraints({ tableName: 'orders', schema: 'dbo' });
 
-    expect(describeTable).toHaveBeenCalledTimes(1);
+    expect(describeTable).not.toHaveBeenCalled();
     expect(Object.keys(afterCols)).toEqual(['id', 'code']);
     expect((afterCols.id as { primaryKey?: boolean }).primaryKey).toBe(true);
     expect(afterConstraints).toEqual([
@@ -250,7 +264,7 @@ describe('MssqlIntrospector safety guarantees', () => {
     expect(constraints).toEqual([
       { name: 'PK_new_table', primary: true, unique: true, fields: [{ attribute: 'id', order: 'ASC' }] },
     ]);
-    expect(query).toHaveBeenCalledTimes(4);
+    expect(query.mock.calls.filter(([sql]) => !sql.includes('FROM sys.columns'))).toHaveLength(4);
   });
 
   it('marks SQL Server views as read-only ViewCollection metadata via bulk preload and single-object fallback', async () => {
