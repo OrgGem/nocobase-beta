@@ -41,7 +41,7 @@ import type {
   PortainerGitPipelineRunRecord,
   PortainerGitPipelineStageSummary,
 } from '../../shared/types';
-import { resolvePortainerInstance } from '../instructions/helpers';
+import { redactLogText, resolvePortainerInstance, type PortainerLogFn } from '../instructions/helpers';
 import { executePortainerRedeploy } from '../instructions/PortainerStackRedeployInstruction';
 import { fetchRemoteBranchHead } from './GitBranchWatcher';
 import { clampTimeoutMs, PortainerApiError } from './PortainerClient';
@@ -328,12 +328,72 @@ export class PortainerGitPipelineInstruction extends Instruction {
     super(workflow);
   }
 
+  private async buildPipelineFailureResult(runId: ID, error: unknown, startedAt: Date) {
+    const finishedAt = new Date();
+    const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
+    const message = error instanceof Error ? error.message : String(error);
+    const errorCode = error instanceof PortainerApiError ? error.code ?? 'PIPELINE_ERROR' : 'PIPELINE_ERROR';
+    const httpStatus = error instanceof PortainerApiError ? error.status ?? null : null;
+    const runRow = await this.workflow.db
+      .getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION)
+      ?.findOne({ filterByTk: Number(runId) })
+      .catch(() => null);
+    const serialized = runRow ? serializePipelineRunRow(runRow) : null;
+    const failedStage = serialized?.buildResult ? 'deploy' : 'build';
+
+    return {
+      ...(serialized ?? { id: Number(runId), state: 'failed' }),
+      error: message,
+      errorMessage: serialized?.errorMessage ?? message,
+      errorCode,
+      httpStatus,
+      failedStage,
+      _input: serialized
+        ? {
+            runId: serialized.id,
+            pipelineId: serialized.pipelineId,
+            gitRepositoryId: serialized.gitRepositoryId,
+            branch: serialized.branch,
+            commitSha: serialized.commitSha,
+            triggeredBy: serialized.triggeredBy,
+            deployEnabled: serialized.deployEnabled,
+          }
+        : { runId: Number(runId) },
+      _meta: {
+        phase: 'failed',
+        startedAt: startedAt.toISOString(),
+        finishedAt: finishedAt.toISOString(),
+        durationMs,
+      },
+      _error: {
+        code: errorCode,
+        stage: failedStage,
+        message: redactLogText(message),
+        httpStatus,
+      },
+    };
+  }
+
   async run(node: FlowNodeModel, prevJob: JobModel | null, processor: Processor, options?: { signal?: AbortSignal }) {
+    const startedAt = new Date();
     const context = processor.execution.context as { data?: { id?: ID } } | undefined;
     const runId = context?.data?.id;
     if (runId == null) {
-      return { status: JOB_STATUS.ERROR, result: { error: 'Pipeline run ID is missing in workflow context' } };
+      const msg = 'Pipeline run ID is missing in workflow context';
+      return {
+        status: JOB_STATUS.ERROR,
+        result: {
+          error: msg,
+          _error: { code: 'MISSING_RUN_ID', stage: 'resolve_input', message: msg },
+        },
+        log: `${startedAt.toISOString()} [ERROR] ${msg}`,
+      };
     }
+
+    const logs: string[] = [`${startedAt.toISOString()} [START] Claiming Portainer Git pipeline run #${runId}`];
+    const appendLog: PortainerLogFn = (stage, message) => {
+      logs.push(`${new Date().toISOString()} [${stage}] ${redactLogText(message)}`);
+    };
 
     if (processor.isInstructionSync(node)) {
       try {
@@ -342,12 +402,15 @@ export class PortainerGitPipelineInstruction extends Instruction {
           processor.execution.id,
           processor.execution.workflowId,
           options?.signal,
+          appendLog,
         );
-        return { status: JOB_STATUS.RESOLVED, result };
+        return { status: JOB_STATUS.RESOLVED, result, log: logs.join('\n') };
       } catch (error) {
+        appendLog('ERROR', error instanceof Error ? error.message : String(error));
         return {
           status: JOB_STATUS.FAILED,
-          result: { error: error instanceof Error ? error.message : String(error) },
+          result: await this.buildPipelineFailureResult(runId, error, startedAt),
+          log: logs.join('\n'),
         };
       }
     }
@@ -357,6 +420,11 @@ export class PortainerGitPipelineInstruction extends Instruction {
       nodeId: node.id,
       nodeKey: node.key,
       upstreamId: prevJob?.id ?? null,
+      result: {
+        _input: { runId: Number(runId), executionId: processor.execution.id },
+        _meta: { phase: 'running', startedAt: startedAt.toISOString() },
+      },
+      log: logs.join('\n'),
     });
     const abort = processor.createBackgroundAbortHandle();
     try {
@@ -375,10 +443,12 @@ export class PortainerGitPipelineInstruction extends Instruction {
           processor.execution.id,
           processor.execution.workflowId,
           abort.signal,
+          appendLog,
         );
       } catch (error) {
+        appendLog('ERROR', error instanceof Error ? error.message : String(error));
         status = abort.signal.aborted ? JOB_STATUS.ABORTED : JOB_STATUS.FAILED;
-        result = { error: error instanceof Error ? error.message : String(error) };
+        result = await this.buildPipelineFailureResult(runId, error, startedAt);
       } finally {
         abort.dispose();
       }
@@ -398,7 +468,7 @@ export class PortainerGitPipelineInstruction extends Instruction {
 
       const [updatedCount] = await this.workflow.db.getRepository('jobs').update({
         filter: { id: savedJob.id, status: JOB_STATUS.PENDING },
-        values: { status, result },
+        values: { status, result, log: logs.join('\n') },
       });
       if (updatedCount) {
         const refreshed = (await this.workflow.db.getRepository('jobs').findOne({
@@ -760,6 +830,7 @@ export class GitPipelineService {
     executionId: ID,
     workflowId: ID,
     externalSignal?: AbortSignal,
+    appendLog?: PortainerLogFn,
   ): Promise<PortainerGitPipelineRunRecord> {
     if (this.stopping) {
       throw new PortainerApiError('Portainer Git pipeline worker is stopping', { code: 'SERVICE_STOPPING' });
@@ -860,6 +931,15 @@ export class GitPipelineService {
       }
 
       const buildStartMs = Date.now();
+      appendLog?.(
+        'PIPELINE_BUILD',
+        `Pipeline "${String(
+          pipeline.get('name') ?? pipelineId,
+        )}" Step 1 build stackId=${buildStackId} branch=${branch} sha=${commitSha.slice(
+          0,
+          12,
+        )} waitMode=${buildWaitMode}`,
+      );
       const buildExec = await executePortainerRedeploy(
         this.app,
         {
@@ -876,10 +956,15 @@ export class GitPipelineService {
           timeoutMs: buildTimeoutMs,
         },
         controller.signal,
+        appendLog,
       );
 
       let exitStates: PortainerContainerInspectSummary[] | undefined;
       if (buildWaitMode === 'container_exit_zero') {
+        appendLog?.(
+          'WAIT_EXIT_ZERO',
+          `Waiting for builder container(s) on stack "${buildExec.stackName}" to exit with code 0`,
+        );
         exitStates = await waitForBuildStackExitZero({
           app: this.app,
           instanceId: buildExec.instanceId,
@@ -891,6 +976,7 @@ export class GitPipelineService {
           pollIntervalMs: this.containerPollIntervalMs,
           signal: controller.signal,
         });
+        appendLog?.('BUILD_EXITED', `All ${exitStates.length} builder container(s) exited with code 0`);
       }
 
       buildSummary = {
@@ -944,6 +1030,10 @@ export class GitPipelineService {
         }
 
         const deployStartMs = Date.now();
+        appendLog?.(
+          'PIPELINE_DEPLOY',
+          `Step 2 runtime deploy stackId=${deployStackId} ref=${effectiveDeployGitRef ?? 'default'}`,
+        );
         const deployExec = await executePortainerRedeploy(
           this.app,
           {
@@ -960,6 +1050,7 @@ export class GitPipelineService {
             timeoutMs: deployTimeoutMs,
           },
           controller.signal,
+          appendLog,
         );
 
         if (deployExec.containers.length > 0 && !deployExec.healthy) {

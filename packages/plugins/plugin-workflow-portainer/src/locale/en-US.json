@@ -294,5 +294,15 @@
   "Cannot delete a pipeline while a run is in progress": "Cannot delete a pipeline while a run is in progress",
   "Managed automatically by Portainer Workflows -> Git Build & Deploy settings.": "Managed automatically by Portainer Workflows -> Git Build & Deploy settings.",
   "Run Portainer Build & Deploy": "Run Portainer Build & Deploy",
-  "Internal managed pipeline step for scheduled Git build and runtime stack deployment.": "Internal managed pipeline step for scheduled Git build and runtime stack deployment."
+  "Internal managed pipeline step for scheduled Git build and runtime stack deployment.": "Internal managed pipeline step for scheduled Git build and runtime stack deployment.",
+  "Instance name": "Instance name",
+  "Containers": "Containers",
+  "Error code": "Error code",
+  "HTTP status": "HTTP status",
+  "Run ID": "Run ID",
+  "Pipeline ID": "Pipeline ID",
+  "Execution": "Execution",
+  "Node inputs": "Node inputs",
+  "Node outputs": "Node outputs",
+  "Trigger: portainerGitPipelineRuns": "Trigger: portainerGitPipelineRuns"
 }

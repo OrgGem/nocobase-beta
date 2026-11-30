@@ -18,7 +18,8 @@ import {
   type Processor,
 } from '@nocobase/plugin-workflow';
 import type Application from '@nocobase/server';
-import { DEFAULT_TIMEOUT_MS, PORTAINER_INSTANCES_COLLECTION } from '../../shared/constants';
+import { DEFAULT_TIMEOUT_MS, PORTAINER_INSTANCES_COLLECTION, SECRET_MASK } from '../../shared/constants';
+import { isLikelySensitiveKey } from '../../shared/env';
 import type { ID } from '../../shared/types';
 import { clampTimeoutMs, PortainerApiError, PortainerClient } from '../services/PortainerClient';
 
@@ -115,29 +116,110 @@ export async function resolvePortainerInstance(
   };
 }
 
-export function formatFailureResult(error: unknown, startedAt: Date) {
+function maskWebhookId(raw?: unknown): string | null {
+  const token = String(raw ?? '').trim();
+  if (!token) return null;
+  if (token.length <= 8) return SECRET_MASK;
+  return `${token.slice(0, 4)}...${token.slice(-4)}`;
+}
+
+export function sanitizePortainerInput(config: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of [
+    'instanceId',
+    'mode',
+    'action',
+    'endpointId',
+    'stackId',
+    'webhookTag',
+    'gitReference',
+    'repullImage',
+    'prune',
+    'envStrategy',
+    'timeoutMs',
+    'ignoreFail',
+  ]) {
+    if (typeof config[key] !== 'undefined') {
+      out[key] = config[key];
+    }
+  }
+  if (config.webhookId) {
+    out.webhookId = maskWebhookId(config.webhookId);
+  }
+  if (Array.isArray(config.envPairs) && config.envPairs.length > 0) {
+    out.envPairs = config.envPairs.map((pair) => {
+      if (!pair || typeof pair !== 'object') return pair;
+      const rec = pair as { name?: unknown; value?: unknown; secret?: unknown };
+      const name = String(rec.name ?? '');
+      const masked = Boolean(rec.secret) || isLikelySensitiveKey(name);
+      return { name, value: masked ? SECRET_MASK : rec.value, secret: masked };
+    });
+  }
+  if (typeof config.envText === 'string' && config.envText.trim()) {
+    out.hasEnvText = true;
+  }
+  if (config.dynamicEnv && typeof config.dynamicEnv === 'object') {
+    const dyn: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(config.dynamicEnv as Record<string, unknown>)) {
+      dyn[k] = isLikelySensitiveKey(k) ? SECRET_MASK : v;
+    }
+    out.dynamicEnv = dyn;
+  }
+  return out;
+}
+
+export function redactLogText(text: string): string {
+  return text
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
+    .replace(
+      /\b(ptr_[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,})\b/g,
+      '[REDACTED]',
+    )
+    .replace(/((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,&"']+/gi, '$1[REDACTED]')
+    .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1[REDACTED]@');
+}
+
+export interface FailureFormatContext {
+  input?: Record<string, unknown>;
+  fallbackFields?: Record<string, unknown>;
+  stage?: string;
+}
+
+export function formatFailureResult(error: unknown, startedAt: Date, context?: FailureFormatContext) {
   const finishedAt = new Date();
   const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
-  if (error instanceof PortainerApiError) {
-    return {
-      ok: false,
-      errorMessage: error.message,
-      errorCode: error.code ?? 'PORTAINER_ERROR',
-      httpStatus: error.status ?? null,
-      startedAt: startedAt.toISOString(),
-      finishedAt: finishedAt.toISOString(),
-      durationMs,
-    };
-  }
-  const message = error instanceof Error ? error.message : String(error);
+  const errorMessage = error instanceof Error ? error.message : String(error);
+  const errorCode = error instanceof PortainerApiError ? error.code ?? 'PORTAINER_ERROR' : 'EXECUTION_ERROR';
+  const httpStatus = error instanceof PortainerApiError ? error.status ?? null : null;
+  const stage =
+    (error instanceof Error && 'stage' in error && typeof (error as { stage?: unknown }).stage === 'string'
+      ? String((error as { stage?: unknown }).stage)
+      : undefined) ??
+    context?.stage ??
+    'executing';
+
   return {
+    ...(context?.fallbackFields ?? {}),
     ok: false,
-    errorMessage: message,
-    errorCode: 'EXECUTION_ERROR',
-    httpStatus: null,
+    errorMessage,
+    errorCode,
+    httpStatus,
     startedAt: startedAt.toISOString(),
     finishedAt: finishedAt.toISOString(),
     durationMs,
+    ...(context?.input ? { _input: context.input } : {}),
+    _meta: {
+      phase: 'failed',
+      startedAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      durationMs,
+    },
+    _error: {
+      code: errorCode,
+      stage,
+      message: redactLogText(errorMessage),
+      httpStatus,
+    },
   };
 }
 
@@ -151,6 +233,8 @@ function resolveFailureJobStatus(ignoreFail: boolean | undefined, error: unknown
   return JOB_STATUS.FAILED;
 }
 
+export type PortainerLogFn = (stage: string, message: string) => void;
+
 /**
  * Shared sync/async workflow execution bridge modeled after NocoBase's native RequestInstruction.
  */
@@ -161,23 +245,37 @@ export async function runPortainerWorkflowTask<TResult extends Record<string, un
   processor: Processor;
   ignoreFail?: boolean;
   signal?: AbortSignal;
-  execute: (signal?: AbortSignal) => Promise<TResult>;
+  inputSummary?: Record<string, unknown>;
+  fallbackFields?: Record<string, unknown>;
+  execute: (signal: AbortSignal | undefined, appendLog: PortainerLogFn) => Promise<TResult>;
 }) {
-  const { workflow, node, prevJob, processor, ignoreFail, execute } = params;
+  const { workflow, node, prevJob, processor, ignoreFail, inputSummary, fallbackFields, execute } = params;
   const startedAt = new Date();
   const sync = processor.isInstructionSync(node);
+  const logs: string[] = [
+    `${startedAt.toISOString()} [START] Node #${node.id} (${node.type}) ${
+      inputSummary ? JSON.stringify(inputSummary) : ''
+    }`.trim(),
+  ];
+  const appendLog: PortainerLogFn = (stage, message) => {
+    logs.push(`${new Date().toISOString()} [${stage}] ${redactLogText(message)}`);
+  };
 
   if (sync) {
     try {
-      const result = await execute(params.signal);
+      const result = await execute(params.signal, appendLog);
       return {
         status: JOB_STATUS.RESOLVED,
         result,
+        log: logs.join('\n'),
       };
     } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      appendLog('ERROR', msg);
       return {
         status: resolveFailureJobStatus(ignoreFail, error),
-        result: formatFailureResult(error, startedAt),
+        result: formatFailureResult(error, startedAt, { input: inputSummary, fallbackFields }),
+        log: logs.join('\n'),
       };
     }
   }
@@ -187,6 +285,11 @@ export async function runPortainerWorkflowTask<TResult extends Record<string, un
     nodeId: node.id,
     nodeKey: node.key,
     upstreamId: prevJob?.id ?? null,
+    result: {
+      ...(inputSummary ? { _input: inputSummary } : {}),
+      _meta: { phase: 'running', startedAt: startedAt.toISOString() },
+    },
+    log: logs.join('\n'),
   });
   const jobId = savedJob.id;
 
@@ -196,17 +299,17 @@ export async function runPortainerWorkflowTask<TResult extends Record<string, un
 
   const settle = async () => {
     try {
-      const result = await execute(abortHandle.signal);
+      const result = await execute(abortHandle.signal, appendLog);
       jobDone.status = JOB_STATUS.RESOLVED;
       jobDone.result = result;
+      jobDone.log = logs.join('\n');
     } catch (error) {
-      processor.logger.error(
-        `[plugin-workflow-portainer] node (#${node.id}) execution failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+      const msg = error instanceof Error ? error.message : String(error);
+      appendLog('ERROR', msg);
+      processor.logger.error(`[plugin-workflow-portainer] node (#${node.id}) execution failed: ${msg}`);
       jobDone.status = abortHandle.signal.aborted ? JOB_STATUS.ABORTED : resolveFailureJobStatus(ignoreFail, error);
-      jobDone.result = formatFailureResult(error, startedAt);
+      jobDone.result = formatFailureResult(error, startedAt, { input: inputSummary, fallbackFields });
+      jobDone.log = logs.join('\n');
     } finally {
       abortHandle.dispose();
       const job = (await workflow.app.db.getRepository('jobs').findOne({

@@ -849,6 +849,16 @@ export function GitDeployPipelinesPage() {
         <Space size={4} wrap>
           {renderRunStateTag(run.state)}
           <Tag>{run.currentStage}</Tag>
+          {run.executionId != null ? (
+            <Button
+              type="link"
+              size="small"
+              style={{ padding: 0, height: 'auto' }}
+              href={`/admin/settings/workflow/executions/${encodeURIComponent(String(run.executionId))}`}
+            >
+              {`${t('Execution')} #${run.executionId}`}
+            </Button>
+          ) : null}
         </Space>
       ),
     },

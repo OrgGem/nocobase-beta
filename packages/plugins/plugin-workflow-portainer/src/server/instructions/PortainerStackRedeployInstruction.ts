@@ -21,8 +21,11 @@ import {
 } from '../services/PortainerClient';
 import {
   formatFailureResult,
+  redactLogText,
   resolvePortainerInstance,
   runPortainerWorkflowTask,
+  sanitizePortainerInput,
+  type PortainerLogFn,
   type ResolvedPortainerInstance,
 } from './helpers';
 
@@ -65,15 +68,25 @@ export async function executePortainerRedeploy(
   app: Parameters<typeof resolvePortainerInstance>[0],
   config: PortainerStackRedeployConfig,
   signal?: AbortSignal,
+  appendLog?: PortainerLogFn,
 ) {
   const startedAt = new Date();
+  const inputSummary = sanitizePortainerInput((config ?? {}) as Record<string, unknown>);
   const instance = await resolvePortainerInstance(app, config.instanceId ?? null);
   const timeoutMs = clampTimeoutMs(config.timeoutMs, instance.defaultTimeoutMs);
   const mode = config.mode === 'webhook' ? 'webhook' : 'stack';
+  appendLog?.(
+    'INSTANCE',
+    `Resolved Portainer instance #${instance.id} "${instance.name}" (${instance.baseUrl}) mode=${mode} timeoutMs=${timeoutMs}`,
+  );
 
   if (mode === 'webhook') {
+    const cleanTag = config.webhookTag ? String(config.webhookTag).trim() : null;
+    appendLog?.('WEBHOOK', `Triggering stack webhook${cleanTag ? ` tag=${cleanTag}` : ''}`);
     await instance.client.triggerWebhook(config.webhookId ?? '', config.webhookTag, { timeoutMs, signal });
     const finishedAt = new Date();
+    const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
+    appendLog?.('COMPLETED', `Webhook triggered successfully in ${durationMs}ms`);
     return {
       ok: true,
       instanceId: instance.id,
@@ -84,7 +97,7 @@ export async function executePortainerRedeploy(
       stackType: 'webhook' as const,
       stackStatus: 1,
       gitReference: null,
-      webhookTag: config.webhookTag ? String(config.webhookTag).trim() : null,
+      webhookTag: cleanTag,
       appliedEnv: {},
       appliedEnvCount: 0,
       runningCount: 0,
@@ -93,7 +106,15 @@ export async function executePortainerRedeploy(
       containers: [] as PortainerContainerSummary[],
       startedAt: startedAt.toISOString(),
       finishedAt: finishedAt.toISOString(),
-      durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime()),
+      durationMs,
+      _input: inputSummary,
+      _outputSummary: { mode: 'webhook', webhookTag: cleanTag, healthy: true },
+      _meta: {
+        phase: 'completed',
+        startedAt: startedAt.toISOString(),
+        finishedAt: finishedAt.toISOString(),
+        durationMs,
+      },
     };
   }
 
@@ -123,6 +144,12 @@ export async function executePortainerRedeploy(
   if (stackDetail.isGitStack) {
     gitReferenceUsed = normalizeGitReference(config.gitReference, stackDetail.gitReference);
     const gitAuth = resolveGitAuthPayload(rawStack, instance);
+    appendLog?.(
+      'REDEPLOY_GIT',
+      `Redeploying Git stack "${stackDetail.name}" (#${stackId}) on endpoint #${endpointId} ref=${
+        gitReferenceUsed ?? 'default'
+      } repull=${repullImage} prune=${prune} envCount=${env.length}`,
+    );
     updatedStack = await instance.client.redeployGitStack(
       stackId,
       endpointId,
@@ -142,6 +169,10 @@ export async function executePortainerRedeploy(
         code: 'EMPTY_STACK_FILE',
       });
     }
+    appendLog?.(
+      'UPDATE_COMPOSE',
+      `Updating Compose stack "${stackDetail.name}" (#${stackId}) on endpoint #${endpointId} repull=${repullImage} prune=${prune} envCount=${env.length}`,
+    );
     updatedStack = await instance.client.updateComposeStack(
       stackId,
       endpointId,
@@ -156,16 +187,42 @@ export async function executePortainerRedeploy(
   }
 
   updatedStack = await instance.client.waitForStackSettlement(stackId, updatedStack, { timeoutMs, signal });
-
+  const stackStatus = Number(updatedStack?.Status ?? rawStack.Status ?? 1);
   const stackName = String(updatedStack?.Name ?? rawStack.Name ?? '');
+  appendLog?.('SETTLED', `Stack "${stackName}" (#${stackId}) settled with status=${stackStatus}`);
+
   let containers: PortainerContainerSummary[] = [];
+  let containerInspectionError: string | null = null;
   try {
     containers = await instance.client.listStackContainers(endpointId, stackName, signal);
-  } catch {
+  } catch (err) {
     containers = [];
+    containerInspectionError = err instanceof Error ? err.message : String(err);
+    appendLog?.('WARN', `Failed to list containers for stack "${stackName}": ${containerInspectionError}`);
   }
   const health = summarizeContainersHealth(containers);
+  const healthy = containerInspectionError ? false : containers.length > 0 ? health.healthy : stackStatus === 1;
+
+  if (containers.length > 0) {
+    appendLog?.(
+      'CONTAINERS',
+      `Inspected ${health.totalCount} container(s): running=${health.runningCount}/${
+        health.totalCount
+      } healthy=${healthy} [${containers.map((c) => `${c.name}:${c.state}`).join(', ')}]`,
+    );
+    if (!healthy) {
+      for (const failing of containers.filter((c) => c.state !== 'running' || c.health === 'unhealthy').slice(0, 2)) {
+        const tail = await instance.client.getContainerLogs(endpointId, failing.id, 25, signal).catch(() => '');
+        const cleaned = redactLogText(tail.trim()).slice(-1200);
+        if (cleaned) {
+          appendLog?.('CONTAINER_LOG', `Log tail for ${failing.name || failing.id} (${failing.state}):\n${cleaned}`);
+        }
+      }
+    }
+  }
+
   const finishedAt = new Date();
+  const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
 
   return {
     ok: true,
@@ -175,17 +232,56 @@ export async function executePortainerRedeploy(
     stackId,
     stackName,
     stackType: stackDetail.isGitStack ? ('git' as const) : ('compose' as const),
-    stackStatus: Number(updatedStack?.Status ?? rawStack.Status ?? 1),
+    stackStatus,
     gitReference: gitReferenceUsed,
     appliedEnv: maskedEnv,
     appliedEnvCount: env.length,
     runningCount: health.runningCount,
     totalCount: health.totalCount,
-    healthy: containers.length > 0 ? health.healthy : true,
+    healthy,
     containers,
+    ...(containerInspectionError ? { containerInspectionError } : {}),
     startedAt: startedAt.toISOString(),
     finishedAt: finishedAt.toISOString(),
-    durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime()),
+    durationMs,
+    _input: inputSummary,
+    _outputSummary: {
+      stackId,
+      stackName,
+      endpointId,
+      stackType: stackDetail.isGitStack ? 'git' : 'compose',
+      gitReference: gitReferenceUsed,
+      appliedEnvCount: env.length,
+      runningCount: health.runningCount,
+      totalCount: health.totalCount,
+      healthy,
+      ...(containerInspectionError ? { containerInspectionError } : {}),
+    },
+    _meta: {
+      phase: 'completed',
+      startedAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      durationMs,
+    },
+  };
+}
+
+function buildRedeployFallbackFields(config: PortainerStackRedeployConfig) {
+  return {
+    instanceId: config.instanceId != null && String(config.instanceId).trim() !== '' ? Number(config.instanceId) : null,
+    instanceName: null,
+    endpointId: config.endpointId != null && String(config.endpointId).trim() !== '' ? Number(config.endpointId) : null,
+    stackId: config.stackId != null && String(config.stackId).trim() !== '' ? Number(config.stackId) : null,
+    stackName: null,
+    stackType: config.mode === 'webhook' ? 'webhook' : null,
+    stackStatus: null,
+    gitReference: config.gitReference ?? null,
+    appliedEnv: {},
+    appliedEnvCount: 0,
+    runningCount: 0,
+    totalCount: 0,
+    healthy: false,
+    containers: [],
   };
 }
 
@@ -216,6 +312,7 @@ export class PortainerStackRedeployInstruction extends Instruction {
 
   async run(node: FlowNodeModel, prevJob: JobModel, processor: Processor, options?: { signal?: AbortSignal }) {
     const config = processor.getParsedValue(node.config ?? {}, node.id) as PortainerStackRedeployConfig;
+    const inputSummary = sanitizePortainerInput((config ?? {}) as Record<string, unknown>);
     return runPortainerWorkflowTask({
       workflow: this.workflow,
       node,
@@ -223,7 +320,9 @@ export class PortainerStackRedeployInstruction extends Instruction {
       processor,
       ignoreFail: config.ignoreFail,
       signal: options?.signal,
-      execute: (signal) => executePortainerRedeploy(this.workflow.app, config, signal),
+      inputSummary,
+      fallbackFields: buildRedeployFallbackFields(config),
+      execute: (signal, appendLog) => executePortainerRedeploy(this.workflow.app, config, signal, appendLog),
     });
   }
 
@@ -237,16 +336,27 @@ export class PortainerStackRedeployInstruction extends Instruction {
 
   async test(config: PortainerStackRedeployConfig) {
     const startedAt = new Date();
+    const logs: string[] = [];
+    const inputSummary = sanitizePortainerInput((config ?? {}) as Record<string, unknown>);
+    const appendLog: PortainerLogFn = (stage, message) => {
+      logs.push(`${new Date().toISOString()} [${stage}] ${redactLogText(message)}`);
+    };
     try {
-      const result = await executePortainerRedeploy(this.workflow.app, config);
+      const result = await executePortainerRedeploy(this.workflow.app, config, undefined, appendLog);
       return {
         status: JOB_STATUS.RESOLVED,
         result,
+        log: logs.join('\n'),
       };
     } catch (error) {
+      appendLog('ERROR', error instanceof Error ? error.message : String(error));
       return {
         status: config.ignoreFail ? JOB_STATUS.RESOLVED : JOB_STATUS.FAILED,
-        result: formatFailureResult(error, startedAt),
+        result: formatFailureResult(error, startedAt, {
+          input: inputSummary,
+          fallbackFields: buildRedeployFallbackFields(config),
+        }),
+        log: logs.join('\n'),
       };
     }
   }

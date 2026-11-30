@@ -294,5 +294,15 @@
   "Cannot delete a pipeline while a run is in progress": "Không thể xóa luồng khi đang có lần chạy chưa kết thúc",
   "Managed automatically by Portainer Workflows -> Git Build & Deploy settings.": "Được quản lý tự động bởi Cài đặt Luồng công việc Portainer -> Git Build & Deploy.",
   "Run Portainer Build & Deploy": "Chạy Portainer Build & Deploy",
-  "Internal managed pipeline step for scheduled Git build and runtime stack deployment.": "Bước xử lý nội bộ cho luồng tự động build từ Git và triển khai Portainer Stack."
+  "Internal managed pipeline step for scheduled Git build and runtime stack deployment.": "Bước xử lý nội bộ cho luồng tự động build từ Git và triển khai Portainer Stack.",
+  "Instance name": "Tên instance",
+  "Containers": "Danh sách container",
+  "Error code": "Mã lỗi",
+  "HTTP status": "Mã HTTP",
+  "Run ID": "ID lượt chạy",
+  "Pipeline ID": "ID luồng",
+  "Execution": "Lượt thực thi",
+  "Node inputs": "Đầu vào node",
+  "Node outputs": "Đầu ra node",
+  "Trigger: portainerGitPipelineRuns": "Trigger: portainerGitPipelineRuns"
 }

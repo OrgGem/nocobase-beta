@@ -38,6 +38,7 @@ vi.mock('@nocobase/plugin-workflow/client', () => ({
 // Intentionally omit `isWorkflowVariableValue` to match NocoBase 2.2.49 runtime exports.
 vi.mock('@nocobase/plugin-workflow/client-v2', () => ({
   Instruction: runtimes.V2Instruction,
+  NodeDefaultView: () => null,
   defaultFieldNames: { value: 'value', label: 'label', children: 'children' },
   WorkflowVariableInput: ({ placeholder }: { placeholder?: string }) => (
     <input data-placeholder={placeholder ?? ''} readOnly />
@@ -174,9 +175,13 @@ describe('Portainer workflow dual-runtime client registration', () => {
     expect(workflow.instructions.get(INSTRUCTION_TYPES.control)).toBeInstanceOf(runtimes.V2Instruction);
     const gitPipeInst = workflow.instructions.get(INSTRUCTION_TYPES.gitPipeline) as {
       isAvailable: () => boolean;
+      useVariables: (node: { key: string; title: string }) => { children: Array<{ value: string }> };
     };
     expect(gitPipeInst).toBeInstanceOf(runtimes.V2Instruction);
     expect(gitPipeInst.isAvailable()).toBe(false);
+    expect(gitPipeInst.useVariables({ key: 'pipe', title: 'Pipeline' }).children.map((c) => c.value)).toContain(
+      'buildResult',
+    );
     expect(addMenuItem).toHaveBeenCalledTimes(1);
     expect(addPageTabItem).toHaveBeenCalledTimes(2);
     expect(addPageTabItem).toHaveBeenCalledWith(expect.objectContaining({ key: 'instances' }));

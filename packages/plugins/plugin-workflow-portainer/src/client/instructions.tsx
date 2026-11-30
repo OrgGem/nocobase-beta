@@ -10,16 +10,17 @@
 import { BranchesOutlined, CloudUploadOutlined, ClusterOutlined } from '@ant-design/icons';
 import { Instruction } from '@nocobase/plugin-workflow/client';
 import type { UseVariableOptions } from '@nocobase/plugin-workflow/client-v2';
-import { Typography } from 'antd';
 import React from 'react';
 import {
   buildControlVariableOption,
+  buildGitPipelineVariableOption,
   buildRedeployVariableOption,
   defaultControlConfig,
   defaultRedeployConfig,
+  GitPipelineManagedNote,
   type WorkflowInstructionRegistryLike,
 } from '../client-v2/instructions';
-import { tExpr, useT } from '../client-v2/locale';
+import { tExpr } from '../client-v2/locale';
 import { INSTRUCTION_GROUP_KEY, INSTRUCTION_TYPES } from '../shared/constants';
 
 type NodeLike = {
@@ -67,25 +68,20 @@ export class PortainerStackControlInstructionV1 extends Instruction {
   }
 }
 
-function GitPipelineManagedNoteV1() {
-  const t = useT();
-  return (
-    <Typography.Text>
-      {t('Managed automatically by Portainer Workflows -> Git Build & Deploy settings.')}
-    </Typography.Text>
-  );
-}
-
 export class PortainerGitPipelineInstructionV1 extends Instruction {
   type = INSTRUCTION_TYPES.gitPipeline;
   title = tExpr('Run Portainer Build & Deploy');
   description = tExpr('Internal managed pipeline step for scheduled Git build and runtime stack deployment.');
   group = INSTRUCTION_GROUP_KEY;
   icon = (<BranchesOutlined />);
-  FieldsetLoader = async () => ({ default: GitPipelineManagedNoteV1 });
+  FieldsetLoader = async () => ({ default: GitPipelineManagedNote });
 
   isAvailable() {
     return false;
+  }
+
+  useVariables(node: NodeLike, options?: UseVariableOptions) {
+    return buildGitPipelineVariableOption(node, options);
   }
 }
 

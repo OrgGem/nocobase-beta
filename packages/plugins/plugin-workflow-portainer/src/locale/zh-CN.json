@@ -294,5 +294,15 @@
   "Cannot delete a pipeline while a run is in progress": "存在进行中的运行时无法删除流水线",
   "Managed automatically by Portainer Workflows -> Git Build & Deploy settings.": "由 Portainer 工作流 -> Git 构建与部署设置自动管理。",
   "Run Portainer Build & Deploy": "运行 Portainer 构建与部署",
-  "Internal managed pipeline step for scheduled Git build and runtime stack deployment.": "用于定时 Git 构建与运行时 Stack 部署的内部托管节点。"
+  "Internal managed pipeline step for scheduled Git build and runtime stack deployment.": "用于定时 Git 构建与运行时 Stack 部署的内部托管节点。",
+  "Instance name": "实例名称",
+  "Containers": "容器列表",
+  "Error code": "错误代码",
+  "HTTP status": "HTTP 状态码",
+  "Run ID": "运行 ID",
+  "Pipeline ID": "流水线 ID",
+  "Execution": "执行记录",
+  "Node inputs": "节点输入",
+  "Node outputs": "节点输出",
+  "Trigger: portainerGitPipelineRuns": "触发源：portainerGitPipelineRuns"
 }
