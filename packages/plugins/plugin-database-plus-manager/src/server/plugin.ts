@@ -17,6 +17,7 @@ import { AIAnalyzerService } from './services/ai-analyzer.service';
 import { AlertService } from './services/alert.service';
 import { AuditExportService } from './services/audit-export.service';
 import { LogConfigService } from './services/log-config.service';
+import { LogExternalStorageService } from './services/log-external-storage.service';
 import { LogReaderService } from './services/log-reader.service';
 import { LogRetentionService } from './services/log-retention.service';
 import { LogsDashboardService } from './services/logs-dashboard.service';
@@ -101,7 +102,9 @@ export class PluginDatabasePlusManagerServer extends Plugin {
 
     const configService = new LogConfigService(this.app);
     const readerService = new LogReaderService(this.app);
+    const externalStorageService = new LogExternalStorageService(this.app, configService, readerService);
     const retentionService = new LogRetentionService(this.app, configService);
+    retentionService.setExternalStorageService(externalStorageService);
     const alertService = new AlertService(this.app);
     const aiAnalyzerService = new AIAnalyzerService(this.app, configService);
     alertService.setAIAnalyzer(aiAnalyzerService);
@@ -119,6 +122,7 @@ export class PluginDatabasePlusManagerServer extends Plugin {
       configService,
       readerService,
       retentionService,
+      externalStorageService,
       slowQueryMonitor,
       traceService,
       dashboardService,

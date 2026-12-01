@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Application } from '@nocobase/server';
-import { ALL_DATASOURCES_KEY, DPM_LOG_COLLECTIONS } from '../constants/logs';
+import { ALL_DATASOURCES_KEY, DPM_LOG_COLLECTIONS, type LogStorageMode } from '../constants/logs';
 import type { SlowQueryMonitor } from '../middlewares/slow-query';
 import type { AIAnalyzerService } from '../services/ai-analyzer.service';
 import { heuristicNLToFilter } from '../services/ai-sanitizer';
 import type { AlertService } from '../services/alert.service';
 import type { AuditExportService } from '../services/audit-export.service';
 import type { LogConfigService } from '../services/log-config.service';
+import type { LogExternalStorageService } from '../services/log-external-storage.service';
 import type { LogReaderService } from '../services/log-reader.service';
 import type { LogRetentionService } from '../services/log-retention.service';
 import type { LogsDashboardService } from '../services/logs-dashboard.service';
@@ -18,6 +19,7 @@ export interface LogsRuntimeServices {
   configService: LogConfigService;
   readerService: LogReaderService;
   retentionService: LogRetentionService;
+  externalStorageService: LogExternalStorageService;
   slowQueryMonitor: SlowQueryMonitor;
   traceService: TraceService;
   dashboardService: LogsDashboardService;
@@ -547,6 +549,109 @@ export const logsActions = {
   async logsNlFilter(ctx: ActionCtx, next: () => Promise<unknown>) {
     const query = readParam<string>(ctx, 'query') || '';
     ctx.body = heuristicNLToFilter(query);
+    await next();
+  },
+
+  async logsStorageOptions(ctx: ActionCtx, next: () => Promise<unknown>) {
+    const rt = requireRuntime(ctx);
+    ctx.body = await rt.externalStorageService.listAvailableStorages();
+    await next();
+  },
+
+  async logsTestStorage(ctx: ActionCtx, next: () => Promise<unknown>) {
+    const rt = requireRuntime(ctx);
+    const storageName = readParam<string>(ctx, 'storageName');
+    if (!storageName || !storageName.trim()) {
+      ctx.throw(400, 'storageName is required');
+    }
+    const subPath = readParam<string>(ctx, 'subPath');
+    ctx.body = await rt.externalStorageService.testStorageConnection(storageName, subPath);
+    await next();
+  },
+
+  async logsSyncExternalStorage(ctx: ActionCtx, next: () => Promise<unknown>) {
+    const rt = requireRuntime(ctx);
+    await rt.slowQueryMonitor.flush();
+    const dataSource = readParam<string>(ctx, 'dataSource');
+    const modeOverride = readParam<LogStorageMode>(ctx, 'modeOverride');
+    const storageNameOverride = readParam<string>(ctx, 'storageNameOverride');
+    const includeActiveRaw = readParam<unknown>(ctx, 'includeActiveToday', false);
+    const includeFilesRaw = readParam<unknown>(ctx, 'includeFiles', true);
+    const hotHoursRaw = readParam<unknown>(ctx, 'hotHoursOverride');
+
+    ctx.body = await rt.externalStorageService.syncAndOffload({
+      dataSource,
+      modeOverride,
+      storageNameOverride,
+      includeActiveToday: includeActiveRaw === true || includeActiveRaw === 'true',
+      includeFiles: includeFilesRaw !== false && includeFilesRaw !== 'false',
+      hotHoursOverride:
+        hotHoursRaw !== undefined && hotHoursRaw !== null && hotHoursRaw !== '' ? Number(hotHoursRaw) : undefined,
+    });
+    await next();
+  },
+
+  async logsListBackups(ctx: ActionCtx, next: () => Promise<unknown>) {
+    const rt = requireRuntime(ctx);
+    ctx.body = await rt.externalStorageService.listBackups({
+      dataSource: readParam<string>(ctx, 'dataSource'),
+      backupType: readParam<string>(ctx, 'backupType'),
+      storageName: readParam<string>(ctx, 'storageName'),
+      page: Number(readParam<unknown>(ctx, 'page', 1)) || 1,
+      pageSize: Number(readParam<unknown>(ctx, 'pageSize', 20)) || 20,
+    });
+    await next();
+  },
+
+  async logsPreviewBackup(ctx: ActionCtx, next: () => Promise<unknown>) {
+    const rt = requireRuntime(ctx);
+    const id = readParam<number | string>(ctx, 'id');
+    if (id === undefined || id === null || id === '') {
+      ctx.throw(400, 'id is required');
+    }
+    const lines = Number(readParam<unknown>(ctx, 'lines', 200)) || 200;
+    const keyword = readParam<string>(ctx, 'keyword');
+    const isRegexRaw = readParam<unknown>(ctx, 'isRegex', false);
+    ctx.body = await rt.externalStorageService.previewBackupLines(id, {
+      lines,
+      keyword,
+      isRegex: isRegexRaw === true || isRegexRaw === 'true',
+    });
+    await next();
+  },
+
+  async logsDownloadBackup(ctx: ActionCtx, next: () => Promise<unknown>) {
+    const rt = requireRuntime(ctx);
+    const id = readParam<number | string>(ctx, 'id');
+    if (id === undefined || id === null || id === '') {
+      ctx.throw(400, 'id is required');
+    }
+    const { stream, filename, contentType } = await rt.externalStorageService.downloadBackupStream(id);
+    ctx.withoutDataWrapping = true;
+    ctx.attachment(filename);
+    ctx.set('Content-Type', contentType);
+    ctx.body = stream;
+    await next();
+  },
+
+  async logsDeleteBackup(ctx: ActionCtx, next: () => Promise<unknown>) {
+    const rt = requireRuntime(ctx);
+    const id = readParam<number | string>(ctx, 'id');
+    if (id === undefined || id === null || id === '') {
+      ctx.throw(400, 'id is required');
+    }
+    await rt.externalStorageService.deleteBackup(id);
+    ctx.body = { ok: true };
+    await next();
+  },
+
+  async logsRestoreBackup(ctx: ActionCtx, next: () => Promise<unknown>) {
+    const rt = requireRuntime(ctx);
+    const id = readParam<number | string>(ctx, 'id');
+    if (id === undefined || id === null || id === '') {
+      ctx.throw(400, 'id is required');
+    }
+    ctx.body = await rt.externalStorageService.restoreDbBackup(id);
     await next();
   },
 };

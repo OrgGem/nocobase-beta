@@ -15,6 +15,7 @@ import {
 import { scheduleDistributedInterval } from '../utils/ha-lock';
 import { createTarGzStream, type TarEntrySource } from '../utils/tar-stream';
 import type { LogConfigService } from './log-config.service';
+import type { LogExternalStorageService } from './log-external-storage.service';
 import { formatBytes, sanitizeDataSourceSegment } from './log-reader.service';
 
 // Never touch Winston daily-rotate-file state files (.audit.json) or OS lock files
@@ -61,11 +62,16 @@ function quoteIdent(dialect: string, name: string): string {
 export class LogRetentionService {
   private app: Application;
   private configService: LogConfigService;
+  private externalStorageService?: LogExternalStorageService;
   private schedulerTimer: NodeJS.Timeout | null = null;
 
   constructor(app: Application, configService: LogConfigService) {
     this.app = app;
     this.configService = configService;
+  }
+
+  setExternalStorageService(service: LogExternalStorageService): void {
+    this.externalStorageService = service;
   }
 
   getLogBasePath(): string {
@@ -136,6 +142,20 @@ export class LogRetentionService {
     let freedBytes = 0;
     const details: string[] = [];
     const fileList: Array<{ fullPath: string; relName: string; size: number; mtimeMs: number }> = [];
+
+    // Run configured external storage backup/offload before purging expired local logs
+    if (this.externalStorageService) {
+      try {
+        const extSync = await this.externalStorageService.syncAndOffload({ dataSource: dataSourceKey });
+        if (extSync.executed) {
+          deletedCount += extSync.purgedLocalFiles;
+          details.push(...extSync.details);
+        }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.app.logger?.warn?.(`[dpm-logs] External storage sync before retention failed: ${msg}`);
+      }
+    }
 
     const targetScanRoot =
       filterByDs && dataSourceKey && dataSourceKey !== 'main'

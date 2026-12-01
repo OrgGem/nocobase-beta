@@ -24,6 +24,12 @@ export const LOG_CONFIG_KEYS = {
   AI_ALLOW_PRIVATE_LLM: 'ai_allow_private_llm',
   AI_REQUEST_TIMEOUT_MS: 'ai_request_timeout_ms',
   AI_DEFAULT_EMPLOYEE: 'ai_default_employee',
+  STORAGE_MODE: 'storage_mode',
+  EXTERNAL_STORAGE_NAME: 'external_storage_name',
+  EXTERNAL_STORAGE_SUB_PATH: 'external_storage_sub_path',
+  EXTERNAL_RETENTION_DAYS: 'external_retention_days',
+  OFFLOAD_LOCAL_HOT_HOURS: 'offload_local_hot_hours',
+  EXTERNAL_INCLUDE_DB_LOGS: 'external_include_db_logs',
 } as const;
 
 export type LogConfigKey = (typeof LOG_CONFIG_KEYS)[keyof typeof LOG_CONFIG_KEYS];
@@ -49,6 +55,12 @@ export const DEFAULT_LOG_CONFIGS: Record<LogConfigKey, string> = {
   [LOG_CONFIG_KEYS.AI_ALLOW_PRIVATE_LLM]: 'true',
   [LOG_CONFIG_KEYS.AI_REQUEST_TIMEOUT_MS]: '45000',
   [LOG_CONFIG_KEYS.AI_DEFAULT_EMPLOYEE]: 'dpm-db-log-expert',
+  [LOG_CONFIG_KEYS.STORAGE_MODE]: 'local_only',
+  [LOG_CONFIG_KEYS.EXTERNAL_STORAGE_NAME]: '',
+  [LOG_CONFIG_KEYS.EXTERNAL_STORAGE_SUB_PATH]: 'dpm-logs',
+  [LOG_CONFIG_KEYS.EXTERNAL_RETENTION_DAYS]: '90',
+  [LOG_CONFIG_KEYS.OFFLOAD_LOCAL_HOT_HOURS]: '24',
+  [LOG_CONFIG_KEYS.EXTERNAL_INCLUDE_DB_LOGS]: 'true',
 };
 
 export const ALERT_RULE_TYPES = {
@@ -73,6 +85,14 @@ export const ALERT_CHANNELS = {
 
 export type AlertChannelType = (typeof ALERT_CHANNELS)[keyof typeof ALERT_CHANNELS];
 
+export const LOG_STORAGE_MODES = {
+  LOCAL_ONLY: 'local_only',
+  BACKUP_COPY: 'backup_copy',
+  OFFLOAD_EXTERNAL: 'offload_external',
+} as const;
+
+export type LogStorageMode = (typeof LOG_STORAGE_MODES)[keyof typeof LOG_STORAGE_MODES];
+
 export const DPM_LOG_COLLECTIONS = {
   CONFIGS: 'dpmLogConfigs',
   AUDIT_LOGS: 'dpmAuditLogs',
@@ -80,6 +100,7 @@ export const DPM_LOG_COLLECTIONS = {
   ALERT_RULES: 'dpmAlertRules',
   ALERT_LOGS: 'dpmAlertLogs',
   AI_RECORDS: 'dpmAiRecords',
+  BACKUPS: 'dpmLogBackups',
 } as const;
 
 export const CLEANABLE_DPM_COLLECTIONS = new Set<string>([
@@ -90,4 +111,4 @@ export const CLEANABLE_DPM_COLLECTIONS = new Set<string>([
 ]);
 
 export const INTERNAL_TABLE_PATTERN =
-  /dpm_log_configs|dpm_audit_logs|dpm_slow_queries|dpm_alert_rules|dpm_alert_logs|dpm_ai_records|dpmLogConfigs|dpmAuditLogs|dpmSlowQueries|dpmAlertRules|dpmAlertLogs|dpmAiRecords|database_plus_manager_settings|databasePlusManagerSettings/i;
+  /dpm_log_configs|dpm_audit_logs|dpm_slow_queries|dpm_alert_rules|dpm_alert_logs|dpm_ai_records|dpm_log_backups|dpmLogConfigs|dpmAuditLogs|dpmSlowQueries|dpmAlertRules|dpmAlertLogs|dpmAiRecords|dpmLogBackups|database_plus_manager_settings|databasePlusManagerSettings/i;

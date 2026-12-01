@@ -525,7 +525,144 @@ export async function deleteAiRecord(api: ApiRequest, id: number | string): Prom
   await api.request({ url: 'databasePlusManager:logsDeleteAiRecord', method: 'post', data: { id } });
 }
 
+export type LogStorageMode = 'local_only' | 'backup_copy' | 'offload_external';
+
+export interface StorageEngineOption {
+  id: number | string;
+  name: string;
+  title: string;
+  type: string;
+  path: string;
+  isDefault: boolean;
+  isLocal: boolean;
+}
+
+export interface LogBackupItem {
+  id: number | string;
+  backupType: 'log_file' | 'audit_jsonl' | 'slow_sql_jsonl';
+  dataSourceKey: string;
+  category: string;
+  originalName: string;
+  title: string;
+  filename: string;
+  extname: string;
+  mimetype: string;
+  storagePath: string;
+  storageId: number | string | null;
+  storageName: string;
+  storageType: string;
+  sizeBytes: number;
+  sizeFormatted: string;
+  uncompressedBytes: number;
+  uncompressedFormatted: string;
+  recordCount: number;
+  sha256: string;
+  storageMode: string;
+  localPurged: boolean;
+  sourceStartAt?: string | null;
+  sourceEndAt?: string | null;
+  createdAt?: string;
+}
+
+export interface SyncExternalStorageResponse {
+  executed: boolean;
+  mode: LogStorageMode;
+  storageName: string;
+  uploadedFiles: number;
+  uploadedDbBatches: number;
+  uploadedBytes: number;
+  uploadedFormatted: string;
+  purgedLocalFiles: number;
+  purgedDbRows: number;
+  expiredRemoteDeleted: number;
+  details: string[];
+}
+
 export async function parseNaturalLanguageFilter(api: ApiRequest, query: string): Promise<NLFilterResponse> {
   const res = await api.request({ url: 'databasePlusManager:logsNlFilter', method: 'post', data: { query } });
   return unwrapResponse<NLFilterResponse>(res);
+}
+
+export async function fetchStorageOptions(
+  api: ApiRequest,
+): Promise<{ fileManagerAvailable: boolean; storages: StorageEngineOption[] }> {
+  const res = await api.request({ url: 'databasePlusManager:logsStorageOptions', method: 'post', data: {} });
+  return unwrapResponse<{ fileManagerAvailable: boolean; storages: StorageEngineOption[] }>(res);
+}
+
+export async function testExternalStorage(
+  api: ApiRequest,
+  params: { storageName: string; subPath?: string },
+): Promise<{ success: boolean; latencyMs: number; storageType?: string; storageTitle?: string; error?: string }> {
+  const res = await api.request({ url: 'databasePlusManager:logsTestStorage', method: 'post', data: params });
+  return unwrapResponse(res);
+}
+
+export async function syncExternalStorage(
+  api: ApiRequest,
+  params: {
+    dataSource?: string;
+    modeOverride?: LogStorageMode;
+    storageNameOverride?: string;
+    includeActiveToday?: boolean;
+    hotHoursOverride?: number;
+  },
+): Promise<SyncExternalStorageResponse> {
+  const res = await api.request({
+    url: 'databasePlusManager:logsSyncExternalStorage',
+    method: 'post',
+    data: params,
+  });
+  return unwrapResponse<SyncExternalStorageResponse>(res);
+}
+
+export async function fetchLogBackups(
+  api: ApiRequest,
+  params: {
+    dataSource?: string;
+    backupType?: string;
+    storageName?: string;
+    page?: number;
+    pageSize?: number;
+  },
+): Promise<PaginatedRecords<LogBackupItem>> {
+  const res = await api.request({ url: 'databasePlusManager:logsListBackups', method: 'post', data: params });
+  const { rows, meta } = unwrapRowsResponse<LogBackupItem, { total?: number; page?: number; pageSize?: number }>(res);
+  return {
+    rows,
+    total: Number(meta.total ?? rows.length),
+    page: Number(meta.page ?? params.page ?? 1),
+    pageSize: Number(meta.pageSize ?? params.pageSize ?? 20),
+  };
+}
+
+export async function previewLogBackup(
+  api: ApiRequest,
+  params: { id: number | string; lines?: number; keyword?: string; isRegex?: boolean },
+): Promise<{ backup: LogBackupItem; lines: string[]; totalMatched: number; truncated: boolean }> {
+  const res = await api.request({ url: 'databasePlusManager:logsPreviewBackup', method: 'post', data: params });
+  return unwrapResponse(res);
+}
+
+export async function downloadLogBackup(api: ApiRequest, id: number | string, fallbackFilename: string): Promise<void> {
+  const res = await api.request({
+    url: 'databasePlusManager:logsDownloadBackup',
+    method: 'post',
+    data: { id },
+    responseType: 'blob',
+  });
+  const outName = fallbackFilename.endsWith('.gz') ? fallbackFilename : `${fallbackFilename}.gz`;
+  triggerBrowserDownload(res, outName, 'application/gzip');
+}
+
+export async function deleteLogBackup(api: ApiRequest, id: number | string): Promise<void> {
+  await api.request({ url: 'databasePlusManager:logsDeleteBackup', method: 'post', data: { id } });
+}
+
+export async function restoreLogBackup(
+  api: ApiRequest,
+  id: number | string,
+): Promise<{ restoredCount: number; collectionName: string }> {
+  const res = await api.request({ url: 'databasePlusManager:logsRestoreBackup', method: 'post', data: { id } });
+  return unwrapResponse<{ restoredCount: number; collectionName: string }>(res);
 }

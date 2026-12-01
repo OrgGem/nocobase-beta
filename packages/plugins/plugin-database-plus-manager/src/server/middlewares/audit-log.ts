@@ -18,6 +18,7 @@ const EXCLUDED_COLLECTIONS = new Set<string>([
   DPM_LOG_COLLECTIONS.ALERT_RULES,
   DPM_LOG_COLLECTIONS.ALERT_LOGS,
   DPM_LOG_COLLECTIONS.AI_RECORDS,
+  DPM_LOG_COLLECTIONS.BACKUPS,
   'databasePlusManagerSettings',
   'databasePlusManager',
   'appObservabilityBuckets',
@@ -59,6 +60,9 @@ const SELF_AUDITED_DPM_ACTIONS = new Set<string>([
   'logsCleanBatch',
   'logsCleanTable',
   'logsTestAlert',
+  'logsSyncExternalStorage',
+  'logsDeleteBackup',
+  'logsRestoreBackup',
 ]);
 
 const SENSITIVE_KEY_FRAGMENTS = [

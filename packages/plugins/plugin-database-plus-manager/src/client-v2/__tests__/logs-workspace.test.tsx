@@ -104,4 +104,130 @@ describe('DatabasePlusPage shared DataSource selector and Logs & Audit workspace
       expect(editor.value).toBe('SELECT id, amount FROM orders WHERE amount > 100');
     });
   });
+
+  it('renders External Storage & Offload policy controls and archived objects table', async () => {
+    request.mockImplementation(async ({ url }: { url: string }) => {
+      if (url === 'databasePlusManager:statistics') {
+        return {
+          data: {
+            data: {
+              collections: [],
+              views: [],
+              dataSources: [{ key: 'main', displayName: 'Main', dialect: 'postgres', isSql: true }],
+              isSql: true,
+            },
+          },
+        };
+      }
+      if (url === 'databasePlusManager:getSettings') {
+        return { data: { data: { paginationMode: 'offset', defaultLimit: 50, collectionModes: {} } } };
+      }
+      if (url === 'databasePlusManager:logsDashboard') {
+        return {
+          data: {
+            data: {
+              dataSourceKey: 'main',
+              summary: {
+                totalLogFiles: 1,
+                totalDiskBytes: 512,
+                totalDiskFormatted: '512 B',
+                todayAuditCount: 1,
+                todayErrorCount: 0,
+                todayAlertCount: 0,
+                todaySlowCount: 0,
+                totalAuditCount: 1,
+              },
+              trend: [],
+              categoryStats: [],
+              topSlowQueries: [],
+              topUsers: [],
+              topCollections: [],
+            },
+          },
+        };
+      }
+      if (url === 'databasePlusManager:logsStorageOptions') {
+        return {
+          data: {
+            data: {
+              fileManagerAvailable: true,
+              storages: [
+                {
+                  id: 1,
+                  name: 'minio-s3',
+                  title: 'MinIO S3',
+                  type: 's3',
+                  path: 'logs',
+                  isDefault: false,
+                  isLocal: false,
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (url === 'databasePlusManager:logsGetConfigs') {
+        return {
+          data: {
+            data: {
+              effective: {
+                storage_mode: 'offload_external',
+                external_storage_name: 'minio-s3',
+                external_storage_sub_path: 'dpm-logs',
+                offload_local_hot_hours: '24',
+                external_retention_days: '90',
+                external_include_db_logs: 'true',
+              },
+              overrides: {},
+              scope: 'main',
+            },
+          },
+        };
+      }
+      if (url === 'databasePlusManager:logsListBackups') {
+        return {
+          data: {
+            data: [
+              {
+                id: 101,
+                backupType: 'audit_jsonl',
+                dataSourceKey: 'main',
+                category: 'audit',
+                originalName: 'audit_main_2026-12-01.jsonl.gz',
+                title: 'audit_main_2026-12-01',
+                filename: 'hash101.gz',
+                extname: '.gz',
+                mimetype: 'application/gzip',
+                storagePath: 'dpm-logs/main',
+                storageId: 1,
+                storageName: 'minio-s3',
+                storageType: 's3',
+                sizeBytes: 1024,
+                sizeFormatted: '1 KB',
+                uncompressedBytes: 4096,
+                uncompressedFormatted: '4 KB',
+                recordCount: 15,
+                sha256: 'abc',
+                storageMode: 'offload_external',
+                localPurged: true,
+                createdAt: '2026-12-01T00:00:00.000Z',
+              },
+            ],
+            meta: { total: 1, page: 1, pageSize: 20 },
+          },
+        };
+      }
+      return { data: { data: {} } };
+    });
+
+    render(<DatabasePlusPage />);
+
+    await screen.findByText('Database Tools');
+    fireEvent.click(screen.getByText('Logs & Audit'));
+    fireEvent.click(await screen.findByText('External Storage'));
+
+    await screen.findByText('External Storage & Offload Policy');
+    await screen.findByText('audit_main_2026-12-01.jsonl.gz');
+    expect(screen.getByText('Offloaded')).toBeTruthy();
+  });
 });

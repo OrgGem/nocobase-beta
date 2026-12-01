@@ -122,6 +122,40 @@ export const dpmAiRecords = defineCollection({
   indexes: [{ fields: ['dataSourceKey', 'createdAt'] }],
 });
 
+export const dpmLogBackups = defineCollection({
+  name: DPM_LOG_COLLECTIONS.BACKUPS,
+  origin: 'plugin-database-plus-manager',
+  fields: [
+    { name: 'backupType', type: 'string', required: true },
+    { name: 'dataSourceKey', type: 'string', required: true, defaultValue: 'main' },
+    { name: 'category', type: 'string', defaultValue: 'other' },
+    { name: 'originalName', type: 'string', required: true },
+    { name: 'title', type: 'string' },
+    { name: 'filename', type: 'string', required: true },
+    { name: 'extname', type: 'string', defaultValue: '.gz' },
+    { name: 'mimetype', type: 'string', defaultValue: 'application/gzip' },
+    { name: 'storagePath', type: 'string' },
+    { name: 'storageId', type: 'bigInt' },
+    { name: 'storageName', type: 'string', required: true },
+    { name: 'storageType', type: 'string' },
+    { name: 'sizeBytes', type: 'bigInt', defaultValue: 0 },
+    { name: 'uncompressedBytes', type: 'bigInt', defaultValue: 0 },
+    { name: 'recordCount', type: 'integer', defaultValue: 0 },
+    { name: 'sourceFingerprint', type: 'string' },
+    { name: 'sha256', type: 'string' },
+    { name: 'storageMode', type: 'string', defaultValue: 'backup_copy' },
+    { name: 'localPurged', type: 'boolean', defaultValue: false },
+    { name: 'sourceStartAt', type: 'date' },
+    { name: 'sourceEndAt', type: 'date' },
+  ],
+  indexes: [
+    { fields: ['dataSourceKey', 'createdAt'] },
+    { fields: ['backupType', 'createdAt'] },
+    { fields: ['storageName'] },
+    { fields: ['sourceFingerprint'] },
+  ],
+});
+
 export const DPM_LOG_COLLECTION_LIST: CollectionOptions[] = [
   dpmLogConfigs,
   dpmAuditLogs,
@@ -129,4 +163,5 @@ export const DPM_LOG_COLLECTION_LIST: CollectionOptions[] = [
   dpmAlertRules,
   dpmAlertLogs,
   dpmAiRecords,
+  dpmLogBackups,
 ];

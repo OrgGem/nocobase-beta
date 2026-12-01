@@ -8,6 +8,7 @@ import { useT } from '../../locale';
 import AiDiagnosticsDrawer, { type DiagnosticsSeed } from './AiDiagnosticsDrawer';
 import AlertsTab from './AlertsTab';
 import AuditTrailTab from './AuditTrailTab';
+import ExternalStorageTab from './ExternalStorageTab';
 import LogConsoleTab from './LogConsoleTab';
 import LogsOverviewTab from './LogsOverviewTab';
 import RequestTraceTab from './RequestTraceTab';
@@ -135,6 +136,14 @@ export default function LogsWorkspace({
             key: 'config',
             label: t('Config & Retention'),
             children: renderLazy('config', <RuntimeConfigTab dataSource={dataSource} collections={collections} />),
+          },
+          {
+            key: 'external-storage',
+            label: t('External Storage'),
+            children: renderLazy(
+              'external-storage',
+              <ExternalStorageTab dataSource={dataSource} onDiagnose={handleDiagnose} />,
+            ),
           },
         ]}
       />
