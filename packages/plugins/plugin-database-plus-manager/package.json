@@ -6,7 +6,7 @@
   "description": "Advanced multi-datasource database tooling, streaming log console, slow SQL monitor, audit diff trail, request tracing, alerting, and AI diagnostics.",
   "description.zh-CN": "多数据源数据库增强工具：键集/游标分页、数据表统计、索引管理、只读 SQL 控制台、聚合查询、实时日志控制台、慢 SQL 监控、操作审计 Diff、全链路追踪、告警与 AI 诊断。",
   "description.vi-VN": "Công cụ cơ sở dữ liệu đa nguồn nâng cao: phân trang keyset/cursor, thống kê bảng, quản lý chỉ mục, SQL Console chỉ đọc, truy vấn tổng hợp, nhật ký thời gian thực, giám sát Slow SQL, kiểm toán Diff, truy vết request, cảnh báo và chẩn đoán AI.",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [

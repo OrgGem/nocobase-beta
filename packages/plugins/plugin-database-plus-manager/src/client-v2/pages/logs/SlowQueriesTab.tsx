@@ -217,6 +217,7 @@ export default function SlowQueriesTab({
               title: t('Actions'),
               key: 'actions',
               width: 280,
+              fixed: 'right',
               render: (_, record) => {
                 const isSelect = /^\s*(SELECT|WITH)\b/i.test(record.sqlText);
                 return (

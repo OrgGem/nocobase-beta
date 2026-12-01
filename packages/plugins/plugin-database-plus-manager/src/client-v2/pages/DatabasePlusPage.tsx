@@ -75,7 +75,7 @@ export default function DatabasePlusPage() {
       const translatedName = unwrapped === 'Main' ? t('Main') : unwrapped;
       return {
         value: ds.key,
-        label: `${translatedName} (${ds.dialect})`,
+        label: ds.dialect && ds.dialect !== 'sql' ? `${translatedName} (${ds.dialect})` : translatedName,
       };
     });
     if (workspace === 'logs') {

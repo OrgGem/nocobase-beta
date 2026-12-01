@@ -34,6 +34,79 @@ import { useT } from '../../locale';
 
 const { Paragraph, Text } = Typography;
 
+function renderInlineFormatted(text: string): React.ReactNode[] {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**')) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith('`') && part.endsWith('`')) {
+      return (
+        <code key={idx} style={{ padding: '1px 4px', borderRadius: 3, background: 'rgba(0,0,0,0.06)' }}>
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
+function renderMarkdownReport(markdown: string): React.ReactNode {
+  const blocks = markdown.split(/```(?:[a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g);
+  return blocks.map((segment, blockIdx) => {
+    if (blockIdx % 2 === 1) {
+      return (
+        <pre
+          key={blockIdx}
+          style={{
+            background: '#141414',
+            color: '#d9f7be',
+            padding: 10,
+            borderRadius: 6,
+            overflowX: 'auto',
+            fontSize: 12,
+            margin: '6px 0',
+          }}
+        >
+          <code>{segment.trim()}</code>
+        </pre>
+      );
+    }
+    return segment.split(/\r?\n/).map((line, lineIdx) => {
+      const trimmed = line.trim();
+      const key = `${blockIdx}-${lineIdx}`;
+      if (!trimmed) return <div key={key} style={{ height: 6 }} />;
+      if (trimmed.startsWith('#### ')) {
+        return (
+          <div key={key} style={{ fontWeight: 600, fontSize: 14, marginTop: 8 }}>
+            {renderInlineFormatted(trimmed.slice(5))}
+          </div>
+        );
+      }
+      if (trimmed.startsWith('### ') || trimmed.startsWith('## ')) {
+        const headingText = trimmed.replace(/^#{2,3}\s+/, '');
+        return (
+          <div key={key} style={{ fontWeight: 700, fontSize: 15, marginTop: 10, marginBottom: 4 }}>
+            {renderInlineFormatted(headingText)}
+          </div>
+        );
+      }
+      if (/^[-*]\s+/.test(trimmed)) {
+        return (
+          <div key={key} style={{ paddingLeft: 14, lineHeight: 1.65 }}>
+            • {renderInlineFormatted(trimmed.replace(/^[-*]\s+/, ''))}
+          </div>
+        );
+      }
+      return (
+        <div key={key} style={{ lineHeight: 1.65 }}>
+          {renderInlineFormatted(line)}
+        </div>
+      );
+    });
+  });
+}
+
 export interface DiagnosticsSeed {
   logText: string;
   dataSource?: string;
@@ -275,19 +348,16 @@ export default function AiDiagnosticsDrawer({ open, onClose, defaultDataSource, 
                   ]}
                 />
               ) : null}
-              <pre
+              <div
                 style={{
-                  whiteSpace: 'pre-wrap',
                   wordBreak: 'break-word',
-                  margin: 0,
                   padding: 12,
                   borderRadius: 6,
                   background: 'rgba(0, 0, 0, 0.03)',
-                  fontFamily: 'inherit',
                 }}
               >
-                {result.analysisReport}
-              </pre>
+                {renderMarkdownReport(result.analysisReport)}
+              </div>
             </Space>
           </Card>
         ) : null}

@@ -86,6 +86,10 @@ export default function LogConsoleTab({ dataSource, onDiagnose }: LogConsoleTabP
           if (preserveCurrent && prev && list.some((f) => f.relativePath === prev)) {
             return prev;
           }
+          if (dataSource && dataSource !== 'main' && dataSource !== '__all__') {
+            const dsSpecific = list.find((f) => f.dataSourceKey === dataSource);
+            if (dsSpecific) return dsSpecific.relativePath;
+          }
           return list[0]?.relativePath;
         });
       } catch (err: unknown) {

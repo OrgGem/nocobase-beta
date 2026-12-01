@@ -193,6 +193,7 @@ export default function LogsOverviewTab({
                 title: t('Actions'),
                 key: 'actions',
                 width: 260,
+                fixed: 'right',
                 render: (_, record) => {
                   const canRunSelect = /^\s*(SELECT|WITH)\b/i.test(record.sqlText);
                   return (
