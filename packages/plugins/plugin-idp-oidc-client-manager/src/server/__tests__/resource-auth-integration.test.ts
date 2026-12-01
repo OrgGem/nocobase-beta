@@ -134,6 +134,40 @@ it('resolves the persisted public client and serves OIDC discovery through the a
   expect(response.body.issuer).toBe(issuer);
 });
 
+it('normalizes public clients created with collection default auth method and authorizes without client_secret error', async () => {
+  const clients = app.db.getRepository('oidcClients');
+  const created = await clients.create({
+    values: {
+      name: 'Direct collection public client',
+      clientId: 'direct-public-client',
+      clientType: 'public',
+      redirectUris: ['http://127.0.0.1:49152/callback'],
+      scopes: ['openid', 'profile', 'email'],
+      enabled: true,
+    },
+  });
+  expect(created.get('tokenEndpointAuthMethod')).toBe('none');
+
+  const authorize = await app
+    .agent()
+    .get('/api/idpOAuth/authorize')
+    .query({
+      client_id: 'direct-public-client',
+      redirect_uri: 'http://127.0.0.1:49152/callback',
+      response_type: 'code',
+      scope: 'openid profile email',
+      state: 'state-123',
+      nonce: 'nonce-123',
+      code_challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+      code_challenge_method: 'S256',
+      resource: `${issuer}/`,
+    })
+    .set('Host', 'localhost');
+  expect([302, 303]).toContain(authorize.status);
+  expect(String(authorize.headers.location)).toContain('/idp-oauth/interaction/');
+  expect(String(authorize.headers.location)).not.toContain('invalid_client_metadata');
+});
+
 it('denies already-issued API tokens after a managed client is disabled or loses the api scope', async () => {
   const clients = app.db.getRepository('oidcClients');
   const bearer = await token('api');

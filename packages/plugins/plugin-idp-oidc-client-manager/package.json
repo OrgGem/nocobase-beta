@@ -3,7 +3,7 @@
   "displayName": "OIDC applications",
   "displayName.zh-CN": "OIDC 应用",
   "description": "Manage public and confidential OpenID Connect clients for NocoBase identity providers.",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [

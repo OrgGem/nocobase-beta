@@ -133,6 +133,95 @@ describe('OIDC public client service', () => {
     await expect(resolver.resolveClient('legacy-confidential')).resolves.toBeUndefined();
   });
 
+  it('forces token_endpoint_auth_method none for public clients even when stored DB method is client_secret_basic', async () => {
+    const legacyPublicRecord = {
+      id: 3,
+      name: 'Legacy public app',
+      clientId: 'legacy-public-app',
+      clientSecret: null,
+      redirectUris: ['https://desktop.example.com/callback'],
+      postLogoutRedirectUris: [],
+      scopes: ['openid', 'profile', 'email'],
+      clientType: 'public' as const,
+      allowDynamicLoopbackPort: false,
+      tokenEndpointAuthMethod: 'client_secret_basic' as const,
+      autoApprove: false,
+      enabled: true,
+    };
+    const resolver = new DatabaseOidcClientResolver({
+      findOne: vi.fn().mockResolvedValue(legacyPublicRecord),
+    } as unknown as Repository);
+
+    const metadata = await resolver.resolveClient('legacy-public-app');
+    expect(metadata).toMatchObject({
+      client_id: 'legacy-public-app',
+      token_endpoint_auth_method: 'none',
+    });
+    expect(metadata).not.toHaveProperty('client_secret');
+    expect(serializeClient(legacyPublicRecord)).toMatchObject({
+      clientId: 'legacy-public-app',
+      clientType: 'public',
+      tokenEndpointAuthMethod: 'none',
+    });
+
+    const { Provider } = await import('oidc-provider');
+    const provider = new Provider('https://idp.example.com', {
+      scopes: ['openid', 'profile', 'email', 'offline_access'],
+      adapter: class {
+        async find(id: string) {
+          return id === 'legacy-public-app' ? metadata : undefined;
+        }
+        async upsert() {}
+        async findByUserCode() {
+          return undefined;
+        }
+        async findByUid() {
+          return undefined;
+        }
+        async consume() {}
+        async destroy() {}
+        async revokeByGrantId() {}
+      },
+    });
+    await expect(provider.Client.find('legacy-public-app')).resolves.toMatchObject({
+      clientId: 'legacy-public-app',
+      tokenEndpointAuthMethod: 'none',
+    });
+  });
+
+  it('returns undefined when decrypting a confidential client secret fails or is empty', async () => {
+    const confidentialRecord = {
+      id: 4,
+      name: 'Confidential app',
+      clientId: 'conf-app',
+      provider: 'custom' as const,
+      clientSecret: 'sealed-secret',
+      redirectUris: ['https://desktop.example.com/callback'],
+      postLogoutRedirectUris: [],
+      scopes: ['openid'],
+      clientType: 'confidential' as const,
+      allowDynamicLoopbackPort: false,
+      tokenEndpointAuthMethod: 'client_secret_basic' as const,
+      autoApprove: false,
+      enabled: true,
+    };
+    const throwingResolver = new DatabaseOidcClientResolver(
+      { findOne: vi.fn().mockResolvedValue(confidentialRecord) } as unknown as Repository,
+      'custom',
+      () => {
+        throw new Error('bad key');
+      },
+    );
+    const emptyResolver = new DatabaseOidcClientResolver(
+      { findOne: vi.fn().mockResolvedValue(confidentialRecord) } as unknown as Repository,
+      'custom',
+      () => '',
+    );
+
+    await expect(throwingResolver.resolveClient('conf-app')).resolves.toBeUndefined();
+    await expect(emptyResolver.resolveClient('conf-app')).resolves.toBeUndefined();
+  });
+
   it('never serializes a client secret and hides non-public records', () => {
     const publicRecord = serializeClient({
       id: 1,

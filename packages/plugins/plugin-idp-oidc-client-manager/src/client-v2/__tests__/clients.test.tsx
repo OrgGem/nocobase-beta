@@ -35,6 +35,36 @@ describe.each([
     fireEvent.click(await screen.findByRole('button', { name: 'OK' }));
     await waitFor(() => expect(app.apiMock.history.post).toHaveLength(1));
     expect(app.apiMock.history.post[0].url).toBe('oidcClientManager:update/90071992547409933');
+    expect(JSON.parse(app.apiMock.history.post[0].data)).toMatchObject({
+      clientType: 'public',
+      tokenEndpointAuthMethod: 'none',
+    });
+  });
+
+  it('creates a public client with tokenEndpointAuthMethod none even when legacy record had client_secret_basic', async () => {
+    const app = createMockClient();
+    app.apiMock.onGet('oidcClientManager:list').reply(200, { data: [] });
+    app.apiMock.onGet('oidcClientManager:providerInfo').reply(200, {
+      data: { defaultProvider: 'custom', providers: { custom: { issuer: 'https://idp.example/api/oidc' } } },
+    });
+    app.apiMock.onPost('oidcClientManager:create').reply(200, { data: { id: '1' } });
+    render(<ClientPage api={app.apiClient} t={t} />);
+    fireEvent.click(await screen.findByRole('button', { name: /Add application/ }));
+    const inputs = await screen.findAllByRole('textbox');
+    fireEvent.change(inputs[0], { target: { value: 'Public SPA' } });
+    fireEvent.change(inputs[1], { target: { value: 'public-spa' } });
+    fireEvent.change(inputs[2], { target: { value: 'https://spa.example/callback' } });
+    fireEvent.click(screen.getByRole('button', { name: 'OK' }));
+    await waitFor(() => expect(app.apiMock.history.post).toHaveLength(1));
+    expect(app.apiMock.history.post[0].url).toBe('oidcClientManager:create');
+    expect(JSON.parse(app.apiMock.history.post[0].data)).toMatchObject({
+      name: 'Public SPA',
+      clientId: 'public-spa',
+      provider: 'custom',
+      clientType: 'public',
+      tokenEndpointAuthMethod: 'none',
+      redirectUris: ['https://spa.example/callback'],
+    });
   });
 
   it('resets a confidential secret and shows it until explicitly acknowledged', async () => {

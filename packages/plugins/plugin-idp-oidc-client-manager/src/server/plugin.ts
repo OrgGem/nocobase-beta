@@ -11,10 +11,12 @@ import {
   COLLECTION_NAME,
   DatabaseOidcClientResolver,
   normalizeClientInput,
+  PUBLIC_AUTH_METHOD,
   serializeClient,
 } from './client-service';
 
 type IdpOauthPlugin = Plugin & { service: IdpOauthService };
+type MutableClientModel = { get(key: string): unknown; set(key: string, value: unknown): void };
 
 function valuesFromContext(ctx: { action?: { params?: { values?: unknown } } }) {
   return ctx.action?.params?.values;
@@ -24,17 +26,27 @@ export class PluginIdpOidcClientManagerServer extends Plugin {
   private idpService?: IdpOauthService;
   private customService?: CustomProviderService;
 
+  private readonly onBeforeSaveClient = (model: MutableClientModel) => {
+    if (model.get('clientType') === 'public') {
+      model.set('tokenEndpointAuthMethod', PUBLIC_AUTH_METHOD);
+      model.set('clientSecret', null);
+    }
+  };
+
   requiredPlugins() {
     return [];
   }
 
   async load() {
     await this.importCollections(resolve(__dirname, 'collections'));
+    this.db.on(`${COLLECTION_NAME}.beforeSave`, this.onBeforeSaveClient);
     const idpPlugin = (this.app.pm.get('@nocobase/plugin-idp-oauth') || this.app.pm.get('idp-oauth')) as
       | IdpOauthPlugin
       | undefined;
     this.customService = (
-      this.app.pm.get('plugin-idp-oidc-provider') as (Plugin & { service: CustomProviderService }) | undefined
+      (this.app.pm.get('plugin-idp-oidc-provider') || this.app.pm.get('idp-oidc-provider')) as
+        | (Plugin & { service: CustomProviderService })
+        | undefined
     )?.service;
     if (!idpPlugin?.service && !this.customService) throw new Error('An OIDC provider plugin must be enabled');
 
@@ -109,7 +121,7 @@ export class PluginIdpOidcClientManagerServer extends Plugin {
           if (input.provider === 'custom' && !this.customService)
             ctx.throw(400, ctx.t('The custom OIDC provider must be enabled', { ns: this.name }));
           const secret =
-            input.clientType === 'confidential' && existing.clientType !== 'confidential'
+            input.clientType === 'confidential' && (existing.clientType !== 'confidential' || !existing.clientSecret)
               ? randomBytes(32).toString('base64url')
               : undefined;
           await ctx.db.getRepository(COLLECTION_NAME).update({
@@ -198,6 +210,7 @@ export class PluginIdpOidcClientManagerServer extends Plugin {
   }
 
   async remove() {
+    this.db.off(`${COLLECTION_NAME}.beforeSave`, this.onBeforeSaveClient);
     this.idpService?.unregisterClientResolver('oidc-client-manager');
     this.customService?.unregisterClientResolver('oidc-client-manager');
   }

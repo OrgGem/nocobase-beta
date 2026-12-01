@@ -141,6 +141,11 @@ export function normalizeClientInput(value: unknown): ClientInput {
   };
 }
 
+function resolveAuthMethod(clientType: OidcClientType, method?: unknown): AuthMethod {
+  if (clientType === 'public') return PUBLIC_AUTH_METHOD;
+  return method === 'client_secret_post' ? 'client_secret_post' : 'client_secret_basic';
+}
+
 export function serializeClient(record: ClientRecord) {
   if (record.clientType !== 'public' && record.provider !== 'custom') return null;
   return {
@@ -152,8 +157,8 @@ export function serializeClient(record: ClientRecord) {
     scopes: record.scopes?.length ? record.scopes : [...DEFAULT_SCOPES],
     clientType: record.clientType,
     provider: record.provider || 'builtin',
-    allowDynamicLoopbackPort: record.allowDynamicLoopbackPort === true,
-    tokenEndpointAuthMethod: record.tokenEndpointAuthMethod,
+    allowDynamicLoopbackPort: record.clientType === 'public' && record.allowDynamicLoopbackPort === true,
+    tokenEndpointAuthMethod: resolveAuthMethod(record.clientType, record.tokenEndpointAuthMethod),
     enabled: record.enabled,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
@@ -172,7 +177,16 @@ export class DatabaseOidcClientResolver implements OidcClientResolver {
     if (!record || (record.provider || 'builtin') !== this.provider) return undefined;
     if (record.clientType !== 'public' && (this.provider !== 'custom' || record.clientType !== 'confidential'))
       return undefined;
-    if (record.clientType === 'confidential' && (!record.clientSecret || !this.decryptSecret)) return undefined;
+    let clientSecret: string | undefined;
+    if (record.clientType === 'confidential') {
+      if (!record.clientSecret || !this.decryptSecret) return undefined;
+      try {
+        clientSecret = this.decryptSecret(record.clientSecret, record.clientId);
+      } catch {
+        return undefined;
+      }
+      if (!clientSecret) return undefined;
+    }
     return {
       client_id: record.clientId,
       client_name: record.name,
@@ -180,11 +194,9 @@ export class DatabaseOidcClientResolver implements OidcClientResolver {
       post_logout_redirect_uris: record.postLogoutRedirectUris,
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
-      application_type: record.allowDynamicLoopbackPort ? 'native' : 'web',
-      token_endpoint_auth_method: record.tokenEndpointAuthMethod || PUBLIC_AUTH_METHOD,
-      ...(record.clientType === 'confidential'
-        ? { client_secret: this.decryptSecret(record.clientSecret, record.clientId) }
-        : {}),
+      application_type: record.clientType === 'public' && record.allowDynamicLoopbackPort ? 'native' : 'web',
+      token_endpoint_auth_method: resolveAuthMethod(record.clientType, record.tokenEndpointAuthMethod),
+      ...(clientSecret ? { client_secret: clientSecret } : {}),
       scope: (record.scopes?.length ? record.scopes : DEFAULT_SCOPES).join(' '),
     };
   }

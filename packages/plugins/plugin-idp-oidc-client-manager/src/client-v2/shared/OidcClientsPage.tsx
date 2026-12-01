@@ -109,7 +109,7 @@ export function OidcClientsPage({ api, t }: Props) {
       name: '',
       provider: providerInfo.defaultProvider || 'builtin',
       clientType: 'public',
-      tokenEndpointAuthMethod: 'client_secret_basic',
+      tokenEndpointAuthMethod: 'none',
       clientId: '',
       redirectUrisText: '',
       postLogoutRedirectUrisText: '',
@@ -127,9 +127,11 @@ export function OidcClientsPage({ api, t }: Props) {
       provider: record.provider || 'builtin',
       clientType: record.clientType,
       tokenEndpointAuthMethod:
-        record.tokenEndpointAuthMethod === 'none'
-          ? 'client_secret_basic'
-          : record.tokenEndpointAuthMethod || 'client_secret_basic',
+        record.clientType === 'public'
+          ? 'none'
+          : record.tokenEndpointAuthMethod === 'client_secret_post'
+            ? 'client_secret_post'
+            : 'client_secret_basic',
       clientId: record.clientId,
       redirectUrisText: record.redirectUris.join('\n'),
       postLogoutRedirectUrisText: record.postLogoutRedirectUris.join('\n'),
@@ -151,7 +153,8 @@ export function OidcClientsPage({ api, t }: Props) {
       provider: values.provider,
       clientType: values.clientType,
       allowDynamicLoopbackPort: values.allowDynamicLoopbackPort,
-      tokenEndpointAuthMethod: values.clientType === 'public' ? 'none' : values.tokenEndpointAuthMethod,
+      tokenEndpointAuthMethod:
+        values.clientType === 'public' ? 'none' : values.tokenEndpointAuthMethod || 'client_secret_basic',
       enabled: values.enabled,
     };
     setSaving(true);
@@ -309,7 +312,14 @@ export function OidcClientsPage({ api, t }: Props) {
                 value,
                 label: t(value === 'custom' ? 'Custom OIDC provider' : 'Built-in provider'),
               }))}
-              onChange={() => form.setFieldsValue({ clientType: 'public', scopes: ['openid', 'profile', 'email'] })}
+              onChange={() =>
+                form.setFieldsValue({
+                  clientType: 'public',
+                  tokenEndpointAuthMethod: 'none',
+                  allowDynamicLoopbackPort: false,
+                  scopes: ['openid', 'profile', 'email'],
+                })
+              }
             />
           </Form.Item>
           <Form.Item name="name" label={t('Name')} rules={[{ required: true }]}>
@@ -324,7 +334,12 @@ export function OidcClientsPage({ api, t }: Props) {
                 { value: 'public', label: t('Public') },
                 ...(selectedProvider === 'custom' ? [{ value: 'confidential', label: t('Confidential') }] : []),
               ]}
-              onChange={() => form.setFieldValue('allowDynamicLoopbackPort', false)}
+              onChange={(value) =>
+                form.setFieldsValue({
+                  allowDynamicLoopbackPort: false,
+                  tokenEndpointAuthMethod: value === 'confidential' ? 'client_secret_basic' : 'none',
+                })
+              }
             />
           </Form.Item>
           <Form.Item
