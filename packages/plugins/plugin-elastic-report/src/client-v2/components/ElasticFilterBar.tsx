@@ -10,9 +10,9 @@
 import { ClearOutlined, ClockCircleOutlined, FilterOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
 import { Button, Card, Input, Select, Space, Tag } from 'antd';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { AutoRefreshInterval, ID, ReportTimeRange, TimeRangePreset } from '../../shared/types';
-import { fetchFieldTopValues, fetchPublishedReports, type ApiClientLike } from '../api';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { AutoRefreshInterval, EsFieldCapability, ID, ReportTimeRange, TimeRangePreset } from '../../shared/types';
+import { fetchFieldTopValues, fetchPublishedReports, fetchReportMeta, type ApiClientLike } from '../api';
 import {
   clearDashboardScope,
   patchDashboardScope,
@@ -23,6 +23,7 @@ import {
   useDashboardScope,
 } from '../bus/DashboardFilterBus';
 import { useT } from '../locale';
+import { ElasticKqlInput } from './ElasticKqlInput';
 
 export interface ElasticFilterBarProps {
   scopeKey: string;
@@ -47,6 +48,37 @@ export const ElasticFilterBar: React.FC<ElasticFilterBarProps> = ({
   const shared = useDashboardScope(scopeKey);
   const [draftKql, setDraftKql] = useState<string>(shared.query ?? '');
   const [fieldOptionsMap, setFieldOptionsMap] = useState<Record<string, Array<{ label: string; value: string }>>>({});
+  const [kqlFields, setKqlFields] = useState<EsFieldCapability[]>([]);
+  const resolvedReportIdRef = useRef<ID | undefined>(referenceReportId);
+  const loadingMetaRef = useRef(false);
+
+  useEffect(() => {
+    resolvedReportIdRef.current = referenceReportId;
+    setKqlFields([]);
+  }, [referenceReportId]);
+
+  const ensureFilterBarMetaLoaded = useCallback(async () => {
+    if (kqlFields.length > 0 || loadingMetaRef.current) {
+      return;
+    }
+    loadingMetaRef.current = true;
+    try {
+      let targetId = resolvedReportIdRef.current;
+      if (targetId === undefined || targetId === null || String(targetId).trim() === '') {
+        const published = await fetchPublishedReports(apiRef.current);
+        targetId = published[0]?.id;
+        resolvedReportIdRef.current = targetId;
+      }
+      if (targetId !== undefined && targetId !== null && String(targetId).trim() !== '') {
+        const meta = await fetchReportMeta(apiRef.current, targetId);
+        setKqlFields(meta?.fields ?? []);
+      }
+    } catch {
+      // Non-fatal: KQL input still works without schema metadata
+    } finally {
+      loadingMetaRef.current = false;
+    }
+  }, [kqlFields.length]);
 
   useEffect(() => {
     setDraftKql(shared.query ?? '');
@@ -162,21 +194,37 @@ export const ElasticFilterBar: React.FC<ElasticFilterBarProps> = ({
       <Space wrap style={{ width: '100%', maxWidth: '100%', justifyContent: 'space-between' }}>
         <Space wrap style={{ maxWidth: '100%' }}>
           {showGlobalKql && (
-            <Input
-              allowClear
-              aria-label={t('KQL / Search Query')}
+            <ElasticKqlInput
+              ariaLabel={t('KQL / Search Query')}
               placeholder={t('Search KQL, e.g. status >= 500 AND service: "api"')}
-              prefix={<SearchOutlined aria-hidden="true" />}
               value={draftKql}
+              fields={kqlFields}
               style={{ width: 280, maxWidth: '100%' }}
-              onChange={(e) => {
-                const val = e.target.value;
-                setDraftKql(val);
-                if (val === '' && e.type === 'click') {
-                  patchDashboardScope(scopeKey, { query: '' });
+              onFocusEnsureFields={ensureFilterBarMetaLoaded}
+              onInspectTopValues={async (field) => {
+                let targetId = resolvedReportIdRef.current;
+                if (targetId === undefined || targetId === null || String(targetId).trim() === '') {
+                  const published = await fetchPublishedReports(apiRef.current);
+                  targetId = published[0]?.id;
+                  resolvedReportIdRef.current = targetId;
                 }
+                if (targetId === undefined || targetId === null) {
+                  return { field, resolvedField: field, totalDocs: 0, buckets: [] };
+                }
+                return fetchFieldTopValues(apiRef.current, {
+                  reportId: targetId,
+                  field,
+                  size: 12,
+                });
               }}
-              onPressEnter={() => patchDashboardScope(scopeKey, { query: draftKql })}
+              onChange={(val) => {
+                setDraftKql(val);
+              }}
+              onClear={() => {
+                setDraftKql('');
+                patchDashboardScope(scopeKey, { query: '' });
+              }}
+              onSubmit={(submittedVal) => patchDashboardScope(scopeKey, { query: submittedVal })}
             />
           )}
 

@@ -66,6 +66,7 @@ import type {
 } from '../../shared/types';
 import { useT } from '../locale';
 import { ElasticBasicChart, ReportHistogramStrip } from './ElasticBasicCharts';
+import { ElasticKqlInput } from './ElasticKqlInput';
 import { HighlightText } from './HighlightText';
 
 const { Text } = Typography;
@@ -599,26 +600,31 @@ export const ElasticReportRenderer: React.FC<ElasticReportRendererProps> = ({
         <div style={{ marginBottom: 12, maxWidth: '100%' }}>
           <Space wrap style={{ width: '100%', maxWidth: '100%', justifyContent: 'space-between' }}>
             <Space wrap style={{ maxWidth: '100%' }}>
-              <Input
-                allowClear
-                aria-label={t('KQL / Search Query')}
+              <ElasticKqlInput
+                ariaLabel={t('KQL / Search Query')}
                 placeholder={t('Search KQL, e.g. status >= 500 AND service: "api"')}
-                prefix={<SearchOutlined aria-hidden="true" />}
                 value={queryText}
+                fields={fields}
+                sampleRows={result?.rows}
                 style={{ width: compact ? 220 : 280, maxWidth: '100%' }}
-                onChange={(e) => {
-                  const nextVal = e.target.value;
+                onInspectTopValues={
+                  onInspectTopValues
+                    ? (field) => onInspectTopValues(field, buildCurrentOverrides({ query: '' }))
+                    : undefined
+                }
+                onChange={(nextVal) => {
                   setQueryText(nextVal);
-                  if (nextVal === '' && e.type === 'click') {
-                    setPage(1);
-                    setCursorHistory([]);
-                    triggerQuery({ query: '', page: 1 });
-                  }
                 }}
-                onPressEnter={() => {
+                onClear={() => {
+                  setQueryText('');
                   setPage(1);
                   setCursorHistory([]);
-                  triggerQuery({ query: queryText, page: 1 });
+                  triggerQuery({ query: '', page: 1 });
+                }}
+                onSubmit={(submittedVal) => {
+                  setPage(1);
+                  setCursorHistory([]);
+                  triggerQuery({ query: submittedVal, page: 1 });
                 }}
               />
               {dataView?.timeField && (

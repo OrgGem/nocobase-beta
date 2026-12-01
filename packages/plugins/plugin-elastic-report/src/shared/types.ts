@@ -150,6 +150,17 @@ export interface EsConnectionSummary {
   status?: string;
   indexPattern?: string;
   nodes?: string;
+  endpointMode?: 'nodes' | 'cloud';
+  authMode?: 'none' | 'basic' | 'apiKey' | 'bearer';
+  tlsMode?: 'verify' | 'caFingerprint' | 'caCert' | 'skip';
+  cloudConfigured?: boolean;
+}
+
+export interface EsConnectionHealthResult {
+  ok: boolean;
+  clusterName?: string;
+  version?: string;
+  limitedPrivileges?: boolean;
 }
 
 export interface EsDataViewRecord {

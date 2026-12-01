@@ -16,6 +16,7 @@ import {
   REPORTS_COLLECTION,
 } from '../../shared/constants';
 import type {
+  EsConnectionHealthResult,
   EsConnectionSummary,
   EsDataViewRecord,
   EsFieldCapability,
@@ -113,6 +114,11 @@ export class ElasticReportService {
 
   async listConnections(): Promise<EsConnectionSummary[]> {
     return this.connections.listConnections();
+  }
+
+  async testConnection(dataSourceKey: string, indexPattern = '*'): Promise<EsConnectionHealthResult> {
+    const client = await this.connections.getClient(dataSourceKey);
+    return client.testConnection(indexPattern);
   }
 
   async listAvailableRoles(): Promise<RoleSummary[]> {

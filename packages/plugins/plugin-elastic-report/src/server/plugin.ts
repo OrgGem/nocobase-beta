@@ -110,7 +110,7 @@ export class PluginElasticReportServer extends Plugin {
     this.exportService = new ReportExportService(this.connectionService, this.reportService);
     this.toolsCatalog = createElasticReportToolCatalog(this.app, this.reportService);
     this.mcpServer = new ElasticReportMcpServer({
-      version: this.options?.version || '0.5.0',
+      version: this.options?.version || '0.7.0',
       tools: this.toolsCatalog,
       logger: this.app.logger,
     });
@@ -171,6 +171,23 @@ export class PluginElasticReportServer extends Plugin {
         listConnections: async (ctx: Context, next: Next) => {
           assertCanManageReports(this.app, ctx);
           ctx.body = await this.reportService.listConnections();
+          await next();
+        },
+
+        testConnection: async (ctx: Context, next: Next) => {
+          assertCanManageReports(this.app, ctx);
+          const payload = getActionPayload(ctx);
+          const dataSourceKey = typeof payload.dataSourceKey === 'string' ? payload.dataSourceKey.trim() : '';
+          if (!dataSourceKey) {
+            ctx.throw(400, 'dataSourceKey is required');
+          }
+          const indexPattern =
+            typeof payload.indexPattern === 'string' && payload.indexPattern.trim() ? payload.indexPattern.trim() : '*';
+          try {
+            ctx.body = await this.reportService.testConnection(dataSourceKey, indexPattern);
+          } catch (error) {
+            ctx.throw(400, error instanceof Error ? error.message : String(error));
+          }
           await next();
         },
 

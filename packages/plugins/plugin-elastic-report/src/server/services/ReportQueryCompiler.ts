@@ -1195,11 +1195,13 @@ export function compileSearchRequest(options: CompileSearchOptions): {
           },
         };
       });
-      const hasTieBreaker = requestedSorts.some((s) => s.field === '_id' || s.field === '_shard_doc');
+      const hasTieBreaker = requestedSorts.some(
+        (s) => s.field === '_id' || s.field === '_shard_doc' || s.field === '_doc',
+      );
       const legacyCursorMatchesUserSortOnly =
         searchAfter !== undefined && searchAfter.length === requestedSorts.length && !hasTieBreaker;
       if (!hasTieBreaker && !legacyCursorMatchesUserSortOnly) {
-        const tieBreakerField = options.usePit ? '_shard_doc' : '_id';
+        const tieBreakerField = options.usePit ? '_shard_doc' : '_doc';
         sortClauses.push({ [tieBreakerField]: { order: 'asc' } });
       }
       body.sort = sortClauses;

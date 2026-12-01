@@ -9,6 +9,7 @@
 
 import { DATA_VIEWS_COLLECTION, REPORTS_COLLECTION, SERVICE_RESOURCE } from '../shared/constants';
 import type {
+  EsConnectionHealthResult,
   EsConnectionSummary,
   EsDataViewRecord,
   EsFieldCapability,
@@ -64,6 +65,19 @@ export async function fetchEsConnections(api: ApiClientLike): Promise<EsConnecti
   });
   const data = unwrapApiData<unknown>(res);
   return Array.isArray(data) ? (data as EsConnectionSummary[]) : [];
+}
+
+export async function testEsConnection(
+  api: ApiClientLike,
+  dataSourceKey: string,
+  indexPattern = '*',
+): Promise<EsConnectionHealthResult> {
+  const res = await api.request({
+    url: `${SERVICE_RESOURCE}:testConnection`,
+    method: 'post',
+    data: { dataSourceKey, indexPattern },
+  });
+  return unwrapApiData<EsConnectionHealthResult>(res);
 }
 
 export async function fetchAvailableRoles(api: ApiClientLike): Promise<RoleSummary[]> {

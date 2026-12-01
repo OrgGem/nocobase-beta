@@ -10,6 +10,7 @@
 import { describe, expect, it } from 'vitest';
 import { HIGHLIGHT_POST_TAG, HIGHLIGHT_PRE_TAG } from '../../shared/constants';
 import type { EsFieldCapability } from '../../shared/types';
+import { buildEsClientOptions, inferConnectionModes } from '../services/ElasticsearchConnectionService';
 import { escapeCsvCell } from '../services/ReportExportService';
 import {
   KqlSyntaxError,
@@ -97,7 +98,7 @@ describe('ReportQueryCompiler', () => {
     expect(body.size).toBe(25);
     expect(body.sort).toEqual([
       { 'service.keyword': { order: 'asc', unmapped_type: 'keyword' } },
-      { _id: { order: 'asc' } },
+      { _doc: { order: 'asc' } },
     ]);
     expect(body.query).toEqual({
       bool: {
@@ -587,5 +588,33 @@ describe('ReportQueryCompiler', () => {
     expect(evaluateThreshold(15, 'gte', 10)).toBe(true);
     expect(evaluateThreshold(5, 'gte', 10)).toBe(false);
     expect(evaluateThreshold(null, 'gt', 0)).toBe(false);
+  });
+
+  it('synchronizes ES 8.x connection options (CA fingerprint, PEM, Bearer token, Cloud ID) in ElasticsearchConnectionService', () => {
+    const fp = 'AA:BB:' + '11'.repeat(30);
+    const opts = buildEsClientOptions({
+      nodes: 'https://es8-node:9200',
+      authMode: 'bearer',
+      bearerToken: 'aae_token_xyz',
+      tlsMode: 'caFingerprint',
+      caFingerprint: fp,
+      requestTimeoutMs: 25000,
+      maxRetries: 4,
+      compression: true,
+    });
+    expect(opts).toMatchObject({
+      nodes: ['https://es8-node:9200'],
+      auth: { bearer: 'aae_token_xyz' },
+      caFingerprint: 'aabb' + '11'.repeat(30),
+      tls: { rejectUnauthorized: false },
+      requestTimeout: 25000,
+      maxRetries: 4,
+      compression: true,
+    });
+    expect(inferConnectionModes({ hasApiKey: true, hasCaCert: true })).toEqual({
+      endpointMode: 'nodes',
+      authMode: 'apiKey',
+      tlsMode: 'caCert',
+    });
   });
 });

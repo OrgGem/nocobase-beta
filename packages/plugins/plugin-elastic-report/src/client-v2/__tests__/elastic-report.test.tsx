@@ -369,7 +369,7 @@ describe('plugin-elastic-report client-v2', () => {
       );
     });
 
-    const searchInput = screen.getByRole('textbox', { name: 'KQL / Search Query' }) as HTMLInputElement;
+    const searchInput = screen.getByRole('combobox', { name: 'KQL / Search Query' }) as HTMLInputElement;
     expect(searchInput.value).toBe('status >= 400');
 
     await act(async () => {
@@ -595,7 +595,7 @@ describe('plugin-elastic-report client-v2', () => {
     });
 
     // Global KQL from ElasticFilterBar propagates via DashboardFilterBus to ElasticReportBlock
-    const kqlInputs = screen.getAllByRole('textbox', { name: 'KQL / Search Query' });
+    const kqlInputs = screen.getAllByRole('combobox', { name: 'KQL / Search Query' });
     await act(async () => {
       await user.type(kqlInputs[0], 'status >= 500');
       await user.click(screen.getByRole('button', { name: 'Apply' }));
@@ -634,5 +634,158 @@ describe('plugin-elastic-report client-v2', () => {
       );
     });
     expect(screen.getByText(/service eq payments/)).toBeTruthy();
+  });
+
+  it('provides guided KQL autocomplete for fields, operators, live Elasticsearch top values, and Enter-to-submit', async () => {
+    const user = userEvent.setup();
+
+    mocks.request.mockImplementation(async (cfg: { url: string; data?: Record<string, unknown> }) => {
+      if (cfg.url === 'esReportService:getReportMeta') {
+        return {
+          data: {
+            data: {
+              report: {
+                id: 30,
+                title: 'Guided Search Report',
+                dataViewId: 1,
+                visualization: 'table',
+                published: true,
+                spec: {
+                  visualization: 'table',
+                  columns: ['@timestamp', 'service', 'status'],
+                  allowInteractiveControls: true,
+                },
+              },
+              dataView: {
+                id: 1,
+                title: 'Logs',
+                dataSourceKey: 'es_main',
+                indexPattern: 'logs-*',
+                timeField: '@timestamp',
+              },
+              fields: [
+                { name: '@timestamp', type: 'date', searchable: true, aggregatable: true },
+                { name: 'service', type: 'keyword', searchable: true, aggregatable: true },
+                { name: 'status', type: 'integer', searchable: true, aggregatable: true },
+              ],
+            },
+          },
+        };
+      }
+      if (cfg.url === 'esReportService:inspectTopValues') {
+        return {
+          data: {
+            data: {
+              field: cfg.data?.field,
+              resolvedField: cfg.data?.field,
+              totalDocs: 50,
+              buckets:
+                cfg.data?.field === 'service'
+                  ? [
+                      { value: 'gateway', count: 32, percentage: 64 },
+                      { value: 'billing-api', count: 18, percentage: 36 },
+                    ]
+                  : [{ value: '500', count: 20, percentage: 40 }],
+            },
+          },
+        };
+      }
+      if (cfg.url === 'esReportService:runReport') {
+        return {
+          data: {
+            data: {
+              report: {
+                id: 30,
+                title: 'Guided Search Report',
+                dataViewId: 1,
+                visualization: 'table',
+                published: true,
+                spec: {
+                  visualization: 'table',
+                  columns: ['@timestamp', 'service', 'status'],
+                  allowInteractiveControls: true,
+                },
+              },
+              dataView: {
+                id: 1,
+                title: 'Logs',
+                dataSourceKey: 'es_main',
+                indexPattern: 'logs-*',
+                timeField: '@timestamp',
+              },
+              result: {
+                total: 1,
+                totalRelation: 'eq',
+                tookMs: 2,
+                visualization: 'table',
+                columns: ['@timestamp', 'service', 'status'],
+                rows: [],
+                series: [],
+                histogram: [],
+                metricValue: null,
+                metricLabel: 'Count',
+                compiledDsl: { query: { match_all: {} } },
+              },
+            },
+          },
+        };
+      }
+      return { data: { data: [] } };
+    });
+
+    await act(async () => {
+      renderWithoutMotion(<ElasticReportBlock reportId={30} showToolbar={true} />);
+    });
+
+    const kqlCombo = await screen.findByRole('combobox', { name: 'KQL / Search Query' });
+
+    // 1. Focus empty search input -> field suggestions appear
+    await act(async () => {
+      await user.click(kqlCombo);
+    });
+    const serviceFieldOpt = await screen.findByRole('option', { name: /service/i });
+
+    // 2. Click `service` -> inserts `service: ` and automatically loads live top values from Elasticsearch
+    await act(async () => {
+      await user.click(serviceFieldOpt);
+    });
+    expect((kqlCombo as HTMLInputElement).value).toBe('service: ');
+
+    const gatewayValOpt = await screen.findByRole('option', { name: /"gateway"/i });
+    expect(mocks.request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: 'esReportService:inspectTopValues',
+        data: expect.objectContaining({
+          reportId: 30,
+          field: 'service',
+          overrides: expect.objectContaining({
+            query: '',
+          }),
+        }),
+      }),
+    );
+    await act(async () => {
+      await user.click(gatewayValOpt);
+    });
+    expect((kqlCombo as HTMLInputElement).value).toBe('service: "gateway" ');
+
+    // 3. Press Enter directly without highlighting another option -> executes the search immediately
+    await act(async () => {
+      await user.keyboard('{Enter}');
+    });
+
+    await waitFor(() => {
+      expect(mocks.request).toHaveBeenCalledWith(
+        expect.objectContaining({
+          url: 'esReportService:runReport',
+          data: expect.objectContaining({
+            reportId: 30,
+            overrides: expect.objectContaining({
+              query: 'service: "gateway"',
+            }),
+          }),
+        }),
+      );
+    });
   });
 });

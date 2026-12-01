@@ -46,6 +46,7 @@ import type {
   BucketAggType,
   CalendarIntervalOption,
   ChartStackMode,
+  EsConnectionHealthResult,
   EsConnectionSummary,
   EsDataViewRecord,
   EsFieldCapability,
@@ -78,9 +79,11 @@ import {
   removeDataView,
   removeReport,
   saveDataView,
+  testEsConnection,
   type ApiClientLike,
   type McpInfoPayload,
 } from '../api';
+import { ElasticKqlInput } from '../components/ElasticKqlInput';
 import { ElasticReportRenderer } from '../components/ElasticReportRenderer';
 import { useT } from '../locale';
 
@@ -249,6 +252,8 @@ export const ElasticReportManager: React.FC = () => {
   const [dvSaving, setDvSaving] = useState(false);
   const [matchedIndices, setMatchedIndices] = useState<string[]>([]);
   const [loadingIndices, setLoadingIndices] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [connHealth, setConnHealth] = useState<EsConnectionHealthResult | null>(null);
   const [dvForm] = Form.useForm<DataViewFormValues>();
 
   // Report Studio drawer state
@@ -340,6 +345,7 @@ export const ElasticReportManager: React.FC = () => {
   const openNewDataViewModal = () => {
     setEditingDataView(null);
     setMatchedIndices([]);
+    setConnHealth(null);
     dvForm.resetFields();
     dvForm.setFieldsValue({
       dataSourceKey: connections[0]?.key,
@@ -353,6 +359,7 @@ export const ElasticReportManager: React.FC = () => {
   const openEditDataViewModal = (record: EsDataViewRecord) => {
     setEditingDataView(record);
     setMatchedIndices([]);
+    setConnHealth(null);
     dvForm.setFieldsValue({
       title: record.title,
       dataSourceKey: record.dataSourceKey,
@@ -376,6 +383,23 @@ export const ElasticReportManager: React.FC = () => {
       message.error(err instanceof Error ? err.message : String(err));
     } finally {
       setLoadingIndices(false);
+    }
+  };
+
+  const handleTestDvConnection = async () => {
+    const dsKey = dvForm.getFieldValue('dataSourceKey');
+    const pattern = dvForm.getFieldValue('indexPattern') || '*';
+    if (!dsKey) return;
+    setTestingConn(true);
+    setConnHealth(null);
+    try {
+      const res = await testEsConnection(api, dsKey, pattern);
+      setConnHealth(res);
+      message.success(t('Connection verified'));
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingConn(false);
     }
   };
 
@@ -828,14 +852,48 @@ export const ElasticReportManager: React.FC = () => {
           <Form.Item name="title" label={t('Title')} rules={[{ required: true }]}>
             <Input placeholder="Application Logs" />
           </Form.Item>
-          <Form.Item name="dataSourceKey" label={t('Data Source (Elasticsearch)')} rules={[{ required: true }]}>
+          <Form.Item
+            name="dataSourceKey"
+            label={t('Data Source (Elasticsearch)')}
+            rules={[{ required: true }]}
+            extra={t(
+              'Configure Elasticsearch 8.x TLS, CA Fingerprint, API Key, or Bearer Token in Data Source Manager',
+            )}
+          >
             <Select
-              options={connections.map((c) => ({
-                label: `${c.displayName} (${c.key})`,
-                value: c.key,
-              }))}
+              onChange={() => setConnHealth(null)}
+              options={connections.map((c) => {
+                const badgeParts = [
+                  c.endpointMode === 'cloud' ? 'Cloud' : 'Nodes',
+                  c.authMode && c.authMode !== 'none' ? c.authMode : undefined,
+                  c.tlsMode === 'caFingerprint'
+                    ? 'CA-FP'
+                    : c.tlsMode === 'caCert'
+                      ? 'CA-PEM'
+                      : c.tlsMode === 'skip'
+                        ? 'No-TLS-Verify'
+                        : undefined,
+                ].filter(Boolean);
+                return {
+                  label: `${c.displayName} (${c.key})${badgeParts.length ? ` · [${badgeParts.join(' / ')}]` : ''}`,
+                  value: c.key,
+                };
+              })}
             />
           </Form.Item>
+          <div style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <Button size="small" loading={testingConn} onClick={handleTestDvConnection}>
+              {t('Test Connection')}
+            </Button>
+            {connHealth?.ok && (
+              <Tag color="success">
+                {t('Connection verified')}
+                {connHealth.clusterName ? `: ${connHealth.clusterName}` : ''}
+                {connHealth.version ? ` (v${connHealth.version})` : ''}
+                {connHealth.limitedPrivileges ? ` · ${t('Index-scoped role')}` : ''}
+              </Tag>
+            )}
+          </div>
           <Form.Item name="indexPattern" label={t('Index Pattern')} rules={[{ required: true }]}>
             <Space.Compact style={{ width: '100%' }}>
               <Input placeholder="logs-*" />
@@ -924,7 +982,25 @@ export const ElasticReportManager: React.FC = () => {
           <Row gutter={16}>
             <Col xs={24} md={10}>
               <Form.Item name="query" label={t('KQL / Search Query')}>
-                <Input placeholder={t('Search KQL, e.g. status >= 500 AND service: "api"')} />
+                <ElasticKqlInput
+                  placeholder={t('Search KQL, e.g. status >= 500 AND service: "api"')}
+                  fields={studioFields}
+                  sampleRows={previewResult?.rows}
+                  style={{ width: '100%' }}
+                  onInspectTopValues={
+                    watchedDataViewId !== undefined && watchedDataViewId !== null
+                      ? (field) =>
+                          fetchFieldTopValues(api, {
+                            dataViewId: watchedDataViewId,
+                            field,
+                            size: 12,
+                          })
+                      : undefined
+                  }
+                  onSubmit={() => {
+                    handleRunStudioPreview();
+                  }}
+                />
               </Form.Item>
             </Col>
             <Col xs={12} md={5}>
