@@ -2,8 +2,8 @@
 
 import { Application, Plugin } from '@nocobase/client-v2';
 import PluginDataSourceManagerClientV2 from '@nocobase/plugin-data-source-manager/client-v2';
-import React from 'react';
 import { ElasticsearchDeleteCollection } from './ElasticsearchDeleteCollection';
+import { ElasticsearchSettingsForm } from './ElasticsearchSettingsForm';
 
 export class PluginDataSourceElasticsearchClient extends Plugin<Record<string, never>, Application> {
   async load() {
@@ -11,7 +11,7 @@ export class PluginDataSourceElasticsearchClient extends Plugin<Record<string, n
     if (manager) {
       manager.registerType('elasticsearch', {
         label: 'Elasticsearch',
-        SettingsForm: React.lazy(() => import('./ElasticsearchSettingsForm')),
+        SettingsForm: ElasticsearchSettingsForm,
         disableTestConnection: false,
         allowCollectionDeletion: true,
         DeleteCollection: ElasticsearchDeleteCollection,

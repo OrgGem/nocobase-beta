@@ -7,6 +7,8 @@ import {
   ElasticsearchDataSource,
   getElasticsearchConnectionOptions,
   normalizeElasticsearchCollectionNames,
+  resolveAuthMode,
+  resolveTlsMode,
 } from './data-source/ElasticsearchDataSource';
 import type { ElasticsearchDataSourceOptions } from './data-source/ElasticsearchDataSource';
 
@@ -50,8 +52,48 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function normalizeSubmittedOptions(values: DataSourceValues): ElasticsearchDataSourceOptions {
-  const options = getElasticsearchConnectionOptions(values.options || {});
+function hasNonEmptyString(val: unknown): val is string {
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
+export function mergeStoredElasticsearchSecrets(
+  existingRaw: ElasticsearchDataSourceOptions | undefined,
+  incoming: ElasticsearchDataSourceOptions,
+): ElasticsearchDataSourceOptions {
+  const merged: ElasticsearchDataSourceOptions = { ...incoming };
+  delete merged.hasPassword;
+  delete merged.hasApiKey;
+  delete merged.hasBearerToken;
+  delete merged.hasCaCert;
+
+  if (existingRaw) {
+    const authMode = resolveAuthMode(merged);
+    if (authMode === 'basic' && !hasNonEmptyString(merged.password) && hasNonEmptyString(existingRaw.password)) {
+      merged.password = existingRaw.password;
+    }
+    if (authMode === 'apiKey' && !hasNonEmptyString(merged.apiKey) && hasNonEmptyString(existingRaw.apiKey)) {
+      merged.apiKey = existingRaw.apiKey;
+    }
+    if (authMode === 'bearer' && !hasNonEmptyString(merged.bearerToken) && hasNonEmptyString(existingRaw.bearerToken)) {
+      merged.bearerToken = existingRaw.bearerToken;
+    }
+
+    const tlsMode = resolveTlsMode(merged);
+    if (tlsMode === 'caCert' && !hasNonEmptyString(merged.caCert) && hasNonEmptyString(existingRaw.caCert)) {
+      merged.caCert = existingRaw.caCert;
+    }
+  }
+
+  merged.rejectUnauthorized = resolveTlsMode(merged) !== 'skip';
+  return merged;
+}
+
+function normalizeSubmittedOptions(
+  values: DataSourceValues,
+  existingOptions?: ElasticsearchDataSourceOptions,
+): ElasticsearchDataSourceOptions {
+  const rawOptions = getElasticsearchConnectionOptions(values.options || {});
+  const options = mergeStoredElasticsearchSecrets(existingOptions, rawOptions);
   const addAllCollections =
     typeof values.addAllCollections === 'boolean' ? values.addAllCollections : options.addAllCollections !== false;
 
@@ -82,8 +124,17 @@ export class PluginDataSourceElasticsearchServer extends Plugin {
       actions: {
         testConnection: async (resourceContext, next) => {
           const ctx = resourceContext as ActionContext;
-          const payload = (ctx.action?.params?.values || ctx.request.body || {}) as ElasticsearchDataSourceOptions;
-          const connectionOptions = getElasticsearchConnectionOptions(payload);
+          const payload = (ctx.action?.params?.values || ctx.request.body || {}) as ElasticsearchDataSourceOptions & {
+            key?: string;
+          };
+          const existingOpts = await this.readExistingOptions(
+            ctx,
+            typeof payload.key === 'string' ? payload.key : undefined,
+          );
+          const connectionOptions = mergeStoredElasticsearchSecrets(
+            existingOpts,
+            getElasticsearchConnectionOptions(payload),
+          );
 
           try {
             await ElasticsearchDataSource.testConnection(connectionOptions);
@@ -96,8 +147,17 @@ export class PluginDataSourceElasticsearchServer extends Plugin {
         },
         readIndices: async (resourceContext, next) => {
           const ctx = resourceContext as ActionContext;
-          const payload = (ctx.action?.params?.values || ctx.request.body || {}) as ElasticsearchDataSourceOptions;
-          const connectionOptions = getElasticsearchConnectionOptions(payload);
+          const payload = (ctx.action?.params?.values || ctx.request.body || {}) as ElasticsearchDataSourceOptions & {
+            key?: string;
+          };
+          const existingOpts = await this.readExistingOptions(
+            ctx,
+            typeof payload.key === 'string' ? payload.key : undefined,
+          );
+          const connectionOptions = mergeStoredElasticsearchSecrets(
+            existingOpts,
+            getElasticsearchConnectionOptions(payload),
+          );
 
           try {
             ctx.body = await ElasticsearchDataSource.readIndices(connectionOptions);
@@ -135,7 +195,9 @@ export class PluginDataSourceElasticsearchServer extends Plugin {
         return;
       }
 
-      const options = normalizeSubmittedOptions(values);
+      const existingOptions =
+        actionName === 'update' ? await this.readExistingOptions(ctx, params?.filterByTk) : undefined;
+      const options = normalizeSubmittedOptions(values, existingOptions);
       values.options = options;
       delete values.collections;
       delete values.addAllCollections;
@@ -221,6 +283,26 @@ export class PluginDataSourceElasticsearchServer extends Plugin {
       name: 'pm.data-source-manager.elasticsearch',
       actions: ['external-elasticsearch:*'],
     });
+  }
+
+  private async readExistingOptions(
+    ctx: ActionContext,
+    filterByTk?: string,
+  ): Promise<ElasticsearchDataSourceOptions | undefined> {
+    if (!filterByTk) {
+      return undefined;
+    }
+
+    try {
+      const dataSourcesRepo = ctx.db.getRepository('dataSources');
+      const model = await dataSourcesRepo.findByTargetKey?.(filterByTk);
+      if (model?.get('type') !== 'elasticsearch') {
+        return undefined;
+      }
+      return getElasticsearchConnectionOptions(model.get('options'));
+    } catch {
+      return undefined;
+    }
   }
 
   private async isElasticsearchDataSource(ctx: ActionContext, filterByTk?: string): Promise<boolean> {
