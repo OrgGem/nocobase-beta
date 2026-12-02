@@ -112,6 +112,7 @@ jobs:
       BUILD_SHA: ${{ matrix.ref }}
       VERSION_CONFLICT: ${{ matrix.error }}
       DRY_RUN: ${{ inputs.dry_run || false }}
+      ONNXRUNTIME_NODE_INSTALL_CUDA: 'skip'
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
       PUPPETEER_SKIP_DOWNLOAD: 'true'
     steps:
