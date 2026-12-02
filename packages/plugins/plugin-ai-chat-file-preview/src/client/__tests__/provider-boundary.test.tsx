@@ -296,6 +296,10 @@ describe('AI Chat File Preview v1 provider contract', () => {
 
     fireEvent.click(card);
     expect(await screen.findByText(payloadText)).toBeTruthy();
+    const previewDialog = screen.getByRole('dialog');
+    expect(previewDialog.style.width).toBe('90%');
+    expect(previewDialog.style.maxWidth).toBe('calc(100% - 32px)');
+    expect(previewDialog.closest('.ant-modal-wrap')?.classList.contains('nb-auth-file-preview-modal-wrap')).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toBe('/api/filePreviewAuth:streamDocument?collection=aiFiles&id=77');
 

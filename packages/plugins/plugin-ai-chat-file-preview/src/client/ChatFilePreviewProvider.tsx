@@ -160,6 +160,9 @@ const ChatFilePreviewInner: React.FC = () => {
       a.ai-attachment-link {
         display: inline-flex;
         align-items: center;
+        max-width: 100%;
+        box-sizing: border-box;
+        overflow-wrap: anywhere;
         padding: 8px 12px;
         margin: 4px;
         border: 1px solid #d9d9d9;
