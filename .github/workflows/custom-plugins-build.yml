@@ -92,9 +92,9 @@ jobs:
 
   build:
     needs: select
-    if: needs.select.outputs.count != '0' && inputs.dry_run != true
+    if: needs.select.outputs.count != '0'
     name: ${{ matrix.plugin }} @ ${{ matrix.version }}
-    runs-on: windows-2022
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: write
@@ -111,6 +111,7 @@ jobs:
       PLUGIN_TAG: ${{ matrix.tag }}
       BUILD_SHA: ${{ matrix.ref }}
       VERSION_CONFLICT: ${{ matrix.error }}
+      DRY_RUN: ${{ inputs.dry_run || false }}
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
       PUPPETEER_SKIP_DOWNLOAD: 'true'
     steps:
@@ -124,6 +125,11 @@ jobs:
         with:
           script: |
             if (process.env.VERSION_CONFLICT) throw new Error(process.env.VERSION_CONFLICT);
+            if (process.env.DRY_RUN === 'true') {
+              await core.summary.addRaw(`Dry run: building and verifying ${process.env.PLUGIN_TAG} without publishing a release.\n`).write();
+              core.setOutput('build', 'true');
+              return;
+            }
             let release;
             try {
               release = (await github.rest.repos.getReleaseByTag({...context.repo, tag: process.env.PLUGIN_TAG})).data;
@@ -152,9 +158,19 @@ jobs:
         if: steps.release.outputs.build == 'true'
         shell: pwsh
         run: |
-          npm install --global yarn@1.22.22
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          yarn install --frozen-lockfile --network-timeout 600000
+          if ($IsLinux -and !(Get-Command powershell -ErrorAction SilentlyContinue)) {
+            $pwsh = (Get-Command pwsh).Source
+            $shimDir = Join-Path $env:RUNNER_TEMP 'pwsh-shim'
+            New-Item -ItemType Directory -Force $shimDir | Out-Null
+            New-Item -ItemType SymbolicLink -Path (Join-Path $shimDir 'powershell') -Target $pwsh -Force | Out-Null
+            $shimDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+          $yarnVersion = (yarn --version 2>$null | Select-Object -First 1)
+          if ($yarnVersion -ne '1.22.22') {
+            npm install --global yarn@1.22.22
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          yarn install --frozen-lockfile --prefer-offline --network-timeout 600000
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build Git Manager prerequisite
         if: steps.release.outputs.build == 'true' && matrix.plugin == 'plugin-workflow-git-review'
@@ -238,7 +254,7 @@ jobs:
           path: plugin-artifact/*
           if-no-files-found: error
       - name: Publish versioned plugin release
-        if: steps.release.outputs.build == 'true'
+        if: steps.release.outputs.build == 'true' && inputs.dry_run != true
         uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.CUSTOM_PLUGINS_RELEASE_TOKEN || github.token }}
