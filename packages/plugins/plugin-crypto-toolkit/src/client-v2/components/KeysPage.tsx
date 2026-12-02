@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Button, Popconfirm, Space, Table, Tag, message } from 'antd';
 import {
   DeleteOutlined,
@@ -6,6 +15,7 @@ import {
   KeyOutlined,
   PlusOutlined,
   ReloadOutlined,
+  SyncOutlined,
 } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
 import React, { useCallback, useEffect, useState } from 'react';
@@ -19,6 +29,10 @@ import { KeyImportModal, type KeyImportFormValues } from './KeyImportModal';
 interface CryptoKeyRow {
   id: number;
   name: string;
+  kid?: string;
+  keyGroup?: string;
+  version?: number;
+  lifecycleState?: 'active' | 'decrypt-verify-only' | 'retired' | 'revoked' | string;
   displayName?: string;
   kind: string;
   direction: 'own' | 'partner';
@@ -26,19 +40,37 @@ interface CryptoKeyRow {
   fingerprint: string;
   publicFormat: 'pem' | 'openpgp' | 'openssh' | string;
   publicMaterial: string;
+  secretBackend?: string;
   privateEnvVar?: string | null;
+  vaultSecretKey?: string | null;
   enabled: boolean;
   createdAt: string;
   notes?: string;
 }
 
 const KIND_LABEL: Record<string, string> = {
+  'x25519-mlkem768': 'HPKE (X25519 + ML-KEM-768)',
+  x25519: 'X25519',
+  ed25519: 'Ed25519',
+  'ecdsa-p256': 'ECDSA P-256',
+  'ecdsa-p384': 'ECDSA P-384',
+  mldsa65: 'ML-DSA-65 (PQC)',
+  'ed25519-mldsa65': 'Ed25519 + ML-DSA-65 (PQC)',
+  'aes-256': 'AES-256-GCM',
+  'chacha20-poly1305': 'ChaCha20-Poly1305',
+  'rsa-4096': 'RSA-4096',
+  'rsa-3072': 'RSA-3072',
   'pgp-rsa4096': 'PGP (RSA-4096)',
   'pgp-curve25519': 'PGP (Curve25519)',
-  'rsa-4096': 'RSA-4096',
-  ed25519: 'Ed25519',
   'ssh-ed25519': 'SSH (Ed25519)',
-  'ssh-rsa': 'SSH (RSA)',
+  'ssh-rsa': 'SSH (RSA-4096)',
+};
+
+const STATE_COLORS: Record<string, string> = {
+  active: 'green',
+  'decrypt-verify-only': 'gold',
+  retired: 'default',
+  revoked: 'red',
 };
 
 export const KeysPage: React.FC = () => {
@@ -113,6 +145,24 @@ export const KeysPage: React.FC = () => {
     }
   };
 
+  const onRotate = async (record: CryptoKeyRow) => {
+    try {
+      const res = await api.request({
+        url: 'cryptoKeys:rotate',
+        method: 'post',
+        params: { filterByTk: record.id },
+      });
+      const data = (res?.data?.data ?? res?.data) as GeneratedKeyResult;
+      if (data?.privateMaterial) {
+        setGenerated(data);
+      }
+      message.success(t('Key rotated') as string);
+      load();
+    } catch (err) {
+      message.error(getErrorMessage(err, t('Failed to rotate key') as string));
+    }
+  };
+
   const onDelete = async (id: number) => {
     try {
       await api.request({ url: 'cryptoKeys:destroy', method: 'post', params: { filterByTk: id } });
@@ -142,15 +192,21 @@ export const KeysPage: React.FC = () => {
         loading={loading}
         dataSource={rows}
         pagination={{ pageSize: 20, showSizeChanger: false }}
-        scroll={{ x: 1500 }}
+        scroll={{ x: 1750 }}
         columns={[
-          { title: t('Name'), dataIndex: 'name', width: 200 },
-          { title: t('Display name'), dataIndex: 'displayName', width: 200, ellipsis: true },
+          { title: t('Name'), dataIndex: 'name', width: 190 },
+          {
+            title: t('Key ID (kid)'),
+            dataIndex: 'kid',
+            width: 190,
+            render: (v?: string) =>
+              v ? <code style={{ fontSize: 12 }}>{v}</code> : <span style={{ color: '#999' }}>—</span>,
+          },
           {
             title: t('Kind'),
             dataIndex: 'kind',
-            width: 160,
-            render: (v: string) => <Tag>{KIND_LABEL[v] ?? v}</Tag>,
+            width: 210,
+            render: (v: string) => <Tag color={v.includes('ml') ? 'purple' : 'blue'}>{KIND_LABEL[v] ?? v}</Tag>,
           },
           {
             title: t('Direction'),
@@ -166,7 +222,22 @@ export const KeysPage: React.FC = () => {
             width: 100,
             render: (v: string) => {
               const map: Record<string, string> = { encrypt: t('Encrypt'), sign: t('Sign'), both: t('Both') };
-              return <Tag>{map[v] ?? v}</Tag>;
+              return <Tag color={v === 'both' ? 'orange' : 'default'}>{map[v] ?? v}</Tag>;
+            },
+          },
+          {
+            title: t('Lifecycle'),
+            dataIndex: 'lifecycleState',
+            width: 160,
+            render: (v?: string, record?: CryptoKeyRow) => {
+              const state = v || 'active';
+              const ver = record?.version ?? 1;
+              return (
+                <Space size={4}>
+                  <Tag color={STATE_COLORS[state] ?? 'default'}>{state}</Tag>
+                  <Tag>{`v${ver}`}</Tag>
+                </Space>
+              );
             },
           },
           {
@@ -176,30 +247,47 @@ export const KeysPage: React.FC = () => {
             render: (v: string) => <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{v}</span>,
           },
           {
-            title: t('Format'),
-            dataIndex: 'publicFormat',
-            width: 100,
-            render: (v: string) => <Tag color="cyan">{v}</Tag>,
-          },
-          {
-            title: t('Private env var'),
+            title: t('Secret reference'),
             dataIndex: 'privateEnvVar',
-            width: 200,
-            render: (v: string | null) =>
-              v ? <code style={{ fontSize: 12 }}>{`{{$env.${v}}}`}</code> : <span style={{ color: '#bbb' }}>—</span>,
+            width: 220,
+            render: (v: string | null | undefined, record) => {
+              if (record.secretBackend === 'hashicorp-vault' && record.vaultSecretKey) {
+                return <code style={{ fontSize: 12 }}>{`vault:${record.vaultSecretKey}`}</code>;
+              }
+              return v ? (
+                <code style={{ fontSize: 12 }}>{`{{$env.${v}}}`}</code>
+              ) : (
+                <span style={{ color: '#bbb' }}>—</span>
+              );
+            },
           },
-          { title: t('Created at'), dataIndex: 'createdAt', width: 180 },
+          { title: t('Created at'), dataIndex: 'createdAt', width: 170 },
           {
             title: t('Actions'),
-            width: 200,
+            width: 220,
             render: (_: unknown, record) => (
               <Space>
                 <Button
                   size="small"
                   icon={<DownloadOutlined />}
                   onClick={() => setExportRec(record)}
-                  title={t('Export') as string}
+                  aria-label={`${t('Export')} ${record.name}`}
                 />
+                {record.direction === 'own' && (record.lifecycleState ?? 'active') === 'active' && (
+                  <Popconfirm
+                    title={t('Rotate this key?') as string}
+                    description={
+                      t(
+                        'Mints a new active version in the same key group and keeps the current key in decrypt-verify-only state.',
+                      ) as string
+                    }
+                    onConfirm={() => onRotate(record)}
+                    okText={t('Yes') as string}
+                    cancelText={t('No') as string}
+                  >
+                    <Button size="small" icon={<SyncOutlined />} aria-label={`${t('Rotate')} ${record.name}`} />
+                  </Popconfirm>
+                )}
                 <Popconfirm
                   title={t('Delete this key?') as string}
                   description={t('This will also delete the associated environment variables.') as string}
@@ -207,7 +295,7 @@ export const KeysPage: React.FC = () => {
                   okText={t('Yes') as string}
                   cancelText={t('No') as string}
                 >
-                  <Button size="small" danger icon={<DeleteOutlined />} />
+                  <Button size="small" danger icon={<DeleteOutlined />} aria-label={`${t('Delete')} ${record.name}`} />
                 </Popconfirm>
               </Space>
             ),
@@ -235,7 +323,7 @@ export const KeysPage: React.FC = () => {
 
       {rows.length === 0 && !loading && (
         <div style={{ textAlign: 'center', color: '#999', marginTop: 32 }}>
-          <KeyOutlined style={{ fontSize: 32, marginBottom: 8 }} />
+          <KeyOutlined style={{ fontSize: 32, marginBottom: 8 }} aria-hidden="true" />
           <div>{t('No keys yet — generate or import one to get started')}</div>
         </div>
       )}

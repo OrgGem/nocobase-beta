@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { createPrivateKey, createPublicKey, KeyObject, X509Certificate } from 'crypto';
 // openpgp and sshpk are loaded lazily inside detectFromText/detectFromBinary so that
 // importing this module does not eagerly evaluate heavy crypto bundles (openpgp v5
@@ -5,6 +14,7 @@ import { createPrivateKey, createPublicKey, KeyObject, X509Certificate } from 'c
 import type * as openpgp from 'openpgp';
 import type * as sshpk from 'sshpk';
 import { loadOpenpgp, loadSshpk } from './lazy-loaders';
+import { decodePqcArmor, validateAndFingerprintPqcPublic } from './pqc-hybrid';
 
 export type DetectedFormat = 'pem' | 'der' | 'pgp-armored' | 'pgp-binary' | 'openssh';
 
@@ -111,6 +121,26 @@ async function detectFromText(text: string): Promise<DetectedKeyMaterial | undef
 
   if (/-----BEGIN ENCRYPTED PRIVATE KEY-----/.test(trimmed)) {
     return { format: 'pem', kind: 'private-key', encrypted: true };
+  }
+
+  if (/-----BEGIN (X25519-MLKEM768|ML-DSA-65|ED25519-MLDSA65) PUBLIC KEY-----/.test(trimmed)) {
+    const pqc = validateAndFingerprintPqcPublic(trimmed);
+    return {
+      format: 'pem',
+      kind: 'public-key',
+      algorithm: pqc.kind,
+      canonicalPublic: pqc.canonicalPublic,
+      fingerprint: pqc.fingerprint.replace(/^SHA256:/, ''),
+    };
+  }
+
+  if (/-----BEGIN (X25519-MLKEM768|ML-DSA-65|ED25519-MLDSA65) PRIVATE KEY-----/.test(trimmed)) {
+    const decoded = decodePqcArmor(trimmed);
+    return {
+      format: 'pem',
+      kind: 'private-key',
+      algorithm: decoded.label.replace(/ PRIVATE KEY$/, '').toLowerCase(),
+    };
   }
 
   if (/-----BEGIN( [A-Z0-9]+)? PRIVATE KEY-----/.test(trimmed)) {

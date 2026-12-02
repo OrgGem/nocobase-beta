@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Alert, Select, Space, Table, Tag } from 'antd';
 import React, { useEffect, useState } from 'react';
 import { useApp } from '@nocobase/client-v2';
@@ -93,9 +102,7 @@ export const RecentOperations: React.FC<RecentOperationsProps> = ({ refreshKey =
           ]}
         />
       </Space>
-      {error && (
-        <Alert type='error' message={error} showIcon style={{ marginBottom: 12 }} />
-      )}
+      {error && <Alert type="error" message={error} showIcon style={{ marginBottom: 12 }} />}
       <Table<OperationRow>
         rowKey="id"
         loading={loading}

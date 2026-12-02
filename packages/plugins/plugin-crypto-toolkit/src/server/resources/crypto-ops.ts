@@ -1,19 +1,48 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Application } from '@nocobase/server';
 import type { Handlers, ResourcerContext } from '@nocobase/resourcer';
-import type { Repository } from '@nocobase/database';
+import type { Model, Repository } from '@nocobase/database';
 import {
   aesGcmDecrypt,
   aesGcmEncrypt,
-  privateKeyFromPem,
-  publicKeyFromPem,
+  isNcb2Container,
+  ncb2Decrypt,
+  ncb2Encrypt,
   sha256Hex,
-  signDetached,
-  verifyDetached,
 } from '../services/crypto-core';
 import { createCsr, createSelfSigned, inspectCert } from '../services/cert-service';
+import {
+  ARGON2ID_AUTH_MEMORY_KIB,
+  ARGON2ID_MIN_MEMORY_KIB,
+  type HashAlgorithm,
+  hashHex,
+  hashPasswordArgon2id,
+  verifyPasswordArgon2id,
+} from '../services/kdf-hash';
+import { assertKeyAllowedForOperation, type CryptoKeyKind, resolveSecretMaterial } from '../services/key-lifecycle';
+import {
+  hybridEnvelopeDecrypt,
+  hybridEnvelopeEncrypt,
+  type HybridKemSuite,
+  isNch2Container,
+  isSignedFrame,
+  type ModernSignatureAlgorithm,
+  packSignedFrame,
+  signModernDetached,
+  unpackAndVerifySignedFrame,
+  verifyModernDetached,
+} from '../services/pqc-hybrid';
 import { decryptAndVerify, encryptAndSign, signDetachedPgp, verifyDetachedPgp } from '../services/pgp-service';
+import { openSshPrivateToPem, openSshPublicToPem } from '../services/ssh-key-service';
 import { writeBufferAsAttachment } from '../services/attachment-helper';
-import { createEnvGetter } from '../services/resolve-env';
 import { logOperation } from '../services/operation-logger';
 import type { KeyMaterialInput } from '../services/load-key-material';
 import { CryptoToolkitHttpError } from '../http-error';
@@ -22,65 +51,84 @@ import { unwrapWire } from '../services/gateway-crypto';
 
 const MAX_PAYLOAD_BYTES = 200 * 1024 * 1024; // 200 MB
 
+const SUPPORTED_SIGN_ALGORITHMS: ReadonlySet<string> = new Set([
+  'rsa-pss-sha256',
+  'ed25519',
+  'ecdsa-p256-sha256',
+  'ecdsa-p384-sha384',
+  'ml-dsa-65',
+  'ed25519-ml-dsa-65',
+  'pgp-detached',
+]);
+
+const CHECKSUM_ALGORITHM_MAP: Record<string, HashAlgorithm> = {
+  'sha-256': 'sha256',
+  sha256: 'sha256',
+  'sha-384': 'sha384',
+  sha384: 'sha384',
+  'sha-512': 'sha512',
+  sha512: 'sha512',
+  'sha3-256': 'sha3-256',
+  'sha3-512': 'sha3-512',
+  blake3: 'blake3',
+};
+
 function readBody(ctx: ResourcerContext): Record<string, unknown> {
   const body = ctx.request?.body;
   if (body && typeof body === 'object' && !Array.isArray(body)) return body as Record<string, unknown>;
   return {};
 }
 
-async function loadOwnPrivateKey(
+function badRequest(message: string): never {
+  throw new CryptoToolkitHttpError(400, 'CRYPTOTOOLKIT_BAD_REQUEST', message);
+}
+
+async function loadOwnKeyRowAndPrivateMaterial(
   app: Application,
-  ctx: ResourcerContext,
   envVar: string | undefined,
   passphrase: string | undefined,
-): Promise<string> {
-  if (!envVar) throw new CryptoToolkitHttpError(400, 'CRYPTOTOOLKIT_BAD_REQUEST', 'envVar is required');
+  requiredPurpose?: 'encrypt' | 'sign',
+  stage: 'initiate' | 'consume' = 'initiate',
+): Promise<{ row: Model; material: string; passphrase?: string }> {
+  if (!envVar) badRequest('envVar is required');
   const repo: Repository = app.db.getRepository('cryptoKeys');
   const legacyBaseName = envVar.endsWith('_PRIVATE') ? envVar.slice(0, -'_PRIVATE'.length) : envVar;
   const row =
-    (await repo.findOne({ filter: { privateEnvVar: envVar } })) ??
-    (await repo.findOne({ filter: { privateEnvVar: legacyBaseName } }));
+    ((await repo.findOne({ filter: { privateEnvVar: envVar } })) as Model | null) ??
+    ((await repo.findOne({ filter: { privateEnvVar: legacyBaseName } })) as Model | null) ??
+    ((await repo.findOne({ filter: { name: envVar } })) as Model | null);
   if (!row || row.get('direction') !== 'own' || row.get('enabled') === false) {
-    throw new CryptoToolkitHttpError(
-      400,
-      'CRYPTOTOOLKIT_BAD_REQUEST',
-      `private environment variable "${envVar}" is not an enabled Crypto Toolkit key`,
-    );
+    badRequest(`private environment variable "${envVar}" is not an enabled Crypto Toolkit key`);
   }
 
-  const storedEnvVar = String(row.get('privateEnvVar') ?? '');
-  const resolvedEnvVar = storedEnvVar.endsWith('_PRIVATE') ? storedEnvVar : `${storedEnvVar}_PRIVATE`;
-  const raw = createEnvGetter(app)(resolvedEnvVar);
-  if (!raw)
-    throw new CryptoToolkitHttpError(400, 'CRYPTOTOOLKIT_BAD_REQUEST', `environment variable "${envVar}" is not set`);
-  if (passphrase && /-----BEGIN PGP PRIVATE KEY BLOCK-----/.test(raw)) {
-    // passphrase + PGP: the PGP service decrypts internally on read
-    return raw;
-  }
-  if (/-----BEGIN OPENSSH PRIVATE KEY-----/.test(raw)) {
-    // SSH-generated keys are stored in OpenSSH format, which node:crypto cannot
-    // parse — convert to PKCS8 PEM so sign/CSR/cert operations work with them.
+  if (requiredPurpose) {
     try {
-      const { openSshPrivateToPem } = await import('../services/ssh-key-service');
-      return openSshPrivateToPem(raw);
+      assertKeyAllowedForOperation(row, requiredPurpose, stage);
     } catch (error) {
-      throw new CryptoToolkitHttpError(
-        400,
-        'CRYPTOTOOLKIT_BAD_REQUEST',
-        `could not parse OpenSSH private key in "${envVar}": ${(error as Error).message}`,
-      );
+      badRequest((error as Error).message);
     }
   }
-  // raw is the PEM string verbatim; node's createPrivateKey handles passphrased PEM too,
-  // but we let the caller's algorithm-specific code resolve the key object so passphrase
-  // handling is localized.
-  return raw;
-}
 
-// Typed error so the error-handler middleware renders 400 (a plain Error would
-// be overwritten to 500 by NocoBase's error handler).
-function badRequest(message: string): never {
-  throw new CryptoToolkitHttpError(400, 'CRYPTOTOOLKIT_BAD_REQUEST', message);
+  let resolved: { material: string; passphrase?: string };
+  try {
+    resolved = await resolveSecretMaterial(app, row);
+  } catch (error) {
+    badRequest((error as Error).message);
+  }
+  const effectivePassphrase = passphrase ?? resolved.passphrase;
+  const raw = resolved.material;
+
+  if (effectivePassphrase && /-----BEGIN PGP PRIVATE KEY BLOCK-----/.test(raw)) {
+    return { row, material: raw, passphrase: effectivePassphrase };
+  }
+  if (/-----BEGIN OPENSSH PRIVATE KEY-----/.test(raw)) {
+    try {
+      return { row, material: openSshPrivateToPem(raw), passphrase: effectivePassphrase };
+    } catch (error) {
+      badRequest(`could not parse OpenSSH private key in "${envVar}": ${(error as Error).message}`);
+    }
+  }
+  return { row, material: raw, passphrase: effectivePassphrase };
 }
 
 function userId(ctx: ResourcerContext): number | null {
@@ -100,12 +148,6 @@ async function logForCtx(
   input: Parameters<typeof logOperation>[1],
 ): Promise<void> {
   await logOperation(app, { ...input, userId: userId(ctx) });
-}
-
-function ensurePayloadSize(buffer: Buffer, ctx: ResourcerContext, action: string) {
-  if (buffer.length > MAX_PAYLOAD_BYTES) {
-    badRequest(`payload too large for ${action} (max ${MAX_PAYLOAD_BYTES} bytes; got ${buffer.length})`);
-  }
 }
 
 interface StorageOpts {
@@ -133,27 +175,18 @@ async function writeOutput(
   const attachmentId = Number(
     record.get ? record.get('id') : typeof record.toJSON === 'function' ? record.toJSON().id : record.id,
   );
-  if (!Number.isInteger(attachmentId))
+  if (!Number.isInteger(attachmentId)) {
     throw new CryptoToolkitHttpError(500, 'CRYPTOTOOLKIT_INTERNAL', 'file manager did not return an attachment id');
-  // url/preview are computed by file-manager's afterFind hook — re-query the
-  // freshly created record so the client receives a working Download link.
-  let url: string | undefined;
-  let storageType = '';
-  try {
-    const fresh = await app.db.getRepository('attachments').findOne({ filterByTk: attachmentId, appends: ['storage'] });
-    if (fresh) {
-      const u = fresh.get('url');
-      if (typeof u === 'string' && u) url = u;
-      const storage = fresh.get('storage') as { type?: string } | undefined;
-      storageType = typeof storage?.type === 'string' ? storage.type : '';
-    }
-  } catch {
-    url = undefined; // fall back to attachmentId-only result
   }
-  // Local storage serves files directly from its public base URL; the
-  // attachments:stream action used by private storages may not be
-  // registered in every NocoBase version, so expose a direct URL when possible.
-  if (url && url.startsWith('/api/attachments:stream') && storageType === 'local') {
+  let url: string | undefined;
+  try {
+    const fresh = await app.db.getRepository('attachments').findOne({ filterByTk: attachmentId });
+    const rawUrl = fresh?.get ? fresh.get('url') : (fresh as { url?: unknown } | null)?.url;
+    if (typeof rawUrl === 'string' && rawUrl) url = rawUrl;
+  } catch {
+    // ignore — url fallback below
+  }
+  if (!url && opts.storageId != null) {
     const base = await app.db.getRepository('storages').findOne({ filterByTk: opts.storageId });
     const baseUrl = base?.get('baseUrl') as string | undefined;
     const recordFilename = String(
@@ -214,18 +247,48 @@ async function loadAesSecret(ctx: ResourcerContext, input: unknown): Promise<{ k
   return { key: decodeBase64Key(text), passphrase: decodeBase64Key(text) ? undefined : text };
 }
 
-async function loadPublicKeyById(app: Application, id: number | string, ctx: ResourcerContext): Promise<string> {
+async function loadKeyRowById(
+  app: Application,
+  id: number | string,
+  requiredPurpose?: 'encrypt' | 'sign',
+  stage: 'initiate' | 'consume' = 'initiate',
+): Promise<Model> {
   const repo: Repository = app.db.getRepository('cryptoKeys');
-  const row = await repo.findOne({ filter: { id, enabled: true } });
+  const row = (await repo.findOne({ filter: { id, enabled: true } })) as Model | null;
   if (!row) badRequest(`cryptoKey ${id} not found`);
-  return String((row as { get: (k: string) => unknown }).get('publicMaterial') ?? '');
+  if (requiredPurpose) {
+    try {
+      assertKeyAllowedForOperation(row, requiredPurpose, stage);
+    } catch (error) {
+      badRequest((error as Error).message);
+    }
+  }
+  return row;
 }
 
-function getStorage(ctx: ResourcerContext, body: Record<string, unknown>, field: string): number | string | undefined {
+function getStorage(body: Record<string, unknown>, field: string): number | string | undefined {
   const v = body[field];
   if (v === undefined || v === null || v === '') return undefined;
   const n = Number(v);
   return Number.isFinite(n) && String(v).trim() !== '' ? n : (v as number | string);
+}
+
+function inferSignAlgFromKind(kind: CryptoKeyKind): ModernSignatureAlgorithm {
+  switch (kind) {
+    case 'ed25519':
+    case 'ssh-ed25519':
+      return 'ed25519';
+    case 'ecdsa-p256':
+      return 'ecdsa-p256-sha256';
+    case 'ecdsa-p384':
+      return 'ecdsa-p384-sha384';
+    case 'mldsa65':
+      return 'ml-dsa-65';
+    case 'ed25519-mldsa65':
+      return 'ed25519-ml-dsa-65';
+    default:
+      return 'rsa-pss-sha256';
+  }
 }
 
 export function registerCryptoOpsResource(app: Application): void {
@@ -233,30 +296,118 @@ export function registerCryptoOpsResource(app: Application): void {
     async encrypt(ctx, next) {
       const started = Date.now();
       const body = readBody(ctx);
-      const algorithm = String(body.algorithm ?? '') as 'pgp' | 'aes-256-gcm';
+      const algorithm = String(body.algorithm ?? '');
       const outputFilename = typeof body.outputFilename === 'string' ? body.outputFilename : undefined;
-      const storageId = getStorage(ctx, body, 'storageId');
+      const storageId = getStorage(body, 'storageId');
+      const aad = typeof body.aad === 'string' && body.aad ? Buffer.from(body.aad, 'utf8') : undefined;
 
       let output: Awaited<ReturnType<typeof writeOutput>>;
       let inputBytes = 0;
-      // No own cryptoKeys row is used by encrypt (AES has no key row; PGP uses signerEnvVar + recipient ids).
       const keyId: number | null = null;
       let partnerKeyId: number | null = null;
 
       try {
-        if (algorithm === 'aes-256-gcm') {
-          const payload = await loadBuffer(ctx, body.payload as KeyMaterialInput);
-          if (!body.secret) badRequest('secret is required for AES');
-          const buf = aesGcmEncrypt(payload, await loadAesSecret(ctx, body.secret));
-          inputBytes = payload.length;
+        if (
+          !['aes-256-gcm', 'chacha20-poly1305', 'pgp', 'hpke-x25519-mlkem768', 'x25519', 'rsa-oaep'].includes(algorithm)
+        ) {
+          badRequest(
+            'algorithm must be one of: aes-256-gcm, chacha20-poly1305, hpke-x25519-mlkem768, x25519, rsa-oaep, pgp',
+          );
+        }
+
+        let payload = await loadBuffer(ctx, body.payload as KeyMaterialInput);
+        inputBytes = payload.length;
+
+        // Optional inner Sign-then-Encrypt with mandatory recipientId (`aud`) for non-PGP algorithms.
+        if (algorithm !== 'pgp' && typeof body.signerEnvVar === 'string' && body.signerEnvVar.trim()) {
+          const recipientId = typeof body.recipientId === 'string' ? body.recipientId.trim() : '';
+          if (!recipientId) {
+            badRequest('recipientId (aud) is required when combining signing and encryption (Sign-then-Encrypt)');
+          }
+          const signer = await loadOwnKeyRowAndPrivateMaterial(
+            app,
+            body.signerEnvVar,
+            body.passphrase as string | undefined,
+            'sign',
+            'initiate',
+          );
+          const sigAlg = inferSignAlgFromKind(String(signer.row.get('kind')) as CryptoKeyKind);
+          payload = packSignedFrame({
+            plaintext: payload,
+            algorithm: sigAlg,
+            signerPrivateKey: signer.material,
+            signerPassphrase: signer.passphrase,
+            signerKid: String(signer.row.get('kid') ?? signer.row.get('name')),
+            recipientId,
+          });
+        }
+
+        if (algorithm === 'aes-256-gcm' || algorithm === 'chacha20-poly1305') {
+          if (!body.secret) badRequest('secret is required for symmetric AEAD encryption');
+          const secret = await loadAesSecret(ctx, body.secret);
+          const useV2 =
+            algorithm === 'chacha20-poly1305' || body.containerVersion === 'v2' || Boolean(aad) || Boolean(body.kid);
+          const buf = useV2
+            ? await ncb2Encrypt({
+                plaintext: payload,
+                algorithm: algorithm === 'chacha20-poly1305' ? 'chacha20-poly1305' : 'aes-256-gcm',
+                key: secret.key,
+                passphrase: secret.passphrase,
+                useHkdfSubkey: Boolean(body.useHkdfSubkey),
+                kid: typeof body.kid === 'string' ? body.kid : undefined,
+                aad,
+              })
+            : aesGcmEncrypt(payload, secret);
           output = await writeOutput(app, ctx, buf, {
             outputFilename,
             storageId,
             baseFilename: 'encrypted',
-            extension: '.ncb1',
+            extension: useV2 ? '.ncb2' : '.ncb1',
           });
-        } else if (algorithm === 'pgp') {
-          const payload = await loadBuffer(ctx, body.payload as KeyMaterialInput);
+        } else if (algorithm === 'hpke-x25519-mlkem768' || algorithm === 'x25519' || algorithm === 'rsa-oaep') {
+          const recipientKeyIds = Array.isArray(body.recipientKeyIds)
+            ? (body.recipientKeyIds as Array<number | string>).map((v) => Number(v))
+            : body.recipientKeyId != null
+              ? [Number(body.recipientKeyId)]
+              : [];
+          if (recipientKeyIds.length === 0) {
+            badRequest('recipientKeyId (or recipientKeyIds) is required for hybrid encryption');
+          }
+          const recipientRow = await loadKeyRowById(app, recipientKeyIds[0], 'encrypt', 'initiate');
+          const pubFormat = String(recipientRow.get('publicFormat') ?? 'pem');
+          if (pubFormat === 'openpgp') {
+            badRequest('OpenPGP keys require algorithm="pgp"; select a PEM/PQC public key for hybrid KEM+DEM');
+          }
+          let pubMaterial = String(recipientRow.get('publicMaterial') ?? '');
+          if (pubFormat === 'openssh') {
+            pubMaterial = openSshPublicToPem(pubMaterial);
+          }
+          const suite: HybridKemSuite =
+            algorithm === 'hpke-x25519-mlkem768'
+              ? 'X25519MLKEM768-AES256GCM'
+              : algorithm === 'x25519'
+                ? 'X25519-AES256GCM'
+                : 'RSAOAEP256-AES256GCM';
+          let buf: Buffer;
+          try {
+            buf = hybridEnvelopeEncrypt({
+              suite,
+              plaintext: payload,
+              recipientPublicKey: pubMaterial,
+              kid: String(recipientRow.get('kid') ?? recipientRow.get('name')),
+              aad,
+            });
+          } catch (error) {
+            badRequest(`Hybrid encryption failed: ${(error as Error).message}`);
+          }
+          partnerKeyId = recipientKeyIds[0];
+          output = await writeOutput(app, ctx, buf, {
+            outputFilename,
+            storageId,
+            baseFilename: 'encrypted',
+            extension: '.nch2',
+          });
+        } else {
           const recipientKeyIds = Array.isArray(body.recipientKeyIds)
             ? (body.recipientKeyIds as Array<number | string>).map((v) => Number(v))
             : [];
@@ -264,13 +415,22 @@ export function registerCryptoOpsResource(app: Application): void {
 
           const recipients: Array<{ armored: string }> = [];
           for (const rid of recipientKeyIds) {
-            const armored = await loadPublicKeyById(app, rid, ctx);
-            recipients.push({ armored });
+            const row = await loadKeyRowById(app, rid, 'encrypt', 'initiate');
+            if (String(row.get('publicFormat') ?? '') !== 'openpgp') {
+              badRequest(`cryptoKey ${rid} is not an OpenPGP key`);
+            }
+            recipients.push({ armored: String(row.get('publicMaterial') ?? '') });
           }
           let signerKey: { armored: string; passphrase?: string } | undefined;
           if (typeof body.signerEnvVar === 'string' && body.signerEnvVar) {
-            const armored = await loadOwnPrivateKey(app, ctx, body.signerEnvVar, body.passphrase as string | undefined);
-            signerKey = { armored, passphrase: body.passphrase as string | undefined };
+            const signer = await loadOwnKeyRowAndPrivateMaterial(
+              app,
+              body.signerEnvVar,
+              body.passphrase as string | undefined,
+              'sign',
+              'initiate',
+            );
+            signerKey = { armored: signer.material, passphrase: signer.passphrase };
           }
           let ciphertext: Uint8Array;
           try {
@@ -285,8 +445,6 @@ export function registerCryptoOpsResource(app: Application): void {
             extension: '.pgp',
           });
           partnerKeyId = recipientKeyIds[0] ?? null;
-        } else {
-          badRequest('algorithm must be pgp or aes-256-gcm');
         }
       } catch (error) {
         await logForCtx(app, ctx, {
@@ -318,54 +476,124 @@ export function registerCryptoOpsResource(app: Application): void {
     async decrypt(ctx, next) {
       const started = Date.now();
       const body = readBody(ctx);
-      const algorithm = String(body.algorithm ?? '') as 'pgp' | 'aes-256-gcm';
+      const algorithm = String(body.algorithm ?? '');
       const outputFilename = typeof body.outputFilename === 'string' ? body.outputFilename : undefined;
-      const storageId = getStorage(ctx, body, 'storageId');
+      const storageId = getStorage(body, 'storageId');
+      const aad = typeof body.aad === 'string' && body.aad ? Buffer.from(body.aad, 'utf8') : undefined;
 
       let output: Awaited<ReturnType<typeof writeOutput>>;
       let inputBytes = 0;
-      let keyId: number | null = null;
+      const keyId: number | null = null;
       let partnerKeyId: number | null = null;
       let signatureValid: boolean | null = null;
       let signerFingerprints: string[] = [];
 
       try {
-        if (algorithm === 'aes-256-gcm') {
-          const rawPayload = await loadBuffer(ctx, body.payload as KeyMaterialInput);
-          // Unwrap JSON wire envelope produced by the API Manager gateway so that
-          // both binary (.ncb1) and JSON-wrapped payloads can be decrypted here.
-          const { container: payload } = unwrapWire(rawPayload);
-          if (!body.secret) badRequest('secret is required for AES');
+        if (
+          !['aes-256-gcm', 'chacha20-poly1305', 'pgp', 'hpke-x25519-mlkem768', 'x25519', 'rsa-oaep'].includes(algorithm)
+        ) {
+          badRequest(
+            'algorithm must be one of: aes-256-gcm, chacha20-poly1305, hpke-x25519-mlkem768, x25519, rsa-oaep, pgp',
+          );
+        }
+
+        const rawPayload = await loadBuffer(ctx, body.payload as KeyMaterialInput);
+        const { container: payload } = unwrapWire(rawPayload);
+        inputBytes = payload.length;
+
+        const verifyInnerFrameIfNeeded = async (decrypted: Buffer): Promise<Buffer> => {
+          const verifyKeyIds = Array.isArray(body.verifyKeyIds)
+            ? (body.verifyKeyIds as Array<number | string>).map((v) => Number(v))
+            : body.verifyKeyId != null
+              ? [Number(body.verifyKeyId)]
+              : [];
+          if (verifyKeyIds.length === 0 && !isSignedFrame(decrypted)) {
+            return decrypted;
+          }
+          if (verifyKeyIds.length > 0 && !isSignedFrame(decrypted)) {
+            badRequest('Decrypted payload is not signed (missing Sign-then-Encrypt inner frame)');
+          }
+          if (verifyKeyIds.length === 0) {
+            badRequest('Payload contains a signed inner frame; provide verifyKeyId to verify the sender');
+          }
+          const verifyRow = await loadKeyRowById(app, verifyKeyIds[0], 'sign', 'consume');
+          partnerKeyId = verifyKeyIds[0];
+          let verifyPub = String(verifyRow.get('publicMaterial') ?? '');
+          if (String(verifyRow.get('publicFormat') ?? '') === 'openssh') {
+            verifyPub = openSshPublicToPem(verifyPub);
+          }
+          try {
+            const unpacked = unpackAndVerifySignedFrame({
+              frame: decrypted,
+              verifierPublicKey: verifyPub,
+              expectedRecipientId: typeof body.expectedRecipientId === 'string' ? body.expectedRecipientId : undefined,
+            });
+            signatureValid = true;
+            if (verifyRow.get('fingerprint')) {
+              signerFingerprints = [String(verifyRow.get('fingerprint'))];
+            }
+            return unpacked.plaintext;
+          } catch (error) {
+            badRequest(`Signature verification failed: ${(error as Error).message}`);
+          }
+        };
+
+        if (algorithm === 'aes-256-gcm' || algorithm === 'chacha20-poly1305') {
+          if (!body.secret) badRequest('secret is required for symmetric AEAD decryption');
+          const secret = await loadAesSecret(ctx, body.secret);
           let plain: Buffer;
           try {
-            plain = aesGcmDecrypt(payload, await loadAesSecret(ctx, body.secret));
+            if (isNcb2Container(payload)) {
+              plain = (await ncb2Decrypt(payload, secret, { aad })).plaintext;
+            } else {
+              plain = aesGcmDecrypt(payload, secret);
+            }
           } catch (error) {
-            badRequest(`AES decryption failed: ${(error as Error).message}`);
+            badRequest(`AEAD decryption failed: ${(error as Error).message}`);
           }
-          inputBytes = payload.length;
+          plain = await verifyInnerFrameIfNeeded(plain);
           output = await writeOutput(app, ctx, plain, {
             outputFilename,
             storageId,
             baseFilename: 'decrypted',
             extension: '.bin',
           });
-        } else if (algorithm === 'pgp') {
-          const rawPayload = await loadBuffer(ctx, body.payload as KeyMaterialInput);
-          // Unwrap JSON wire envelope produced by the API Manager gateway so that
-          // both binary (.pgp) and JSON-wrapped payloads can be decrypted here.
-          const { container: payload } = unwrapWire(rawPayload);
+        } else if (
+          algorithm === 'hpke-x25519-mlkem768' ||
+          algorithm === 'x25519' ||
+          algorithm === 'rsa-oaep' ||
+          isNch2Container(payload)
+        ) {
+          const envVar = String(body.privateEnvVar ?? '');
+          const passphrase = typeof body.passphrase === 'string' ? body.passphrase : undefined;
+          if (!envVar) badRequest('privateEnvVar is required for hybrid decryption');
+          const own = await loadOwnKeyRowAndPrivateMaterial(app, envVar, passphrase, 'encrypt', 'consume');
+          let plain: Buffer;
+          try {
+            plain = hybridEnvelopeDecrypt(payload, own.material, { passphrase: own.passphrase, aad }).plaintext;
+          } catch (error) {
+            badRequest(`Hybrid decryption failed: ${(error as Error).message}`);
+          }
+          plain = await verifyInnerFrameIfNeeded(plain);
+          output = await writeOutput(app, ctx, plain, {
+            outputFilename,
+            storageId,
+            baseFilename: 'decrypted',
+            extension: '.bin',
+          });
+        } else {
           const envVar = String(body.privateEnvVar ?? '');
           const passphrase = typeof body.passphrase === 'string' ? body.passphrase : undefined;
           if (!envVar) badRequest('privateEnvVar is required for PGP');
-          const armored = await loadOwnPrivateKey(app, ctx, envVar, passphrase);
+          const own = await loadOwnKeyRowAndPrivateMaterial(app, envVar, passphrase, 'encrypt', 'consume');
 
           let verificationKeys: Array<{ armored: string }> | undefined;
           if (Array.isArray(body.verifyKeyIds) && body.verifyKeyIds.length > 0) {
             const ids = (body.verifyKeyIds as Array<number | string>).map((v) => Number(v));
             verificationKeys = [];
             for (const id of ids) {
-              const armored = await loadPublicKeyById(app, id, ctx);
-              verificationKeys.push({ armored });
+              const row = await loadKeyRowById(app, id, 'sign', 'consume');
+              verificationKeys.push({ armored: String(row.get('publicMaterial') ?? '') });
             }
             partnerKeyId = ids[0] ?? null;
           }
@@ -374,7 +602,7 @@ export function registerCryptoOpsResource(app: Application): void {
           try {
             r = await decryptAndVerify({
               data: payload,
-              privateKey: { armored, passphrase },
+              privateKey: { armored: own.material, passphrase: own.passphrase },
               verificationKeys,
             });
           } catch (error) {
@@ -382,16 +610,12 @@ export function registerCryptoOpsResource(app: Application): void {
           }
           signatureValid = r.signatureValid;
           signerFingerprints = r.signerFingerprints;
-          inputBytes = payload.length;
           output = await writeOutput(app, ctx, Buffer.from(r.data), {
             outputFilename,
             storageId,
             baseFilename: 'decrypted',
             extension: '.bin',
           });
-          keyId = null; // No internal cryptoKeys row references PGP private material; envVar is the link.
-        } else {
-          badRequest('algorithm must be pgp or aes-256-gcm');
         }
       } catch (error) {
         await logForCtx(app, ctx, {
@@ -429,12 +653,12 @@ export function registerCryptoOpsResource(app: Application): void {
     async sign(ctx, next) {
       const started = Date.now();
       const body = readBody(ctx);
-      const algorithm = String(body.algorithm ?? '') as 'rsa-pss-sha256' | 'ed25519' | 'pgp-detached';
-      if (!['rsa-pss-sha256', 'ed25519', 'pgp-detached'].includes(algorithm)) {
+      const algorithm = String(body.algorithm ?? '');
+      if (!SUPPORTED_SIGN_ALGORITHMS.has(algorithm)) {
         badRequest(`Unsupported algorithm "${algorithm}"`);
       }
       const outputFilename = typeof body.outputFilename === 'string' ? body.outputFilename : undefined;
-      const storageId = getStorage(ctx, body, 'storageId');
+      const storageId = getStorage(body, 'storageId');
       const envVar = String(body.privateEnvVar ?? '');
       const passphrase = typeof body.passphrase === 'string' ? body.passphrase : undefined;
       if (!envVar) badRequest('privateEnvVar is required');
@@ -444,9 +668,12 @@ export function registerCryptoOpsResource(app: Application): void {
 
       let output: Awaited<ReturnType<typeof writeOutput>>;
       try {
+        const own = await loadOwnKeyRowAndPrivateMaterial(app, envVar, passphrase, 'sign', 'initiate');
         if (algorithm === 'pgp-detached') {
-          const armored = await loadOwnPrivateKey(app, ctx, envVar, passphrase);
-          const sig = await signDetachedPgp({ data: payload, privateKey: { armored, passphrase } });
+          const sig = await signDetachedPgp({
+            data: payload,
+            privateKey: { armored: own.material, passphrase: own.passphrase },
+          });
           output = await writeOutput(app, ctx, Buffer.from(sig), {
             outputFilename,
             storageId,
@@ -454,9 +681,12 @@ export function registerCryptoOpsResource(app: Application): void {
             extension: '.pgp',
           });
         } else {
-          const pem = await loadOwnPrivateKey(app, ctx, envVar, passphrase);
-          const nodeKey = privateKeyFromPem(pem, passphrase);
-          const sig = signDetached(payload, algorithm === 'rsa-pss-sha256' ? 'rsa-pss-sha256' : 'ed25519', nodeKey);
+          let sig: Buffer;
+          try {
+            sig = signModernDetached(payload, algorithm as ModernSignatureAlgorithm, own.material, own.passphrase);
+          } catch (error) {
+            badRequest(`Signing failed: ${(error as Error).message}`);
+          }
           output = await writeOutput(app, ctx, sig, {
             outputFilename,
             storageId,
@@ -492,8 +722,8 @@ export function registerCryptoOpsResource(app: Application): void {
     async verify(ctx, next) {
       const started = Date.now();
       const body = readBody(ctx);
-      const algorithm = String(body.algorithm ?? '') as 'rsa-pss-sha256' | 'ed25519' | 'pgp-detached';
-      if (!['rsa-pss-sha256', 'ed25519', 'pgp-detached'].includes(algorithm)) {
+      const algorithm = String(body.algorithm ?? '');
+      if (!SUPPORTED_SIGN_ALGORITHMS.has(algorithm)) {
         badRequest(`Unsupported algorithm "${algorithm}"`);
       }
       const verifyKeyId = Number(body.verifyKeyId ?? 0);
@@ -505,35 +735,30 @@ export function registerCryptoOpsResource(app: Application): void {
       let valid = false;
       let fingerprint: string | undefined;
       try {
+        const keyRow = await loadKeyRowById(app, verifyKeyId, 'sign', 'consume');
+        const publicFormat = String(keyRow.get('publicFormat') ?? 'pem');
+        const armored = String(keyRow.get('publicMaterial') ?? '');
         if (algorithm === 'pgp-detached') {
-          const armored = await loadPublicKeyById(app, verifyKeyId, ctx);
+          if (publicFormat !== 'openpgp') {
+            badRequest('verify key is not an OpenPGP public key');
+          }
           const r = await verifyDetachedPgp({ data: payload, signature, verificationKey: { armored } });
           valid = r.valid;
           fingerprint = r.fingerprint;
         } else {
-          const armored = await loadPublicKeyById(app, verifyKeyId, ctx);
+          if (publicFormat === 'openpgp') {
+            badRequest('OpenPGP key rows cannot be used with non-PGP signature verification');
+          }
           let publicPem = armored;
-          if (/^ssh-/.test(armored.trim())) {
+          if (/^(ssh-|ecdsa-sha2-)/.test(armored.trim())) {
             try {
-              const { openSshPublicToPem } = await import('../services/ssh-key-service');
               publicPem = openSshPublicToPem(armored);
             } catch (error) {
               badRequest(`verify key is not a valid OpenSSH public key: ${(error as Error).message}`);
             }
           }
-          let nodeKey: ReturnType<typeof publicKeyFromPem>;
-          try {
-            nodeKey = publicKeyFromPem(publicPem);
-          } catch (error) {
-            badRequest(`verify key is not a PEM public key: ${(error as Error).message}`);
-          }
-          valid = verifyDetached(
-            payload,
-            signature,
-            algorithm === 'rsa-pss-sha256' ? 'rsa-pss-sha256' : 'ed25519',
-            nodeKey,
-          );
-          fingerprint = 'SHA256:' + sha256Hex(nodeKey.export({ type: 'spki', format: 'der' }) as Buffer);
+          valid = verifyModernDetached(payload, signature, algorithm as ModernSignatureAlgorithm, publicPem);
+          fingerprint = String(keyRow.get('fingerprint') ?? '');
         }
       } catch (error) {
         await logForCtx(app, ctx, {
@@ -555,7 +780,6 @@ export function registerCryptoOpsResource(app: Application): void {
         inputBytes,
         durationMs: Date.now() - started,
       });
-      // Important: always 200 even when invalid (per plan); valid false in body.
       ctx.body = { ok: true, valid, fingerprint, algorithm };
       await next();
     },
@@ -563,18 +787,66 @@ export function registerCryptoOpsResource(app: Application): void {
     async checksum(ctx, next) {
       const started = Date.now();
       const body = readBody(ctx);
-      const algorithm = String(body.algorithm ?? 'sha-256');
-      if (algorithm !== 'sha-256') badRequest('Only sha-256 is supported');
+      const requestedAlg = String(body.algorithm ?? 'sha-256').toLowerCase();
+      if (/^(md5|sha-?1)$/.test(requestedAlg)) {
+        badRequest(`Weak digest algorithm "${requestedAlg}" is prohibited (MD5 and SHA-1 are banned)`);
+      }
+      const mapped = CHECKSUM_ALGORITHM_MAP[requestedAlg];
+      if (!mapped) {
+        badRequest(
+          `Unsupported digest algorithm "${requestedAlg}". Supported: sha-256, sha-384, sha-512, sha3-256, sha3-512, blake3`,
+        );
+      }
       const payload = await loadBuffer(ctx, body.payload as KeyMaterialInput);
-      const value = sha256Hex(payload);
+      const value = hashHex(mapped, payload);
       await logForCtx(app, ctx, {
         action: 'checksum',
-        algorithm: 'sha-256',
+        algorithm: requestedAlg,
         inputBytes: payload.length,
-        outputSha256: value,
+        outputSha256: mapped === 'sha256' ? value : sha256Hex(payload),
         durationMs: Date.now() - started,
       });
-      ctx.body = { ok: true, algorithm: 'sha-256', value, size: payload.length };
+      ctx.body = { ok: true, algorithm: requestedAlg, value, size: payload.length };
+      await next();
+    },
+
+    async argon2Hash(ctx, next) {
+      requireUserId(ctx);
+      const body = readBody(ctx);
+      const password = typeof body.password === 'string' ? body.password : '';
+      if (!password) badRequest('password is required');
+      const profile = String(body.profile ?? 'standard');
+      const memoryKiB =
+        body.memoryKiB != null
+          ? Number(body.memoryKiB)
+          : profile === 'dedicated-auth'
+            ? ARGON2ID_AUTH_MEMORY_KIB
+            : ARGON2ID_MIN_MEMORY_KIB;
+      const timeCost = body.timeCost != null ? Number(body.timeCost) : profile === 'dedicated-auth' ? 3 : 2;
+      const parallelism = body.parallelism != null ? Number(body.parallelism) : 1;
+      let hash: string;
+      try {
+        hash = await hashPasswordArgon2id(password, { memoryKiB, timeCost, parallelism, keyLength: 32 });
+      } catch (error) {
+        badRequest((error as Error).message);
+      }
+      ctx.body = { ok: true, algorithm: 'argon2id', hash, memoryKiB, timeCost, parallelism };
+      await next();
+    },
+
+    async argon2Verify(ctx, next) {
+      requireUserId(ctx);
+      const body = readBody(ctx);
+      const password = typeof body.password === 'string' ? body.password : '';
+      const hash = typeof body.hash === 'string' ? body.hash : '';
+      if (!password || !hash) badRequest('password and hash are required');
+      let valid: boolean;
+      try {
+        valid = await verifyPasswordArgon2id(password, hash);
+      } catch (error) {
+        badRequest((error as Error).message);
+      }
+      ctx.body = { ok: true, algorithm: 'argon2id', valid };
       await next();
     },
 
@@ -585,18 +857,18 @@ export function registerCryptoOpsResource(app: Application): void {
       const subject = (body.subject ?? {}) as Record<string, string>;
       const san = (body.san ?? undefined) as { dns?: string[]; ip?: string[]; email?: string[] } | undefined;
       const outputFilename = typeof body.outputFilename === 'string' ? body.outputFilename : undefined;
-      const storageId = getStorage(ctx, body, 'storageId');
+      const storageId = getStorage(body, 'storageId');
       if (!envVar) badRequest('privateEnvVar is required');
 
       const passphrase = typeof body.passphrase === 'string' ? body.passphrase : undefined;
-      const pem = await loadOwnPrivateKey(app, ctx, envVar, passphrase);
+      const own = await loadOwnKeyRowAndPrivateMaterial(app, envVar, passphrase);
       let csr: Awaited<ReturnType<typeof createCsr>>;
       try {
         csr = await createCsr({
           subject: { ...subject, commonName: subject.commonName ?? 'nocobase-crypto-toolkit' },
           san,
-          privateKeyPem: pem,
-          passphrase,
+          privateKeyPem: own.material,
+          passphrase: own.passphrase,
         });
       } catch (error) {
         badRequest(`CSR creation failed: ${(error as Error).message}`);
@@ -632,18 +904,23 @@ export function registerCryptoOpsResource(app: Application): void {
       const san = (body.san ?? undefined) as { dns?: string[]; ip?: string[]; email?: string[] } | undefined;
       const validDays = Number(body.validDays ?? 365);
       const outputFilename = typeof body.outputFilename === 'string' ? body.outputFilename : undefined;
-      const storageId = getStorage(ctx, body, 'storageId');
+      const storageId = getStorage(body, 'storageId');
       if (!envVar) badRequest('privateEnvVar is required');
 
       const passphrase = typeof body.passphrase === 'string' ? body.passphrase : undefined;
-      const pem = await loadOwnPrivateKey(app, ctx, envVar, passphrase);
-      const cert = await createSelfSigned({
-        subject: { ...subject, commonName: subject.commonName ?? 'nocobase-crypto-toolkit' },
-        san,
-        privateKeyPem: pem,
-        passphrase,
-        validDays,
-      });
+      const own = await loadOwnKeyRowAndPrivateMaterial(app, envVar, passphrase);
+      let cert: Awaited<ReturnType<typeof createSelfSigned>>;
+      try {
+        cert = await createSelfSigned({
+          subject: { ...subject, commonName: subject.commonName ?? 'nocobase-crypto-toolkit' },
+          san,
+          privateKeyPem: own.material,
+          passphrase: own.passphrase,
+          validDays,
+        });
+      } catch (error) {
+        badRequest(`Self-signed certificate creation failed: ${(error as Error).message}`);
+      }
       const buf = Buffer.from(cert.certPem, 'utf8');
       const output = await writeOutput(app, ctx, buf, {
         outputFilename,
@@ -673,8 +950,6 @@ export function registerCryptoOpsResource(app: Application): void {
       if (!certInput) badRequest('cert is required');
       try {
         const material = await loadBuffer(ctx, certInput);
-        // Prefer PEM detection: a PEM string always starts with '-----BEGIN'.
-        // Only treat the input as binary DER when it is not PEM text.
         let source: string | Buffer = material.toString('utf8');
         if (!/-----BEGIN/.test(source) && material.length > 0 && material[0] === 0x30) source = material;
         const info = await inspectCert(source);

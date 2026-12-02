@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 // openpgp v5 service wrappers. Import lazily inside each function so that the module
 // is importable from test contexts that don't need PGP (and don't break under
 // vite-node's VM-context transformation in this Windows toolchain).
@@ -37,10 +46,13 @@ export async function generatePgpKey(opts: {
   userIds: Array<{ name: string; email?: string }>;
   type?: 'ecc' | 'rsa';
   curve?: 'curve25519' | 'ed25519';
-  rsaBits?: 2048 | 3072 | 4096;
+  rsaBits?: 3072 | 4096;
   passphrase?: string;
 }): Promise<PgpKeyPair> {
   const openpgp = await loadOpenpgp();
+  if (opts.type === 'rsa' && opts.rsaBits != null && opts.rsaBits < 3072) {
+    throw new Error('PGP RSA keys must be at least 3072 bits');
+  }
   const params: openpgp.KeyGenerationOptions =
     opts.type === 'rsa'
       ? {

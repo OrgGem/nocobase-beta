@@ -1,5 +1,14 @@
-import { describe, expect, it } from 'vitest';
-import { createEnvGetter, isEnvTemplate, resolveEnvValue } from '../services/resolve-env';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { describe, expect, it, vi } from 'vitest';
+import { createEnvGetter, isEnvTemplate, resolveEnvValue, resolveEnvVarAsync } from '../services/resolve-env';
 
 const vars: Record<string, string> = {
   CRYPTO_TEST_KEY: '-----BEGIN PUBLIC KEY-----abc-----END PUBLIC KEY-----',
@@ -87,5 +96,43 @@ describe('createEnvGetter', () => {
   it('returns undefined when the variable is missing everywhere', () => {
     const getter = createEnvGetter({});
     expect(getter('CRYPTO_TOOLKIT_TEST_MISSING')).toBeUndefined();
+  });
+});
+
+describe('resolveEnvVarAsync (HA multi-node DB fallback)', () => {
+  it('returns cached value immediately without querying DB when present in memory', async () => {
+    const findOne = vi.fn();
+    const app = {
+      environment: { getVariables: () => ({ CRYPTO_TOOLKIT_CACHED_PRIVATE: 'cached-secret' }) },
+      db: { getRepository: () => ({ findOne }) },
+    };
+    await expect(resolveEnvVarAsync(app, 'CRYPTO_TOOLKIT_CACHED_PRIVATE')).resolves.toBe('cached-secret');
+    expect(findOne).not.toHaveBeenCalled();
+  });
+
+  it('falls back to environmentVariables DB row, decrypts secret, and populates app.environment cache', async () => {
+    const store: Record<string, string> = {};
+    const setVariable = vi.fn((name: string, val: string) => {
+      store[name] = val;
+    });
+    const findOne = vi.fn(async ({ filter }: { filter?: { name?: string } }) => {
+      if (filter?.name === 'CRYPTO_TOOLKIT_HA_PRIVATE') {
+        return {
+          get: (k: string) => (k === 'type' ? 'secret' : k === 'value' ? 'enc:raw-private-pem' : undefined),
+        };
+      }
+      return null;
+    });
+    const app = {
+      environment: { getVariables: () => store, setVariable },
+      aesEncryptor: { decrypt: vi.fn(async (v: string) => v.replace(/^enc:/, '')) },
+      db: { getRepository: () => ({ findOne }) },
+    };
+
+    await expect(resolveEnvVarAsync(app, 'CRYPTO_TOOLKIT_HA_PRIVATE')).resolves.toBe('raw-private-pem');
+    expect(setVariable).toHaveBeenCalledWith('CRYPTO_TOOLKIT_HA_PRIVATE', 'raw-private-pem', { isSecret: true });
+    // Second lookup hits in-memory cache without another DB query
+    await expect(resolveEnvVarAsync(app, 'CRYPTO_TOOLKIT_HA_PRIVATE')).resolves.toBe('raw-private-pem');
+    expect(findOne).toHaveBeenCalledTimes(1);
   });
 });

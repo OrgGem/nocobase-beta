@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Alert, Button, Form, Input, InputNumber, Modal, Space, message } from 'antd';
 import React, { useEffect, useState } from 'react';
 import { useApp } from '@nocobase/client-v2';
@@ -110,6 +119,7 @@ export const CreateCsrModal: React.FC<{
       cancelText={t('Cancel')}
       confirmLoading={saving}
       width={640}
+      styles={{ body: { maxHeight: '68vh', overflowY: 'auto', paddingRight: 4 } }}
       destroyOnClose
     >
       <Form<CsrFormValues> form={form} layout="vertical" preserve={false}>
@@ -143,7 +153,7 @@ export const CreateCsrModal: React.FC<{
           <Input placeholder="admin@example.com" />
         </Form.Item>
         <Form.Item name="dnsNames" label={t('Subject Alternative Names')} extra={t('DNS names (one per line)')}>
-          <Input.TextArea autoSize={{ minRows: 2, maxRows: 6 }} placeholder="example.com\n*.example.com" />
+          <Input.TextArea autoSize={{ minRows: 2, maxRows: 6 }} placeholder={'example.com\n*.example.com'} />
         </Form.Item>
         <Space.Compact block>
           <Form.Item name="ipAddresses" label={t('IP addresses (one per line)')} style={{ flex: 1 }}>
@@ -243,6 +253,7 @@ export const CreateSelfSignedModal: React.FC<{
       cancelText={t('Cancel')}
       confirmLoading={saving}
       width={640}
+      styles={{ body: { maxHeight: '68vh', overflowY: 'auto', paddingRight: 4 } }}
       destroyOnClose
     >
       <Form<SelfSignedFormValues> form={form} layout="vertical" preserve={false}>

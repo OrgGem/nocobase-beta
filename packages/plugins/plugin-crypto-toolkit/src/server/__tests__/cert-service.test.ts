@@ -1,11 +1,28 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { describe, expect, it } from 'vitest';
 import { generateKeyPairSync, X509Certificate } from 'crypto';
 import { createCsr, createSelfSigned, inspectCert, type CertSan } from '../services/cert-service';
 
 describe('createSelfSigned serial number', () => {
   it('uses a random serial number instead of a fixed one', async () => {
-    const cert1 = await createSelfSigned({ subject: { commonName: 'serial-1' }, privateKeyPem: ed25519PrivatePem(), validDays: 1 });
-    const cert2 = await createSelfSigned({ subject: { commonName: 'serial-2' }, privateKeyPem: ed25519PrivatePem(), validDays: 1 });
+    const cert1 = await createSelfSigned({
+      subject: { commonName: 'serial-1' },
+      privateKeyPem: ed25519PrivatePem(),
+      validDays: 1,
+    });
+    const cert2 = await createSelfSigned({
+      subject: { commonName: 'serial-2' },
+      privateKeyPem: ed25519PrivatePem(),
+      validDays: 1,
+    });
     const x1 = new X509Certificate(cert1.certPem);
     const x2 = new X509Certificate(cert2.certPem);
     // Two certs generated in the same second must not share a serial number.

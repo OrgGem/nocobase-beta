@@ -1,8 +1,36 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { createHash, createPublicKey, randomBytes } from 'crypto';
 import type { Application } from '@nocobase/server';
-import type { Repository, Model } from '@nocobase/database';
+import type { Model, Repository } from '@nocobase/database';
 import type { Handlers, ResourcerContext } from '@nocobase/resourcer';
-import { generateRawKeyPair, sha256Hex } from '../services/crypto-core';
+import {
+  assertMinimumRsaKeySize,
+  generateRawKeyPair,
+  MIN_MODERN_RSA_BITS,
+  type RawKeyKind,
+  sha256Hex,
+} from '../services/crypto-core';
+import {
+  type CryptoKeyKind,
+  generateKeyId,
+  type KeyPurpose,
+  normalizeKeyPurposeForKind,
+  type SecretBackendType,
+} from '../services/key-lifecycle';
+import {
+  generatePqcKeyPair,
+  isPqcArmoredPublicKey,
+  type PqcKeyKind,
+  validateAndFingerprintPqcPublic,
+} from '../services/pqc-hybrid';
 import { generateSshKey, pemToOpenSshPublic } from '../services/ssh-key-service';
 import { generatePgpKey } from '../services/pgp-service';
 import { loadOpenpgp, loadSshpk } from '../services/lazy-loaders';
@@ -10,10 +38,9 @@ import type { KeyMaterialInput } from '../services/load-key-material';
 import { loadRawMaterial } from '../services/load-key-material';
 import { CryptoToolkitHttpError } from '../http-error';
 
-type Kind = 'pgp-rsa4096' | 'pgp-curve25519' | 'rsa-4096' | 'ed25519' | 'ssh-ed25519' | 'ssh-rsa' | 'aes-256';
-
+type Kind = CryptoKeyKind;
 type Direction = 'own' | 'partner';
-type Purpose = 'encrypt' | 'sign' | 'both';
+type Purpose = KeyPurpose;
 type PublicFormat = 'pem' | 'openpgp' | 'openssh';
 
 const PRIVATE_MATERIAL_RE = /-----BEGIN [^-]*PRIVATE KEY( BLOCK)?-----/;
@@ -21,17 +48,20 @@ const GENERATED_ENV_PREFIX = 'CRYPTO_TOOLKIT_';
 const ENV_BASENAME_RE = /^[A-Z][A-Z0-9_]{0,47}$/;
 
 const VALID_PGP_KINDS: Kind[] = ['pgp-rsa4096', 'pgp-curve25519'];
-const VALID_RAW_KINDS: Kind[] = ['rsa-4096', 'ed25519'];
+const VALID_RAW_KINDS: RawKeyKind[] = ['rsa-4096', 'rsa-3072', 'ed25519', 'x25519', 'ecdsa-p256', 'ecdsa-p384'];
+const VALID_PQC_KINDS: PqcKeyKind[] = ['x25519-mlkem768', 'mldsa65', 'ed25519-mldsa65'];
 const VALID_SSH_KINDS: Kind[] = ['ssh-ed25519', 'ssh-rsa'];
-const VALID_AES_KINDS: Kind[] = ['aes-256'];
-const ALL_KINDS: Kind[] = [...VALID_PGP_KINDS, ...VALID_RAW_KINDS, ...VALID_SSH_KINDS, ...VALID_AES_KINDS];
+const VALID_SYMMETRIC_KINDS: Kind[] = ['aes-256', 'chacha20-poly1305'];
+const ALL_KINDS: Kind[] = [
+  ...VALID_PQC_KINDS,
+  ...VALID_RAW_KINDS,
+  ...VALID_SYMMETRIC_KINDS,
+  ...VALID_PGP_KINDS,
+  ...VALID_SSH_KINDS,
+];
 
 type CryptoKeysRepo = Repository;
 
-// The error-handler middleware renders status from `err.statusCode` and the body
-// from `err.message`/`err.code`; setting `ctx.status` and then throwing a plain
-// Error would be overwritten to 500, so validation failures must be thrown as
-// typed errors carrying the intended status.
 function badRequest(message: string): never {
   throw new CryptoToolkitHttpError(400, 'CRYPTOTOOLKIT_BAD_REQUEST', message);
 }
@@ -52,6 +82,14 @@ function generatedEnvNames(baseName: string): { privateName: string; publicName:
   }
   const prefix = `${GENERATED_ENV_PREFIX}${baseName}`;
   return { privateName: `${prefix}_PRIVATE`, publicName: `${prefix}_PUBLIC` };
+}
+
+function sanitizeEnvBaseName(raw: string): string {
+  const cleaned = raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9_]/g, '_')
+    .replace(/^[^A-Z]+/, 'K_');
+  return (cleaned || 'KEY').slice(0, 44);
 }
 
 function isGeneratedPrivateEnvName(name: string): boolean {
@@ -92,6 +130,15 @@ async function generateForKind(
   passphrase: string | undefined,
   envVarComment: string,
 ): Promise<GeneratedMaterial> {
+  if ((VALID_PQC_KINDS as string[]).includes(kind)) {
+    const pqc = generatePqcKeyPair(kind as PqcKeyKind);
+    return {
+      publicMaterial: pqc.publicPem,
+      publicFormat: 'pem',
+      privateMaterial: pqc.privatePem,
+      fingerprint: pqc.fingerprint,
+    };
+  }
   if (VALID_PGP_KINDS.includes(kind)) {
     const isRsa = kind === 'pgp-rsa4096';
     const result = await generatePgpKey({
@@ -109,8 +156,8 @@ async function generateForKind(
       fingerprint,
     };
   }
-  if (VALID_RAW_KINDS.includes(kind)) {
-    const { publicKey, publicPem, privatePem } = generateRawKeyPair(kind === 'rsa-4096' ? 'rsa-4096' : 'ed25519');
+  if ((VALID_RAW_KINDS as string[]).includes(kind)) {
+    const { publicKey, publicPem, privatePem } = generateRawKeyPair(kind as RawKeyKind);
     const der = publicKey.export({ type: 'spki', format: 'der' });
     const fp = sha256Hex(Buffer.isBuffer(der) ? der : Buffer.from(der));
     return {
@@ -129,12 +176,13 @@ async function generateForKind(
       fingerprint: pair.fingerprint,
     };
   }
-  if (VALID_AES_KINDS.includes(kind)) {
+  if (VALID_SYMMETRIC_KINDS.includes(kind)) {
     const keyBytes = randomBytes(32);
     const base64Key = keyBytes.toString('base64');
     const fp = sha256Hex(keyBytes);
+    keyBytes.fill(0);
     return {
-      publicMaterial: base64Key,
+      publicMaterial: 'symmetric-key-managed-in-secret-backend',
       publicFormat: 'pem',
       privateMaterial: base64Key,
       fingerprint: 'SHA256:' + fp,
@@ -160,6 +208,29 @@ async function fingerprintPem(pem: string): Promise<string> {
   }
 }
 
+function inferPemKind(publicKeyPem: string): Kind {
+  const pk = createPublicKey(publicKeyPem);
+  assertMinimumRsaKeySize(pk, MIN_MODERN_RSA_BITS);
+  switch (pk.asymmetricKeyType) {
+    case 'ed25519':
+      return 'ed25519';
+    case 'x25519':
+      return 'x25519';
+    case 'ec': {
+      const curve = pk.asymmetricKeyDetails?.namedCurve;
+      if (curve === 'secp384r1' || curve === 'P-384') return 'ecdsa-p384';
+      return 'ecdsa-p256';
+    }
+    case 'rsa':
+    case 'rsa-pss': {
+      const bits = pk.asymmetricKeyDetails?.modulusLength ?? 4096;
+      return bits >= 4096 ? 'rsa-4096' : 'rsa-3072';
+    }
+    default:
+      return 'rsa-4096';
+  }
+}
+
 function checkNotPrivate(value: string, field: string) {
   if (PRIVATE_MATERIAL_RE.test(value)) {
     throw new CryptoToolkitHttpError(
@@ -171,8 +242,6 @@ function checkNotPrivate(value: string, field: string) {
 }
 
 function getCurrentUserId(ctx: ResourcerContext): number | null {
-  // Prefer ctx.state.currentUser: it is the same source file-manager's context
-  // field uses for createdById, so ownership checks stay consistent.
   const stateUser = ctx.state?.currentUser as { id?: number } | undefined;
   if (stateUser?.id != null) return Number(stateUser.id);
   const user = ctx.auth?.user as { id?: number } | undefined;
@@ -186,11 +255,16 @@ export function registerCryptoKeysResource(app: Application): void {
       const name = String(body.name ?? '').trim();
       const kind = body.kind as Kind | undefined;
       const direction: Direction = (body.direction as Direction) ?? 'own';
-      const purpose: Purpose = (body.purpose as Purpose) ?? 'both';
+      const requestedPurpose = typeof body.purpose === 'string' ? body.purpose : undefined;
       const passphrase = typeof body.passphrase === 'string' && body.passphrase ? body.passphrase : undefined;
       const saveToEnv = Boolean(body.saveToEnv);
       const envVarName = typeof body.envVarName === 'string' ? body.envVarName.trim() : '';
       const displayName = typeof body.displayName === 'string' ? body.displayName : '';
+      const keyGroup = typeof body.keyGroup === 'string' && body.keyGroup.trim() ? body.keyGroup.trim() : name;
+      const secretBackend: SecretBackendType =
+        body.secretBackend === 'hashicorp-vault' ? 'hashicorp-vault' : 'nocobase-env';
+      const vaultSecretKey = typeof body.vaultSecretKey === 'string' ? body.vaultSecretKey.trim() : null;
+      const expiresAt = typeof body.expiresAt === 'string' && body.expiresAt ? new Date(body.expiresAt) : null;
 
       if (!name) return badRequest('name is required');
       if (!kind) return badRequest('kind is required');
@@ -200,6 +274,16 @@ export function registerCryptoKeysResource(app: Application): void {
       if (saveToEnv && !ENV_BASENAME_RE.test(envVarName)) {
         return badRequest('envVarName must use uppercase letters, digits, and underscores, and start with a letter');
       }
+      if (secretBackend === 'hashicorp-vault' && !vaultSecretKey) {
+        return badRequest('vaultSecretKey is required when secretBackend="hashicorp-vault"');
+      }
+
+      let purpose: Purpose;
+      try {
+        purpose = normalizeKeyPurposeForKind(kind, requestedPurpose, Boolean(body.strictPurposeSeparation));
+      } catch (error) {
+        return badRequest((error as Error).message);
+      }
 
       const repo: CryptoKeysRepo = app.db.getRepository('cryptoKeys');
       const existing = await repo.findOne({ filter: { name } });
@@ -208,12 +292,17 @@ export function registerCryptoKeysResource(app: Application): void {
       const userId = getCurrentUserId(ctx);
       if (userId === null) return badRequest('an authenticated user is required');
       const envNames = saveToEnv ? generatedEnvNames(envVarName) : undefined;
+      const kid = typeof body.kid === 'string' && body.kid.trim() ? body.kid.trim() : generateKeyId('ktk');
 
       const envVarComment = envNames?.privateName ?? `${name}@nocobase-crypto-toolkit`;
       const generated = await generateForKind(kind, passphrase, envVarComment);
 
       const values = {
         name,
+        kid,
+        keyGroup,
+        version: 1,
+        lifecycleState: 'active',
         displayName,
         kind,
         direction,
@@ -221,7 +310,11 @@ export function registerCryptoKeysResource(app: Application): void {
         fingerprint: generated.fingerprint,
         publicMaterial: generated.publicMaterial,
         publicFormat: generated.publicFormat,
+        secretBackend,
         privateEnvVar: envNames?.privateName ?? null,
+        vaultSecretKey: vaultSecretKey || null,
+        expiresAt,
+        encryptionCount: 0,
         enabled: true,
         createdById: userId,
         updatedById: userId,
@@ -242,6 +335,7 @@ export function registerCryptoKeysResource(app: Application): void {
       ctx.body = {
         ok: true,
         key: row.toJSON(),
+        kid,
         publicMaterial: generated.publicMaterial,
         publicFormat: generated.publicFormat,
         fingerprint: generated.fingerprint,
@@ -256,10 +350,11 @@ export function registerCryptoKeysResource(app: Application): void {
       const body = readBody(ctx);
       const name = String(body.name ?? '').trim();
       const direction: Direction = ((body.direction as Direction) ?? 'partner') as Direction;
-      const purpose: Purpose = (body.purpose as Purpose) ?? 'both';
+      const requestedPurpose = typeof body.purpose === 'string' ? body.purpose : undefined;
       const displayName = typeof body.displayName === 'string' ? body.displayName : '';
       const kindHint = body.kind as Kind | undefined;
       const key = body.key as KeyMaterialInput | undefined;
+      const keyGroup = typeof body.keyGroup === 'string' && body.keyGroup.trim() ? body.keyGroup.trim() : name;
 
       if (!name) return badRequest('name is required');
       if (direction !== 'partner') return badRequest("import only accepts direction='partner'");
@@ -267,8 +362,6 @@ export function registerCryptoKeysResource(app: Application): void {
 
       const userId = getCurrentUserId(ctx);
       if (userId === null) return badRequest('an authenticated user is required');
-      // Load raw bytes without key detection: detection would try to parse a
-      // private key and throw a decoder error before we can reject it cleanly.
       const loaded = await loadRawMaterial(app, key, { attachmentOwnerId: userId });
       const materialText = loaded.buffer.toString('utf8');
       checkNotPrivate(materialText, 'key');
@@ -276,58 +369,104 @@ export function registerCryptoKeysResource(app: Application): void {
       let publicMaterial = materialText;
       let publicFormat: PublicFormat = 'pem';
       let fingerprint = '';
+      let detectedKind: Kind | undefined;
 
       const low = materialText.trim();
       if (/-----BEGIN CERTIFICATE-----/.test(low)) {
         return badRequest('X.509 certificates are not supported — import a public key (PEM, OpenPGP, or OpenSSH)');
       }
-      if (/-----BEGIN PGP PUBLIC KEY BLOCK-----/.test(low)) {
+      if (isPqcArmoredPublicKey(low)) {
+        try {
+          const pqc = validateAndFingerprintPqcPublic(low);
+          publicFormat = 'pem';
+          publicMaterial = pqc.canonicalPublic;
+          fingerprint = pqc.fingerprint;
+          detectedKind = pqc.kind;
+        } catch (error) {
+          return badRequest(`could not parse PQC public key: ${(error as Error).message}`);
+        }
+      } else if (/-----BEGIN PGP PUBLIC KEY BLOCK-----/.test(low)) {
         publicFormat = 'openpgp';
         try {
-          fingerprint = await fingerprintPgp(low);
+          const openpgp = await loadOpenpgp();
+          const parsedPgp = await openpgp.readKey({ armoredKey: low });
+          const info = parsedPgp.getAlgorithmInfo();
+          if (info.algorithm?.startsWith('rsa') && typeof info.bits === 'number' && info.bits < MIN_MODERN_RSA_BITS) {
+            return badRequest(`PGP RSA key length ${info.bits} bits is below the minimum ${MIN_MODERN_RSA_BITS} bits`);
+          }
+          fingerprint = parsedPgp.getFingerprint().toUpperCase();
+          detectedKind = info.algorithm?.startsWith('rsa') ? 'pgp-rsa4096' : 'pgp-curve25519';
         } catch (error) {
+          if (error instanceof CryptoToolkitHttpError) throw error;
           return badRequest(`could not parse PGP public key: ${(error as Error).message}`);
         }
       } else if (/-----BEGIN/.test(low)) {
         let canonical: string;
         try {
-          canonical = createPublicKey(low).export({ type: 'spki', format: 'pem' }) as string;
+          const parsedKey = createPublicKey(low);
+          assertMinimumRsaKeySize(parsedKey, MIN_MODERN_RSA_BITS);
+          canonical = parsedKey.export({ type: 'spki', format: 'pem' }) as string;
+          detectedKind = inferPemKind(canonical);
         } catch (error) {
           return badRequest(`could not parse PEM public key: ${(error as Error).message}`);
         }
         publicFormat = 'pem';
         publicMaterial = canonical;
         fingerprint = await fingerprintPem(canonical);
-      } else if (low.startsWith('ssh-')) {
+      } else if (low.startsWith('ssh-') || low.startsWith('ecdsa-sha2-')) {
         publicFormat = 'openssh';
         try {
           const sshpk = await loadSshpk();
           const k = sshpk.parseKey(low, 'ssh');
+          if (k.type === 'rsa' && k.size < MIN_MODERN_RSA_BITS) {
+            return badRequest(`SSH RSA key length ${k.size} bits is below the minimum ${MIN_MODERN_RSA_BITS} bits`);
+          }
           publicMaterial = k.toString('ssh', { comment: k.comment || `${name}@nocobase` });
           fingerprint = k.fingerprint('sha256').toString();
+          detectedKind = k.type === 'rsa' ? 'ssh-rsa' : 'ssh-ed25519';
         } catch (error) {
+          if (error instanceof CryptoToolkitHttpError) throw error;
           return badRequest(`could not parse OpenSSH public key: ${(error as Error).message}`);
         }
       } else {
-        return badRequest('Unrecognized key material — expected PEM, OpenPGP armored, or OpenSSH public line');
+        return badRequest(
+          'Unrecognized key material — expected PEM, PQC armor, OpenPGP armored, or OpenSSH public line',
+        );
+      }
+
+      const resolvedKind =
+        kindHint ??
+        detectedKind ??
+        (publicFormat === 'openpgp' ? 'pgp-rsa4096' : publicFormat === 'openssh' ? 'ssh-ed25519' : 'rsa-4096');
+
+      let purpose: Purpose;
+      try {
+        purpose = normalizeKeyPurposeForKind(resolvedKind, requestedPurpose, Boolean(body.strictPurposeSeparation));
+      } catch (error) {
+        return badRequest((error as Error).message);
       }
 
       const repo: CryptoKeysRepo = app.db.getRepository('cryptoKeys');
       const existing = await repo.findOne({ filter: { name } });
       if (existing) return badRequest(`cryptoKey '${name}' already exists`);
 
+      const kid = typeof body.kid === 'string' && body.kid.trim() ? body.kid.trim() : generateKeyId('ktk');
       const row = (await repo.create({
         values: {
           name,
+          kid,
+          keyGroup,
+          version: 1,
+          lifecycleState: 'active',
           displayName,
-          kind:
-            kindHint ??
-            (publicFormat === 'openpgp' ? 'pgp-rsa4096' : publicFormat === 'openssh' ? 'ssh-ed25519' : 'rsa-4096'),
+          kind: resolvedKind,
           direction,
           purpose,
           fingerprint,
           publicMaterial,
           publicFormat,
+          secretBackend: 'nocobase-env',
+          encryptionCount: 0,
           enabled: true,
           createdById: userId,
           updatedById: userId,
@@ -337,8 +476,93 @@ export function registerCryptoKeysResource(app: Application): void {
       ctx.body = {
         ok: true,
         key: row.toJSON(),
+        kid,
         fingerprint,
         publicFormat,
+      };
+      await next();
+    },
+
+    async rotate(ctx, next) {
+      const body = readBody(ctx);
+      const filterByTk = String(ctx.request?.query?.filterByTk ?? body.filterByTk ?? body.id ?? '').trim();
+      if (!filterByTk) return badRequest('filterByTk is required to rotate a key');
+
+      const userId = getCurrentUserId(ctx);
+      if (userId === null) return badRequest('an authenticated user is required');
+
+      const repo: CryptoKeysRepo = app.db.getRepository('cryptoKeys');
+      const current = (await repo.findOne({ filter: { id: filterByTk } })) as Model | null;
+      if (!current) return notFound(`cryptoKey ${filterByTk} not found`);
+      if (current.get('direction') !== 'own') {
+        return badRequest(
+          'Only own Crypto Toolkit keys can be rotated automatically; import a new partner key version instead',
+        );
+      }
+
+      const kind = String(current.get('kind')) as Kind;
+      const purpose = normalizeKeyPurposeForKind(kind, String(current.get('purpose') ?? ''));
+      const keyGroup = String(current.get('keyGroup') ?? current.get('name'));
+      const nextVersion = Number(current.get('version') ?? 1) + 1;
+      const nextName =
+        typeof body.name === 'string' && body.name.trim() ? body.name.trim() : `${keyGroup}-v${nextVersion}`;
+      const nextKid = generateKeyId('ktk');
+      const hadManagedEnv = Boolean(current.get('privateEnvVar'));
+      const saveToEnv = body.saveToEnv !== undefined ? Boolean(body.saveToEnv) : hadManagedEnv;
+      const envBase = sanitizeEnvBaseName(`${keyGroup}_V${nextVersion}`);
+      const envNames = saveToEnv ? generatedEnvNames(envBase) : undefined;
+      const passphrase = typeof body.passphrase === 'string' && body.passphrase ? body.passphrase : undefined;
+
+      const generated = await generateForKind(kind, passphrase, envNames?.privateName ?? `${nextName}@nocobase`);
+
+      const newRow = await app.db.sequelize.transaction(async (transaction) => {
+        await repo.update({
+          filterByTk: current.get('id') as number,
+          values: { lifecycleState: 'decrypt-verify-only', updatedById: userId },
+          transaction,
+        } as never);
+        if (envNames) {
+          await ensureSecretEnv(app, envNames.privateName, generated.privateMaterial, transaction);
+          await ensureSecretEnv(app, envNames.publicName, generated.publicMaterial, transaction);
+          if (passphrase) {
+            await ensureSecretEnv(app, envNames.privateName + '_PASSPHRASE', passphrase, transaction);
+          }
+        }
+        return (await repo.create({
+          values: {
+            name: nextName,
+            kid: nextKid,
+            keyGroup,
+            version: nextVersion,
+            lifecycleState: 'active',
+            displayName: String(current.get('displayName') ?? ''),
+            kind,
+            direction: 'own',
+            purpose,
+            fingerprint: generated.fingerprint,
+            publicMaterial: generated.publicMaterial,
+            publicFormat: generated.publicFormat,
+            secretBackend: 'nocobase-env',
+            privateEnvVar: envNames?.privateName ?? null,
+            encryptionCount: 0,
+            enabled: true,
+            createdById: userId,
+            updatedById: userId,
+          },
+          transaction,
+        } as never)) as Model;
+      });
+
+      ctx.body = {
+        ok: true,
+        previousKeyId: current.get('id'),
+        previousState: 'decrypt-verify-only',
+        key: newRow.toJSON(),
+        kid: nextKid,
+        publicMaterial: generated.publicMaterial,
+        privateMaterial: saveToEnv ? undefined : generated.privateMaterial,
+        savedToEnv: saveToEnv,
+        envVarName: envNames?.privateName ?? null,
       };
       await next();
     },
@@ -364,6 +588,9 @@ export function registerCryptoKeysResource(app: Application): void {
           content = publicMaterial;
           filename += '.pem';
         } else if (format === 'openssh') {
+          if (isPqcArmoredPublicKey(publicMaterial)) {
+            return badRequest('Post-quantum public keys cannot be exported in OpenSSH format; use PEM');
+          }
           content = pemToOpenSshPublic(publicMaterial, `${row.get('name')}@nocobase`);
           filename += '.pub';
           contentType = 'text/plain';
@@ -392,6 +619,7 @@ export function registerCryptoKeysResource(app: Application): void {
         filename,
         contentType,
         content,
+        kid: row.get('kid'),
         fingerprint: row.get('fingerprint'),
       };
       await next();

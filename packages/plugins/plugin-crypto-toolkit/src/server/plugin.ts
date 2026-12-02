@@ -13,7 +13,7 @@ import { Plugin } from '@nocobase/server';
 import type WorkflowPlugin from '@nocobase/plugin-workflow';
 import { CRYPTO_INSTRUCTION_TYPE } from '../shared/workflow';
 import { CryptoToolkitInstruction } from './workflow-instruction';
-import { createEnvGetter, resolveEnvValue } from './services/resolve-env';
+import { createEnvGetter, resolveEnvValue, resolveEnvVarAsync } from './services/resolve-env';
 import {
   decryptGatewayPayload,
   encryptGatewayPayload,
@@ -24,6 +24,8 @@ import {
   type GatewayEncryptOptions,
   type GatewayEncryptedPayload,
 } from './services/gateway-crypto';
+import { resolveKeyRecord } from './services/key-lifecycle';
+import { type ModernSignatureAlgorithm, signModernDetached, verifyModernDetached } from './services/pqc-hybrid';
 import { registerCryptoKeysResource } from './resources/keys';
 import { registerCryptoOpsResource } from './resources/crypto-ops';
 import { runWithDistributedLock } from './services/ha-lock';
@@ -37,13 +39,19 @@ export class PluginCryptoToolkitServer extends Plugin {
   private pruneTimer?: NodeJS.Timeout;
 
   async beforeLoad() {
+    this.db.addMigrations({
+      namespace: 'crypto-toolkit',
+      directory: path.resolve(__dirname, 'migrations'),
+      context: { plugin: this },
+    });
+
     // Safety net: private key material must never be persisted in cryptoKeys.
     this.db.on('cryptoKeys.beforeSave', async (model: Model) => {
       for (const key of Object.keys(model.dataValues ?? {})) {
         const value = model.get(key);
         if (typeof value === 'string' && PRIVATE_MATERIAL_RE.test(value)) {
           throw new Error(
-            `Field "${key}" contains private key material. Private keys must be stored as secret environment variables, not in the database.`,
+            `Field "${key}" contains private key material. Private keys must be stored as secret environment variables or Vault secrets, not in the database.`,
           );
         }
       }
@@ -99,6 +107,10 @@ export class PluginCryptoToolkitServer extends Plugin {
     return createEnvGetter(this.app)(name);
   }
 
+  public async getEnvValAsync(name: string): Promise<string | undefined> {
+    return resolveEnvVarAsync(this.app, name);
+  }
+
   /** Gateway integration: encrypt a payload for the API-manager wire. */
   public async encryptPayload(options: GatewayEncryptOptions): Promise<GatewayEncryptedPayload> {
     return encryptGatewayPayload(this.app, options);
@@ -117,6 +129,34 @@ export class PluginCryptoToolkitServer extends Plugin {
   /** Gateway integration: resolve own private key material from a cryptoKeys row. */
   public async resolveOwnPrivateKeyMaterial(keyRecord: { get(name: string): unknown }) {
     return resolveOwnPrivateKeyMaterial(this.app, keyRecord);
+  }
+
+  /** Gateway integration: resolve a key record by kid, keyGroup, or name with purpose/lifecycle checks. */
+  public async resolveKeyByQuery(
+    query: { kid?: string; name?: string; keyGroup?: string },
+    options?: { requiredPurpose?: 'encrypt' | 'sign'; stage?: 'initiate' | 'consume' },
+  ) {
+    return resolveKeyRecord(this.app, query, options);
+  }
+
+  /** Gateway integration: sign arbitrary bytes using classical or PQC signature algorithms. */
+  public signBytes(
+    data: Buffer,
+    algorithm: ModernSignatureAlgorithm,
+    privateKeyMaterial: string,
+    passphrase?: string,
+  ): Buffer {
+    return signModernDetached(data, algorithm, privateKeyMaterial, passphrase);
+  }
+
+  /** Gateway integration: verify classical or PQC detached signatures. */
+  public verifyBytes(
+    data: Buffer,
+    signature: Buffer,
+    algorithm: ModernSignatureAlgorithm,
+    publicKeyMaterial: string,
+  ): boolean {
+    return verifyModernDetached(data, signature, algorithm, publicKeyMaterial);
   }
 
   private async pruneExpiredOperations() {

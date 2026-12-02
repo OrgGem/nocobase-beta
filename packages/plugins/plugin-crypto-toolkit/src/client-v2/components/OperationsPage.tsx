@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Button, Form, Input, Select, Space, message } from 'antd';
 import React, { useEffect, useState } from 'react';
 import { useApp } from '@nocobase/client-v2';
@@ -25,25 +34,49 @@ interface CommonPayloadFormValues {
 }
 
 const ENCRYPT_ALGOS = [
-  { value: 'pgp', label: 'PGP' },
+  { value: 'hpke-x25519-mlkem768', label: 'HPKE Hybrid (X25519 + ML-KEM-768 PQC)' },
   { value: 'aes-256-gcm', label: 'AES-256-GCM' },
+  { value: 'chacha20-poly1305', label: 'ChaCha20-Poly1305' },
+  { value: 'x25519', label: 'X25519 Hybrid' },
+  { value: 'rsa-oaep', label: 'RSA-OAEP (>= 3072-bit)' },
+  { value: 'pgp', label: 'PGP' },
 ];
 
 const DECRYPT_ALGOS = [
-  { value: 'pgp', label: 'PGP' },
+  { value: 'hpke-x25519-mlkem768', label: 'HPKE Hybrid (X25519 + ML-KEM-768 PQC)' },
   { value: 'aes-256-gcm', label: 'AES-256-GCM' },
+  { value: 'chacha20-poly1305', label: 'ChaCha20-Poly1305' },
+  { value: 'x25519', label: 'X25519 Hybrid' },
+  { value: 'rsa-oaep', label: 'RSA-OAEP (>= 3072-bit)' },
+  { value: 'pgp', label: 'PGP' },
 ];
 
 const SIGN_ALGOS = [
-  { value: 'rsa-pss-sha256', label: 'RSA-PSS SHA-256' },
   { value: 'ed25519', label: 'Ed25519' },
+  { value: 'ecdsa-p256-sha256', label: 'ECDSA P-256 (SHA-256)' },
+  { value: 'ecdsa-p384-sha384', label: 'ECDSA P-384 (SHA-384)' },
+  { value: 'ml-dsa-65', label: 'ML-DSA-65 (NIST FIPS 204 PQC)' },
+  { value: 'ed25519-ml-dsa-65', label: 'Hybrid Signature (Ed25519 + ML-DSA-65 PQC)' },
+  { value: 'rsa-pss-sha256', label: 'RSA-PSS SHA-256' },
   { value: 'pgp-detached', label: 'PGP detached' },
 ];
 
 const VERIFY_ALGOS = [
-  { value: 'rsa-pss-sha256', label: 'RSA-PSS SHA-256' },
   { value: 'ed25519', label: 'Ed25519' },
+  { value: 'ecdsa-p256-sha256', label: 'ECDSA P-256 (SHA-256)' },
+  { value: 'ecdsa-p384-sha384', label: 'ECDSA P-384 (SHA-384)' },
+  { value: 'ml-dsa-65', label: 'ML-DSA-65 (NIST FIPS 204 PQC)' },
+  { value: 'ed25519-ml-dsa-65', label: 'Hybrid Signature (Ed25519 + ML-DSA-65 PQC)' },
+  { value: 'rsa-pss-sha256', label: 'RSA-PSS SHA-256' },
   { value: 'pgp-detached', label: 'PGP detached' },
+];
+
+const CHECKSUM_ALGOS = [
+  { value: 'sha-256', label: 'SHA-256' },
+  { value: 'sha-384', label: 'SHA-384' },
+  { value: 'sha-512', label: 'SHA-512' },
+  { value: 'sha3-256', label: 'SHA3-256' },
+  { value: 'blake3', label: 'BLAKE3' },
 ];
 
 async function loadKeyList(api: { request: ApiRequest }): Promise<KeyListItem[]> {
@@ -62,9 +95,11 @@ interface ApiRequest {
 
 // ── Encrypt ──────────────────────────────────────────────────────
 interface EncryptFormValues extends CommonPayloadFormValues {
-  algorithm: 'pgp' | 'aes-256-gcm';
+  algorithm: string;
   recipientKeyIds?: number[];
   signerEnvVar?: string;
+  recipientId?: string;
+  aad?: string;
   passphrase?: string;
   secret?: KeyInputValue;
 }
@@ -148,14 +183,52 @@ const EncryptForm: React.FC<{ onResult: (r: OperationResultProps | null) => void
           </Form.Item>
         </>
       )}
-      {algorithm === 'aes-256-gcm' && (
-        <Form.Item
-          name="secret"
-          label={t('AES secret (env var or text)')}
-          rules={[{ required: true, message: 'secret is required' }]}
-        >
-          <KeyInput acceptPrivate />
-        </Form.Item>
+      {(algorithm === 'hpke-x25519-mlkem768' || algorithm === 'x25519' || algorithm === 'rsa-oaep') && (
+        <>
+          <Form.Item
+            name="recipientKeyIds"
+            label={t('Recipient key(s)')}
+            rules={[{ required: true, message: 'recipientKeyIds is required' }]}
+          >
+            <Select
+              mode="multiple"
+              placeholder={t('Select recipient key(s)') as string}
+              options={keys
+                .filter((k) => k.publicFormat !== 'openpgp')
+                .map((k) => ({
+                  value: k.id,
+                  label: `${k.name} (${k.kind})`,
+                }))}
+            />
+          </Form.Item>
+          <Form.Item name="signerEnvVar" label={t('Signer env var (Sign-then-Encrypt, optional)')}>
+            <EnvVarSelect />
+          </Form.Item>
+          <Form.Item name="recipientId" label={t('Recipient ID (aud, required when signing)')}>
+            <Input placeholder="partner-a" autoCorrect="off" autoCapitalize="none" spellCheck={false} />
+          </Form.Item>
+          <Form.Item name="aad" label={t('Additional Authenticated Data (AAD)')}>
+            <Input autoCorrect="off" autoCapitalize="none" spellCheck={false} />
+          </Form.Item>
+        </>
+      )}
+      {(algorithm === 'aes-256-gcm' || algorithm === 'chacha20-poly1305') && (
+        <>
+          <Form.Item
+            name="secret"
+            label={
+              algorithm === 'chacha20-poly1305'
+                ? t('Symmetric secret (env var or text)')
+                : t('AES secret (env var or text)')
+            }
+            rules={[{ required: true, message: 'secret is required' }]}
+          >
+            <KeyInput acceptPrivate />
+          </Form.Item>
+          <Form.Item name="aad" label={t('Additional Authenticated Data (AAD)')}>
+            <Input autoCorrect="off" autoCapitalize="none" spellCheck={false} />
+          </Form.Item>
+        </>
       )}
       <Form.Item name="outputFilename" label={t('Output filename')}>
         <Input placeholder="encrypted.bin" />
@@ -174,11 +247,13 @@ const EncryptForm: React.FC<{ onResult: (r: OperationResultProps | null) => void
 
 // ── Decrypt ──────────────────────────────────────────────────────
 interface DecryptFormValues extends CommonPayloadFormValues {
-  algorithm: 'pgp' | 'aes-256-gcm';
+  algorithm: string;
   privateEnvVar?: string;
   passphrase?: string;
   secret?: KeyInputValue;
   verifyKeyIds?: number[];
+  expectedRecipientId?: string;
+  aad?: string;
 }
 
 const DecryptForm: React.FC<{ onResult: (r: OperationResultProps | null) => void; refresh: () => void }> = ({
@@ -234,43 +309,58 @@ const DecryptForm: React.FC<{ onResult: (r: OperationResultProps | null) => void
           <KeyInput acceptPrivate={false} />
         </Form.Item>
       </Form.Item>
-      {algorithm === 'pgp' && (
-        <Form.Item
-          name="privateEnvVar"
-          label={t('Private key env var (own)')}
-          rules={[{ required: true, message: 'privateEnvVar is required' }]}
-        >
-          <EnvVarSelect />
-        </Form.Item>
+      {(algorithm === 'pgp' ||
+        algorithm === 'hpke-x25519-mlkem768' ||
+        algorithm === 'x25519' ||
+        algorithm === 'rsa-oaep') && (
+        <>
+          <Form.Item
+            name="privateEnvVar"
+            label={t('Private key env var (own)')}
+            rules={[{ required: true, message: 'privateEnvVar is required' }]}
+          >
+            <EnvVarSelect />
+          </Form.Item>
+          <Form.Item name="passphrase" label={t('Passphrase for the private key env var')}>
+            <Input.Password autoComplete="new-password" />
+          </Form.Item>
+          <Form.Item name="verifyKeyIds" label={t('Verification key')}>
+            <Select
+              mode="multiple"
+              allowClear
+              placeholder={t('Select recipient key(s)') as string}
+              options={keys
+                .filter((k) => (algorithm === 'pgp' ? k.publicFormat === 'openpgp' : k.publicFormat !== 'openpgp'))
+                .map((k) => ({
+                  value: k.id,
+                  label: `${k.name} (${k.direction === 'own' ? t('Own') : t('Partner')})`,
+                }))}
+            />
+          </Form.Item>
+        </>
       )}
-      {algorithm === 'pgp' && (
-        <Form.Item name="passphrase" label={t('Passphrase for the private key env var')}>
-          <Input.Password autoComplete="new-password" />
-        </Form.Item>
-      )}
-      {algorithm === 'pgp' && (
-        <Form.Item name="verifyKeyIds" label={t('Verification key')}>
-          <Select
-            mode="multiple"
-            allowClear
-            placeholder={t('Select recipient key(s)') as string}
-            options={keys
-              .filter((k) => k.publicFormat === 'openpgp')
-              .map((k) => ({
-                value: k.id,
-                label: `${k.name} (${k.direction === 'own' ? t('Own') : t('Partner')})`,
-              }))}
-          />
-        </Form.Item>
-      )}
-      {algorithm === 'aes-256-gcm' && (
+      {(algorithm === 'aes-256-gcm' || algorithm === 'chacha20-poly1305') && (
         <Form.Item
           name="secret"
-          label={t('AES secret (env var or text)')}
+          label={
+            algorithm === 'chacha20-poly1305'
+              ? t('Symmetric secret (env var or text)')
+              : t('AES secret (env var or text)')
+          }
           rules={[{ required: true, message: 'secret is required' }]}
         >
           <KeyInput acceptPrivate />
         </Form.Item>
+      )}
+      {algorithm !== 'pgp' && (
+        <>
+          <Form.Item name="expectedRecipientId" label={t('Expected Recipient ID (aud, optional)')}>
+            <Input placeholder="partner-a" autoCorrect="off" autoCapitalize="none" spellCheck={false} />
+          </Form.Item>
+          <Form.Item name="aad" label={t('Additional Authenticated Data (AAD)')}>
+            <Input autoCorrect="off" autoCapitalize="none" spellCheck={false} />
+          </Form.Item>
+        </>
       )}
       <Form.Item name="outputFilename" label={t('Output filename')}>
         <Input placeholder="decrypted.bin" />
@@ -289,7 +379,7 @@ const DecryptForm: React.FC<{ onResult: (r: OperationResultProps | null) => void
 
 // ── Sign ─────────────────────────────────────────────────────────
 interface SignFormValues extends CommonPayloadFormValues {
-  algorithm: 'rsa-pss-sha256' | 'ed25519' | 'pgp-detached';
+  algorithm: string;
   privateEnvVar: string;
   passphrase?: string;
 }
@@ -366,7 +456,7 @@ const SignForm: React.FC<{ onResult: (r: OperationResultProps | null) => void; r
 
 // ── Verify ───────────────────────────────────────────────────────
 interface VerifyFormValues {
-  algorithm: 'rsa-pss-sha256' | 'ed25519' | 'pgp-detached';
+  algorithm: string;
   payload: KeyInputValue;
   signature: KeyInputValue;
   verifyKeyId: number;
@@ -456,6 +546,7 @@ const VerifyForm: React.FC<{ onResult: (r: OperationResultProps | null) => void;
 
 // ── Checksum ─────────────────────────────────────────────────────
 interface ChecksumFormValues {
+  algorithm: string;
   payload: KeyInputValue;
 }
 
@@ -476,7 +567,7 @@ const ChecksumForm: React.FC<{ onResult: (r: OperationResultProps | null) => voi
       const res = await api.request({
         url: 'crypto:checksum',
         method: 'post',
-        data: { ...values, algorithm: 'sha-256' },
+        data: { ...values, algorithm: values.algorithm ?? 'sha-256' },
       });
       const data = (res?.data?.data ?? res?.data) as OperationResultProps;
       onResult(data);
@@ -494,8 +585,11 @@ const ChecksumForm: React.FC<{ onResult: (r: OperationResultProps | null) => voi
       form={form}
       layout="vertical"
       onFinish={submit}
-      initialValues={{ payload: { mode: 'attachment', attachmentId: null } }}
+      initialValues={{ algorithm: 'sha-256', payload: { mode: 'attachment', attachmentId: null } }}
     >
+      <Form.Item name="algorithm" label={t('Algorithm')} rules={[{ required: true }]}>
+        <Select options={CHECKSUM_ALGOS} />
+      </Form.Item>
       <Form.Item label={t('File to checksum')} required>
         <Form.Item name="payload" noStyle rules={[{ required: true, message: 'payload is required' }]}>
           <KeyInput acceptPrivate={false} />

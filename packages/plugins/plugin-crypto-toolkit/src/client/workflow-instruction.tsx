@@ -12,8 +12,8 @@ import { tExpr } from '@nocobase/flow-engine';
 import { CryptoToolkitInstruction as ModernInstruction } from '../client-v2/workflow-instruction';
 import { NAMESPACE } from '../client-v2/locale';
 import {
-  CRYPTO_ALGORITHMS,
   CRYPTO_DEFAULTS,
+  MODERN_WORKFLOW_ALGORITHMS,
   WORKFLOW_CRYPTO_CBC_HELP,
   WORKFLOW_CRYPTO_KEY_HELP,
   WORKFLOW_CRYPTO_RESULT_HELP,
@@ -42,7 +42,7 @@ export class CryptoToolkitInstruction extends ModernInstruction {
       'x-component': 'Select',
       default: CRYPTO_DEFAULTS.algorithm,
       description: t(WORKFLOW_CRYPTO_CBC_HELP),
-      enum: CRYPTO_ALGORITHMS.map((value) => ({ value, label: t(value.toUpperCase()) })),
+      enum: MODERN_WORKFLOW_ALGORITHMS.map((value) => ({ value, label: t(value.toUpperCase()) })),
     },
     keySource: {
       type: 'string',
@@ -72,7 +72,8 @@ export class CryptoToolkitInstruction extends ModernInstruction {
       default: CRYPTO_DEFAULTS.keyMode,
       enum: [
         { value: 'raw', label: t('Raw key') },
-        { value: 'hash', label: t('SHA-256 (compatibility)') },
+        { value: 'hkdf', label: t('HKDF-SHA256 (recommended for secrets)') },
+        { value: 'argon2id', label: t('Argon2id (recommended for passphrases)') },
       ],
       'x-reactions': [{ dependencies: ['keySource'], fulfill: { state: { visible: '{{$deps[0] === "env"}}' } } }],
     },
@@ -89,6 +90,13 @@ export class CryptoToolkitInstruction extends ModernInstruction {
           fulfill: { state: { visible: '{{$deps[0] === "env" && $deps[1] === "raw"}}' } },
         },
       ],
+    },
+    aad: {
+      type: 'string',
+      title: t('Additional Authenticated Data (AAD)'),
+      'x-decorator': 'FormItem',
+      'x-component': 'WorkflowVariableInput',
+      description: t('Optional unencrypted context bound to the authentication tag (e.g. key ID, user ID, protocol).'),
     },
     input: {
       title: t('Input'),
