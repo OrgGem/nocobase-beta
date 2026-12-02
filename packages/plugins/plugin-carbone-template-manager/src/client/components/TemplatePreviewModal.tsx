@@ -1,9 +1,19 @@
-import React, { useMemo } from 'react';
-import { Modal } from 'antd';
-// @ts-ignore
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import React, { useCallback, useMemo } from 'react';
+import { Button, Modal, message } from 'antd';
 import { attachmentFileTypes } from '@nocobase/client';
-// @ts-ignore
-import { filePreviewTypes } from "@nocobase/plugin-file-manager";
+import { useApp } from '@nocobase/client-v2';
+import { filePreviewTypes } from '@nocobase/plugin-file-manager/client-v2';
+import { useCarboneTranslation } from '../locale';
+import { buildCarbonePreviewFile, triggerBlobDownload } from '../../shared/preview';
 
 interface Props {
   open: boolean;
@@ -13,21 +23,38 @@ interface Props {
 }
 
 export const TemplatePreviewModal: React.FC<Props> = ({ open, onClose, url, filename }) => {
-  const file: any = useMemo(() => {
-    const extname = filename ? filename.slice(filename.lastIndexOf('.')).toLowerCase() : '';
-    return {
-      url,
-      filename,
-      title: filename,
-      name: filename,
-      extname,
-      mimetype: mimeTypeFromExt(extname),
-    };
-  }, [url, filename]);
+  const { t } = useCarboneTranslation();
+  const api = useApp().apiClient;
+  const file = useMemo(() => buildCarbonePreviewFile({ url, filename }), [url, filename]);
+
+  const downloadViaApi = useCallback(async () => {
+    if (!url) return;
+    if (url.startsWith('blob:')) {
+      triggerBlobDownload(url, filename);
+      return;
+    }
+    try {
+      const requestUrl = url.replace(/^\/api\//, '');
+      const res: { data?: Blob } = await api.request({ url: requestUrl, method: 'get', responseType: 'blob' });
+      const rawBlob =
+        res.data instanceof Blob ? res.data : new Blob(res.data ? [res.data] : [], { type: file.mimetype });
+      const objectUrl = URL.createObjectURL(rawBlob);
+      triggerBlobDownload(objectUrl, filename);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch {
+      message.error(t('Download'));
+    }
+  }, [api, file.mimetype, filename, t, url]);
 
   if (!open) return null;
 
-  const attachmentPreviewer = attachmentFileTypes?.getTypeByFile?.(file)?.Previewer;
+  const attachmentPreviewer = attachmentFileTypes?.getTypeByFile?.(file)?.Previewer as
+    | React.ComponentType<{
+        index: number;
+        list: unknown[];
+        onSwitchIndex: (nextIndex: number | null) => void;
+      }>
+    | undefined;
   if (attachmentPreviewer) {
     const PreviewerComponent = attachmentPreviewer;
     return (
@@ -46,7 +73,9 @@ export const TemplatePreviewModal: React.FC<Props> = ({ open, onClose, url, file
     return (
       <PreviewerComponent
         open={open}
-        onOpenChange={(nextOpen: boolean) => !nextOpen && onClose()}
+        onOpenChange={(nextOpen: boolean) => {
+          if (!nextOpen) onClose();
+        }}
         onClose={onClose}
         file={file}
         index={0}
@@ -54,14 +83,15 @@ export const TemplatePreviewModal: React.FC<Props> = ({ open, onClose, url, file
         onSwitchIndex={(nextIndex: number | null) => {
           if (nextIndex == null || nextIndex !== 0) onClose();
         }}
-        onDownload={() => downloadByUrl(url, filename)}
+        onDownload={() => {
+          downloadViaApi();
+        }}
       />
     );
   }
 
-  // Final fallback if no NocoBase previewers are available
   return (
-    <Modal open={open} title={filename || 'Preview'} width="90%" footer={null} onCancel={onClose} destroyOnClose>
+    <Modal open={open} title={filename || t('Preview')} width="90%" footer={null} onCancel={onClose} destroyOnClose>
       <div
         style={{
           width: '100%',
@@ -75,50 +105,18 @@ export const TemplatePreviewModal: React.FC<Props> = ({ open, onClose, url, file
           flexDirection: 'column',
           alignItems: 'center',
           justifyContent: 'center',
+          gap: 12,
         }}
       >
-        <div style={{ fontSize: 48, color: '#bfbfbf', marginBottom: 16 }}>📄</div>
-        <div style={{ fontSize: 16, color: '#595959', marginBottom: 8 }}>Preview not supported</div>
-        <div style={{ color: '#8c8c8c' }}>
-          The file type <strong>{file.extname.toUpperCase()}</strong> cannot be previewed directly.
+        <div style={{ fontSize: 16, color: '#595959' }}>
+          {t('This format cannot be previewed inline. Please use the Download button to view the file.')}
         </div>
+        <Button type="link" onClick={downloadViaApi}>
+          {t('Download')} — {filename}
+        </Button>
       </div>
     </Modal>
   );
 };
 
-const MIME_BY_EXT: Record<string, string> = {
-  '.pdf': 'application/pdf',
-  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  '.doc': 'application/msword',
-  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  '.xls': 'application/vnd.ms-excel',
-  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  '.ppt': 'application/vnd.ms-powerpoint',
-  '.odt': 'application/vnd.oasis.opendocument.text',
-  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
-  '.odp': 'application/vnd.oasis.opendocument.presentation',
-  '.html': 'text/html',
-  '.txt': 'text/plain',
-  '.csv': 'text/csv',
-  '.rtf': 'application/rtf',
-  '.epub': 'application/epub+zip',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.png': 'image/png',
-  '.svg': 'image/svg+xml',
-};
-
-function mimeTypeFromExt(extname: string): string {
-  return MIME_BY_EXT[extname] || 'application/octet-stream';
-}
-
-function downloadByUrl(url: string, filename: string) {
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename || 'download';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-}
-
+export default TemplatePreviewModal;

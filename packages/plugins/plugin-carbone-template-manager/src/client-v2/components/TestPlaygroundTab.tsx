@@ -1,10 +1,21 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Card, Col, Empty, Row, Select, Space, Switch, Tag, message } from 'antd';
 import { PlayCircleOutlined, ThunderboltOutlined, DownloadOutlined, ReloadOutlined } from '@ant-design/icons';
 import { saveAs } from 'file-saver';
+import { filePreviewTypes } from '@nocobase/plugin-file-manager/client-v2';
 import { useAPIClient } from '../adapters';
 import { useCarboneTranslation } from '../locale';
 import { COLLECTION, SUPPORTED_OUTPUT_FORMATS } from '../../shared/constants';
+import { buildCarbonePreviewFile } from '../../shared/preview';
 import { PlaceholderTree, PlaceholderSchemaView } from './PlaceholderTree';
 import { buildSampleData } from './sample-data';
 
@@ -16,22 +27,43 @@ interface TemplateOption {
   currentVersion?: { placeholderSchema?: PlaceholderSchemaView };
 }
 
+type CacheHitStatus = 'HIT' | 'MISS' | 'BYPASS';
+
 interface RenderResult {
   blob: Blob;
   format: string;
-  cache: 'HIT' | 'MISS' | 'BYPASS';
+  cache: CacheHitStatus;
   durationMs: number;
   filename: string;
 }
 
+interface BlobApiResponse {
+  data: Blob;
+  headers?: Record<string, string | undefined>;
+}
+
+interface TemplateListResponse {
+  data?: {
+    data?: TemplateOption[];
+  };
+}
+
+interface ErrorResponseLike {
+  message?: string;
+  response?: {
+    data?: {
+      text?: () => Promise<string>;
+    };
+  };
+}
+
 const PREVIEWABLE_INLINE = new Set(['pdf', 'html', 'svg', 'txt', 'csv']);
-const PREVIEWABLE_IMAGE = new Set(['png', 'jpg']);
+const PREVIEWABLE_IMAGE = new Set(['png', 'jpg', 'jpeg']);
 
 /**
- * Test playground — pick a template, generate or hand-craft input JSON, render
- * via `carboneTemplates:test` (cache bypassed by default to always exercise
- * Carbone). Result is fetched as a blob so we can preview inline (PDF/HTML/img)
- * without a round-trip via attachments.
+ * Test playground — pick a template, generate or hand-craft input JSON, render via `carboneTemplates:test` (cache
+ * bypassed by default to always exercise Carbone). Result is fetched as a blob so we can preview inline (PDF/HTML/img
+ * or registered Office previewers) without a round-trip via attachments.
  */
 export const TestPlaygroundTab: React.FC = () => {
   const api = useAPIClient();
@@ -57,7 +89,7 @@ export const TestPlaygroundTab: React.FC = () => {
     api
       .resource(COLLECTION.templates)
       .list({ pageSize: 200, sort: ['name'], appends: ['currentVersion'] })
-      .then((r: any) => setTemplates(r?.data?.data || []))
+      .then((r: TemplateListResponse) => setTemplates(r?.data?.data || []))
       .catch(() => undefined);
   }, [api]);
 
@@ -65,7 +97,6 @@ export const TestPlaygroundTab: React.FC = () => {
     if (selectedTemplate?.defaultOutputFormat) setFormat(selectedTemplate.defaultOutputFormat);
   }, [selectedTemplate]);
 
-  // Cleanup blob URL on unmount or when a new render replaces it.
   useEffect(() => {
     return () => {
       if (previousUrl.current) URL.revokeObjectURL(previousUrl.current);
@@ -83,37 +114,40 @@ export const TestPlaygroundTab: React.FC = () => {
       message.warning(t('Select a template first'));
       return;
     }
-    let parsed: any;
+    let parsed: unknown;
     try {
       parsed = JSON.parse(dataText || '{}');
-    } catch (err: any) {
-      message.error(`${t('Invalid JSON')}: ${err?.message ?? ''}`);
+    } catch (err: unknown) {
+      const parseMessage = err instanceof Error ? err.message : '';
+      message.error(`${t('Invalid JSON')}: ${parseMessage}`);
       return;
     }
     setRunning(true);
     try {
       const action = bypassCache ? 'test' : 'renderById';
-      const res: any = await api.request({
+      const res = (await api.request({
         url: `${COLLECTION.templates}:${action}/${templateId}`,
         method: 'post',
         data: { data: parsed, format, inline: true },
         responseType: 'blob',
-      });
-      const blob: Blob = res.data;
-      const cacheHeader = (res.headers?.['x-carbone-cache'] || 'MISS').toUpperCase();
+      })) as BlobApiResponse;
+      const rawBlob: Blob = res.data;
+      const cacheHeader = normalizeCacheStatus(res.headers?.['x-carbone-cache']);
       const durationMs = Number(res.headers?.['x-carbone-render-ms'] || 0);
       const filename =
         filenameFromHeader(res.headers?.['content-disposition']) || `${selectedTemplate?.name ?? 'render'}.${format}`;
+      const typedBlob = buildCarbonePreviewFile({ url: '', filename, format, blob: rawBlob }).blob ?? rawBlob;
 
       if (previousUrl.current) URL.revokeObjectURL(previousUrl.current);
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(typedBlob);
       previousUrl.current = url;
 
-      setResult({ blob, format, cache: cacheHeader as any, durationMs, filename });
+      setResult({ blob: typedBlob, format, cache: cacheHeader, durationMs, filename });
       setPreviewUrl(url);
-    } catch (err: any) {
-      const text = await err?.response?.data?.text?.().catch(() => null);
-      const msg = (text && safeJsonMessage(text)) || err?.message || t('Render failed');
+    } catch (err: unknown) {
+      const apiErr = err as ErrorResponseLike;
+      const text = await apiErr?.response?.data?.text?.().catch(() => null);
+      const msg = (text && safeJsonMessage(text)) || apiErr?.message || t('Render failed');
       message.error(msg);
     } finally {
       setRunning(false);
@@ -183,6 +217,7 @@ export const TestPlaygroundTab: React.FC = () => {
             <div>
               <div style={{ marginBottom: 4 }}>{t('Render input data (JSON)')}</div>
               <textarea
+                aria-label={t('Render input data (JSON)')}
                 value={dataText}
                 onChange={(e) => setDataText(e.target.value)}
                 spellCheck={false}
@@ -247,7 +282,7 @@ export const TestPlaygroundTab: React.FC = () => {
                 </Tag>
                 <Tag>{(result.blob.size / 1024).toFixed(1)} KB</Tag>
               </Space>
-              <ResultPreview format={result.format} url={previewUrl} />
+              <ResultPreview result={result} url={previewUrl} onDownload={onDownload} />
             </Space>
           )}
         </Card>
@@ -256,11 +291,22 @@ export const TestPlaygroundTab: React.FC = () => {
   );
 };
 
-const ResultPreview: React.FC<{ format: string; url: string | null }> = ({ format, url }) => {
+const ResultPreview: React.FC<{ result: RenderResult; url: string | null; onDownload: () => void }> = ({
+  result,
+  url,
+  onDownload,
+}) => {
   const { t } = useCarboneTranslation();
+  const previewFile = useMemo(
+    () =>
+      url
+        ? buildCarbonePreviewFile({ url, filename: result.filename, format: result.format, blob: result.blob })
+        : null,
+    [url, result.filename, result.format, result.blob],
+  );
 
-  if (!url) return null;
-  if (PREVIEWABLE_INLINE.has(format)) {
+  if (!url || !previewFile) return null;
+  if (PREVIEWABLE_INLINE.has(result.format)) {
     return (
       <iframe
         title="carbone-render-preview"
@@ -269,13 +315,22 @@ const ResultPreview: React.FC<{ format: string; url: string | null }> = ({ forma
       />
     );
   }
-  if (PREVIEWABLE_IMAGE.has(format)) {
+  if (PREVIEWABLE_IMAGE.has(result.format)) {
     return (
       <img
         alt="carbone-render-preview"
         src={url}
         style={{ maxWidth: '100%', maxHeight: 540, border: '1px solid #f0f0f0', borderRadius: 4 }}
       />
+    );
+  }
+
+  const PreviewerComponent = filePreviewTypes?.getTypeByFile?.(previewFile)?.Previewer;
+  if (PreviewerComponent) {
+    return (
+      <div style={{ width: '100%', maxHeight: 540, border: '1px solid #f0f0f0', borderRadius: 4, overflow: 'auto' }}>
+        <PreviewerComponent file={previewFile} index={0} list={[previewFile]} onDownload={onDownload} />
+      </div>
     );
   }
 
@@ -290,12 +345,18 @@ const ResultPreview: React.FC<{ format: string; url: string | null }> = ({ forma
   );
 };
 
-function cacheLabel(c: 'HIT' | 'MISS' | 'BYPASS'): string {
+function normalizeCacheStatus(raw?: string): CacheHitStatus {
+  const upper = (raw || 'MISS').toUpperCase();
+  if (upper === 'HIT' || upper === 'BYPASS') return upper;
+  return 'MISS';
+}
+
+function cacheLabel(c: CacheHitStatus): string {
   if (c === 'HIT') return 'Cache hit';
   if (c === 'BYPASS') return 'Cache bypass';
   return 'Cache miss';
 }
-function cacheTagColor(c: 'HIT' | 'MISS' | 'BYPASS'): string {
+function cacheTagColor(c: CacheHitStatus): string {
   if (c === 'HIT') return 'green';
   if (c === 'BYPASS') return 'orange';
   return 'gold';
@@ -314,7 +375,7 @@ function filenameFromHeader(cd?: string): string | null {
 
 function safeJsonMessage(text: string): string | null {
   try {
-    const j = JSON.parse(text);
+    const j = JSON.parse(text) as { errors?: Array<{ message?: string }>; message?: string };
     return j?.errors?.[0]?.message || j?.message || null;
   } catch {
     return null;
