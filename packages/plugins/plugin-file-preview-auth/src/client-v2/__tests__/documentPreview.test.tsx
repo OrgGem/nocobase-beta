@@ -630,4 +630,61 @@ describe('DocumentPreviewController — Real viewer fixtures & fallback guarante
     controller.openDocumentPreview({ kind: 'record', collection: 'aiFiles', id: 44 });
     expect(await screen.findByText('slides.pptx')).toBeTruthy();
   });
+
+  it('sizes preview modal relative to content container instead of 90vw when right-side AI chat shrinks body', async () => {
+    const aiChatLayoutStyle = document.createElement('style');
+    aiChatLayoutStyle.textContent = `
+      html { padding-left: 450px; }
+      html body { position: relative; overflow: hidden; transform: translateX(-450px); }
+    `;
+    document.head.appendChild(aiChatLayoutStyle);
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        createMockResponse({
+          contentType: 'text/plain; charset=utf-8',
+          contentDisposition: 'attachment; filename="layout-check.txt"',
+          bytes: 'Responsive content preview',
+        }),
+      )
+      .mockResolvedValueOnce(
+        createMockResponse({
+          contentType: 'application/msword',
+          contentDisposition: 'attachment; filename="legacy.doc"',
+          bytes: new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const app = createAppMock('jwt-alice');
+    const controller = new DocumentPreviewController(app);
+    activeControllers.push(controller);
+
+    controller.openDocumentPreview({ kind: 'record', collection: 'aiFiles', id: 88, displayName: 'layout-check.txt' });
+    expect(await screen.findByText('Responsive content preview')).toBeTruthy();
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.classList.contains('nb-auth-file-preview-modal')).toBe(true);
+    expect(dialog.style.width).toBe('90%');
+    expect(dialog.style.maxWidth).toBe('calc(100% - 32px)');
+
+    const wrap = dialog.closest('.ant-modal-wrap');
+    expect(wrap?.classList.contains('nb-auth-file-preview-modal-wrap')).toBe(true);
+
+    const injectedStyle = document.head.querySelector('style[data-nb-auth-file-preview-modal-style="true"]');
+    expect(injectedStyle?.textContent).toContain('.nb-auth-file-preview-modal-wrap');
+    expect(injectedStyle?.textContent).toContain('display: none !important');
+
+    // Unsupported/download-only document switches to compact 560px width while keeping container max-width guard
+    controller.openDocumentPreview({ kind: 'record', collection: 'aiFiles', id: 89, displayName: 'legacy.doc' });
+    expect(
+      await screen.findByText('This file type cannot be previewed. Click Download to save the file.'),
+    ).toBeTruthy();
+    const compactDialog = screen.getByRole('dialog');
+    expect(compactDialog.style.width).toBe('560px');
+    expect(compactDialog.style.maxWidth).toBe('calc(100% - 32px)');
+
+    aiChatLayoutStyle.remove();
+  });
 });

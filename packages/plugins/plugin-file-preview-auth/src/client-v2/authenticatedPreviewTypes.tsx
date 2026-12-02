@@ -14,8 +14,13 @@ import { Alert, Button, Modal, Space, Spin, message } from 'antd';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   createLruBlobCache,
+  ensurePreviewModalStyles,
+  getPreviewModalWidth,
   isInternalAuthenticatedDownloadUrl,
   parseXlsxSheetsToRows,
+  PREVIEW_MODAL_CLASS,
+  PREVIEW_MODAL_STYLE,
+  PREVIEW_MODAL_WRAP_CLASS,
   toPdfBlob,
 } from '../shared/previewHelpers';
 import AIFilePreviewAction from './AIFilePreviewAction';
@@ -673,7 +678,7 @@ export function AuthXlsxInlinePreviewer({ file }: FilePreviewerProps) {
           border: 1px solid #e8e8e8;
           padding: 6px 10px;
           text-align: left;
-          max-width: 33vw;
+          max-width: 320px;
           white-space: normal;
           word-break: break-word;
         }
@@ -764,10 +769,15 @@ function AuthDownloadPreviewer({ file }: FilePreviewerProps) {
   );
 }
 
-const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<FilePreviewerProps>) => {
+export const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<FilePreviewerProps>) => {
   return function AuthWrappedPreviewer(props: FilePreviewerProps) {
     const { open, onOpenChange, onClose, file, index, list, onSwitchIndex } = props;
     const [downloading, setDownloading] = useState(false);
+    useEffect(() => {
+      if (open) {
+        ensurePreviewModalStyles();
+      }
+    }, [open]);
     const authOnDownload = useCallback(
       async (target?: unknown) => {
         setDownloading(true);
@@ -790,6 +800,7 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<FilePreviewer
       return <Previewer {...props} onDownload={authOnDownload} />;
     }
 
+    const canPreview = isPreviewableFile(file);
     const hasListNav = Array.isArray(list) && list.length > 1 && typeof index === 'number' && Boolean(onSwitchIndex);
     const canPrev = hasListNav && index > 0;
     const canNext = hasListNav && index < list.length - 1;
@@ -799,8 +810,11 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<FilePreviewer
         open={open}
         title={getFileDisplayName(file)}
         onCancel={handleClose}
+        className={PREVIEW_MODAL_CLASS}
+        wrapClassName={PREVIEW_MODAL_WRAP_CLASS}
+        style={PREVIEW_MODAL_STYLE}
         footer={
-          <Space>
+          <Space wrap>
             {hasListNav && (
               <>
                 <Button
@@ -824,21 +838,22 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<FilePreviewer
             <Button onClick={handleClose}>{t('Close')}</Button>
           </Space>
         }
-        width={isPreviewableFile(file) ? '90vw' : 560}
+        width={getPreviewModalWidth(canPreview)}
         centered
       >
         <div
           style={{
             maxWidth: '100%',
-            maxHeight: isPreviewableFile(file) ? 'calc(100vh - 256px)' : 'auto',
-            height: isPreviewableFile(file) ? '70vh' : 'auto',
+            minWidth: 0,
+            maxHeight: canPreview ? 'calc(100vh - 256px)' : 'auto',
+            height: canPreview ? '70vh' : 'auto',
             width: '100%',
             background: 'white',
             display: 'flex',
             flexDirection: 'column',
             justifyContent: 'center',
             alignItems: 'center',
-            overflowY: 'auto',
+            overflow: 'auto',
           }}
         >
           <Previewer {...props} onDownload={authOnDownload} />

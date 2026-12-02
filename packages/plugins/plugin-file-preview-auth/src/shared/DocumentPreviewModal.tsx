@@ -22,7 +22,14 @@ import {
   type DocumentPreviewSource,
   type LoadedDocument,
 } from './documentPreview';
-import { parseXlsxSheetsToRows } from './previewHelpers';
+import {
+  ensurePreviewModalStyles,
+  getPreviewModalWidth,
+  parseXlsxSheetsToRows,
+  PREVIEW_MODAL_CLASS,
+  PREVIEW_MODAL_STYLE,
+  PREVIEW_MODAL_WRAP_CLASS,
+} from './previewHelpers';
 
 const NAMESPACE = 'plugin-file-preview-auth';
 const AUTH_WATCH_INTERVAL_MS = 500;
@@ -457,7 +464,7 @@ function LocalSpreadsheetViewer({
           border: 1px solid #e8e8e8;
           padding: 6px 10px;
           text-align: left;
-          max-width: 33vw;
+          max-width: 320px;
           white-space: normal;
           word-break: break-word;
         }
@@ -552,6 +559,12 @@ function DocumentPreviewModalView({
   const canPreviewBody =
     state.status === 'loading' || (state.status === 'ready' && doc !== null && doc.viewerKind !== 'unsupported');
 
+  useEffect(() => {
+    if (state.open) {
+      ensurePreviewModalStyles();
+    }
+  }, [state.open]);
+
   const renderBody = () => {
     if (state.status === 'loading') {
       return (
@@ -625,20 +638,24 @@ function DocumentPreviewModalView({
       title={state.title || t('Preview')}
       onCancel={onClose}
       destroyOnClose
+      className={PREVIEW_MODAL_CLASS}
+      wrapClassName={PREVIEW_MODAL_WRAP_CLASS}
+      style={PREVIEW_MODAL_STYLE}
       footer={
-        <Space>
+        <Space wrap>
           <Button icon={<DownloadOutlined />} disabled={!doc} onClick={onDownload}>
             {t('Download')}
           </Button>
           <Button onClick={onClose}>{t('Close')}</Button>
         </Space>
       }
-      width={canPreviewBody ? '90vw' : 560}
+      width={getPreviewModalWidth(canPreviewBody)}
       centered
     >
       <div
         style={{
           width: '100%',
+          minWidth: 0,
           height: canPreviewBody ? '70vh' : 'auto',
           maxHeight: canPreviewBody ? 'calc(100vh - 256px)' : 'auto',
           background: '#fff',

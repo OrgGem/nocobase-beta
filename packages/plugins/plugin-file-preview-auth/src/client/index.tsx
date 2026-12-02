@@ -23,8 +23,13 @@ import { DocumentPreviewController } from '../shared/DocumentPreviewModal';
 import type { DocumentPreviewHandle, DocumentPreviewSource } from '../shared/documentPreview';
 import {
   createLruBlobCache,
+  ensurePreviewModalStyles,
+  getPreviewModalWidth,
   isInternalAuthenticatedDownloadUrl,
   parseXlsxSheetsToRows,
+  PREVIEW_MODAL_CLASS,
+  PREVIEW_MODAL_STYLE,
+  PREVIEW_MODAL_WRAP_CLASS,
   toPdfBlob,
 } from '../shared/previewHelpers';
 
@@ -934,7 +939,7 @@ function AuthXlsxInlinePreviewer({ file }: any) {
               border: 1px solid #e8e8e8;
               padding: 6px 10px;
               text-align: left;
-              max-width: 33vw;
+              max-width: 320px;
               white-space: normal;
               word-break: break-word;
             }
@@ -1035,6 +1040,12 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<any>) => {
     const t = useT();
     const [previewMode, setPreviewMode] = useState<'visual' | 'raw'>('visual');
 
+    useEffect(() => {
+      if (open) {
+        ensurePreviewModalStyles();
+      }
+    }, [open]);
+
     // Override onDownload with authenticated version
     const authOnDownload = useCallback(
       async (fileOverride?: any) => {
@@ -1055,6 +1066,7 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<any>) => {
     }
 
     const title = getFileDisplayName(file);
+    const canPreview = isPreviewableFile(file) || previewMode === 'raw';
     const canPrev = typeof index === 'number' && !!onSwitchIndex && index > 0;
     const canNext = typeof index === 'number' && !!onSwitchIndex && index < list.length - 1;
 
@@ -1062,13 +1074,25 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<any>) => {
       <Modal
         open={open}
         title={<PreviewModalTitle file={file} title={title} />}
+        className={PREVIEW_MODAL_CLASS}
+        wrapClassName={PREVIEW_MODAL_WRAP_CLASS}
+        style={PREVIEW_MODAL_STYLE}
         onCancel={() => {
           onOpenChange?.(false);
           onClose?.();
           setPreviewMode('visual');
         }}
         footer={
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: 8,
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              width: '100%',
+            }}
+          >
             <div key="left-actions">
               <Button onClick={() => setPreviewMode((prev) => (prev === 'visual' ? 'raw' : 'visual'))}>
                 {previewMode === 'visual' ? t('View Raw Parsed Text') : t('View Visual Preview')}
@@ -1087,21 +1111,22 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<any>) => {
             </Space>
           </div>
         }
-        width="90%"
+        width={getPreviewModalWidth(canPreview)}
         centered={true}
       >
         <div
           style={{
             maxWidth: '100%',
-            maxHeight: 'calc(100vh - 256px)',
-            height: '80vh',
+            minWidth: 0,
+            maxHeight: canPreview ? 'calc(100vh - 256px)' : 'auto',
+            height: canPreview ? '80vh' : 'auto',
             width: '100%',
             background: 'white',
             display: 'flex',
             flexDirection: 'column',
             justifyContent: 'center',
             alignItems: 'center',
-            overflowY: 'auto',
+            overflow: 'auto',
           }}
         >
           {previewMode === 'raw' ? (
@@ -1300,6 +1325,12 @@ function AuthCatchAllModalPreviewer({ index, list, onSwitchIndex }: any) {
   const [downloading, setDownloading] = useState(false);
   const [previewMode, setPreviewMode] = useState<'visual' | 'raw'>('visual');
   const [activeTab, setActiveTab] = useState<'preview' | 'ocr'>('preview');
+
+  useEffect(() => {
+    if (index != null) {
+      ensurePreviewModalStyles();
+    }
+  }, [index]);
 
   // OCR state
   const [ocrStatus, setOcrStatus] = useState<string>('no-ocr');
@@ -1612,6 +1643,9 @@ function AuthCatchAllModalPreviewer({ index, list, onSwitchIndex }: any) {
   return (
     <Modal
       open={index != null}
+      className={PREVIEW_MODAL_CLASS}
+      wrapClassName={PREVIEW_MODAL_WRAP_CLASS}
+      style={PREVIEW_MODAL_STYLE}
       title={
         <PreviewModalTitle
           file={file}
@@ -1622,7 +1656,16 @@ function AuthCatchAllModalPreviewer({ index, list, onSwitchIndex }: any) {
       }
       onCancel={onClose}
       footer={
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 8,
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            width: '100%',
+          }}
+        >
           <div key="left-actions">
             {!isOcrSupported && (
               <Button onClick={() => setPreviewMode((prev) => (prev === 'visual' ? 'raw' : 'visual'))}>
@@ -1630,7 +1673,7 @@ function AuthCatchAllModalPreviewer({ index, list, onSwitchIndex }: any) {
               </Button>
             )}
           </div>
-          <Space>
+          <Space wrap>
             <Button key="download" onClick={onDownload} loading={downloading}>
               {t('Download')}
             </Button>
@@ -1640,13 +1683,13 @@ function AuthCatchAllModalPreviewer({ index, list, onSwitchIndex }: any) {
           </Space>
         </div>
       }
-      width={canPreview ? '90%' : 520}
+      width={getPreviewModalWidth(canPreview, 520)}
       centered={true}
     >
       {isOcrSupported ? (
         <Tabs
           activeKey={activeTab}
-          onChange={(key: any) => setActiveTab(key)}
+          onChange={(key: string) => setActiveTab(key as 'preview' | 'ocr')}
           items={tabItems}
           style={{ width: '100%', height: '100%' }}
         />
@@ -1654,6 +1697,7 @@ function AuthCatchAllModalPreviewer({ index, list, onSwitchIndex }: any) {
         <div
           style={{
             maxWidth: '100%',
+            minWidth: 0,
             maxHeight: canPreview ? 'calc(100vh - 256px)' : 'auto',
             height: canPreview ? '70vh' : 'auto',
             width: '100%',
@@ -1662,7 +1706,7 @@ function AuthCatchAllModalPreviewer({ index, list, onSwitchIndex }: any) {
             flexDirection: 'column',
             justifyContent: 'center',
             alignItems: 'center',
-            overflowY: 'auto',
+            overflow: 'auto',
           }}
         >
           {previewMode === 'raw' ? (

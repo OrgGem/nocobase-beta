@@ -118,3 +118,66 @@ export function parseXlsxSheetsToRows(workbook: SheetJsWorkbookLike, utils: Shee
 
   return { sheetNames, sheetsRows };
 }
+
+export const PREVIEW_MODAL_WRAP_CLASS = 'nb-auth-file-preview-modal-wrap';
+export const PREVIEW_MODAL_CLASS = 'nb-auth-file-preview-modal';
+export const PREVIEW_MODAL_COMPACT_WIDTH = 560;
+export const PREVIEW_MODAL_EXPANDED_WIDTH = '90%';
+
+const PREVIEW_MODAL_STYLE_ATTR = 'data-nb-auth-file-preview-modal-style';
+
+export const PREVIEW_MODAL_STYLE = {
+  top: 0,
+  margin: 'auto',
+  paddingBottom: 0,
+  maxWidth: 'calc(100% - 32px)',
+  minWidth: 0,
+} as const;
+
+export function getPreviewModalWidth(canPreview: boolean, compactWidth = PREVIEW_MODAL_COMPACT_WIDTH): string | number {
+  return canPreview ? PREVIEW_MODAL_EXPANDED_WIDTH : compactWidth;
+}
+
+// Replace Ant Design's inline-block + 100%-tall ::before centering and 100vw max-width with container-relative flex centering so right-side AI chat panels shrinking body never wrap the modal 100vh downward.
+export function ensurePreviewModalStyles(
+  doc: Document | undefined = typeof document !== 'undefined' ? document : undefined,
+): void {
+  if (!doc?.head || doc.head.querySelector(`style[${PREVIEW_MODAL_STYLE_ATTR}="true"]`)) {
+    return;
+  }
+  const styleEl = doc.createElement('style');
+  styleEl.setAttribute(PREVIEW_MODAL_STYLE_ATTR, 'true');
+  styleEl.textContent = `
+    .${PREVIEW_MODAL_WRAP_CLASS} {
+      display: flex;
+      align-items: safe center;
+      justify-content: center;
+      padding-block: 16px;
+      box-sizing: border-box;
+      overscroll-behavior: contain;
+    }
+    .${PREVIEW_MODAL_WRAP_CLASS}::before {
+      display: none !important;
+      content: none !important;
+    }
+    .${PREVIEW_MODAL_WRAP_CLASS} > .${PREVIEW_MODAL_CLASS} {
+      top: 0;
+      margin: auto;
+      padding-bottom: 0;
+      max-width: calc(100% - 32px);
+      min-width: 0;
+      text-align: start;
+    }
+    .${PREVIEW_MODAL_WRAP_CLASS} > .${PREVIEW_MODAL_CLASS} [class*="-modal-content"] {
+      max-width: 100%;
+      box-sizing: border-box;
+      overflow-x: clip;
+    }
+    .${PREVIEW_MODAL_WRAP_CLASS} .docx-preview-wrapper-wrapper {
+      align-items: safe center;
+      padding: 16px;
+      box-sizing: border-box;
+    }
+  `;
+  doc.head.appendChild(styleEl);
+}

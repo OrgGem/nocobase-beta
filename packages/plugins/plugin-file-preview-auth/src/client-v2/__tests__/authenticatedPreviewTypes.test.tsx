@@ -21,6 +21,7 @@ import {
   isDocxFile,
   isPptxFile,
   resetBlobCacheForTest,
+  wrapWithAuthModalPreviewer,
 } from '../authenticatedPreviewTypes';
 
 afterEach(() => {
@@ -125,5 +126,40 @@ describe('client-v2 authenticatedPreviewTypes', () => {
     expect(screen.getByText('<img src=x onerror=alert(1)>')).toBeTruthy();
     expect(container.querySelector('a')).toBeNull();
     expect(container.querySelector('img')).toBeNull();
+  });
+
+  it('renders wrapped preview modals with container-relative width instead of 90vw so AI chat never pushes them down', () => {
+    const DummyPreviewer = () => <div>Preview body</div>;
+    const Wrapped = wrapWithAuthModalPreviewer(DummyPreviewer);
+
+    const { rerender } = render(
+      <Wrapped
+        open={true}
+        file={{ filename: 'report.pdf', mimetype: 'application/pdf' }}
+        index={0}
+        list={[]}
+        onDownload={vi.fn()}
+      />,
+    );
+
+    const previewDialog = screen.getByRole('dialog');
+    expect(previewDialog.classList.contains('nb-auth-file-preview-modal')).toBe(true);
+    expect(previewDialog.style.width).toBe('90%');
+    expect(previewDialog.style.maxWidth).toBe('calc(100% - 32px)');
+    expect(previewDialog.closest('.ant-modal-wrap')?.classList.contains('nb-auth-file-preview-modal-wrap')).toBe(true);
+
+    rerender(
+      <Wrapped
+        open={true}
+        file={{ filename: 'archive.zip', mimetype: 'application/zip' }}
+        index={0}
+        list={[]}
+        onDownload={vi.fn()}
+      />,
+    );
+
+    const compactDialog = screen.getByRole('dialog');
+    expect(compactDialog.style.width).toBe('560px');
+    expect(compactDialog.style.maxWidth).toBe('calc(100% - 32px)');
   });
 });
