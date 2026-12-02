@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Migration } from '@nocobase/server';
 
 /**
@@ -47,13 +56,14 @@ export default class extends Migration {
           allowNull: true,
         });
       }
-      await this.app.db.sequelize.getQueryInterface().addIndex(tableName, ['userId']).catch(() => undefined);
+      await this.app.db.sequelize
+        .getQueryInterface()
+        .addIndex(tableName, ['userId'])
+        .catch(() => undefined);
     } catch (error) {
       // The table may not exist yet (fresh install) — the collection sync will
       // create it with the new fields anyway.
-      this.app.logger?.warn?.(
-        `[api-manager] migration add acl fields skipped: ${(error as Error).message ?? error}`,
-      );
+      this.app.logger?.warn?.(`[api-manager] migration add acl fields skipped: ${(error as Error).message ?? error}`);
     }
   }
 }

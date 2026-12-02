@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { defineCollection } from '@nocobase/database';
 
 export default defineCollection({
@@ -17,14 +26,17 @@ export default defineCollection({
     {
       type: 'string',
       name: 'routeName',
+      index: true,
     },
     {
       type: 'string',
       name: 'direction',
+      index: true,
     },
     {
       type: 'string',
       name: 'method',
+      index: true,
     },
     {
       type: 'string',
@@ -33,6 +45,13 @@ export default defineCollection({
     {
       type: 'bigInt',
       name: 'partnerId',
+      index: true,
+    },
+    {
+      type: 'belongsTo',
+      name: 'partner',
+      target: 'apiPartners',
+      foreignKey: 'partnerId',
     },
     {
       type: 'bigInt',
@@ -63,6 +82,7 @@ export default defineCollection({
     {
       type: 'integer',
       name: 'httpStatus',
+      index: true,
     },
     {
       type: 'integer',
@@ -103,6 +123,18 @@ export default defineCollection({
     {
       type: 'text',
       name: 'responsePayload',
+    },
+    {
+      type: 'json',
+      name: 'requestHeaders',
+    },
+    {
+      type: 'json',
+      name: 'responseHeaders',
+    },
+    {
+      type: 'text',
+      name: 'headersSearchText',
     },
     {
       type: 'date',

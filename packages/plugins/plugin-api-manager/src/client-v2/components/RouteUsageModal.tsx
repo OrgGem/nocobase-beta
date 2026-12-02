@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Alert, Descriptions, Modal, Space, Steps, Tag, Typography } from 'antd';
 import React from 'react';
 import { useT } from '../locale';
@@ -75,11 +84,13 @@ export const RouteUsageModal: React.FC<RouteUsageModalProps> = ({ route, onClose
         ? ''
         : ` ${t('and the body')} ${
             callerMustEncrypt
-              ? route.wireFormat === 'json'
-                ? t('(JSON envelope)')
-                : route.wireFormat === 'hybrid-json'
-                  ? t('(hybrid JSON)')
-                  : t('(binary ciphertext)')
+              ? route.wireFormat === 'agility-json'
+                ? t('(Crypto-Agility JSON)')
+                : route.wireFormat === 'json'
+                  ? t('(JSON envelope)')
+                  : route.wireFormat === 'hybrid-json'
+                    ? t('(hybrid JSON)')
+                    : t('(binary ciphertext)')
               : ''
           }`
     }.`,
@@ -156,6 +167,12 @@ export const RouteUsageModal: React.FC<RouteUsageModalProps> = ({ route, onClose
                   )}
                 />
               </>
+            ) : route.wireFormat === 'agility-json' ? (
+              <Typography.Paragraph type="secondary" style={{ marginTop: 12 }}>
+                {t(
+                  'With wire format agility-json, send the Crypto-Agility JSON envelope shown above with Content-Type: application/json.',
+                )}
+              </Typography.Paragraph>
             ) : route.wireFormat === 'hybrid-json' ? (
               <Typography.Paragraph type="secondary" style={{ marginTop: 12 }}>
                 {t(

@@ -1,3 +1,13 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import type https from 'https';
 import { serverRequest } from '@nocobase/utils';
 import type { AxiosError, AxiosResponseHeaders, RawAxiosRequestHeaders } from 'axios';
 import { ERROR_CODES } from '../../constants';
@@ -11,6 +21,8 @@ export interface ForwardRequest {
   timeoutMs: number;
   retryCount: number;
   retryDelayMs: number;
+  /** Optional TLS 1.3 PQC / mTLS agent for HTTPS upstream targets. */
+  httpsAgent?: https.Agent;
 }
 
 export interface ForwardResult {
@@ -56,6 +68,7 @@ export async function forwardRequest(request: ForwardRequest): Promise<ForwardRe
         responseType: 'arraybuffer',
         maxRedirects: 5,
         validateStatus: () => true,
+        ...(request.httpsAgent ? { httpsAgent: request.httpsAgent } : {}),
       });
 
       const status = response.status;

@@ -1,3 +1,13 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { timingSafeEqual } from 'crypto';
 import type { Application } from '@nocobase/server';
 import type { Database } from '@nocobase/database';
 import { ERROR_CODES, type RouteDirection } from '../../constants';
@@ -33,9 +43,18 @@ export async function authenticateApiKey(
   }
 
   const repo = db.getRepository('apiManagerApiKeys');
-  const record = await repo.findOne({ filter: { keyHash: hashApiKey(presented), enabled: true } });
+  const presentedHash = hashApiKey(presented);
+  const record = await repo.findOne({ filter: { keyHash: presentedHash, enabled: true } });
   if (!record) {
     throw new ApimError(ERROR_CODES.UNAUTHORIZED, 'Invalid API key', 401);
+  }
+  const storedHash = String(record.get('keyHash') ?? '');
+  if (storedHash) {
+    const expectedBuf = Buffer.from(storedHash, 'hex');
+    const actualBuf = Buffer.from(presentedHash, 'hex');
+    if (expectedBuf.length !== actualBuf.length || !timingSafeEqual(expectedBuf, actualBuf)) {
+      throw new ApimError(ERROR_CODES.UNAUTHORIZED, 'Invalid API key', 401);
+    }
   }
 
   const expiresAt = record.get('expiresAt');
@@ -81,7 +100,11 @@ export async function authenticateApiKey(
  * plugin API key. Routes must set authMode to 'role' or 'both' to accept
  * app tokens.
  */
-export async function authenticateBearerToken(app: Application, db: Database, bearerToken: string | undefined): Promise<AuthResult> {
+export async function authenticateBearerToken(
+  app: Application,
+  db: Database,
+  bearerToken: string | undefined,
+): Promise<AuthResult> {
   // Fast path: no token supplied — avoid paying the JWT decode cost on the
   // gateway hot path (this runs before the core auth middleware for every
   // request, including unauthenticated ones). The router already guarantees
@@ -135,8 +158,6 @@ export async function authenticateBearerToken(app: Application, db: Database, be
   const partnerId = await resolveRolePartner(db, roleName);
   return { apiKeyId: null, partnerId, scopes: [], roleName, userId, viaAppToken: true };
 }
-
-
 
 /**
  * Resolve the partner a NocoBase role belongs to via apiPartnerRoles.

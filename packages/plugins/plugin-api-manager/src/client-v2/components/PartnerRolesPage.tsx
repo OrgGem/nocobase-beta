@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Button, Form, Input, Modal, Popconfirm, Select, Space, Table, Tag, message } from 'antd';
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
@@ -168,7 +177,9 @@ export const PartnerRolesPage: React.FC = () => {
             name="roleName"
             label={t('Role') as string}
             rules={[{ required: true, message: t('Role is required') as string }]}
-            extra={rolesAvailable ? undefined : (t('Roles could not be loaded — enter the role name manually') as string)}
+            extra={
+              rolesAvailable ? undefined : (t('Roles could not be loaded — enter the role name manually') as string)
+            }
           >
             {rolesAvailable ? (
               <Select

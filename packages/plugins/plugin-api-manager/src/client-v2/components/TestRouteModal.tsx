@@ -1,6 +1,16 @@
-import { Alert, Button, Descriptions, Input, Modal, Space, Spin, Tag } from 'antd';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { Alert, Button, Descriptions, Input, Modal, Select, Space, Spin, Tag } from 'antd';
 import { useApp } from '@nocobase/client-v2';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { HTTP_METHODS } from '../../constants';
 import { useT } from '../locale';
 import { getErrorMessage } from '../utils/errors';
 
@@ -28,9 +38,17 @@ export const TestRouteModal: React.FC<TestRouteModalProps> = ({ route, onClose }
   const api = app.apiClient;
 
   const [payload, setPayload] = useState('');
+  const [testMethod, setTestMethod] = useState<string>('POST');
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<TestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!route) return;
+    setTestMethod(route.method === 'ANY' ? 'POST' : route.method);
+  }, [route]);
+
+  const effectiveMethod = route?.method === 'ANY' ? testMethod : route?.method ?? 'POST';
 
   const runTest = async () => {
     if (!route) return;
@@ -42,7 +60,10 @@ export const TestRouteModal: React.FC<TestRouteModalProps> = ({ route, onClose }
         url: 'apiRoutes:test',
         method: 'post',
         params: { filterByTk: route.id },
-        data: { payload: payload || undefined },
+        data: {
+          ...(route.method === 'ANY' ? { method: effectiveMethod } : {}),
+          payload: effectiveMethod === 'GET' ? undefined : payload || undefined,
+        },
       });
       setResult((res?.data?.data ?? res?.data ?? {}) as TestResult);
     } catch (err) {
@@ -66,8 +87,10 @@ export const TestRouteModal: React.FC<TestRouteModalProps> = ({ route, onClose }
       onCancel={handleClose}
       footer={
         <Space>
-          <Button onClick={handleClose}>{t('Close')}</Button>
-          <Button type="primary" loading={running} onClick={runTest}>
+          <Button htmlType="button" onClick={handleClose}>
+            {t('Close')}
+          </Button>
+          <Button type="primary" htmlType="button" loading={running} onClick={runTest}>
             {t('Run Test')}
           </Button>
         </Space>
@@ -75,10 +98,26 @@ export const TestRouteModal: React.FC<TestRouteModalProps> = ({ route, onClose }
       width={640}
     >
       <Descriptions size="small" column={1} style={{ marginBottom: 12 }}>
-        <Descriptions.Item label={t('Method') as string}>{route?.method}</Descriptions.Item>
+        <Descriptions.Item label={t('Method') as string}>
+          {route?.method === 'ANY' ? (
+            <Space size={8}>
+              <Tag color="gold">ANY</Tag>
+              <Select
+                size="small"
+                aria-label={t('Test HTTP Method') as string}
+                value={testMethod}
+                onChange={setTestMethod}
+                options={HTTP_METHODS.map((m) => ({ value: m, label: m }))}
+                style={{ width: 110 }}
+              />
+            </Space>
+          ) : (
+            route?.method
+          )}
+        </Descriptions.Item>
         <Descriptions.Item label={t('Target URL') as string}>{route?.targetUrl}</Descriptions.Item>
       </Descriptions>
-      {route?.method !== 'GET' && (
+      {effectiveMethod !== 'GET' && (
         <Input.TextArea
           rows={5}
           value={payload}

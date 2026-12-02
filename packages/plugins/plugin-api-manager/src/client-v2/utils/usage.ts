@@ -1,11 +1,20 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 export interface UsageRoute {
   name: string;
   direction: 'inbound' | 'outbound';
   method: string;
   inboundPath?: string;
   targetUrl: string;
-  encryptionMode: 'none' | 'aes-256-gcm' | 'pgp' | 'rsa-oaep';
-  wireFormat: 'binary' | 'json' | 'hybrid-json';
+  encryptionMode: 'none' | 'aes-256-gcm' | 'chacha20-poly1305' | 'pgp' | 'rsa-oaep' | 'hpke-x25519-mlkem768' | 'x25519';
+  wireFormat: 'binary' | 'json' | 'hybrid-json' | 'agility-json';
   aesKeyName?: string;
   requestEncrypted?: boolean;
   responseEncrypted?: boolean;
@@ -35,14 +44,30 @@ export function buildCurlExample(route: UsageRoute, origin: string = getGatewayO
   const url = getRouteEndpoint(route, origin);
   const requestEncrypted = route.requestEncrypted !== false;
   const encryptedInbound = route.direction === 'inbound' && route.encryptionMode !== 'none' && requestEncrypted;
+  const useAgilityJson = encryptedInbound && route.wireFormat === 'agility-json';
   const useJsonEnvelope = encryptedInbound && route.wireFormat === 'json';
   const useHybridJson = encryptedInbound && route.wireFormat === 'hybrid-json';
-  const lines = [`curl -X ${route.method} '${url}' \\`, `  -H 'X-API-Key: <YOUR_API_KEY>' \\`];
-  if (route.method === 'GET') {
+  const effectiveMethod = route.method === 'ANY' ? 'POST' : route.method;
+  const lines = [`curl -X ${effectiveMethod} '${url}' \\`, `  -H 'X-API-Key: <YOUR_API_KEY>' \\`];
+  if (effectiveMethod === 'GET') {
     return lines[0].replace(/ \\$/, '');
   }
   let body: string;
-  if (useHybridJson) {
+  if (useAgilityJson) {
+    const ver = route.encryptionMode === 'hpke-x25519-mlkem768' ? 'v2-pqc' : 'v2';
+    const alg =
+      route.encryptionMode === 'hpke-x25519-mlkem768'
+        ? 'X25519MLKEM768-AES256GCM'
+        : route.encryptionMode === 'x25519'
+          ? 'X25519-AES256GCM'
+          : route.encryptionMode === 'chacha20-poly1305'
+            ? 'CHACHA20-POLY1305'
+            : route.encryptionMode === 'rsa-oaep'
+              ? 'RSAOAEP256-AES256GCM'
+              : 'AES256-GCM';
+    body = JSON.stringify({ ver, alg, kid: '<KEY_ID>', payload: '<BASE64_CIPHERTEXT>' });
+    lines.push(`  -H 'Content-Type: application/json' \\`);
+  } else if (useHybridJson) {
     const fields: Record<string, string> =
       route.encryptionMode === 'rsa-oaep'
         ? {
@@ -59,8 +84,7 @@ export function buildCurlExample(route: UsageRoute, origin: string = getGatewayO
     body = JSON.stringify(fields);
     lines.push(`  -H 'Content-Type: application/json' \\`);
   } else if (useJsonEnvelope) {
-    const container =
-      route.encryptionMode === 'pgp' ? 'openpgp' : route.encryptionMode === 'rsa-oaep' ? 'NCR1' : 'NCB1';
+    const container = getContainerLabel({ ...route, wireFormat: 'binary' });
     body = JSON.stringify({ container, encoding: 'base64', ciphertext: '<BASE64_CIPHERTEXT>' });
     lines.push(`  -H 'Content-Type: application/json' \\`);
   } else if (encryptedInbound) {
@@ -76,8 +100,11 @@ export function buildCurlExample(route: UsageRoute, origin: string = getGatewayO
 
 /** Wire container label per mode, mirroring plugin-crypto-toolkit gateway-crypto. */
 export function getContainerLabel(route: UsageRoute): string {
+  if (route.wireFormat === 'agility-json') return 'agility-json';
   if (route.wireFormat === 'hybrid-json') return 'hybrid-json';
   if (route.encryptionMode === 'pgp') return 'openpgp';
+  if (route.encryptionMode === 'hpke-x25519-mlkem768' || route.encryptionMode === 'x25519') return 'NCH2';
+  if (route.encryptionMode === 'chacha20-poly1305') return 'NCB2';
   if (route.encryptionMode === 'rsa-oaep') return 'NCR1';
   return 'NCB1';
 }
@@ -87,6 +114,52 @@ export function getContainerLabel(route: UsageRoute): string {
  * parse) per encryption mode. Mirrors crypto-core.ts in plugin-crypto-toolkit.
  */
 export function buildWireContainerDiagram(route: UsageRoute): string {
+  const agilityPrefix =
+    route.wireFormat === 'agility-json'
+      ? [
+          'Crypto-Agility JSON envelope (Content-Type: application/json):',
+          '{',
+          `  "ver": "${route.encryptionMode === 'hpke-x25519-mlkem768' ? 'v2-pqc' : 'v2'}",`,
+          '  "alg": "<suite identifier, e.g. X25519MLKEM768-AES256GCM | AES256-GCM | CHACHA20-POLY1305>",',
+          '  "kid": "<Key ID for automatic key rotation lookup>",',
+          '  "payload": "<base64 binary container shown below>",',
+          '  "contentType": "<original content type, optional>"',
+          '}',
+          '',
+        ]
+      : [];
+  if (route.encryptionMode === 'hpke-x25519-mlkem768' || route.encryptionMode === 'x25519') {
+    const suiteDesc =
+      route.encryptionMode === 'hpke-x25519-mlkem768'
+        ? '0x01 = X25519+ML-KEM-768 + HKDF-SHA256 + AES-256-GCM'
+        : '0x03 = X25519 + HKDF-SHA256 + AES-256-GCM';
+    return [
+      ...agilityPrefix,
+      'magic  "NCH2"      4 bytes   ASCII container tag',
+      `suite              1 byte    ${suiteDesc}`,
+      'kidLen             1 byte    UTF-8 byte length of Key ID (0..255)',
+      'kid                m bytes   Recipient Key ID (UTF-8)',
+      'encapLen           2 bytes   big-endian length of KEM encapsulated key',
+      'encapKey           e bytes   Hybrid KEM encapsulated shared secret (1120B for X25519+ML-KEM-768, 32B for X25519)',
+      'nonce             12 bytes   CSPRNG 96-bit AEAD nonce',
+      'ciphertext         n bytes   AEAD ciphertext (header + optional route AAD authenticated via setAAD)',
+      'tag               16 bytes   128-bit AEAD authentication tag (appended right after ciphertext)',
+    ].join('\n');
+  }
+  if (route.encryptionMode === 'chacha20-poly1305') {
+    return [
+      ...agilityPrefix,
+      'magic  "NCB2"      4 bytes   ASCII container tag',
+      'algId              1 byte    0x02 = ChaCha20-Poly1305',
+      'kdfId              1 byte    0x00 = raw 32-byte key, 0x01 = HKDF-SHA256, 0x02 = Argon2id',
+      'kidLen             1 byte    UTF-8 byte length of Key ID',
+      'kid                m bytes   Key ID (UTF-8)',
+      'salt              16 bytes   only when kdfId != 0x00',
+      'nonce             12 bytes   CSPRNG 96-bit nonce',
+      'ciphertext         n bytes   ChaCha20-Poly1305 ciphertext (header + optional route AAD bound via setAAD)',
+      'tag               16 bytes   128-bit Poly1305 authentication tag',
+    ].join('\n');
+  }
   if (route.encryptionMode === 'aes-256-gcm') {
     if (route.wireFormat === 'hybrid-json') {
       return [

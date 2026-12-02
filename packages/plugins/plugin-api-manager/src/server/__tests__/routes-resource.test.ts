@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { createHash, createHmac, randomBytes } from 'crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { MockServer } from '@nocobase/test';
@@ -248,7 +257,7 @@ describe('apiRoutes:test action', () => {
     });
 
     it('mints an RS256 Bearer token for the test request', async () => {
-      const own = await createRsaKeyFixture(app, { name: 'test-jwt-sign-own', direction: 'own' });
+      const own = await createRsaKeyFixture(app, { name: 'test-jwt-sign-own', direction: 'own', purpose: 'sign' });
       const route = await createTestRoute(app, {
         name: 'test-out-jwt-rs',
         direction: 'outbound',
@@ -315,6 +324,41 @@ describe('apiRoutes:test action', () => {
       expect(upstream.requests.length).toBe(before);
     });
   });
+
+  it('supports testing an inbound ANY route with an explicit HTTP method override', async () => {
+    const route = await createTestRoute(app, {
+      name: 'test-in-any',
+      direction: 'inbound',
+      inboundPath: 'test-any',
+      method: 'ANY',
+      targetUrl: `${upstream.baseUrl}/echo`,
+      staticHeaders: [{ name: 'X-Test-Static', value: 'static-123' }],
+    });
+
+    const getBefore = upstream.requests.length;
+    const getRes = await agent.resource('apiRoutes').test({
+      filterByTk: route.get('id'),
+      values: { method: 'GET' },
+    });
+    expect(getRes.status).toBe(200);
+    expect(unwrap(getRes).ok).toBe(true);
+    expect(upstream.requests[getBefore].method).toBe('GET');
+    expect(upstream.requests[getBefore].headers['x-test-static']).toBe('static-123');
+
+    const putBefore = upstream.requests.length;
+    const putRes = await agent.resource('apiRoutes').test({
+      filterByTk: route.get('id'),
+      values: { method: 'PUT', payload: '{"updated":true}' },
+    });
+    expect(putRes.status).toBe(200);
+    expect(unwrap(putRes).ok).toBe(true);
+    expect(upstream.requests[putBefore].method).toBe('PUT');
+    expect(upstream.requests[putBefore].body.toString('utf8')).toBe('{"updated":true}');
+
+    const log = await app.db
+      .getRepository('apiRequestLogs')
+      .findOne({ filter: { routeName: 'test-in-any', method: 'PUT' }, sort: ['-createdAt'] });
+    expect(log).toBeTruthy();
+    expect((log?.get('requestHeaders') as Record<string, string> | null)?.['x-test-static']).toBe('static-123');
+  });
 });
-
-

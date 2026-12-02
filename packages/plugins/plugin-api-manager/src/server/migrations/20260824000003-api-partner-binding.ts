@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Migration } from '@nocobase/server';
 
 /**
@@ -59,7 +68,9 @@ export default class extends Migration {
         });
         db.logger?.info?.(`[api-manager] backfilled ${orphans.length} ${collectionName} rows to partner ${defaultId}`);
       } catch (error) {
-        db.logger?.warn?.(`[api-manager] migration backfill ${collectionName} skipped: ${(error as Error).message ?? error}`);
+        db.logger?.warn?.(
+          `[api-manager] migration backfill ${collectionName} skipped: ${(error as Error).message ?? error}`,
+        );
       }
     };
 

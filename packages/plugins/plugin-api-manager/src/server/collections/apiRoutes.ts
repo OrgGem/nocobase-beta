@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { defineCollection } from '@nocobase/database';
 
 export default defineCollection({
@@ -109,6 +118,7 @@ export default defineCollection({
         type: 'string',
         'x-component': 'Select',
         enum: [
+          { value: 'ANY', label: 'ANY' },
           { value: 'GET', label: 'GET' },
           { value: 'POST', label: 'POST' },
           { value: 'PUT', label: 'PUT' },
@@ -150,9 +160,12 @@ export default defineCollection({
         'x-component': 'Select',
         enum: [
           { value: 'none', label: 'None' },
+          { value: 'hpke-x25519-mlkem768', label: 'HPKE Hybrid (X25519 + ML-KEM-768 PQC)' },
+          { value: 'x25519', label: 'X25519 Hybrid (ECDH-ES + AES-256-GCM)' },
           { value: 'aes-256-gcm', label: 'AES-256-GCM' },
+          { value: 'chacha20-poly1305', label: 'ChaCha20-Poly1305' },
+          { value: 'rsa-oaep', label: 'RSA-OAEP (Hybrid)' },
           { value: 'pgp', label: 'PGP' },
-          { value: 'rsa-oaep', label: 'RSA-OAEP (hybrid)' },
         ],
       },
     },
@@ -167,6 +180,7 @@ export default defineCollection({
         type: 'string',
         'x-component': 'Select',
         enum: [
+          { value: 'agility-json', label: 'Crypto-Agility JSON (ver + alg + kid)' },
           { value: 'binary', label: 'Binary' },
           { value: 'json', label: 'JSON' },
           { value: 'hybrid-json', label: 'Hybrid JSON' },
@@ -269,6 +283,50 @@ export default defineCollection({
       },
     },
     {
+      type: 'string',
+      name: 'hybridEncryptKeyName',
+      interface: 'input',
+      uiSchema: {
+        title: 'Hybrid / HPKE Encrypt Key',
+        type: 'string',
+        'x-component': 'Input',
+      },
+    },
+    {
+      type: 'string',
+      name: 'hybridDecryptKeyName',
+      interface: 'input',
+      uiSchema: {
+        title: 'Hybrid / HPKE Decrypt Key',
+        type: 'string',
+        'x-component': 'Input',
+      },
+    },
+    {
+      type: 'boolean',
+      name: 'aadBindingEnabled',
+      defaultValue: false,
+      interface: 'checkbox',
+    },
+    {
+      type: 'boolean',
+      name: 'payloadSignEnabled',
+      defaultValue: false,
+      interface: 'checkbox',
+    },
+    {
+      type: 'string',
+      name: 'payloadSignKeyName',
+    },
+    {
+      type: 'string',
+      name: 'payloadVerifyKeyName',
+    },
+    {
+      type: 'string',
+      name: 'payloadRecipientId',
+    },
+    {
       type: 'boolean',
       name: 'responseEncrypted',
       defaultValue: true,
@@ -359,6 +417,38 @@ export default defineCollection({
       type: 'integer',
       name: 'hmacToleranceSec',
       defaultValue: 300,
+    },
+    {
+      type: 'string',
+      name: 'hmacAlgorithm',
+      defaultValue: 'sha256',
+    },
+    // --- TLS 1.3 PQC & mTLS ---
+    {
+      type: 'string',
+      name: 'tlsMinVersion',
+      defaultValue: 'TLSv1.3',
+    },
+    {
+      type: 'boolean',
+      name: 'mtlsEnabled',
+      defaultValue: false,
+    },
+    {
+      type: 'text',
+      name: 'mtlsClientCertPem',
+    },
+    {
+      type: 'string',
+      name: 'mtlsClientKeyName',
+    },
+    {
+      type: 'text',
+      name: 'mtlsCaCertPem',
+    },
+    {
+      type: 'string',
+      name: 'inboundMtlsThumbprint',
     },
     // --- JWT auth ---
     {

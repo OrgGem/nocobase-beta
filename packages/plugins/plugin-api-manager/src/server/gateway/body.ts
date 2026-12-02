@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Context } from 'koa';
 
 function formatMb(bytes: number): string {
@@ -52,18 +61,13 @@ export function getRawBodyBuffer(ctx: Pick<Context, 'req'>, maxBodyBytes: number
           // response rather than an ECONNRESET.
           chunks.length = 0;
           ctx.req.resume();
-          settleOnce(
-            resolve,
-            reject,
-            () => {
-              reject(
-                Object.assign(
-                  new Error('Request body too large (max ' + formatMb(maxBodyBytes) + ')'),
-                  { statusCode: 413 },
-                ),
-              );
-            },
-          );
+          settleOnce(resolve, reject, () => {
+            reject(
+              Object.assign(new Error('Request body too large (max ' + formatMb(maxBodyBytes) + ')'), {
+                statusCode: 413,
+              }),
+            );
+          });
           return;
         }
         chunks.push(chunk);

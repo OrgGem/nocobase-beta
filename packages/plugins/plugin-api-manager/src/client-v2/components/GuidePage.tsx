@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Alert, Space, Table, Typography } from 'antd';
 import React from 'react';
 import { useT } from '../locale';
@@ -238,7 +247,7 @@ export const GuidePage: React.FC<{ embedded?: boolean }> = ({ embedded } = {}) =
         <Typography.Title level={5}>{t('Authentication')}</Typography.Title>
         <Typography.Paragraph>
           {t(
-            'Every gateway request requires the X-API-Key header. Create keys in the API Keys tab — the plaintext key is shown only once and only its hash is stored.',
+            'Every gateway request requires the X-API-Key header (or a role Bearer token when Auth Mode allows it). Create keys in the Partners tab — the plaintext key is shown only once and only its hash is stored.',
           )}
         </Typography.Paragraph>
         <Table size="small" pagination={false} columns={scopeColumns} dataSource={scopeRows} />
@@ -268,7 +277,7 @@ export const GuidePage: React.FC<{ embedded?: boolean }> = ({ embedded } = {}) =
         <Typography.Title level={5}>{t('Encryption')}</Typography.Title>
         <Typography.Paragraph>
           {t(
-            'Each route sets encryptionMode (none, aes-256-gcm, pgp, rsa-oaep) and wireFormat (binary, json or hybrid-json).',
+            'Each route sets encryptionMode (none, hpke-x25519-mlkem768, x25519, aes-256-gcm, chacha20-poly1305, rsa-oaep, pgp) and wireFormat (agility-json, binary, json, or hybrid-json).',
           )}
         </Typography.Paragraph>
         <ul style={{ paddingLeft: 20 }}>
@@ -291,7 +300,8 @@ export const GuidePage: React.FC<{ embedded?: boolean }> = ({ embedded } = {}) =
         <CodeBlock
           value={JSON.stringify(
             {
-              container: 'NCB1 (AES-256-GCM) / openpgp (PGP) / NCR1 (RSA-OAEP)',
+              container:
+                'NCH2 (HPKE X25519+ML-KEM-768 / X25519) / NCB2 (AES-256-GCM / ChaCha20-Poly1305) / NCR1 (RSA-OAEP) / openpgp (PGP)',
               encoding: 'base64',
               ciphertext: '<BASE64_CIPHERTEXT>',
             },
@@ -300,6 +310,11 @@ export const GuidePage: React.FC<{ embedded?: boolean }> = ({ embedded } = {}) =
           )}
         />
         <ul style={{ paddingLeft: 20, marginTop: 12 }}>
+          <li>
+            {t(
+              'Crypto-Agility JSON (agility-json) carries versioned metadata (ver, alg, kid, ct) and supports HPKE X25519 + ML-KEM-768 PQC (NCH2), ChaCha20-Poly1305 / AES-256-GCM (NCB2 with HKDF/Argon2id + AAD), and inner Sign-then-Encrypt frames bound to recipient aud.',
+            )}
+          </li>
           <li>{t('With wire format binary, send the raw ciphertext bytes as application/octet-stream.')}</li>
           <li>{t('Decryption accepts both wire formats regardless of the route setting.')}</li>
           <li>
@@ -350,13 +365,19 @@ export const GuidePage: React.FC<{ embedded?: boolean }> = ({ embedded } = {}) =
           <li>
             <Typography.Text strong>{t('HMAC request signing')}</Typography.Text>:{' '}
             {t(
-              'When HMAC is enabled, requests must carry three headers. The signature covers timestamp, nonce, method, path and the SHA-256 hash of the body.',
+              'When HMAC is enabled (HMAC-SHA256 or HMAC-SHA384), requests carry timestamp, nonce, and signature headers with cluster-wide replay protection.',
             )}
           </li>
           <li>
             <Typography.Text strong>{t('JWT authentication')}</Typography.Text>:{' '}
             {t(
-              'When JWT verification is enabled, requests must include an Authorization: Bearer <token> header. RS256 tokens are verified against a Crypto Toolkit RSA public key; HS256 tokens use the shared secret.',
+              'Supports EdDSA (Ed25519), ES256, ES384, PS256, ML-DSA-65 / Hybrid PQC, RS256 (verified via Crypto Toolkit keys), and HS256 shared secrets.',
+            )}
+          </li>
+          <li>
+            <Typography.Text strong>{t('TLS 1.3 PQC & mTLS')}</Typography.Text>:{' '}
+            {t(
+              'Outbound HTTPS enforces TLS 1.3 (X25519MLKEM768 hybrid key exchange) by default with optional mTLS client certs; inbound routes can pin client certificate SHA-256 thumbprints.',
             )}
           </li>
           <li>

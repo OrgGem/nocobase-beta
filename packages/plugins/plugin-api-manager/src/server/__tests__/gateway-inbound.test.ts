@@ -650,4 +650,86 @@ describe('gateway inbound', () => {
       expect(res.body.error.code).toBe('APIM_UNAUTHORIZED');
     });
   });
+
+  describe('inbound ANY proxy mode & header metadata logging', () => {
+    it('forwards GET, POST, PUT, PATCH, and DELETE through a single unencrypted ANY inbound route', async () => {
+      await createTestRoute(app, {
+        name: 'in-any-plain',
+        direction: 'inbound',
+        inboundPath: 'any-proxy',
+        method: 'ANY',
+        targetUrl: `${upstream.baseUrl}/echo`,
+        encryptionMode: 'none',
+        forwardHeaders: ['x-correlation-id'],
+        forwardResponseHeaders: ['content-type'],
+      });
+      const key = await createTestApiKey(app, { scopes: ['inbound:in-any-plain'] });
+
+      const getBefore = upstream.requests.length;
+      const getRes = await request
+        .get(`${INBOUND_PREFIX}any-proxy?page=2`)
+        .set('X-API-Key', key)
+        .set('X-Correlation-Id', 'corr-get-1');
+      expect(getRes.status).toBe(200);
+      expect(upstream.requests[getBefore].method).toBe('GET');
+      expect(upstream.requests[getBefore].path).toBe('/echo?page=2');
+      expect(upstream.requests[getBefore].headers['x-correlation-id']).toBe('corr-get-1');
+
+      for (const verb of ['post', 'put', 'patch', 'delete'] as const) {
+        const before = upstream.requests.length;
+        const payload = JSON.stringify({ verb });
+        const res = await request[verb](`${INBOUND_PREFIX}any-proxy`)
+          .set('X-API-Key', key)
+          .set('Content-Type', 'application/json')
+          .set('X-Correlation-Id', `corr-${verb}`)
+          .send(payload);
+        expect(res.status).toBe(200);
+        expect(upstream.requests[before].method).toBe(verb.toUpperCase());
+        expect(upstream.requests[before].body.toString('utf8')).toBe(payload);
+      }
+
+      // Verify requestHeaders and responseHeaders are persisted with credentials redacted.
+      const log = await app.db
+        .getRepository('apiRequestLogs')
+        .findOne({ filter: { routeName: 'in-any-plain', method: 'GET' }, sort: ['-createdAt'] });
+      expect(log).toBeTruthy();
+      const reqHeaders = log?.get('requestHeaders') as Record<string, string> | null;
+      const respHeaders = log?.get('responseHeaders') as Record<string, string> | null;
+      expect(reqHeaders?.['x-correlation-id']).toBe('corr-get-1');
+      expect(reqHeaders?.['x-api-key']).toBe('••••••••');
+      expect(respHeaders?.['x-request-id']).toBeTruthy();
+    });
+
+    it('allows bodyless GET on an encrypted ANY inbound route while decrypting POST bodies', async () => {
+      await createTestRoute(app, {
+        name: 'in-any-aes',
+        direction: 'inbound',
+        inboundPath: 'any-aes',
+        method: 'ANY',
+        targetUrl: `${upstream.baseUrl}/echo`,
+        encryptionMode: 'aes-256-gcm',
+        wireFormat: 'binary',
+        aesSecret: aesKeyB64,
+        responseEncrypted: false,
+      });
+      const key = await createTestApiKey(app, { scopes: ['inbound:in-any-aes'] });
+
+      const getBefore = upstream.requests.length;
+      const getRes = await request.get(`${INBOUND_PREFIX}any-aes?check=1`).set('X-API-Key', key);
+      expect(getRes.status).toBe(200);
+      expect(upstream.requests[getBefore].method).toBe('GET');
+
+      const postBefore = upstream.requests.length;
+      const plaintext = Buffer.from('{"secret":"payload"}');
+      const encryptedBody = aesGcmEncrypt(plaintext, { key: aesKey });
+      const postRes = await request
+        .post(`${INBOUND_PREFIX}any-aes`)
+        .set('X-API-Key', key)
+        .set('Content-Type', 'application/octet-stream')
+        .send(encryptedBody);
+      expect(postRes.status).toBe(200);
+      expect(upstream.requests[postBefore].method).toBe('POST');
+      expect(upstream.requests[postBefore].body.equals(plaintext)).toBe(true);
+    });
+  });
 });

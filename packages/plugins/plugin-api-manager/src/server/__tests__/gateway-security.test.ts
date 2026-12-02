@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { createHash, createHmac, randomBytes } from 'crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { MockServer } from '@nocobase/test';
@@ -36,8 +45,8 @@ describe('gateway security features', () => {
     request = supertest(app.callback());
     apiKey = await createTestApiKey(app);
 
-    rsaOwn = await createRsaKeyFixture(app, { name: 'jwt-sign-own', direction: 'own' });
-    rsaPartner = await createRsaKeyFixture(app, { name: 'jwt-verify-partner', direction: 'partner' });
+    rsaOwn = await createRsaKeyFixture(app, { name: 'jwt-sign-own', direction: 'own', purpose: 'sign' });
+    rsaPartner = await createRsaKeyFixture(app, { name: 'jwt-verify-partner', direction: 'partner', purpose: 'sign' });
 
     // Inbound routes.
     await createTestRoute(app, {

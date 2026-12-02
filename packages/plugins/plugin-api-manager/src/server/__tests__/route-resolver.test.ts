@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { MockServer } from '@nocobase/test';
 import { resolveGatewayRoute } from '../services/route-resolver';
@@ -18,6 +27,12 @@ describe('route-resolver resolveGatewayRoute', () => {
       enabled: false,
     });
     await createTestRoute(app, { name: 'out-partner', direction: 'outbound', method: 'PUT' });
+    await createTestRoute(app, {
+      name: 'in-any-proxy',
+      direction: 'inbound',
+      inboundPath: 'proxy-any',
+      method: 'ANY',
+    });
   }, 300000);
 
   afterAll(async () => {
@@ -65,5 +80,12 @@ describe('route-resolver resolveGatewayRoute', () => {
 
   it('does not match outbound names for inbound lookups', async () => {
     await expect(resolveGatewayRoute(app.db, 'inbound', 'out-partner', 'PUT')).rejects.toBeInstanceOf(ApimError);
+  });
+
+  it('matches an inbound ANY route across all HTTP methods', async () => {
+    for (const verb of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD']) {
+      const route = await resolveGatewayRoute(app.db, 'inbound', 'proxy-any', verb);
+      expect(route.get('name')).toBe('in-any-proxy');
+    }
   });
 });

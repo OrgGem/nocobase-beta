@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 export const APIM_ACL = 'pm.plugin-api-manager';
 export const SETTINGS_KEY = 'api-manager';
 
@@ -35,8 +44,19 @@ export const ROUTE_NAME_PATTERN = /^[A-Za-z0-9._-]+$/;
 export const API_KEY_SCOPE_PATTERN = /^(inbound|outbound)(:[A-Za-z0-9._-]+)?$/;
 
 export type RouteDirection = 'inbound' | 'outbound';
-export type EncryptionMode = 'none' | 'aes-256-gcm' | 'pgp' | 'rsa-oaep';
-export type WireFormat = 'binary' | 'json' | 'hybrid-json';
+export const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
+export const INBOUND_HTTP_METHODS = ['ANY', ...HTTP_METHODS] as const;
+export type RouteHttpMethod = (typeof INBOUND_HTTP_METHODS)[number];
+export type EncryptionMode =
+  | 'none'
+  | 'aes-256-gcm'
+  | 'chacha20-poly1305'
+  | 'pgp'
+  | 'rsa-oaep'
+  | 'hpke-x25519-mlkem768'
+  | 'x25519';
+export type WireFormat = 'binary' | 'json' | 'hybrid-json' | 'agility-json';
+export type TlsMinVersion = 'TLSv1.3' | 'TLSv1.2';
 
 export const ERROR_CODES = {
   TIMEOUT: 'APIM_TIMEOUT',
@@ -52,6 +72,8 @@ export const ERROR_CODES = {
   FORBIDDEN: 'APIM_FORBIDDEN',
   HMAC_INVALID: 'APIM_HMAC_INVALID',
   JWT_INVALID: 'APIM_JWT_INVALID',
+  MTLS_INVALID: 'APIM_MTLS_INVALID',
+  TLS_POLICY_VIOLATION: 'APIM_TLS_POLICY_VIOLATION',
   RATE_LIMITED: 'APIM_RATE_LIMITED',
   IP_FORBIDDEN: 'APIM_IP_FORBIDDEN',
   CAPACITY_EXCEEDED: 'APIM_CAPACITY_EXCEEDED',

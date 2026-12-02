@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Application } from '@nocobase/server';
 
 /**
@@ -17,6 +26,20 @@ export function getEnv(app: Application, name: string): string | undefined {
   }
   const fromProcess = process.env[name];
   return fromProcess == null ? undefined : fromProcess;
+}
+
+export async function getEnvAsync(app: Application, name: string): Promise<string | undefined> {
+  const toolkit = app.pm?.get?.('crypto-toolkit') as
+    | {
+        getEnvValAsync?: (n: string) => Promise<string | undefined>;
+        getEnvVal?: (n: string) => string | undefined;
+      }
+    | undefined;
+  if (toolkit?.getEnvValAsync) {
+    const value = await toolkit.getEnvValAsync(name);
+    if (value !== undefined) return value;
+  }
+  return getEnv(app, name);
 }
 
 /**

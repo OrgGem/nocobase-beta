@@ -1,12 +1,23 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { randomUUID } from 'crypto';
 import type { Application } from '@nocobase/server';
 import type { Handlers } from '@nocobase/resourcer';
-import { DEFAULT_TIMEOUT_MS } from '../../constants';
+import { DEFAULT_TIMEOUT_MS, HTTP_METHODS } from '../../constants';
 import { decryptPayload, encryptPayload } from '../services/crypto-adapter';
 import { sha256Hex as sha256 } from '../services/hash';
+import { buildForwardHeaders } from '../services/header-rules';
 import { buildOutboundForwardRequest } from '../services/outbound-pipeline';
 import { forwardRequest } from '../services/proxy-engine';
-import { capPayload, writeRequestLog } from '../services/request-logger';
+import { resolveOutboundHttpsAgent } from '../services/tls-policy';
+import { capPayload, sanitizeHeadersForLog, writeRequestLog } from '../services/request-logger';
 
 function readBody(ctx: { request?: { body?: unknown } }): Record<string, unknown> {
   const body = ctx.request?.body;
@@ -52,12 +63,22 @@ export function registerRoutesResource(app: Application): void {
 
       const mode = String(route.get('encryptionMode') ?? 'none');
       const direction = String(route.get('direction') ?? 'outbound');
+      const configuredMethod = String(route.get('method') ?? 'POST').toUpperCase();
+      const requestedMethod = typeof body.method === 'string' ? body.method.trim().toUpperCase() : '';
+      const effectiveMethod =
+        configuredMethod === 'ANY'
+          ? (HTTP_METHODS as readonly string[]).includes(requestedMethod)
+            ? requestedMethod
+            : 'POST'
+          : configuredMethod;
       const routeResponseEncrypted = route.get('responseEncrypted') !== false;
       const routeRequestEncrypted = route.get('requestEncrypted') !== false;
 
       const requestId = randomUUID();
       const startedAt = new Date();
       let responseBody = Buffer.alloc(0);
+      let outgoingHeadersForLog: Record<string, string> | null = null;
+      let upstreamHeadersForLog: Record<string, string> | null = null;
       let httpStatus = 502;
       let upstreamStatus: number | null = null;
       let attempt = 0;
@@ -69,6 +90,9 @@ export function registerRoutesResource(app: Application): void {
         let outgoingBody = requestBuffer;
         let outgoingContentType = plaintextContentType;
         let headers: Record<string, string> = {};
+        let httpsAgent: Awaited<ReturnType<typeof resolveOutboundHttpsAgent>>;
+        const targetUrlStr = String(route.get('targetUrl') ?? '');
+        const staticHeaders = (route.get('staticHeaders') as { name: string; value: string }[] | undefined) ?? [];
         if (direction === 'outbound') {
           // Shared with the gateway router so the test request is built by
           // the exact same outbound encryption + HMAC + JWT pipeline. The
@@ -76,25 +100,36 @@ export function registerRoutesResource(app: Application): void {
           const forward = await buildOutboundForwardRequest(app, route, {
             body: requestBuffer,
             contentType: plaintextContentType,
-            forwardUrl: String(route.get('targetUrl') ?? ''),
-            staticHeaders: (route.get('staticHeaders') as { name: string; value: string }[] | undefined) ?? [],
+            forwardUrl: targetUrlStr,
+            staticHeaders,
           });
           outgoingBody = forward.body;
           outgoingContentType = forward.contentType;
           headers = forward.headers;
+          httpsAgent = forward.httpsAgent;
+        } else {
+          headers = buildForwardHeaders({
+            incoming: {},
+            staticHeaders,
+            contentType: effectiveMethod === 'GET' && requestBuffer.length === 0 ? undefined : outgoingContentType,
+          });
+          httpsAgent = await resolveOutboundHttpsAgent(app, route, targetUrlStr);
         }
+        outgoingHeadersForLog = sanitizeHeadersForLog(headers);
 
         const result = await forwardRequest({
-          url: String(route.get('targetUrl') ?? ''),
-          method: String(route.get('method') ?? 'POST'),
+          url: targetUrlStr,
+          method: effectiveMethod,
           headers,
           body: outgoingBody,
           timeoutMs: Number(route.get('timeoutMs') ?? DEFAULT_TIMEOUT_MS),
           retryCount: 0,
           retryDelayMs: 0,
+          httpsAgent,
         });
 
         responseBody = result.body;
+        upstreamHeadersForLog = sanitizeHeadersForLog(result.headers);
         upstreamStatus = result.status;
         attempt = result.attempt;
 
@@ -160,7 +195,7 @@ export function registerRoutesResource(app: Application): void {
           routeId: Number(route.get('id')),
           routeName: String(route.get('name') ?? ''),
           direction,
-          method: String(route.get('method') ?? 'POST'),
+          method: effectiveMethod,
           path: 'ui-test',
           partnerId: route.get('partnerId') == null ? null : Number(route.get('partnerId')),
           apiKeyId: null,
@@ -178,6 +213,8 @@ export function registerRoutesResource(app: Application): void {
           responseSha256: responseBody.length > 0 ? sha256(responseBody) : null,
           requestPayload: logPayloads ? capPayload(requestBuffer) : null,
           responsePayload: logPayloads ? capPayload(responseBody) : null,
+          requestHeaders: outgoingHeadersForLog,
+          responseHeaders: upstreamHeadersForLog,
           startedAt,
           finishedAt,
           durationMs: finishedAt.getTime() - startedAt.getTime(),

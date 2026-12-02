@@ -362,4 +362,38 @@ describe('plugin-api-manager (smoke)', () => {
     const stored = await app.db.getRepository('apiRoutes').findOne({ filterByTk: route.get('id') });
     expect(stored?.get('aesSecret')).toBeNull();
   });
+
+  it('allows method ANY on inbound routes and normalizes case', async () => {
+    const route = await createTestRoute(app, {
+      name: 'smoke-in-any',
+      direction: 'inbound',
+      inboundPath: 'any-endpoint',
+      method: 'any',
+      targetUrl: 'http://127.0.0.1:9/echo',
+    });
+    expect(route.get('method')).toBe('ANY');
+  });
+
+  it('rejects method ANY on outbound routes', async () => {
+    await expect(
+      createTestRoute(app, {
+        name: 'smoke-out-any',
+        direction: 'outbound',
+        method: 'ANY',
+        targetUrl: 'http://127.0.0.1:9/echo',
+      }),
+    ).rejects.toThrow(/ANY is only supported for inbound routes/);
+  });
+
+  it('rejects unsupported HTTP methods', async () => {
+    await expect(
+      createTestRoute(app, {
+        name: 'smoke-bad-method',
+        direction: 'inbound',
+        inboundPath: 'bad-method',
+        method: 'TRACE',
+        targetUrl: 'http://127.0.0.1:9/echo',
+      }),
+    ).rejects.toThrow(/Unsupported HTTP method/);
+  });
 });

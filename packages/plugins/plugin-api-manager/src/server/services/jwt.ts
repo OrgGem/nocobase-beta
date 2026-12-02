@@ -1,22 +1,56 @@
-import { createHmac, createSign, createVerify, timingSafeEqual } from 'crypto';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
 
-export type JwtAlgorithm = 'RS256' | 'HS256';
+import {
+  constants,
+  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  createSign,
+  createVerify,
+  sign as cryptoSign,
+  timingSafeEqual,
+  verify as cryptoVerify,
+} from 'crypto';
+
+export type JwtAlgorithm =
+  | 'EdDSA'
+  | 'ES256'
+  | 'ES384'
+  | 'PS256'
+  | 'ML-DSA-65'
+  | 'Ed25519-ML-DSA-65'
+  | 'RS256'
+  | 'HS256';
 
 export interface JwtClaims {
   [key: string]: unknown;
 }
 
+export type ExternalJwtSigner = (signingInput: Buffer, algorithm: JwtAlgorithm) => Buffer;
+export type ExternalJwtVerifier = (signingInput: Buffer, signature: Buffer, algorithm: JwtAlgorithm) => boolean;
+
 export interface JwtSignInput {
   algorithm: JwtAlgorithm;
   /** HS256 shared secret. */
   secret?: string;
-  /** RS256 private key PEM. */
+  /** Asymmetric private key PEM / armor. */
   privateKeyPem?: string;
+  /** Optional passphrase for encrypted PEM private keys. */
+  passphrase?: string;
+  /** Optional toolkit-backed signer for post-quantum algorithms (ML-DSA-65 / Hybrid). */
+  externalSigner?: ExternalJwtSigner;
   claims?: JwtClaims;
   issuer?: string;
   audience?: string;
   expiresInSec: number;
-  /** Optional key id written into the JOSE header for key rotation. */
+  /** Optional key id written into the JOSE header for Crypto-Agility key rotation. */
   keyId?: string;
   /** Optional "not before" claim, relative seconds from now. */
   notBeforeSec?: number;
@@ -27,12 +61,29 @@ export interface JwtVerifyInput {
   algorithms: JwtAlgorithm[];
   /** HS256 shared secret. */
   secret?: string;
-  /** RS256 public key PEM. */
+  /** Asymmetric public key PEM / armor. */
   publicKeyPem?: string;
+  /** Optional toolkit-backed verifier for post-quantum algorithms (ML-DSA-65 / Hybrid). */
+  externalVerifier?: ExternalJwtVerifier;
   issuer?: string;
   audience?: string;
   /** When set, the token's kid header must match exactly. */
   expectedKeyId?: string;
+}
+
+export function extractJwtHeaderUnverified(token: string): { alg?: string; kid?: string } | undefined {
+  try {
+    const firstDot = token.indexOf('.');
+    if (firstDot <= 0) return undefined;
+    const raw = base64UrlDecode(token.slice(0, firstDot)).toString('utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      alg: typeof parsed.alg === 'string' ? parsed.alg : undefined,
+      kid: typeof parsed.kid === 'string' ? parsed.kid : undefined,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 function base64UrlEncode(data: Buffer): string {
@@ -45,20 +96,54 @@ function base64UrlDecode(data: string): Buffer {
   return Buffer.from(padded + pad, 'base64');
 }
 
-function signData(algorithm: JwtAlgorithm, signingInput: string, secret?: string, privateKeyPem?: string): string {
+function signData(input: JwtSignInput, signingInput: string): string {
+  const { algorithm, secret, privateKeyPem, passphrase, externalSigner } = input;
+  const inputBuf = Buffer.from(signingInput, 'utf8');
+
   if (algorithm === 'HS256') {
     if (!secret) throw new Error('HS256 signing requires a secret');
-    return base64UrlEncode(createHmac('sha256', secret).update(signingInput, 'utf8').digest());
+    return base64UrlEncode(createHmac('sha256', secret).update(inputBuf).digest());
   }
-  if (!privateKeyPem) throw new Error('RS256 signing requires a private key');
+
+  if (algorithm === 'ML-DSA-65' || algorithm === 'Ed25519-ML-DSA-65') {
+    if (!externalSigner) {
+      throw new Error(`${algorithm} JWT signing requires plugin-crypto-toolkit PQC signer`);
+    }
+    return base64UrlEncode(externalSigner(inputBuf, algorithm));
+  }
+
+  if (!privateKeyPem) {
+    throw new Error(`${algorithm} signing requires a private key`);
+  }
+  const keyObj = createPrivateKey(passphrase ? { key: privateKeyPem, passphrase } : privateKeyPem);
+
+  if (algorithm === 'EdDSA') {
+    return base64UrlEncode(cryptoSign(null, inputBuf, keyObj));
+  }
+  if (algorithm === 'ES256') {
+    return base64UrlEncode(cryptoSign('sha256', inputBuf, { key: keyObj, dsaEncoding: 'ieee-p1363' }));
+  }
+  if (algorithm === 'ES384') {
+    return base64UrlEncode(cryptoSign('sha384', inputBuf, { key: keyObj, dsaEncoding: 'ieee-p1363' }));
+  }
+  if (algorithm === 'PS256') {
+    return base64UrlEncode(
+      cryptoSign('sha256', inputBuf, {
+        key: keyObj,
+        padding: constants.RSA_PKCS1_PSS_PADDING,
+        saltLength: 32,
+      }),
+    );
+  }
+
   const signer = createSign('RSA-SHA256');
-  signer.update(signingInput, 'utf8');
+  signer.update(inputBuf);
   signer.end();
-  return base64UrlEncode(signer.sign(privateKeyPem));
+  return base64UrlEncode(signer.sign(keyObj));
 }
 
 /**
- * Signs a JWT (compact JWS) with RS256 or HS256 using node:crypto only.
+ * Signs a JWT (compact JWS) supporting EdDSA, ES256, ES384, PS256, ML-DSA-65, Ed25519-ML-DSA-65, RS256, and HS256.
  */
 export function signJwt(input: JwtSignInput): string {
   const nowSec = Math.floor(Date.now() / 1000);
@@ -76,7 +161,7 @@ export function signJwt(input: JwtSignInput): string {
   const encodedHeader = base64UrlEncode(Buffer.from(JSON.stringify(header), 'utf8'));
   const encodedPayload = base64UrlEncode(Buffer.from(JSON.stringify(payload), 'utf8'));
   const signingInput = `${encodedHeader}.${encodedPayload}`;
-  const signature = signData(input.algorithm, signingInput, input.secret, input.privateKeyPem);
+  const signature = signData(input, signingInput);
   return `${signingInput}.${signature}`;
 }
 
@@ -109,22 +194,48 @@ export function verifyJwt(input: JwtVerifyInput): JwtClaims {
   }
 
   const signingInput = `${encodedHeader}.${encodedPayload}`;
+  const signingBuf = Buffer.from(signingInput, 'utf8');
+  const sigBuf = base64UrlDecode(signature);
+
   if (alg === 'HS256') {
     if (!input.secret) throw new Error('HS256 verification requires a secret');
-    const expected = base64UrlEncode(createHmac('sha256', input.secret).update(signingInput, 'utf8').digest());
+    const expected = base64UrlEncode(createHmac('sha256', input.secret).update(signingBuf).digest());
     const expectedBuf = Buffer.from(expected, 'utf8');
     const actualBuf = Buffer.from(signature, 'utf8');
     if (expectedBuf.length !== actualBuf.length || !timingSafeEqual(expectedBuf, actualBuf)) {
       throw new Error('JWT signature mismatch');
     }
+  } else if (alg === 'ML-DSA-65' || alg === 'Ed25519-ML-DSA-65') {
+    if (!input.externalVerifier) {
+      throw new Error(`${alg} JWT verification requires plugin-crypto-toolkit PQC verifier`);
+    }
+    if (!input.externalVerifier(signingBuf, sigBuf, alg)) {
+      throw new Error('JWT signature mismatch');
+    }
   } else {
-    if (!input.publicKeyPem) throw new Error('RS256 verification requires a public key');
-    const verifier = createVerify('RSA-SHA256');
-    verifier.update(signingInput, 'utf8');
-    verifier.end();
+    if (!input.publicKeyPem) throw new Error(`${alg} verification requires a public key`);
     let valid = false;
     try {
-      valid = verifier.verify(input.publicKeyPem, base64UrlDecode(signature));
+      const pubKey = createPublicKey(input.publicKeyPem);
+      if (alg === 'EdDSA') {
+        valid = cryptoVerify(null, signingBuf, pubKey, sigBuf);
+      } else if (alg === 'ES256') {
+        valid = cryptoVerify('sha256', signingBuf, { key: pubKey, dsaEncoding: 'ieee-p1363' }, sigBuf);
+      } else if (alg === 'ES384') {
+        valid = cryptoVerify('sha384', signingBuf, { key: pubKey, dsaEncoding: 'ieee-p1363' }, sigBuf);
+      } else if (alg === 'PS256') {
+        valid = cryptoVerify(
+          'sha256',
+          signingBuf,
+          { key: pubKey, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 32 },
+          sigBuf,
+        );
+      } else {
+        const verifier = createVerify('RSA-SHA256');
+        verifier.update(signingBuf);
+        verifier.end();
+        valid = verifier.verify(pubKey, sigBuf);
+      }
     } catch {
       valid = false;
     }
@@ -133,7 +244,6 @@ export function verifyJwt(input: JwtVerifyInput): JwtClaims {
 
   const nowSec = Math.floor(Date.now() / 1000);
   const exp = payload.exp;
-  // A token without exp would remain valid forever, so the claim is mandatory.
   if (typeof exp !== 'number' || !Number.isFinite(exp)) {
     throw new Error('JWT is missing the exp claim');
   }

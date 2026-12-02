@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { randomUUID } from 'crypto';
 import type { Context, Middleware } from 'koa';
 import type { Application } from '@nocobase/server';
@@ -17,16 +26,17 @@ import { decryptPayload, encryptPayload } from '../services/crypto-adapter';
 import { buildForwardHeaders, type StaticHeader } from '../services/header-rules';
 import { buildOutboundForwardRequest } from '../services/outbound-pipeline';
 import { ApimError } from '../services/errors';
-import { NonceCache, verifyHmacHeaders } from '../services/hmac-signer';
+import { NonceCache, verifyHmacHeadersDistributed, type HmacDigestAlgorithm } from '../services/hmac-signer';
 import { isIpAllowed } from '../services/ip-allowlist';
-import { verifyJwt, type JwtAlgorithm } from '../services/jwt';
-import { resolveHmacSecret, resolveJwtSecret, resolveJwtVerifyPublicKey } from '../services/jwt-keys';
+import { extractJwtHeaderUnverified, verifyJwt, type ExternalJwtVerifier, type JwtAlgorithm } from '../services/jwt';
+import { resolveHmacSecret, resolveJwtSecret, resolveJwtVerifyMaterial } from '../services/jwt-keys';
 import { forwardRequest } from '../services/proxy-engine';
+import { resolveOutboundHttpsAgent, verifyInboundMtlsThumbprint } from '../services/tls-policy';
 import { FixedWindowRateLimiter } from '../services/rate-limiter';
 import { CapacityLimiter, type CapacityLease } from '../services/capacity-limiter';
 import { CircuitBreaker, circuitOpenError } from '../services/circuit-breaker';
 import { resolveGatewaySettings } from '../services/gateway-settings';
-import { capPayload, writeRequestLog } from '../services/request-logger';
+import { capPayload, sanitizeHeadersForLog, writeRequestLog } from '../services/request-logger';
 import { resolveGatewayRoute } from '../services/route-resolver';
 import { canRoleCallRoute } from '../services/acl';
 type GatewayContext = Context & { withoutDataWrapping?: boolean };
@@ -97,6 +107,8 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
     const requestId = randomUUID();
     ctx.set('X-Request-Id', requestId);
     const startedAt = new Date();
+    const requestHeadersForLog = sanitizeHeadersForLog(ctx.headers as Record<string, string | string[] | undefined>);
+    let upstreamResponseHeaders: Record<string, string> = {};
     let route: Model | null = null;
     let auth: AuthResult | null = null;
     let capacityLease: CapacityLease | null = null;
@@ -117,6 +129,10 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
       const ipAllowlist = (route.get('ipAllowlist') as string[] | undefined) ?? [];
       if (!isIpAllowed(ctx.ip, ipAllowlist)) {
         throw new ApimError(ERROR_CODES.IP_FORBIDDEN, `Client IP "${ctx.ip}" is not allowed for this route`, 403);
+      }
+      const inboundMtlsThumbprint = String(route.get('inboundMtlsThumbprint') ?? '').trim();
+      if (direction === 'inbound' && inboundMtlsThumbprint) {
+        verifyInboundMtlsThumbprint(ctx, inboundMtlsThumbprint);
       }
       const apiKeyHeader = ctx.get('x-api-key');
       const authModeRaw = String(route.get('authMode') ?? 'both');
@@ -148,11 +164,7 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
       const routePartnerId = route.get('partnerId') == null ? null : Number(route.get('partnerId'));
       const principalPartnerId = auth.partnerId == null ? null : Number(auth.partnerId);
       if (routePartnerId == null || principalPartnerId == null || routePartnerId !== principalPartnerId) {
-        throw new ApimError(
-          ERROR_CODES.FORBIDDEN,
-          'Not authorized for this route (partner mismatch)',
-          403,
-        );
+        throw new ApimError(ERROR_CODES.FORBIDDEN, 'Not authorized for this route (partner mismatch)', 403);
       }
       // Role-based routes additionally require the ACL snippet grant on top of
       // the partner match. API keys rely only on the scope + partner check.
@@ -202,11 +214,13 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
       // Circuit key is the route's target URL without the caller's query
       // string: query variations must not spawn unbounded circuit entries.
       circuitKey = targetUrlRaw;
-      // Inbound HMAC verification — before decryption.
+      // Inbound HMAC verification — before decryption (cluster-wide Redis replay guard when configured).
       if (direction === 'inbound' && route.get('hmacVerifyEnabled')) {
         const hmacSecret = await resolveHmacSecret(app, route);
+        const hmacAlgorithm: HmacDigestAlgorithm =
+          String(route.get('hmacAlgorithm') ?? 'sha256') === 'sha384' ? 'sha384' : 'sha256';
         try {
-          verifyHmacHeaders({
+          await verifyHmacHeadersDistributed(app, {
             secret: hmacSecret,
             method: ctx.method,
             path: path + querySuffix,
@@ -214,28 +228,31 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
             headers: ctx.headers as Record<string, string | string[] | undefined>,
             toleranceSec: toNumber(route.get('hmacToleranceSec'), 300),
             nonceCache,
+            algorithm: hmacAlgorithm,
           });
         } catch (error) {
           throw new ApimError(ERROR_CODES.HMAC_INVALID, (error as Error).message, 401);
         }
       }
-      // Inbound JWT verification — Bearer token in Authorization header.
+      // Inbound JWT verification — Bearer token in Authorization header (supports EdDSA/ES256/ES384/PS256/ML-DSA-65/RS256/HS256 + kid rotation).
       if (direction === 'inbound' && route.get('jwtVerifyEnabled')) {
         const authorization = ctx.get('authorization');
-        // The auth-scheme is case-insensitive per RFC 6750/7235.
         const token = authorization && /^bearer /i.test(authorization) ? authorization.slice(7) : undefined;
         if (!token) {
           throw new ApimError(ERROR_CODES.JWT_INVALID, 'Missing Bearer token', 401);
         }
         try {
-          // A configured verify key name means RS256; otherwise HS256 with the shared secret.
           const verifyKeyName = route.get('jwtVerifyKeyName');
+          const unverifiedHeader = extractJwtHeaderUnverified(token);
           let secret: string | undefined;
           let publicKeyPem: string | undefined;
+          let externalVerifier: ExternalJwtVerifier | undefined;
           let algorithms: JwtAlgorithm[];
           if (verifyKeyName) {
-            publicKeyPem = await resolveJwtVerifyPublicKey(app, route);
-            algorithms = ['RS256'];
+            const mat = await resolveJwtVerifyMaterial(app, route, unverifiedHeader?.kid);
+            publicKeyPem = mat.publicKeyPem;
+            algorithms = mat.algorithms;
+            externalVerifier = mat.externalVerifier;
           } else {
             secret = await resolveJwtSecret(app, route);
             algorithms = ['HS256'];
@@ -245,6 +262,7 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
             algorithms,
             secret,
             publicKeyPem,
+            externalVerifier,
             issuer: (route.get('jwtIssuer') as string | undefined) || undefined,
             audience: (route.get('jwtAudience') as string | undefined) || undefined,
           });
@@ -262,17 +280,23 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
       const requestEncrypted = route.get('requestEncrypted') !== false;
       const responseEncrypted = route.get('responseEncrypted') !== false;
       const requestContentType = ctx.get('content-type') || undefined;
+      const configuredMethod = String(route.get('method') ?? 'POST').toUpperCase();
+      const effectiveMethod =
+        direction === 'inbound' && configuredMethod === 'ANY' ? ctx.method.toUpperCase() : configuredMethod;
+      const skipEmptyAnyBodyDecrypt =
+        configuredMethod === 'ANY' && requestBody.length === 0 && ['GET', 'HEAD', 'OPTIONS'].includes(effectiveMethod);
       let outgoingBody = requestBody;
       let outgoingContentType = requestContentType;
-      if (mode !== 'none' && direction === 'inbound' && requestEncrypted) {
+      if (mode !== 'none' && direction === 'inbound' && requestEncrypted && !skipEmptyAnyBodyDecrypt) {
         const decrypted = await decryptPayload(app, route, requestBody, requestContentType);
         outgoingBody = decrypted.body;
         outgoingContentType = decrypted.contentType ?? sniffContentType(decrypted.body);
       }
       let headers: Record<string, string>;
+      let httpsAgent: Awaited<ReturnType<typeof resolveOutboundHttpsAgent>>;
       if (direction === 'outbound') {
         // Shared with the admin "test route" resource so both apply the
-        // exact same outbound encryption + HMAC + JWT pipeline.
+        // exact same outbound encryption + HMAC + JWT + TLS pipeline.
         const forward = await buildOutboundForwardRequest(app, route, {
           body: outgoingBody,
           contentType: requestContentType,
@@ -284,6 +308,7 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
         outgoingBody = forward.body;
         outgoingContentType = forward.contentType;
         headers = forward.headers;
+        httpsAgent = forward.httpsAgent;
       } else {
         headers = buildForwardHeaders({
           incoming: ctx.headers as Record<string, string | string[] | undefined>,
@@ -291,6 +316,7 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
           staticHeaders: (route.get('staticHeaders') as StaticHeader[] | undefined) ?? [],
           contentType: outgoingContentType,
         });
+        httpsAgent = await resolveOutboundHttpsAgent(app, route, forwardUrl);
       }
       // Circuit breaker: reject fast while the target circuit is open,
       // and record the outcome after the attempt.
@@ -303,14 +329,16 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
 
       const result = await forwardRequest({
         url: forwardUrl,
-        method: String(route.get('method') ?? 'POST'),
+        method: effectiveMethod,
         headers,
         body: outgoingBody,
         timeoutMs: toNumber(route.get('timeoutMs'), DEFAULT_TIMEOUT_MS),
         retryCount: toNumber(route.get('retryCount'), 0),
         retryDelayMs: toNumber(route.get('retryDelayMs'), 1000),
+        httpsAgent,
       });
       attempt = result.attempt;
+      upstreamResponseHeaders = result.headers;
       if (result.status >= 500 && circuitOptions.countServerErrors) {
         circuitBreaker.recordFailure(circuitKey, circuitOptions);
       } else {
@@ -390,7 +418,7 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
           routeId: route ? Number(route.get('id')) : null,
           routeName: route ? String(route.get('name') ?? '') : pathOrName,
           direction,
-          method: ctx.method,
+          method: ctx.method.toUpperCase(),
           path,
           partnerId: auth?.partnerId ?? (route?.get('partnerId') == null ? null : Number(route.get('partnerId'))),
           apiKeyId: auth?.apiKeyId ?? null,
@@ -410,6 +438,11 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
           responseSha256: responseBody.length > 0 ? sha256(responseBody) : null,
           requestPayload: logPayloads ? capPayload(requestBody) : null,
           responsePayload: logPayloads ? capPayload(responseBody) : null,
+          requestHeaders: requestHeadersForLog,
+          responseHeaders: sanitizeHeadersForLog({
+            ...upstreamResponseHeaders,
+            ...((ctx.response?.headers as Record<string, string | string[] | number | undefined> | undefined) ?? {}),
+          }),
           startedAt,
           finishedAt,
           durationMs: finishedAt.getTime() - startedAt.getTime(),
@@ -420,5 +453,3 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
     }
   };
 }
-
-

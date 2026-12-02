@@ -1,14 +1,26 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import type https from 'https';
 import type { Application } from '@nocobase/server';
 import { encryptPayload } from './crypto-adapter';
 import { buildForwardHeaders, type StaticHeader } from './header-rules';
-import { buildHmacHeaders } from './hmac-signer';
-import { signJwt, type JwtAlgorithm } from './jwt';
-import { resolveHmacSecret, resolveJwtSecret, resolveJwtSignPrivateKey } from './jwt-keys';
+import { buildHmacHeaders, type HmacDigestAlgorithm } from './hmac-signer';
+import { signJwt, type ExternalJwtSigner, type JwtAlgorithm } from './jwt';
+import { resolveHmacSecret, resolveJwtSecret, resolveJwtSignMaterial } from './jwt-keys';
+import { resolveOutboundHttpsAgent } from './tls-policy';
 
 export interface OutboundForwardConfig {
   headers: Record<string, string>;
   body: Buffer;
   contentType: string | undefined;
+  httpsAgent?: https.Agent;
 }
 
 interface RouteLike {
@@ -43,8 +55,7 @@ export interface BuildOutboundForwardRequestOptions {
 
 /**
  * Builds the outbound forwarding config (encrypted body + final headers with
- * HMAC/JWT signing) exactly as the gateway applies it. Shared by the gateway
- * router and the admin "test route" resource so the two cannot drift.
+ * HMAC/JWT signing + TLS 1.3 PQC / mTLS agent) exactly as the gateway applies it.
  */
 export async function buildOutboundForwardRequest(
   app: Application,
@@ -70,18 +81,17 @@ export async function buildOutboundForwardRequest(
     contentType: outgoingContentType,
   });
 
-  // NOTE: HMAC signing happens AFTER encryption, so the HMAC signature covers the
-  // encrypted payload, not the plaintext. This is by design — the partner verifies
-  // the HMAC on the ciphertext before decrypting, preventing tampering with the
-  // encrypted blob in transit.
+  // Encrypt-then-MAC: HMAC signing covers the final wire body (encrypted blob when enabled).
   if (route.get('hmacSignEnabled')) {
     const hmacSecret = await resolveHmacSecret(app, route);
+    const hmacAlgorithm: HmacDigestAlgorithm = routeString(route, 'hmacAlgorithm') === 'sha384' ? 'sha384' : 'sha256';
     const targetUrl = new URL(forwardUrl);
     const hmacHeaders = buildHmacHeaders({
       secret: hmacSecret,
       method: routeString(route, 'method') ?? 'POST',
       path: targetUrl.pathname + targetUrl.search,
       body: outgoingBody,
+      algorithm: hmacAlgorithm,
     });
     Object.assign(headers, hmacHeaders);
   }
@@ -90,15 +100,25 @@ export async function buildOutboundForwardRequest(
     const algorithm = (routeString(route, 'jwtSignAlgorithm') ?? 'RS256') as JwtAlgorithm;
     let secret: string | undefined;
     let privateKeyPem: string | undefined;
+    let passphrase: string | undefined;
+    let keyId: string | undefined;
+    let externalSigner: ExternalJwtSigner | undefined;
     if (algorithm === 'HS256') {
       secret = await resolveJwtSecret(app, route);
     } else {
-      privateKeyPem = await resolveJwtSignPrivateKey(app, route);
+      const signMat = await resolveJwtSignMaterial(app, route);
+      privateKeyPem = signMat.privateKeyPem;
+      passphrase = signMat.passphrase;
+      keyId = signMat.kid;
+      externalSigner = signMat.externalSigner;
     }
     const token = signJwt({
       algorithm,
       secret,
       privateKeyPem,
+      passphrase,
+      externalSigner,
+      keyId,
       issuer: routeString(route, 'jwtIssuer'),
       audience: routeString(route, 'jwtAudience'),
       expiresInSec: routeNumber(route, 'jwtExpiresInSec', 300),
@@ -106,7 +126,6 @@ export async function buildOutboundForwardRequest(
     headers.Authorization = `Bearer ${token}`;
   }
 
-  return { headers, body: outgoingBody, contentType: outgoingContentType };
+  const httpsAgent = await resolveOutboundHttpsAgent(app, route, forwardUrl);
+  return { headers, body: outgoingBody, contentType: outgoingContentType, httpsAgent };
 }
-
-

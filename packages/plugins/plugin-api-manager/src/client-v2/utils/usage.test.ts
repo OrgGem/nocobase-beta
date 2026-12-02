@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { describe, expect, it } from 'vitest';
 import {
   buildCurlExample,
@@ -82,6 +91,21 @@ describe('usage buildCurlExample', () => {
       wireFormat: 'binary' as const,
     };
     expect(getRouteEndpoint(route, BASE)).toBe(`${BASE}/api/apim/inbound/partner/orders`);
+  });
+
+  it('uses POST in the curl example when an inbound route has method ANY', () => {
+    const route = {
+      name: 'orders-any',
+      direction: 'inbound' as const,
+      inboundPath: 'orders',
+      method: 'ANY',
+      targetUrl: 'https://internal.example.com/orders',
+      encryptionMode: 'none' as const,
+      wireFormat: 'binary' as const,
+    };
+    const curl = buildCurlExample(route, BASE);
+    expect(curl).toContain(`curl -X POST '${BASE}/api/apim/inbound/orders'`);
+    expect(curl).not.toContain('-X ANY');
   });
 });
 
@@ -390,5 +414,34 @@ describe('usage hybrid-json wire format', () => {
     expect(snippet).toContain('encryptHybridJson');
     expect(snippet).toContain('nonce');
     expect(snippet).toContain('salt');
+  });
+});
+
+describe('usage modern PQC & agility-json wire format', () => {
+  const pqcRoute = {
+    name: 'pqc-orders',
+    direction: 'inbound' as const,
+    inboundPath: 'pqc/orders',
+    method: 'POST',
+    targetUrl: 'https://internal.example.com/orders',
+    encryptionMode: 'hpke-x25519-mlkem768' as const,
+    wireFormat: 'agility-json' as const,
+  };
+
+  it('builds a Crypto-Agility JSON curl example for hpke-x25519-mlkem768', () => {
+    const curl = buildCurlExample(pqcRoute, BASE);
+    expect(curl).toContain('"ver":"v2-pqc"');
+    expect(curl).toContain('"alg":"X25519MLKEM768-AES256GCM"');
+    expect(curl).toContain('"kid":"<KEY_ID>"');
+    expect(curl).toContain('"payload":"<BASE64_CIPHERTEXT>"');
+  });
+
+  it('documents the NCH2 hybrid container and agility-json envelope', () => {
+    expect(getContainerLabel(pqcRoute)).toBe('agility-json');
+    expect(getContainerLabel({ ...pqcRoute, wireFormat: 'binary' })).toBe('NCH2');
+    const diagram = buildWireContainerDiagram(pqcRoute);
+    expect(diagram).toContain('v2-pqc');
+    expect(diagram).toContain('NCH2');
+    expect(diagram).toContain('ML-KEM-768');
   });
 });

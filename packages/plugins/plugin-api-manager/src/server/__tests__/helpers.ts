@@ -268,7 +268,7 @@ export interface RsaFixture {
  */
 export async function createRsaKeyFixture(
   app: MockServer,
-  opts: { name: string; direction: 'own' | 'partner'; envVar?: string },
+  opts: { name: string; direction: 'own' | 'partner'; envVar?: string; purpose?: 'encrypt' | 'sign' | 'both' },
 ): Promise<RsaFixture> {
   const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const publicPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
@@ -280,7 +280,7 @@ export async function createRsaKeyFixture(
       name: opts.name,
       kind: 'rsa-4096',
       direction: opts.direction,
-      purpose: 'encrypt',
+      purpose: opts.purpose ?? 'encrypt',
       publicMaterial: publicPem,
       publicFormat: 'pem',
       privateEnvVar: opts.direction === 'own' ? envVar : null,

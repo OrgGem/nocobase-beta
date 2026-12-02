@@ -1,7 +1,17 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Button, Input, Popconfirm, Select, Space, Switch, Table, Tag, message } from 'antd';
-import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
+import { ClearOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { INBOUND_HTTP_METHODS } from '../../constants';
 import { useT } from '../locale';
 import { getErrorMessage } from '../utils/errors';
 import { RouteFormModal, RouteFormValues, RouteOption, CryptoKeyOption } from './RouteFormModal';
@@ -19,8 +29,8 @@ interface RouteRow {
   description?: string;
   enabled: boolean;
   authMode?: 'both' | 'api-key' | 'role';
-  encryptionMode: 'none' | 'aes-256-gcm' | 'pgp' | 'rsa-oaep';
-  wireFormat: 'binary' | 'json' | 'hybrid-json';
+  encryptionMode: 'none' | 'aes-256-gcm' | 'chacha20-poly1305' | 'pgp' | 'rsa-oaep' | 'hpke-x25519-mlkem768' | 'x25519';
+  wireFormat: 'binary' | 'json' | 'hybrid-json' | 'agility-json';
   aesSecret?: string;
   aesSecretEnvVar?: string;
   pgpEncryptKeyName?: string;
@@ -38,7 +48,7 @@ interface RouteRow {
   hmacSecretEnvVar?: string;
   hmacToleranceSec?: number;
   jwtSignEnabled?: boolean;
-  jwtSignAlgorithm?: 'RS256' | 'HS256';
+  jwtSignAlgorithm?: 'EdDSA' | 'ES256' | 'ES384' | 'PS256' | 'ML-DSA-65' | 'Ed25519-ML-DSA-65' | 'RS256' | 'HS256';
   jwtSignKeyName?: string;
   jwtVerifyEnabled?: boolean;
   jwtVerifyKeyName?: string;
@@ -63,7 +73,10 @@ interface RouteRow {
 
 const ENCRYPTION_COLORS: Record<string, string> = {
   none: 'default',
+  'hpke-x25519-mlkem768': 'magenta',
+  x25519: 'geekblue',
   'aes-256-gcm': 'blue',
+  'chacha20-poly1305': 'volcano',
   pgp: 'purple',
   'rsa-oaep': 'cyan',
 };
@@ -83,7 +96,10 @@ export const RoutesPage: React.FC = () => {
   const [testRoute, setTestRoute] = useState<RouteRow | null>(null);
   const [usageRoute, setUsageRoute] = useState<RouteRow | null>(null);
   const [search, setSearch] = useState('');
+  const [headerFilter, setHeaderFilter] = useState('');
   const [directionFilter, setDirectionFilter] = useState<'inbound' | 'outbound' | 'all'>('all');
+  const [methodFilter, setMethodFilter] = useState<string>('all');
+  const [partnerFilter, setPartnerFilter] = useState<number | 'all'>('all');
   const [encryptionFilter, setEncryptionFilter] = useState<string>('all');
 
   const load = useCallback(async () => {
@@ -167,23 +183,58 @@ export const RoutesPage: React.FC = () => {
     }
   };
 
-  const partnerName = (id?: number | null) => partners.find((p) => p.id === id)?.name;
+  const partnerName = useCallback((id?: number | null) => partners.find((p) => p.id === id)?.name, [partners]);
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
+    const hq = headerFilter.trim().toLowerCase();
     return rows.filter((row) => {
       if (directionFilter !== 'all' && row.direction !== directionFilter) return false;
+      if (methodFilter !== 'all' && row.method.toUpperCase() !== methodFilter) return false;
+      if (partnerFilter !== 'all' && row.partnerId !== partnerFilter) return false;
       if (encryptionFilter !== 'all' && row.encryptionMode !== encryptionFilter) return false;
+      if (hq) {
+        const forwardMatch = (row.forwardHeaders ?? []).some((h) => h.toLowerCase().includes(hq));
+        const responseMatch = (row.forwardResponseHeaders ?? []).some((h) => h.toLowerCase().includes(hq));
+        const staticMatch = (row.staticHeaders ?? []).some(
+          (sh) =>
+            sh.name.toLowerCase().includes(hq) ||
+            sh.value.toLowerCase().includes(hq) ||
+            `${sh.name.toLowerCase()}: ${sh.value.toLowerCase()}`.includes(hq),
+        );
+        if (!forwardMatch && !responseMatch && !staticMatch) return false;
+      }
       if (!q) return true;
+      const publicEndpoint =
+        row.direction === 'inbound' ? `/api/apim/inbound/${row.inboundPath ?? ''}` : `/api/apim/outbound/${row.name}`;
       return (
         row.name.toLowerCase().includes(q) ||
         (row.inboundPath ?? '').toLowerCase().includes(q) ||
+        publicEndpoint.toLowerCase().includes(q) ||
         (row.targetUrl ?? '').toLowerCase().includes(q) ||
         (row.description ?? '').toLowerCase().includes(q) ||
         (partnerName(row.partnerId) ?? '').toLowerCase().includes(q)
       );
     });
-  }, [rows, search, directionFilter, encryptionFilter, partners]);
+  }, [rows, search, headerFilter, directionFilter, methodFilter, partnerFilter, encryptionFilter, partnerName]);
+
+  const hasActiveFilters = Boolean(
+    search.trim() ||
+      headerFilter.trim() ||
+      directionFilter !== 'all' ||
+      methodFilter !== 'all' ||
+      partnerFilter !== 'all' ||
+      encryptionFilter !== 'all',
+  );
+
+  const handleResetFilters = () => {
+    setSearch('');
+    setHeaderFilter('');
+    setDirectionFilter('all');
+    setMethodFilter('all');
+    setPartnerFilter('all');
+    setEncryptionFilter('all');
+  };
 
   const columns = [
     {
@@ -208,6 +259,7 @@ export const RoutesPage: React.FC = () => {
       dataIndex: 'method',
       key: 'method',
       sorter: (a: RouteRow, b: RouteRow) => a.method.localeCompare(b.method),
+      render: (method: string) => (method === 'ANY' ? <Tag color="gold">ANY</Tag> : method),
     },
     {
       title: t('Path / Target') as string,
@@ -249,17 +301,32 @@ export const RoutesPage: React.FC = () => {
       key: 'actions',
       render: (_: unknown, record: RouteRow) => (
         <Space>
-          <Button size="small" onClick={() => setUsageRoute(record)}>
+          <Button
+            size="small"
+            htmlType="button"
+            aria-label={`${t('Usage') as string} ${record.name}`}
+            onClick={() => setUsageRoute(record)}
+          >
             {t('Usage')}
           </Button>
-          <Button size="small" onClick={() => setTestRoute(record)}>
+          <Button
+            size="small"
+            htmlType="button"
+            aria-label={`${t('Test') as string} ${record.name}`}
+            onClick={() => setTestRoute(record)}
+          >
             {t('Test')}
           </Button>
-          <Button size="small" onClick={() => openEdit(record)}>
+          <Button
+            size="small"
+            htmlType="button"
+            aria-label={`${t('Edit') as string} ${record.name}`}
+            onClick={() => openEdit(record)}
+          >
             {t('Edit')}
           </Button>
           <Popconfirm title={t('Delete') + '?'} onConfirm={() => onDelete(record.id)}>
-            <Button size="small" danger>
+            <Button size="small" htmlType="button" aria-label={`${t('Delete') as string} ${record.name}`} danger>
               {t('Delete')}
             </Button>
           </Popconfirm>
@@ -270,43 +337,94 @@ export const RoutesPage: React.FC = () => {
 
   return (
     <div>
-      <Space style={{ marginBottom: 16 }} wrap>
-        <Input.Search
-          allowClear
-          placeholder={t('Search routes') as string}
-          style={{ width: 260 }}
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
-        <Select
-          value={directionFilter}
-          onChange={setDirectionFilter}
-          style={{ width: 140 }}
-          options={[
-            { value: 'all', label: t('All') as string },
-            { value: 'inbound', label: t('Inbound') as string },
-            { value: 'outbound', label: t('Outbound') as string },
-          ]}
-        />
-        <Select
-          value={encryptionFilter}
-          onChange={setEncryptionFilter}
-          style={{ width: 160 }}
-          options={[
-            { value: 'all', label: t('All Encryption') as string },
-            { value: 'none', label: 'none' },
-            { value: 'aes-256-gcm', label: 'aes-256-gcm' },
-            { value: 'pgp', label: 'pgp' },
-            { value: 'rsa-oaep', label: 'rsa-oaep' },
-          ]}
-        />
-        <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-          {t('Create Route')}
-        </Button>
-        <Button icon={<ReloadOutlined />} onClick={load}>
-          {t('Refresh')}
-        </Button>
-      </Space>
+      {React.createElement(
+        'search',
+        { 'aria-label': t('Search filters') as string },
+        <Space style={{ marginBottom: 16 }} wrap>
+          <Input.Search
+            allowClear
+            aria-label={t('Search routes') as string}
+            placeholder={t('Search routes') as string}
+            style={{ width: 220 }}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
+          />
+          <Select
+            aria-label={t('Direction') as string}
+            value={directionFilter}
+            onChange={setDirectionFilter}
+            style={{ width: 130 }}
+            options={[
+              { value: 'all', label: t('All') as string },
+              { value: 'inbound', label: t('Inbound') as string },
+              { value: 'outbound', label: t('Outbound') as string },
+            ]}
+          />
+          <Select
+            aria-label={t('Method') as string}
+            value={methodFilter}
+            onChange={setMethodFilter}
+            style={{ width: 135 }}
+            options={[
+              { value: 'all', label: t('All Methods') as string },
+              ...INBOUND_HTTP_METHODS.map((m) => ({ value: m, label: m })),
+            ]}
+          />
+          <Select
+            showSearch
+            optionFilterProp="label"
+            aria-label={t('Partner') as string}
+            value={partnerFilter}
+            onChange={setPartnerFilter}
+            style={{ width: 160 }}
+            options={[
+              { value: 'all', label: t('All Partners') as string },
+              ...partners.map((p) => ({ value: p.id, label: p.name })),
+            ]}
+          />
+          <Input
+            allowClear
+            aria-label={t('Filter by header') as string}
+            placeholder={t('Filter by header') as string}
+            style={{ width: 175 }}
+            value={headerFilter}
+            onChange={(e) => setHeaderFilter(e.target.value)}
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
+          />
+          <Select
+            aria-label={t('Encryption') as string}
+            value={encryptionFilter}
+            onChange={setEncryptionFilter}
+            style={{ width: 160 }}
+            options={[
+              { value: 'all', label: t('All Encryption') as string },
+              { value: 'none', label: 'none' },
+              { value: 'hpke-x25519-mlkem768', label: 'hpke-x25519-mlkem768' },
+              { value: 'x25519', label: 'x25519' },
+              { value: 'aes-256-gcm', label: 'aes-256-gcm' },
+              { value: 'chacha20-poly1305', label: 'chacha20-poly1305' },
+              { value: 'pgp', label: 'pgp' },
+              { value: 'rsa-oaep', label: 'rsa-oaep' },
+            ]}
+          />
+          {hasActiveFilters && (
+            <Button htmlType="button" icon={<ClearOutlined />} onClick={handleResetFilters}>
+              {t('Reset filters')}
+            </Button>
+          )}
+          <Button type="primary" htmlType="button" icon={<PlusOutlined />} onClick={openCreate}>
+            {t('Create Route')}
+          </Button>
+          <Button htmlType="button" icon={<ReloadOutlined />} onClick={load}>
+            {t('Refresh')}
+          </Button>
+        </Space>,
+      )}
       <div style={{ overflowX: 'auto' }}>
         <Table
           rowKey="id"

@@ -1,17 +1,28 @@
-import type { Application } from '@nocobase/server';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Model } from '@nocobase/database';
+import type { Application } from '@nocobase/server';
 import { ERROR_CODES, type EncryptionMode, type WireFormat } from '../../constants';
 import { ApimError } from './errors';
 
 export interface EncryptedPayload {
   body: Buffer;
   contentType?: string;
+  kid?: string;
 }
 
 export interface DecryptedPayload {
   body: Buffer;
-  /** Plaintext content type carried by the JSON wire envelope, when present. */
   contentType?: string;
+  kid?: string;
+  verifiedSignerKid?: string;
 }
 
 export interface AesSecret {
@@ -30,8 +41,7 @@ function routeField(route: RouteLike, name: string): string | undefined {
 
 /**
  * The shape of the Crypto Toolkit public gateway API this plugin consumes.
- * Declared structurally so the toolkit can evolve independently; the runtime
- * check below still guards against a missing/incompatible plugin.
+ * Declared structurally so the toolkit can evolve independently.
  */
 export interface CryptoToolkitGatewayApi {
   encryptPayload: (options: {
@@ -45,6 +55,12 @@ export interface CryptoToolkitGatewayApi {
     pgpEncryptKeyName?: string;
     pgpSignKeyName?: string;
     rsaEncryptKeyName?: string;
+    hybridEncryptKeyName?: string;
+    aadContext?: string;
+    payloadSignEnabled?: boolean;
+    payloadSignKeyName?: string;
+    senderId?: string;
+    recipientId?: string;
   }) => Promise<EncryptedPayload>;
   decryptPayload: (options: {
     mode: EncryptionMode;
@@ -56,21 +72,39 @@ export interface CryptoToolkitGatewayApi {
     pgpDecryptKeyName?: string;
     pgpVerifyKeyName?: string;
     rsaDecryptKeyName?: string;
+    hybridDecryptKeyName?: string;
+    aadContext?: string;
+    payloadVerifyKeyName?: string;
+    expectedRecipientId?: string;
   }) => Promise<DecryptedPayload>;
-  resolveAesSecret?: (route: RouteLike) => Promise<AesSecret>;
-  resolveOwnPrivateKeyMaterial?: (keyRecord: Model) => Promise<{ material: string; passphrase?: string }>;
+  resolveAesSecret: (route: RouteLike) => Promise<AesSecret>;
+  resolveOwnPrivateKeyMaterial: (keyRecord: Model) => Promise<{ material: string; passphrase?: string }>;
+  resolveKeyByQuery?: (
+    query: { kid?: string; name?: string; keyGroup?: string },
+    options?: { requiredPurpose?: 'encrypt' | 'sign'; stage?: 'initiate' | 'consume' },
+  ) => Promise<Model | null>;
+  signBytes?: (
+    data: Buffer,
+    algorithm: 'ml-dsa-65' | 'ed25519-ml-dsa-65',
+    privateKeyMaterial: string,
+    passphrase?: string,
+  ) => Buffer;
+  verifyBytes?: (
+    data: Buffer,
+    signature: Buffer,
+    algorithm: 'ml-dsa-65' | 'ed25519-ml-dsa-65',
+    publicKeyMaterial: string,
+  ) => boolean;
 }
 
-/**
- * The Crypto Toolkit plugin is the encryption backend for the gateway. All
- * payload crypto (AES-256-GCM NCB1, OpenPGP, RSA-OAEP NCR1) and key-material
- * resolution happens there; this adapter maps route records onto the toolkit's
- * public service API and translates errors into gateway error codes.
- */
-function getCryptoToolkit(app: Application): CryptoToolkitGatewayApi {
-  const toolkit = (app.pm?.get?.('crypto-toolkit') ?? app.pm?.get?.('plugin-crypto-toolkit')) as
+export function getCryptoToolkitOptional(app: Application): Partial<CryptoToolkitGatewayApi> | undefined {
+  return (app.pm?.get?.('crypto-toolkit') ?? app.pm?.get?.('plugin-crypto-toolkit')) as
     | Partial<CryptoToolkitGatewayApi>
     | undefined;
+}
+
+function getCryptoToolkit(app: Application): CryptoToolkitGatewayApi {
+  const toolkit = getCryptoToolkitOptional(app);
   if (!toolkit?.encryptPayload || !toolkit?.decryptPayload) {
     throw new ApimError(
       ERROR_CODES.CRYPTO_CONFIG,
@@ -81,6 +115,20 @@ function getCryptoToolkit(app: Application): CryptoToolkitGatewayApi {
   return toolkit as CryptoToolkitGatewayApi;
 }
 
+function computeRouteAadContext(route: RouteLike): string | undefined {
+  if (!route.get('aadBindingEnabled')) return undefined;
+  const direction = routeField(route, 'direction') ?? 'outbound';
+  const name = routeField(route, 'name') ?? 'route';
+  return `apim:${direction}:${name}`;
+}
+
+function computeRecipientId(route: RouteLike): string | undefined {
+  const explicit = routeField(route, 'payloadRecipientId');
+  if (explicit) return explicit;
+  const partnerId = routeField(route, 'partnerId');
+  return partnerId ? `partner:${partnerId}` : undefined;
+}
+
 export async function encryptPayload(
   app: Application,
   route: RouteLike,
@@ -88,6 +136,7 @@ export async function encryptPayload(
   plaintextContentType?: string,
 ): Promise<EncryptedPayload> {
   const toolkit = getCryptoToolkit(app);
+  const payloadSignEnabled = Boolean(route.get('payloadSignEnabled'));
   try {
     return await toolkit.encryptPayload({
       mode: (routeField(route, 'encryptionMode') ?? 'none') as EncryptionMode,
@@ -100,6 +149,12 @@ export async function encryptPayload(
       pgpEncryptKeyName: routeField(route, 'pgpEncryptKeyName'),
       pgpSignKeyName: routeField(route, 'pgpSignKeyName'),
       rsaEncryptKeyName: routeField(route, 'rsaEncryptKeyName'),
+      hybridEncryptKeyName: routeField(route, 'hybridEncryptKeyName'),
+      aadContext: computeRouteAadContext(route),
+      payloadSignEnabled,
+      payloadSignKeyName: payloadSignEnabled ? routeField(route, 'payloadSignKeyName') : undefined,
+      senderId: routeField(route, 'name'),
+      recipientId: payloadSignEnabled ? computeRecipientId(route) : undefined,
     });
   } catch (error) {
     throw toApimError(error);
@@ -113,6 +168,7 @@ export async function decryptPayload(
   contentType?: string,
 ): Promise<DecryptedPayload> {
   const toolkit = getCryptoToolkit(app);
+  const verifyKeyName = routeField(route, 'payloadVerifyKeyName');
   try {
     return await toolkit.decryptPayload({
       mode: (routeField(route, 'encryptionMode') ?? 'none') as EncryptionMode,
@@ -124,16 +180,16 @@ export async function decryptPayload(
       pgpDecryptKeyName: routeField(route, 'pgpDecryptKeyName'),
       pgpVerifyKeyName: routeField(route, 'pgpVerifyKeyName'),
       rsaDecryptKeyName: routeField(route, 'rsaDecryptKeyName'),
+      hybridDecryptKeyName: routeField(route, 'hybridDecryptKeyName'),
+      aadContext: computeRouteAadContext(route),
+      payloadVerifyKeyName: verifyKeyName,
+      expectedRecipientId: verifyKeyName ? computeRecipientId(route) : undefined,
     });
   } catch (error) {
     throw toApimError(error);
   }
 }
 
-/**
- * Resolve the AES secret referenced by a route record through the toolkit.
- * Kept for callers that need the raw secret (tests, diagnostics).
- */
 export async function resolveAesSecret(app: Application, route: RouteLike): Promise<AesSecret> {
   const toolkit = getCryptoToolkit(app);
   try {
@@ -143,12 +199,6 @@ export async function resolveAesSecret(app: Application, route: RouteLike): Prom
   }
 }
 
-/**
- * Resolve the own private key material (PGP armor / PEM + optional
- * passphrase) from a cryptoKeys row via the toolkit. Handles legacy
- * privateEnvVar names (missing `_PRIVATE`) and the `<envVar>_PASSPHRASE`
- * companion variable.
- */
 export async function resolveOwnPrivateKeyMaterial(
   app: Application,
   keyRecord: Model,
@@ -161,12 +211,15 @@ export async function resolveOwnPrivateKeyMaterial(
   }
 }
 
+const VALID_APIM_CODES = new Set<string>(Object.values(ERROR_CODES));
+
 /** Translate toolkit GatewayCryptoError codes into gateway ApimError codes. */
 function toApimError(error: unknown): ApimError {
   if (error instanceof ApimError) return error;
-  const candidate = error as { code?: string; message?: string; httpStatus?: number };
-  if (typeof candidate.code === 'string' && candidate.code.startsWith('APIM_')) {
-    return new ApimError(candidate.code, candidate.message ?? 'Crypto processing failed', candidate.httpStatus ?? 500);
-  }
-  return new ApimError(ERROR_CODES.CRYPTO_CONFIG, candidate.message ?? 'Crypto processing failed', 500);
+  const candidate = error as { code?: unknown; message?: unknown; httpStatus?: unknown } | undefined;
+  const rawCode = typeof candidate?.code === 'string' ? candidate.code : '';
+  const code = VALID_APIM_CODES.has(rawCode) ? rawCode : ERROR_CODES.CRYPTO_CONFIG;
+  const status = typeof candidate?.httpStatus === 'number' ? candidate.httpStatus : 500;
+  const message = typeof candidate?.message === 'string' ? candidate.message : 'Gateway cryptography failed';
+  return new ApimError(code, message, status);
 }

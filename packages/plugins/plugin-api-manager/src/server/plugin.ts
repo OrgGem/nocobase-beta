@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import path from 'path';
 import type { Model } from '@nocobase/database';
 import { Plugin } from '@nocobase/server';
@@ -5,6 +14,8 @@ import {
   APIM_ACL,
   APIM_PREFIX,
   DEFAULT_LOG_RETENTION_DAYS,
+  HTTP_METHODS,
+  INBOUND_HTTP_METHODS,
   MASK,
   MAX_MAX_BODY_MB,
   MAX_RETRY_COUNT,
@@ -18,6 +29,7 @@ import { CapacityLimiter } from './services/capacity-limiter';
 import { CircuitBreaker } from './services/circuit-breaker';
 import { registerHealthResource } from './resources/health';
 import { registerApiKeysResource } from './resources/api-keys';
+import { registerRequestLogsResource } from './resources/request-logs';
 import { registerRoutesResource } from './resources/routes';
 import { registerApiManagerSettingsResource } from './resources/settings';
 import { pruneExpiredLogs } from './services/request-logger';
@@ -131,6 +143,18 @@ export class PluginApiManagerServer extends Plugin {
       }
 
       const direction = String(model.get('direction') ?? 'outbound');
+      const rawMethod = String(model.get('method') ?? 'POST')
+        .trim()
+        .toUpperCase();
+      if (direction === 'outbound' && rawMethod === 'ANY') {
+        throw new Error('Method ANY is only supported for inbound routes');
+      }
+      const allowedMethods: readonly string[] = direction === 'inbound' ? INBOUND_HTTP_METHODS : HTTP_METHODS;
+      if (!allowedMethods.includes(rawMethod)) {
+        throw new Error(`Unsupported HTTP method "${rawMethod}" for ${direction} route`);
+      }
+      model.set('method', rawMethod);
+
       if (direction === 'inbound') {
         const inboundPath = String(model.get('inboundPath') ?? '').trim();
         if (!inboundPath) {
@@ -186,7 +210,10 @@ export class PluginApiManagerServer extends Plugin {
       // Drop mode-specific fields that no longer apply so stale secrets or key
       // names cannot silently resurrect when the mode is switched back.
       const mode = String(model.get('encryptionMode') ?? 'none');
-      if (mode !== 'aes-256-gcm') {
+      const isSymmetricAead = mode === 'aes-256-gcm' || mode === 'chacha20-poly1305';
+      const isModernHybrid = mode === 'hpke-x25519-mlkem768' || mode === 'x25519';
+
+      if (!isSymmetricAead) {
         if (model.get('aesSecret') != null) model.set('aesSecret', null);
         if (model.get('aesSecretEnvVar') != null && model.get('aesSecretEnvVar') !== '') {
           model.set('aesSecretEnvVar', null);
@@ -205,24 +232,43 @@ export class PluginApiManagerServer extends Plugin {
           if (model.get(field) != null && model.get(field) !== '') model.set(field, null);
         }
       }
+      if (!isModernHybrid) {
+        for (const field of ['hybridEncryptKeyName', 'hybridDecryptKeyName']) {
+          if (model.get(field) != null && model.get(field) !== '') model.set(field, null);
+        }
+      }
+      if (!model.get('payloadSignEnabled')) {
+        if (model.get('payloadSignKeyName') != null && model.get('payloadSignKeyName') !== '') {
+          model.set('payloadSignKeyName', null);
+        }
+      }
+      if (!model.get('mtlsEnabled')) {
+        for (const field of ['mtlsClientCertPem', 'mtlsClientKeyName', 'mtlsCaCertPem']) {
+          if (model.get(field) != null && model.get(field) !== '') model.set(field, null);
+        }
+      }
 
       // Independent request/response encryption toggles (both default true).
       const requestEncrypted = model.get('requestEncrypted') !== false;
       const responseEncrypted = model.get('responseEncrypted') !== false;
 
-      if (mode === 'aes-256-gcm') {
+      if (isSymmetricAead) {
         const hasEnvVar = String(model.get('aesSecretEnvVar') ?? '').trim() !== '';
         const hasSecret = String(model.get('aesSecret') ?? '').trim() !== '';
         const hasKeyName = String(model.get('aesKeyName') ?? '').trim() !== '';
         if (!hasEnvVar && !hasSecret && !hasKeyName) {
-          throw new Error('AES-256-GCM routes require a shared secret: set aesKeyName, aesSecret, or aesSecretEnvVar');
+          throw new Error(
+            `${mode.toUpperCase()} routes require a shared secret: set aesKeyName, aesSecret, or aesSecretEnvVar`,
+          );
         }
       }
       if (mode === 'pgp') {
         const hasEncryptKey = String(model.get('pgpEncryptKeyName') ?? '').trim() !== '';
         const hasDecryptKey = String(model.get('pgpDecryptKeyName') ?? '').trim() !== '';
-        const needsEncryptKey = (direction === 'outbound' && requestEncrypted) || (direction === 'inbound' && responseEncrypted);
-        const needsDecryptKey = (direction === 'inbound' && requestEncrypted) || (direction === 'outbound' && responseEncrypted);
+        const needsEncryptKey =
+          (direction === 'outbound' && requestEncrypted) || (direction === 'inbound' && responseEncrypted);
+        const needsDecryptKey =
+          (direction === 'inbound' && requestEncrypted) || (direction === 'outbound' && responseEncrypted);
         if (needsEncryptKey && !hasEncryptKey) {
           throw new Error('PGP routes require pgpEncryptKeyName when encryption is enabled for that direction');
         }
@@ -247,6 +293,37 @@ export class PluginApiManagerServer extends Plugin {
           if (responseEncrypted && !hasEncryptKey) {
             throw new Error('RSA inbound routes require rsaEncryptKeyName when response encryption is enabled');
           }
+        }
+      }
+      if (isModernHybrid) {
+        const hasEncryptKey = String(model.get('hybridEncryptKeyName') ?? '').trim() !== '';
+        const hasDecryptKey = String(model.get('hybridDecryptKeyName') ?? '').trim() !== '';
+        const needsEncryptKey =
+          (direction === 'outbound' && requestEncrypted) || (direction === 'inbound' && responseEncrypted);
+        const needsDecryptKey =
+          (direction === 'inbound' && requestEncrypted) || (direction === 'outbound' && responseEncrypted);
+        if (needsEncryptKey && !hasEncryptKey) {
+          throw new Error(`${mode} routes require hybridEncryptKeyName when encryption is enabled for that direction`);
+        }
+        if (needsDecryptKey && !hasDecryptKey) {
+          throw new Error(`${mode} routes require hybridDecryptKeyName when decryption is enabled for that direction`);
+        }
+      }
+      if (model.get('payloadSignEnabled')) {
+        const hasSignKey = String(model.get('payloadSignKeyName') ?? '').trim() !== '';
+        if (!hasSignKey) {
+          throw new Error('Sign-then-Encrypt routes require payloadSignKeyName');
+        }
+      }
+      if (model.get('mtlsEnabled')) {
+        if (!/^https:\/\//i.test(String(model.get('targetUrl') ?? ''))) {
+          throw new Error('mTLS requires an https:// targetUrl');
+        }
+        if (
+          !String(model.get('mtlsClientCertPem') ?? '').trim() ||
+          !String(model.get('mtlsClientKeyName') ?? '').trim()
+        ) {
+          throw new Error('mTLS routes require both mtlsClientCertPem and mtlsClientKeyName');
         }
       }
     });
@@ -305,7 +382,7 @@ export class PluginApiManagerServer extends Plugin {
       circuitBreaker: new CircuitBreaker(),
     };
 
-        // Runs before the dataSource middleware so gateway requests never enter the
+    // Runs before the dataSource middleware so gateway requests never enter the
     // resourcer pipeline (no resource parsing, no ACL middleware, no data
     // wrapping). 'resourcer' is not an app-level middleware tag — the resourcer
     // runs inside the dataSource middleware — so anchor on 'dataSource' instead.
@@ -314,6 +391,7 @@ export class PluginApiManagerServer extends Plugin {
     registerHealthResource(this.app, runtime);
     registerApiKeysResource(this.app);
     registerRoutesResource(this.app);
+    registerRequestLogsResource(this.app);
     registerApiManagerSettingsResource(this.app);
 
     // Mask secrets in admin API responses without affecting internal reads.
@@ -324,6 +402,17 @@ export class PluginApiManagerServer extends Plugin {
         ctx.body = maskSecrets(ctx.body);
       } else if (resourceName === 'apiManagerApiKeys') {
         ctx.body = stripKeyHash(ctx.body);
+      } else if (
+        resourceName === 'apiRequestLogs' &&
+        ctx.body &&
+        typeof ctx.body === 'object' &&
+        !Array.isArray(ctx.body)
+      ) {
+        const plain = toPlainRecord(ctx.body);
+        if (plain && 'headersSearchText' in plain) {
+          delete plain.headersSearchText;
+          ctx.body = plain;
+        }
       }
     });
 
