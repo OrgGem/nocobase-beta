@@ -107,12 +107,18 @@ it('invokes the actual search action and passes only records allowed by the call
   expect(response.body.data.content).toContain('allowed-document');
   expect(response.body.data.content).not.toContain('private-document');
   expect(search.mock.calls[0][1]).toEqual(['allowed-document']);
+  expect(search.mock.calls[0][5]).toEqual({ 'allowed-document': 'allowed-document' });
 });
 
 it('does not query the runner when the caller has no document access', async () => {
   app.acl.define({ role: 'file-tool-reader', actions: {} });
   expect((await invoke()).body.data).toMatchObject({ status: 'success', content: '[]' });
   expect(search).not.toHaveBeenCalled();
+});
+
+it('discards snippets outside the caller scope even if the runner returns them', async () => {
+  search.mockResolvedValueOnce({ results: [{ doc_id: 'private-document', snippet: 'private snippet' }] });
+  expect((await invoke()).body.data).toMatchObject({ status: 'success', content: '[]' });
 });
 
 it('honors enableAiTool without invoking search', async () => {

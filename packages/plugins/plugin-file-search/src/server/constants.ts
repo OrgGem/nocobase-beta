@@ -1,5 +1,11 @@
-export const FILE_SEARCH_WORKER_PROCESS = 'file-search:index';
-export const FILE_SEARCH_QUEUE_ALIAS = 'plugin-file-search.index';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
 
 export const DEFAULT_ALLOWED_EXTNAMES = [
   '.pdf',
@@ -25,7 +31,7 @@ export const DEFAULT_SETTINGS = {
   enabled: true,
   autoIndex: false,
   enableAiTool: false,
-  parserStrategy: 'document-parser',
+  parserStrategy: 'document-parser' as const,
   llmService: null,
   indexModel: null,
   retrieveModel: null,

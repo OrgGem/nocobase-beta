@@ -4,10 +4,11 @@ import { Plugin } from '@nocobase/server';
 import { resolve } from 'path';
 import { createActions } from './actions';
 import { registerFileSearchAiTool } from './ai-tools';
-import { startFileSearchQueue, stopFileSearchQueue } from './queue';
+import { WorkflowService } from './workflow';
+import { RUNS_COLLECTION } from '../shared/workflow';
 
 export class PluginFileSearchServer extends Plugin {
-  declare app: any;
+  workflowService!: WorkflowService;
 
   async afterAdd() {}
 
@@ -18,6 +19,8 @@ export class PluginFileSearchServer extends Plugin {
   }
 
   async load() {
+    this.workflowService = new WorkflowService(this.app);
+    this.workflowService.load();
     const actions = createActions(this);
 
     this.app.resourceManager.registerActionHandlers({
@@ -60,9 +63,9 @@ export class PluginFileSearchServer extends Plugin {
 
     registerFileSearchAiTool(this.app, actions.fileSearch.search);
 
-    this.app.on('afterStart', () => startFileSearchQueue(this.app));
-    this.app.on('beforeStop', () => stopFileSearchQueue());
-    this.app.on('beforeDestroy', () => stopFileSearchQueue());
+    this.app.on('afterStart', () => this.workflowService.start());
+    this.app.on('beforeStop', () => this.workflowService.stop());
+    this.app.on('beforeDestroy', () => this.workflowService.stop());
   }
 
   async install() {
@@ -76,19 +79,25 @@ export class PluginFileSearchServer extends Plugin {
   async afterEnable() {}
 
   async beforeDisable() {
-    stopFileSearchQueue();
+    await this.workflowService?.stop();
   }
 
   async afterDisable() {
-    stopFileSearchQueue();
+    await this.workflowService?.stop();
   }
 
   async remove() {
-    stopFileSearchQueue();
+    await this.workflowService?.stop();
   }
 
   private async ensureSchema() {
-    for (const name of ['fileSearchSettings', 'fileSearchDocuments', 'fileSearchReferences', 'fileSearchJobs']) {
+    for (const name of [
+      'fileSearchSettings',
+      'fileSearchDocuments',
+      'fileSearchReferences',
+      'fileSearchJobs',
+      RUNS_COLLECTION,
+    ]) {
       const collection = this.db.getCollection(name);
       if (collection) {
         await collection.model.sync();

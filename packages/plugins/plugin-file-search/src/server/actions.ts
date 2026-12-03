@@ -1,10 +1,20 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Context, Next } from '@nocobase/actions';
 import { PageIndexRunnerService } from './services/pageindex-runner';
 import { LlmServiceMapper } from './services/llm-service-mapper';
 import { getOrCreateSettings, saveSettings } from './services/settings';
 import { canAccessReference } from './services/search-access';
 import { getDisplayFilename, resolveExtname } from './services/file-utils';
-import { getFileSearchQueueStatus } from './queue';
+import { requestIndex } from './workflow-domain';
+import type { PluginFileSearchServer } from './plugin';
 import { REQUIRED_PYTHON_PACKAGES } from './constants';
 
 function getValues(ctx: Context): Record<string, any> {
@@ -73,22 +83,7 @@ async function ensureDocumentAndReference(ctx: Context, values: Record<string, a
   return document;
 }
 
-async function enqueueJob(ctx: Context, documentId: number | string, action = 'index') {
-  const repo = ctx.db.getRepository('fileSearchJobs');
-  const existing = await repo.findOne({ filter: { documentId, status: { $in: ['queued', 'running'] } } });
-  if (existing) return existing;
-  return repo.create({
-    values: {
-      documentId,
-      action,
-      status: 'queued',
-      queuedAt: new Date(),
-      attempts: 0,
-    },
-  });
-}
-
-export function createActions(plugin: any) {
+export function createActions(plugin: PluginFileSearchServer) {
   return {
     settings: {
       async get(ctx: Context, next: Next) {
@@ -115,7 +110,7 @@ export function createActions(plugin: any) {
             ok: docParser,
             message: docParser ? 'Document Parser is available.' : 'Document Parser is missing.',
           },
-          queue: getFileSearchQueueStatus(),
+          queue: plugin.workflowService.status(),
           requiredPythonPackages: REQUIRED_PYTHON_PACKAGES,
         };
         await next();
@@ -125,7 +120,7 @@ export function createActions(plugin: any) {
     fileSearch: {
       async indexFile(ctx: Context, next: Next) {
         const document = await ensureDocumentAndReference(ctx, getValues(ctx));
-        const job = await enqueueJob(ctx, document.get('id'));
+        const job = await requestIndex(plugin.workflowService, document.get('id'));
         ctx.body = { documentId: document.get('id'), jobId: job.get('id'), status: job.get('status') };
         await next();
       },
@@ -154,7 +149,7 @@ export function createActions(plugin: any) {
               fileCollection: collectionName,
               fileId: record.get('id'),
             });
-            const job = await enqueueJob(ctx, document.get('id'));
+            const job = await requestIndex(plugin.workflowService, document.get('id'));
             if (job.get('status') === 'queued') queued += 1;
           }
         }
@@ -166,7 +161,7 @@ export function createActions(plugin: any) {
       async reindexDocument(ctx: Context, next: Next) {
         const documentId = ctx.action.params?.filterByTk || getValues(ctx).documentId;
         if (!documentId) ctx.throw(400, 'documentId is required.');
-        const job = await enqueueJob(ctx, documentId, 'reindex');
+        const job = await requestIndex(plugin.workflowService, documentId, 'reindex');
         ctx.body = { documentId, jobId: job.get('id'), status: job.get('status') };
         await next();
       },
@@ -174,10 +169,9 @@ export function createActions(plugin: any) {
       async retryJob(ctx: Context, next: Next) {
         const jobId = ctx.action.params?.filterByTk || getValues(ctx).jobId;
         if (!jobId) ctx.throw(400, 'jobId is required.');
-        await ctx.db.getRepository('fileSearchJobs').update({
-          filterByTk: jobId,
-          values: { status: 'queued', queuedAt: new Date(), startedAt: null, finishedAt: null, errorMessage: null },
-        });
+        const job = await ctx.db.getRepository('fileSearchJobs').findOne({ filterByTk: jobId });
+        if (!job) ctx.throw(404, ctx.t('Workflow request not found', { ns: 'plugin-file-search' }));
+        await requestIndex(plugin.workflowService, job.get('documentId'), job.get('action'), jobId);
         ctx.body = { jobId, status: 'queued' };
         await next();
       },
@@ -185,10 +179,10 @@ export function createActions(plugin: any) {
       async cancelJob(ctx: Context, next: Next) {
         const jobId = ctx.action.params?.filterByTk || getValues(ctx).jobId;
         if (!jobId) ctx.throw(400, 'jobId is required.');
-        await ctx.db.getRepository('fileSearchJobs').update({
-          filter: { id: jobId, status: { $in: ['queued', 'running'] } },
-          values: { status: 'cancelled', finishedAt: new Date() },
-        });
+        const job = await ctx.db.getRepository('fileSearchJobs').findOne({ filterByTk: jobId });
+        if (!job) ctx.throw(404, ctx.t('Workflow request not found', { ns: 'plugin-file-search' }));
+        if (job.get('workflowRunId')) await plugin.workflowService.cancel(job.get('workflowRunId'));
+        else await job.update({ status: 'cancelled', finishedAt: new Date() });
         ctx.body = { jobId, status: 'cancelled' };
         await next();
       },
@@ -232,30 +226,44 @@ export function createActions(plugin: any) {
           }
         }
 
-        const llm = await new LlmServiceMapper(ctx.app).resolveEnv(settings);
+        const llm = await new LlmServiceMapper(ctx.app).resolveEnv(
+          settings,
+          settings.retrieveModel || settings.indexModel,
+        );
         if (!llm.ok) ctx.throw(400, llm.message);
         const pageIndexDocIds = allowedDocs.map((doc) => doc.get('pageIndexDocId')).filter(Boolean);
         const searchResult = pageIndexDocIds.length
-          ? await new PageIndexRunnerService(ctx.app).search(settings, pageIndexDocIds, query, limit, llm.env)
+          ? await new PageIndexRunnerService(ctx.app)
+              .search(
+                settings,
+                pageIndexDocIds,
+                query,
+                limit,
+                llm.env,
+                Object.fromEntries(allowedDocs.map((doc) => [doc.get('pageIndexDocId'), doc.get('filename')])),
+              )
+              .catch((error: unknown) => {
+                const message =
+                  error instanceof Error && error.message.endsWith('Narrow the file collection.')
+                    ? 'Tree search limit reached. Narrow the file collection.'
+                    : 'File search failed. Check the retrieval model and PageIndex runner logs.';
+                return ctx.throw(502, ctx.t(message, { ns: 'plugin-file-search' }));
+              })
           : { results: [] };
 
         const docsByPageIndexId = new Map(allowedDocs.map((doc) => [String(doc.get('pageIndexDocId')), doc]));
-        ctx.body = {
-          rows: searchResult.results.map((item) => {
-            const doc = docsByPageIndexId.get(String(item.doc_id));
-            const refs = doc ? refsByDocId.get(String(doc.get('id'))) || [] : [];
-            const file = doc
-              ? {
-                  documentId: doc.get('id'),
-                  fileId: doc.get('fileId'),
-                  fileCollection: doc.get('fileCollection'),
-                  filename: doc.get('filename'),
-                  mimetype: doc.get('mimetype'),
-                  pageIndexDocId: doc.get('pageIndexDocId'),
-                }
-              : {};
-            return {
-              ...file,
+        const rows = searchResult.results.flatMap((item) => {
+          const doc = docsByPageIndexId.get(String(item.doc_id));
+          if (!doc) return [];
+          const refs = refsByDocId.get(String(doc.get('id'))) || [];
+          return [
+            {
+              documentId: doc.get('id'),
+              fileId: doc.get('fileId'),
+              fileCollection: doc.get('fileCollection'),
+              filename: doc.get('filename'),
+              mimetype: doc.get('mimetype'),
+              pageIndexDocId: doc.get('pageIndexDocId'),
               title: item.title,
               snippet: item.snippet || '',
               page: item.page,
@@ -266,9 +274,12 @@ export function createActions(plugin: any) {
                 ownerRecordId: ref.get('ownerRecordId'),
                 ownerField: ref.get('ownerField') || undefined,
               })),
-            };
-          }),
-          count: searchResult.results.length,
+            },
+          ];
+        });
+        ctx.body = {
+          rows,
+          count: rows.length,
           page: 1,
           pageSize: limit,
           totalPage: 1,
@@ -293,7 +304,7 @@ export function createActions(plugin: any) {
             failed: await countBy(jobRepo, 'failed'),
             succeeded: await countBy(jobRepo, 'succeeded'),
           },
-          queue: getFileSearchQueueStatus(),
+          queue: plugin.workflowService.status(),
         };
         await next();
       },

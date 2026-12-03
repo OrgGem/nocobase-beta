@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { FileSearchSettings } from '../types';
 
 function getOption(options: unknown, names: string[]): string | undefined {
@@ -13,8 +22,11 @@ function getOption(options: unknown, names: string[]): string | undefined {
 export class LlmServiceMapper {
   constructor(private readonly app: any) {}
 
-  async resolveEnv(settings: FileSearchSettings): Promise<{ ok: boolean; message: string; env: NodeJS.ProcessEnv }> {
-    if (!settings.llmService || !settings.indexModel) {
+  async resolveEnv(
+    settings: FileSearchSettings,
+    model = settings.indexModel,
+  ): Promise<{ ok: boolean; message: string; env: NodeJS.ProcessEnv }> {
+    if (!settings.llmService || !model) {
       return { ok: true, message: 'LLM service is not configured; runner will use environment defaults.', env: {} };
     }
 
@@ -26,16 +38,17 @@ export class LlmServiceMapper {
     try {
       const { service } = await aiPlugin.aiManager.getLLMService({
         llmService: settings.llmService,
-        model: settings.indexModel,
+        model,
       });
       const provider = String(service.get?.('provider') || service.provider || '');
       const options = service.get?.('options') || service.options || {};
       const apiKey = getOption(options, ['apiKey', 'api_key', 'key']);
       const baseURL = getOption(options, ['baseURL', 'baseUrl', 'apiBaseUrl', 'endpoint']);
-      const env: NodeJS.ProcessEnv = {};
+      const env: NodeJS.ProcessEnv = { FILE_SEARCH_LLM_PROVIDER: provider };
 
       if (apiKey) env.OPENAI_API_KEY = apiKey;
       if (baseURL) env.OPENAI_API_BASE = baseURL;
+      if (baseURL && provider === 'ollama') env.OLLAMA_API_BASE = baseURL;
 
       if (!apiKey && provider !== 'ollama') {
         return { ok: false, message: `LLM service "${settings.llmService}" has no API key available.`, env };

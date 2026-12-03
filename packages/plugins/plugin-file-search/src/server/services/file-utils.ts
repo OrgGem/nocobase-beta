@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import crypto from 'crypto';
 import path from 'path';
 
@@ -28,18 +37,4 @@ export function isDirectPageIndexFile(extname: string): boolean {
 
 export function getDisplayFilename(file: Record<string, unknown>): string {
   return String(file.filename || file.name || file.id || 'file');
-}
-
-export function getWorkerId() {
-  return [process.env.HOSTNAME || process.env.COMPUTERNAME || 'worker', process.pid].join(':');
-}
-
-export function workerModeServesFileSearch() {
-  const raw = process.env.WORKER_MODE || '';
-  if (!raw || raw === 'main' || raw === 'app' || raw === '-') return false;
-  if (raw === '*' || raw === 'worker' || raw === 'task') return true;
-  return raw
-    .split(',')
-    .map((item) => item.trim())
-    .some((item) => item === 'file-search:index' || item === 'plugin-file-search.index');
 }

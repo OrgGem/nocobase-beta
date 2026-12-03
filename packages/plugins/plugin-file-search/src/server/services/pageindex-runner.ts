@@ -1,5 +1,15 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import type { Application } from '@nocobase/server';
 import { spawn } from 'child_process';
-import { existsSync, promises as fsp } from 'fs';
+import { promises as fsp } from 'fs';
 import os from 'os';
 import path from 'path';
 import { randomBytes } from 'crypto';
@@ -13,7 +23,7 @@ type ProcessResult = {
 type RunnerPayload = Record<string, unknown>;
 
 export class PageIndexRunnerService {
-  constructor(private readonly app: any) {}
+  constructor(private readonly app: Application) {}
 
   async healthCheck(settings: FileSearchSettings, env: NodeJS.ProcessEnv = {}) {
     try {
@@ -31,7 +41,13 @@ export class PageIndexRunnerService {
     }
   }
 
-  async indexFile(settings: FileSearchSettings, filePath: string, mode: 'pdf' | 'md', env: NodeJS.ProcessEnv = {}) {
+  async indexFile(
+    settings: FileSearchSettings,
+    filePath: string,
+    mode: 'pdf' | 'md',
+    env: NodeJS.ProcessEnv = {},
+    signal?: AbortSignal,
+  ) {
     return this.runJson<{ doc_id: string; document?: unknown }>(
       settings,
       'index',
@@ -43,6 +59,7 @@ export class PageIndexRunnerService {
         retrieve_model: settings.retrieveModel || settings.indexModel,
       },
       env,
+      signal,
     );
   }
 
@@ -52,6 +69,7 @@ export class PageIndexRunnerService {
     query: string,
     limit: number,
     env: NodeJS.ProcessEnv = {},
+    filenames: Record<string, string> = {},
   ) {
     return this.runJson<{
       results: Array<{
@@ -68,8 +86,10 @@ export class PageIndexRunnerService {
       {
         workspace: this.resolveWorkspace(settings.pageIndexWorkspace),
         doc_ids: docIds,
+        filenames,
         query,
         limit,
+        timeout_ms: settings.timeoutMs,
         retrieve_model: settings.retrieveModel || settings.indexModel,
       },
       env,
@@ -81,9 +101,7 @@ export class PageIndexRunnerService {
   }
 
   private resolveRunnerPath() {
-    const distPath = path.resolve(__dirname, 'runner', 'pageindex_runner.py');
-    if (existsSync(distPath)) return distPath;
-    return path.resolve(__dirname, '..', '..', 'src', 'server', 'runner', 'pageindex_runner.py');
+    return path.resolve(__dirname, '..', 'runner', 'pageindex_runner.py');
   }
 
   private async runJson<T>(
@@ -91,6 +109,7 @@ export class PageIndexRunnerService {
     action: 'index' | 'search',
     payload: RunnerPayload,
     env: NodeJS.ProcessEnv,
+    signal?: AbortSignal,
   ): Promise<T> {
     const payloadPath = path.join(
       os.tmpdir(),
@@ -104,6 +123,7 @@ export class PageIndexRunnerService {
         {
           timeoutMs: settings.timeoutMs,
           env,
+          signal,
         },
       );
       return JSON.parse(result.stdout) as T;
@@ -118,8 +138,9 @@ export class PageIndexRunnerService {
   private runProcess(
     command: string,
     args: string[],
-    options: { timeoutMs: number; env?: NodeJS.ProcessEnv },
+    options: { timeoutMs: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal },
   ): Promise<ProcessResult> {
+    options.signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
@@ -128,10 +149,13 @@ export class PageIndexRunnerService {
 
       const child = spawn(command, args, {
         env: { ...process.env, ...(options.env || {}) },
-        shell: process.platform === 'win32',
+        shell: false,
         windowsHide: true,
       });
 
+      const onAbort = () => child.kill();
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+      if (options.signal?.aborted) onAbort();
       const timer = setTimeout(() => {
         timedOut = true;
         child.kill();
@@ -141,6 +165,7 @@ export class PageIndexRunnerService {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        options.signal?.removeEventListener('abort', onAbort);
         fn();
       };
 
@@ -150,6 +175,10 @@ export class PageIndexRunnerService {
       child.on('close', (code, signal) => {
         const stdout = Buffer.concat(stdoutChunks).toString('utf8').trim();
         const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+        if (options.signal?.aborted) {
+          settle(() => reject(options.signal.reason));
+          return;
+        }
         if (timedOut) {
           settle(() => reject(new Error(`PageIndex runner timed out after ${options.timeoutMs}ms.`)));
           return;

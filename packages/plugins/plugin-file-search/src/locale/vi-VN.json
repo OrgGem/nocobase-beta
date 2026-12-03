@@ -1,4 +1,6 @@
 {
+  "Tree search limit reached. Narrow the file collection.": "Đã đạt giới hạn duyệt cây. Hãy thu hẹp phạm vi bộ sưu tập tệp.",
+  "File search failed. Check the retrieval model and PageIndex runner logs.": "Tìm kiếm tệp thất bại. Hãy kiểm tra mô hình truy xuất và nhật ký của PageIndex runner.",
   "File Search": "Tìm kiếm tệp",
   "Refresh": "Làm mới",
   "Save": "Lưu",
@@ -49,5 +51,25 @@
   "Page": "Trang",
   "Snippet": "Đoạn trích",
   "Scan sources": "Quét nguồn tệp",
-  "Scan queued {{count}} documents": "Đã đưa {{count}} tài liệu vào hàng đợi"
+  "Scan queued {{count}} documents": "Đã đưa {{count}} tài liệu vào hàng đợi",
+  "Managed workflow": "Workflow được quản lý",
+  "Index file": "Lập chỉ mục tệp",
+  "Analyze visualization": "Phân tích trực quan hóa",
+  "Validate visualization": "Kiểm tra trực quan hóa",
+  "Generate visualization": "Sinh trực quan hóa",
+  "This node requires an asynchronous workflow": "Node này yêu cầu workflow bất đồng bộ",
+  "Workflow request not found": "Không tìm thấy yêu cầu workflow",
+  "Workflow request does not belong to this execution": "Yêu cầu không thuộc lần thực thi workflow này",
+  "Managed workflow is unavailable or disabled": "Workflow chưa sẵn sàng hoặc đã bị tắt",
+  "Workflow request was canceled or superseded": "Yêu cầu workflow đã bị hủy hoặc thay thế",
+  "Workflow execution failed or was canceled": "Workflow thất bại hoặc đã bị hủy",
+  "Build queued in workflow": "Đã đưa tác vụ tạo vào workflow",
+  "Build completed in workflow": "Workflow đã tạo xong",
+  "Build running in workflow": "Workflow đang xử lý",
+  "Workflow stage input is invalid": "Đầu vào bước workflow không hợp lệ",
+  "Schema generation failed": "Sinh schema thất bại",
+  "This node processes the request that triggered this workflow. No configuration is required.": "Node xử lý yêu cầu đã kích hoạt workflow này. Không cần cấu hình thêm.",
+  "Build completed using fallback": "Đã tạo xong bằng phương án dự phòng",
+  "Indexing is already in progress": "Tác vụ lập chỉ mục đang chạy",
+  "Workflow completed without finishing the plugin request": "Workflow đã kết thúc nhưng yêu cầu của plugin chưa hoàn thành"
 }

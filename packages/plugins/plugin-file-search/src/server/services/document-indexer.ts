@@ -1,3 +1,13 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import type { Application } from '@nocobase/server';
 import type { Context } from '@nocobase/actions';
 import { DocumentTextExtractor } from './document-text-extractor';
 import { PageIndexRunnerService } from './pageindex-runner';
@@ -10,13 +20,13 @@ export class DocumentIndexer {
   private readonly runner: PageIndexRunnerService;
   private readonly llmMapper: LlmServiceMapper;
 
-  constructor(private readonly app: any) {
+  constructor(private readonly app: Application) {
     this.extractor = new DocumentTextExtractor(app);
     this.runner = new PageIndexRunnerService(app);
     this.llmMapper = new LlmServiceMapper(app);
   }
 
-  async indexDocument(ctx: Context, documentId: number | string) {
+  async indexDocument(ctx: Context, documentId: number | string, signal?: AbortSignal) {
     const docRepo = ctx.db.getRepository('fileSearchDocuments');
     const document = await docRepo.findOne({ filterByTk: documentId });
     if (!document) {
@@ -31,7 +41,6 @@ export class DocumentIndexer {
     }
     const file = await fileRepo.findOne({ filterByTk: fileId });
     if (!file) {
-      await docRepo.update({ filterByTk: documentId, values: { status: 'deleted' } });
       throw new Error(`Source file ${fileCollection}:${fileId} not found.`);
     }
 
@@ -42,12 +51,15 @@ export class DocumentIndexer {
       throw new Error(llm.message);
     }
 
+    signal?.throwIfAborted();
     const extracted = await this.extractor.extract(ctx, attachment, settings);
     try {
-      const indexed = await this.runner.indexFile(settings, extracted.filePath, extracted.mode, llm.env);
-      await docRepo.update({
-        filterByTk: documentId,
-        values: {
+      signal?.throwIfAborted();
+      const indexed = await this.runner.indexFile(settings, extracted.filePath, extracted.mode, llm.env, signal);
+      signal?.throwIfAborted();
+      return {
+        ...indexed,
+        documentValues: {
           filename: getDisplayFilename(attachment),
           mimetype: attachment.mimetype,
           extname: resolveExtname(attachment),
@@ -58,8 +70,7 @@ export class DocumentIndexer {
           indexedAt: new Date(),
           errorMessage: null,
         },
-      });
-      return indexed;
+      };
     } finally {
       await extracted.cleanup();
     }

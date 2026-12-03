@@ -1,4 +1,6 @@
 {
+  "Tree search limit reached. Narrow the file collection.": "Tree search limit reached. Narrow the file collection.",
+  "File search failed. Check the retrieval model and PageIndex runner logs.": "File search failed. Check the retrieval model and PageIndex runner logs.",
   "File Search": "File Search",
   "Refresh": "Refresh",
   "Save": "Save",
@@ -52,5 +54,25 @@
   "Scan queued {{count}} documents": "Scan queued {{count}} documents",
   "Authentication required.": "Authentication required.",
   "Invalid file search input.": "Invalid file search input.",
-  "File search AI tool is disabled.": "File search AI tool is disabled."
+  "File search AI tool is disabled.": "File search AI tool is disabled.",
+  "Managed workflow": "Managed workflow",
+  "Index file": "Index file",
+  "Analyze visualization": "Analyze visualization",
+  "Validate visualization": "Validate visualization",
+  "Generate visualization": "Generate visualization",
+  "This node requires an asynchronous workflow": "This node requires an asynchronous workflow",
+  "Workflow request not found": "Workflow request not found",
+  "Workflow request does not belong to this execution": "Workflow request does not belong to this execution",
+  "Managed workflow is unavailable or disabled": "Managed workflow is unavailable or disabled",
+  "Workflow request was canceled or superseded": "Workflow request was canceled or superseded",
+  "Workflow execution failed or was canceled": "Workflow execution failed or was canceled",
+  "Build queued in workflow": "Build queued in workflow",
+  "Build completed in workflow": "Build completed in workflow",
+  "Build running in workflow": "Build running in workflow",
+  "Workflow stage input is invalid": "Workflow stage input is invalid",
+  "Schema generation failed": "Schema generation failed",
+  "This node processes the request that triggered this workflow. No configuration is required.": "This node processes the request that triggered this workflow. No configuration is required.",
+  "Build completed using fallback": "Build completed using fallback",
+  "Indexing is already in progress": "Indexing is already in progress",
+  "Workflow completed without finishing the plugin request": "Workflow completed without finishing the plugin request"
 }

@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { defineCollection } from '@nocobase/database';
 
 export default defineCollection({
@@ -5,6 +14,8 @@ export default defineCollection({
   title: 'File search jobs',
   filterTargetKey: 'id',
   fields: [
+    { type: 'uuid', name: 'workflowRunId', autoFill: false, index: true },
+    { type: 'bigInt', name: 'executionId' },
     {
       type: 'belongsTo',
       name: 'document',
