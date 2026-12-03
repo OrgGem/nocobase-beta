@@ -1,0 +1,40 @@
+{
+  "name": "plugin-rpa-money",
+  "displayName": "RPA Money",
+  "displayName.vi-VN": "Sổ chi tiêu RPA",
+  "displayName.zh-CN": "RPA 共享账本",
+  "description": "Session, membership and expense API for the RPA Money frontend.",
+  "version": "0.10.0",
+  "license": "Apache-2.0",
+  "main": "dist/server/index.js",
+  "keywords": [
+    "NocoBase",
+    "RPA Money"
+  ],
+  "files": [
+    "dist",
+    "server.js",
+    "api",
+    "README.md",
+    "client.js",
+    "client-v2.js"
+  ],
+  "nocobase": {
+    "supportedVersions": [
+      ">=2.2.52 <3"
+    ],
+    "editionLevel": 0
+  },
+  "dependencies": {
+    "cookie": "^0.7.2",
+    "openid-client": "^6.8.1",
+    "zod": "^4.3.5",
+    "fast-json-stable-stringify": "^2.1.0"
+  },
+  "peerDependencies": {
+    "@nocobase/server": "2.x",
+    "pg": "8.x",
+    "@nocobase/client": "2.x",
+    "@nocobase/client-v2": "2.x"
+  }
+}
