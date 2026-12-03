@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { AxiosError, AxiosInstance, AxiosResponse } from 'axios';
+import { isTransientRequestError } from './pluginSettingsHelpers';
 
 const isRolesCheck = (url?: string) => {
   const path = url?.split(/[?#]/, 1)[0];
@@ -9,9 +10,11 @@ const isRolesCheck = (url?: string) => {
 };
 
 /** Refresh the settings snapshot after the native ACL provider processes roles:check. */
-export function useRolesCheckRefresh(api: { axios?: AxiosInstance }) {
+export function useRolesCheckRefresh(api: { axios?: AxiosInstance }, onTransientError?: () => void) {
   const [version, setVersion] = useState(0);
   const [valid, setValid] = useState(true);
+  const onTransientErrorRef = useRef(onTransientError);
+  onTransientErrorRef.current = onTransientError;
 
   useEffect(() => {
     const interceptor = api.axios?.interceptors.response;
@@ -40,6 +43,9 @@ export function useRolesCheckRefresh(api: { axios?: AxiosInstance }) {
         if (active && isRolesCheck(error?.config?.url)) {
           sequence += 1;
           setValid(false);
+          if (isTransientRequestError(error)) {
+            onTransientErrorRef.current?.();
+          }
         }
         return Promise.reject(error);
       },

@@ -7,6 +7,7 @@ import { useApp } from '@nocobase/client-v2';
 import { useRequest } from 'ahooks';
 import { useT } from './locale';
 import { collectEmbeddablePlugins, normalizeAllowedRecords } from './EmbedSettingsPluginSelect';
+import { resolvePluginSettingsName } from '../shared/pluginSettingsHelpers';
 import type { AllowedPluginRecord } from './types';
 
 const { Title } = Typography;
@@ -25,7 +26,14 @@ export const EmbedSettingsManager: React.FC = () => {
   const allPlugins = useMemo(() => collectEmbeddablePlugins(app), [app]);
 
   const allowedRecords: AllowedPluginRecord[] = normalizeAllowedRecords(data);
-  const allowedKeys = new Set(allowedRecords.map((r) => r.pluginName));
+  const allowedKeys = new Set<string>();
+  for (const record of allowedRecords) {
+    allowedKeys.add(record.pluginName);
+    const resolved = resolvePluginSettingsName(app.pluginSettingsManager, record.pluginName);
+    if (resolved) {
+      allowedKeys.add(resolved);
+    }
+  }
 
   const availablePlugins = allPlugins.filter((p) => !allowedKeys.has(p.value));
 

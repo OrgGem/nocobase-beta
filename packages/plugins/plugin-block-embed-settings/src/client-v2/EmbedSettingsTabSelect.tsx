@@ -6,6 +6,7 @@ import { Checkbox, Empty, Space, Typography } from 'antd';
 import { useApp } from '@nocobase/client-v2';
 import { useT } from './locale';
 import { collectEmbeddablePluginTabs } from './EmbedSettingsPluginSelect';
+import { resolvePluginSettingsName, resolveSelectedPluginTabs } from '../shared/pluginSettingsHelpers';
 import type { EmbedSettingsTabSelectProps } from './types';
 
 const { Text } = Typography;
@@ -16,21 +17,22 @@ export const EmbedSettingsTabSelect = observer((props: EmbedSettingsTabSelectPro
   const app = useApp();
   const t = useT();
   const pluginName = form.values?.pluginName as string | undefined;
-  const previousPluginNameRef = useRef<string | undefined>(pluginName);
+  const resolvedPluginName = resolvePluginSettingsName(app.pluginSettingsManager, pluginName);
+  const previousPluginNameRef = useRef<string | undefined>(resolvedPluginName);
 
   const options = useMemo(() => {
-    return collectEmbeddablePluginTabs(app, pluginName).map((tab) => ({
+    return collectEmbeddablePluginTabs(app, resolvedPluginName).map((tab) => ({
       value: tab.value,
       label: tab.label,
     }));
-  }, [app, pluginName]);
+  }, [app, resolvedPluginName]);
 
   useEffect(() => {
-    if (!pluginName) {
+    if (!resolvedPluginName) {
       if (Array.isArray(value) && value.length > 0) {
         onChange?.([]);
       }
-      previousPluginNameRef.current = pluginName;
+      previousPluginNameRef.current = resolvedPluginName;
       return;
     }
 
@@ -38,13 +40,18 @@ export const EmbedSettingsTabSelect = observer((props: EmbedSettingsTabSelectPro
       return;
     }
 
-    const optionKeys = new Set(options.map((option) => option.value));
-
     // Plugin changed: preserve existing selection if keys still exist, otherwise select all
-    if (previousPluginNameRef.current !== pluginName) {
-      previousPluginNameRef.current = pluginName;
+    if (previousPluginNameRef.current !== resolvedPluginName) {
+      const prevPlugin = previousPluginNameRef.current;
+      previousPluginNameRef.current = resolvedPluginName;
       if (Array.isArray(value) && value.length > 0) {
-        const preserved = value.filter((key) => optionKeys.has(key));
+        const preserved = resolveSelectedPluginTabs(
+          options,
+          value,
+          prevPlugin || pluginName,
+          resolvedPluginName,
+          app.pluginSettingsManager,
+        ).map((tab) => tab.value);
         if (preserved.length > 0) {
           onChange?.(preserved);
           return;
@@ -59,9 +66,16 @@ export const EmbedSettingsTabSelect = observer((props: EmbedSettingsTabSelectPro
       onChange?.(options.map((option) => option.value));
       return;
     }
-  }, [onChange, options, pluginName, value]);
+  }, [app.pluginSettingsManager, onChange, options, pluginName, resolvedPluginName, value]);
 
-  if (!pluginName) {
+  const checkedValues = useMemo(() => {
+    if (!Array.isArray(value)) return [];
+    return resolveSelectedPluginTabs(options, value, pluginName, resolvedPluginName, app.pluginSettingsManager).map(
+      (tab) => tab.value,
+    );
+  }, [app.pluginSettingsManager, options, pluginName, resolvedPluginName, value]);
+
+  if (!resolvedPluginName) {
     return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('Please select a plugin first')} />;
   }
 
@@ -71,7 +85,7 @@ export const EmbedSettingsTabSelect = observer((props: EmbedSettingsTabSelectPro
 
   return (
     <>
-      <Checkbox.Group {...others} value={Array.isArray(value) ? value : []} disabled={disabled} onChange={onChange}>
+      <Checkbox.Group {...others} value={checkedValues} disabled={disabled} onChange={onChange}>
         <Space direction="vertical">
           {options.map((option) => (
             <Checkbox key={option.value} value={option.value}>

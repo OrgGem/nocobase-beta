@@ -6,6 +6,7 @@ import { Empty, Result, Button, Typography, Tabs, Spin } from 'antd';
 import { css } from '@emotion/css';
 import { useT } from './locale';
 import { collectEmbeddablePluginTabs, useEnabledEmbedSettingsPluginOptions } from './EmbedSettingsPluginSelect';
+import { resolvePluginSettingsName, resolveSelectedPluginTabs } from '../shared/pluginSettingsHelpers';
 import type { EmbedSettingsBlockProps, EmbedSettingsTabOption } from './types';
 
 const { Text } = Typography;
@@ -116,17 +117,22 @@ export const EmbedSettingsBlock: React.FC<EmbedSettingsBlockProps> = ({
   }
 
   if (loading) return <Spin />;
-  if (!options.some((option) => option.value === pluginName))
+  const resolvedPluginName = resolvePluginSettingsName(app.pluginSettingsManager, pluginName) || pluginName;
+  if (!options.some((option) => option.value === resolvedPluginName || option.value === pluginName))
     return <Empty description={t('Plugin not found or not authorized')} />;
 
-  if (!app.pluginSettingsManager.has(pluginName)) {
+  if (!app.pluginSettingsManager.has(resolvedPluginName)) {
     return <Empty description={t('Plugin not found or not authorized')} />;
   }
 
-  const tabOptions = collectEmbeddablePluginTabs(app, pluginName);
-  const selectedTabKeys = Array.isArray(enabledTabKeys) ? enabledTabKeys : tabOptions.map((tab) => tab.value);
-  const enabledTabs = tabOptions.filter((tab) => selectedTabKeys.includes(tab.value));
-  const tabsToRender = enabledTabs;
+  const tabOptions = collectEmbeddablePluginTabs(app, resolvedPluginName);
+  const tabsToRender = resolveSelectedPluginTabs(
+    tabOptions,
+    enabledTabKeys,
+    pluginName,
+    resolvedPluginName,
+    app.pluginSettingsManager,
+  );
 
   if (tabOptions.length === 0) {
     return <Empty description={t('This plugin has no embeddable settings page')} />;

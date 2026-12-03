@@ -11,31 +11,16 @@ import {
 } from './EmbedSettingsCollectionSelect';
 import { collectEmbeddablePluginTabs, EmbedSettingsPluginSelect } from './EmbedSettingsPluginSelect';
 import { EmbedSettingsTabSelect } from './EmbedSettingsTabSelect';
+import { pluginRequiresCollection } from './models/EmbedSettingsBlockModel';
+import { isPluginSettingsRegistered, resolvePluginSettingsName } from '../shared/pluginSettingsHelpers';
 
-const hasEmbedSettingsFlag = (setting: any, flag: string) => {
-  if (setting?.embedSettings?.[flag]) {
-    return true;
-  }
-
-  const tabs =
-    typeof setting?.embedSettings?.tabs === 'function'
-      ? setting.embedSettings.tabs(setting)
-      : setting?.embedSettings?.tabs;
-  return Array.isArray(tabs) && tabs.some((tab: any) => tab?.embedSettings?.[flag] || tab?.[flag]);
-};
-
-const pluginRequiresCollection = (app: any, pluginName?: string) => {
-  if (!pluginName || !app.pluginSettingsManager.has(pluginName)) {
-    return false;
-  }
-  const setting = app.pluginSettingsManager.getSetting(pluginName);
-  if (hasEmbedSettingsFlag(setting, 'requiresCollection')) {
-    return true;
-  }
-  return Object.keys(setting?.children || {}).some((key) => {
-    const child = setting.children[key];
-    return hasEmbedSettingsFlag(child, 'requiresCollection');
-  });
+const canClearCollectionSelection = (app: ReturnType<typeof useApp>, pluginName?: string): boolean => {
+  if (!pluginName) return true;
+  const manager = app?.pluginSettingsManager;
+  if (!manager) return false;
+  const resolvedName = resolvePluginSettingsName(manager, pluginName);
+  if (!isPluginSettingsRegistered(manager, resolvedName)) return false;
+  return !pluginRequiresCollection(app, pluginName);
 };
 
 export const embedSettingsBlockSettings = new SchemaSettings({
@@ -89,10 +74,11 @@ export const embedSettingsBlockSettings = new SchemaSettings({
                 'x-component': EmbedSettingsCollectionSelect,
                 default: encodeCollectionPath(currentDataSourceName, currentCollectionName),
                 'x-reactions': (field) => {
-                  const requiresCollection = pluginRequiresCollection(app, field.form.values?.pluginName);
+                  const selectedPlugin = field.form.values?.pluginName;
+                  const requiresCollection = pluginRequiresCollection(app, selectedPlugin);
                   field.hidden = !requiresCollection;
                   field.required = requiresCollection;
-                  if (!requiresCollection && field.value) {
+                  if (!requiresCollection && field.value && canClearCollectionSelection(app, selectedPlugin)) {
                     field.setValue(undefined);
                   }
                 },

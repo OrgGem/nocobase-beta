@@ -4,10 +4,16 @@ import { Plugin } from '@nocobase/server';
 import { resolve } from 'path';
 
 export class PluginBlockEmbedSettingsServer extends Plugin {
+  readonly hotReloadMeta = {
+    supported: true as const,
+  };
+
   async load() {
-    await this.db.import({
-      directory: resolve(__dirname, 'collections'),
-    });
+    if (!this.options?.hotReloading && !this.db.hasCollection('embedAllowedPlugins')) {
+      await this.db.import({
+        directory: resolve(__dirname, 'collections'),
+      });
+    }
 
     // REST actions for embedAllowedPlugins (CRUD is auto-provided by collection)
     // Register ACL
@@ -33,6 +39,8 @@ export class PluginBlockEmbedSettingsServer extends Plugin {
     });
     this.app.acl.allow('embedSettings', 'enabled', 'loggedIn');
   }
+
+  async beforeHotReload() {}
 }
 
 export default PluginBlockEmbedSettingsServer;

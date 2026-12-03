@@ -68,6 +68,42 @@ describe('useRolesCheckRefresh', () => {
     expect(result.current.valid).toBe(false);
   });
 
+  it('notifies onTransientError for 5xx/network failures but not for 401/403 auth errors', async () => {
+    let onRejected:
+      | ((error: { config?: { url?: string }; response?: { status?: number } }) => Promise<never>)
+      | undefined;
+    const responseInterceptor = {
+      use: vi.fn(
+        (
+          _fulfilled: (response: Response) => Response,
+          rejected: (error: { config?: { url?: string }; response?: { status?: number } }) => Promise<never>,
+        ) => {
+          onRejected = rejected;
+          return 11;
+        },
+      ),
+      eject: vi.fn(),
+    };
+    const onTransientError = vi.fn();
+    const api = { axios: { interceptors: { response: responseInterceptor } } } as never;
+    const { result } = renderHook(() => useRolesCheckRefresh(api, onTransientError));
+
+    await act(async () => {
+      await expect(
+        onRejected?.({ config: { url: '/api/roles:check' }, response: { status: 403 } }),
+      ).rejects.toBeDefined();
+    });
+    expect(result.current.valid).toBe(false);
+    expect(onTransientError).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await expect(
+        onRejected?.({ config: { url: '/api/roles:check' }, response: { status: 503 } }),
+      ).rejects.toBeDefined();
+    });
+    expect(onTransientError).toHaveBeenCalledTimes(1);
+  });
+
   it('drops stale role-check timers and ignores callbacks after cleanup', async () => {
     vi.useFakeTimers();
     let onResponse: ((response: Response) => Response) | undefined;

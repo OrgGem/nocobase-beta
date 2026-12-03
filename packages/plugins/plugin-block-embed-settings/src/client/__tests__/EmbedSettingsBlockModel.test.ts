@@ -2,7 +2,7 @@
 
 import { vi, describe, it, expect } from 'vitest';
 import { decodeCollectionPath, encodeCollectionPath } from '../EmbedSettingsCollectionSelect';
-import { EmbedSettingsBlockModel } from '../models/EmbedSettingsBlockModel';
+import { EmbedSettingsBlockModel, pluginRequiresCollection } from '../models/EmbedSettingsBlockModel';
 
 const getSelectPluginStep = () => {
   const modelClass = EmbedSettingsBlockModel as typeof EmbedSettingsBlockModel & {
@@ -10,8 +10,26 @@ const getSelectPluginStep = () => {
       getFlow: (key: string) => {
         steps: {
           selectPlugin: {
+            defaultParams: (ctx: {
+              app?: unknown;
+              model?: { props?: Record<string, unknown> };
+            }) => Record<string, unknown>;
+            beforeParamsSave: (
+              ctx: {
+                model: {
+                  props?: Record<string, unknown>;
+                  stepParams?: Record<string, Record<string, Record<string, unknown>>>;
+                  setProps: (props: Record<string, unknown>) => void;
+                };
+                app?: unknown;
+              },
+              params: Record<string, unknown>,
+            ) => Promise<void>;
             handler: (
-              ctx: { model: { setProps: (props: Record<string, unknown>) => void }; app?: unknown },
+              ctx: {
+                model: { props?: Record<string, unknown>; setProps: (props: Record<string, unknown>) => void };
+                app?: unknown;
+              },
               params: Record<string, unknown>,
             ) => Promise<void>;
           };
@@ -88,6 +106,119 @@ describe('EmbedSettingsBlockModel - handler logic', () => {
     it('returns undefined encoded path when no collection is set', () => {
       const encoded = encodeCollectionPath(undefined, undefined);
       expect(encoded).toBeUndefined();
+    });
+  });
+
+  describe('restart and props fallback resilience', () => {
+    it('preserves existing model props when beforeRender runs with empty stepParams', async () => {
+      const step = getSelectPluginStep();
+      const setProps = vi.fn();
+      const existingProps = {
+        pluginName: 'git-manager',
+        enabledTabKeys: ['git-manager.repositories'],
+        dataSourceName: 'main',
+        collectionName: 'orders',
+      };
+
+      expect(step.defaultParams({ model: { props: existingProps } })).toEqual({
+        pluginName: 'git-manager',
+        enabledTabKeys: ['git-manager.repositories'],
+        collectionPath: 'main::orders',
+      });
+
+      await step.handler({ model: { props: existingProps, setProps } }, {});
+      expect(setProps).toHaveBeenCalledWith(existingProps);
+    });
+
+    it('preserves collection selection when plugin settings are not registered yet during restart', async () => {
+      const setProps = vi.fn();
+      const app = {
+        pluginSettingsManager: {
+          has: () => false,
+          get: () => undefined,
+          getSetting: () => undefined,
+        },
+      };
+
+      await getSelectPluginStep().handler(
+        { app, model: { props: {}, setProps } },
+        {
+          pluginName: 'visualization-templates',
+          enabledTabKeys: ['visualization-templates.index'],
+          collectionPath: 'main::orders',
+        },
+      );
+
+      expect(setProps).toHaveBeenCalledWith({
+        pluginName: 'visualization-templates',
+        enabledTabKeys: ['visualization-templates.index'],
+        dataSourceName: 'main',
+        collectionName: 'orders',
+      });
+    });
+
+    it('reads requiresCollection via getSetting even when v1 has() is temporarily false before ACL settles', () => {
+      const app = {
+        pluginSettingsManager: {
+          has: () => false,
+          get: () => null,
+          getSetting: (name: string) =>
+            name === 'visualization-templates' ? { embedSettings: { requiresCollection: true } } : undefined,
+        },
+      };
+
+      expect(pluginRequiresCollection(app, 'plugin-visualization-templates')).toBe(true);
+    });
+
+    it('synchronously clears stale collection props and stepParams in beforeParamsSave before saveStepParams serializes', async () => {
+      const app = {
+        pluginSettingsManager: {
+          has: (name: string) => name === 'plain',
+          get: (name: string) => (name === 'plain' ? { name: 'plain' } : undefined),
+          getSetting: (name: string) => (name === 'plain' ? {} : undefined),
+        },
+      };
+      const setProps = vi.fn();
+      const stepParams = {
+        embedSettingsBlockSettings: {
+          selectPlugin: {
+            pluginName: 'plain',
+            enabledTabKeys: ['plain.index'],
+            collectionPath: 'main::users',
+          },
+        },
+      };
+      const params: Record<string, unknown> = {
+        pluginName: 'plain',
+        enabledTabKeys: ['plain.index'],
+        collectionPath: 'main::users',
+      };
+
+      await getSelectPluginStep().beforeParamsSave(
+        {
+          app,
+          model: {
+            props: {
+              pluginName: 'visualization-templates',
+              enabledTabKeys: ['visualization-templates.executive'],
+              dataSourceName: 'main',
+              collectionName: 'users',
+            },
+            stepParams,
+            setProps,
+          },
+        },
+        params,
+      );
+
+      expect(params.collectionPath).toBeUndefined();
+      expect(stepParams.embedSettingsBlockSettings.selectPlugin).not.toHaveProperty('collectionPath');
+      expect(setProps).toHaveBeenCalledWith({
+        pluginName: 'plain',
+        enabledTabKeys: ['plain.index'],
+        dataSourceName: undefined,
+        collectionName: undefined,
+      });
     });
   });
 });

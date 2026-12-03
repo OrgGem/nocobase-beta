@@ -12,7 +12,12 @@ import {
 import { EmbedSettingsPluginSelect } from '../EmbedSettingsPluginSelect';
 import { EmbedSettingsTabSelect } from '../EmbedSettingsTabSelect';
 import { NAMESPACE } from '../locale';
-import type { EmbedSettingsTabOption, PluginSettingEntry } from '../types';
+import {
+  isPluginSettingsRegistered,
+  type PluginSettingsLookupManager,
+  resolvePluginSettingsName,
+} from '../../shared/pluginSettingsHelpers';
+import type { EmbedSettingsBlockProps, EmbedSettingsTabOption, PluginSettingEntry } from '../types';
 
 type ReactionField = {
   form: { values?: { pluginName?: string } };
@@ -23,14 +28,22 @@ type ReactionField = {
 };
 
 type SettingsManagerHost = {
-  pluginSettingsManager?: {
-    has: (name: string) => boolean;
+  pluginSettingsManager?: PluginSettingsLookupManager & {
     get: (name: string, filterAuth?: boolean) => PluginSettingEntry | null | undefined;
     getSetting?: (
       name: string,
     ) =>
       | { embedSettings?: PluginSettingEntry['embedSettings']; children?: Record<string, PluginSettingEntry> }
       | undefined;
+  };
+};
+
+type SelectPluginStepContext = {
+  app?: SettingsManagerHost;
+  model: {
+    props?: Record<string, unknown>;
+    stepParams?: Record<string, Record<string, Record<string, unknown>>>;
+    setProps: (props: Record<string, unknown>) => void;
   };
 };
 
@@ -51,20 +64,95 @@ const hasRequiresCollection = (setting?: PluginSettingEntry | EmbedSettingsTabOp
 
 export const pluginRequiresCollection = (app: SettingsManagerHost | undefined, pluginName?: string): boolean => {
   const manager = app?.pluginSettingsManager;
-  if (!pluginName || !manager?.has(pluginName)) return false;
-  const setting = manager.get(pluginName, false) || manager.get(pluginName);
+  const resolvedName = resolvePluginSettingsName(manager, pluginName);
+  if (!resolvedName || !isPluginSettingsRegistered(manager, resolvedName) || !manager) return false;
+  const setting = manager.get(resolvedName, false) || manager.get(resolvedName);
   if (hasRequiresCollection(setting || undefined)) return true;
   if (Array.isArray(setting?.children) && setting.children.some((child) => hasRequiresCollection(child))) {
     return true;
   }
-  const rawSetting = manager.getSetting?.(pluginName);
+  const rawSetting = manager.getSetting?.(resolvedName);
   if (hasRequiresCollection(rawSetting as PluginSettingEntry | undefined)) return true;
   return Object.values(rawSetting?.children || {}).some((child) => hasRequiresCollection(child));
 };
 
+const canClearCollectionSelection = (app: SettingsManagerHost | undefined, pluginName?: string): boolean => {
+  if (!pluginName) return true;
+  const manager = app?.pluginSettingsManager;
+  if (!manager) return false;
+  const resolvedName = resolvePluginSettingsName(manager, pluginName);
+  if (!isPluginSettingsRegistered(manager, resolvedName)) return false;
+  return !pluginRequiresCollection(app, pluginName);
+};
+
+const applySelectPluginStepParams = (ctx: SelectPluginStepContext, params: Record<string, unknown>) => {
+  const currentProps = (ctx.model?.props || {}) as EmbedSettingsBlockProps;
+  const hasExplicitPlugin = typeof params.pluginName === 'string' && params.pluginName.length > 0;
+  const pluginName = hasExplicitPlugin ? params.pluginName : currentProps.pluginName;
+  const hasExplicitTabs = Object.prototype.hasOwnProperty.call(params, 'enabledTabKeys');
+  const enabledTabKeys = hasExplicitTabs
+    ? Array.isArray(params.enabledTabKeys)
+      ? params.enabledTabKeys
+      : undefined
+    : !hasExplicitPlugin && Array.isArray(currentProps.enabledTabKeys)
+      ? currentProps.enabledTabKeys
+      : undefined;
+  const fallbackCollectionPath = !hasExplicitPlugin
+    ? encodeCollectionPath(currentProps.dataSourceName, currentProps.collectionName)
+    : undefined;
+  const effectiveCollectionPath =
+    typeof params.collectionPath === 'string' && params.collectionPath.length > 0
+      ? params.collectionPath
+      : fallbackCollectionPath;
+  const shouldUseCollection = Boolean(effectiveCollectionPath) && !canClearCollectionSelection(ctx.app, pluginName);
+  const { dataSourceName, collectionName } =
+    shouldUseCollection && effectiveCollectionPath
+      ? decodeCollectionPath(effectiveCollectionPath)
+      : { dataSourceName: undefined, collectionName: undefined };
+  if (!shouldUseCollection) {
+    const savedStepParams = ctx.model?.stepParams?.embedSettingsBlockSettings?.selectPlugin;
+    if (savedStepParams && 'collectionPath' in savedStepParams) {
+      delete savedStepParams.collectionPath;
+    }
+  }
+  ctx.model.setProps({
+    pluginName,
+    enabledTabKeys,
+    dataSourceName,
+    collectionName,
+  });
+};
+
 export class EmbedSettingsBlockModel extends BlockModel {
   renderComponent() {
-    const { pluginName, enabledTabKeys, dataSourceName, collectionName } = this.props;
+    const stepParams = this.getStepParams?.('embedSettingsBlockSettings', 'selectPlugin') as
+      | { pluginName?: string; enabledTabKeys?: string[]; collectionPath?: string }
+      | undefined;
+    const hasStepPlugin = typeof stepParams?.pluginName === 'string' && stepParams.pluginName.length > 0;
+    const pluginName = hasStepPlugin ? stepParams.pluginName : this.props.pluginName;
+    const hasStepTabs = Boolean(stepParams && Object.prototype.hasOwnProperty.call(stepParams, 'enabledTabKeys'));
+    const enabledTabKeys = hasStepTabs
+      ? Array.isArray(stepParams?.enabledTabKeys)
+        ? stepParams.enabledTabKeys
+        : undefined
+      : !hasStepPlugin && Array.isArray(this.props.enabledTabKeys)
+        ? this.props.enabledTabKeys
+        : Array.isArray(this.props.enabledTabKeys) && this.props.pluginName === pluginName
+          ? this.props.enabledTabKeys
+          : undefined;
+    const allowCollection = !canClearCollectionSelection(
+      this.context?.app as SettingsManagerHost | undefined,
+      pluginName,
+    );
+    const stepCollection =
+      allowCollection && stepParams?.collectionPath ? decodeCollectionPath(stepParams.collectionPath) : undefined;
+    const canUsePropsCollection = !hasStepPlugin || this.props.pluginName === pluginName;
+    const dataSourceName = allowCollection
+      ? stepCollection?.dataSourceName ?? (canUsePropsCollection ? this.props.dataSourceName : undefined)
+      : undefined;
+    const collectionName = allowCollection
+      ? stepCollection?.collectionName ?? (canUsePropsCollection ? this.props.collectionName : undefined)
+      : undefined;
     return React.createElement(EmbedSettingsBlock, { pluginName, enabledTabKeys, dataSourceName, collectionName });
   }
 }
@@ -75,8 +163,27 @@ EmbedSettingsBlockModel.registerFlow({
   steps: {
     selectPlugin: {
       title: escapeT('Select plugin', { ns: NAMESPACE }),
+      defaultParams(ctx) {
+        const currentProps = (ctx.model?.props || {}) as EmbedSettingsBlockProps;
+        const allowCollection = !canClearCollectionSelection(
+          ctx.app as SettingsManagerHost | undefined,
+          currentProps.pluginName,
+        );
+        return {
+          pluginName: currentProps.pluginName,
+          enabledTabKeys: Array.isArray(currentProps.enabledTabKeys) ? currentProps.enabledTabKeys : undefined,
+          collectionPath: allowCollection
+            ? encodeCollectionPath(currentProps.dataSourceName, currentProps.collectionName)
+            : undefined,
+        };
+      },
       uiSchema(ctx) {
         const t = (key: string) => ctx.t(key, { ns: [NAMESPACE, 'client'], nsMode: 'fallback' });
+        const currentProps = (ctx.model?.props || {}) as EmbedSettingsBlockProps;
+        const allowCollection = !canClearCollectionSelection(
+          ctx.app as SettingsManagerHost | undefined,
+          currentProps.pluginName,
+        );
         return {
           pluginName: {
             title: t('Select plugin'),
@@ -86,6 +193,7 @@ EmbedSettingsBlockModel.registerFlow({
             'x-component-props': {
               placeholder: t('Select plugin'),
             },
+            default: currentProps.pluginName,
             required: true,
           },
           enabledTabKeys: {
@@ -93,39 +201,41 @@ EmbedSettingsBlockModel.registerFlow({
             type: 'array',
             'x-decorator': 'FormItem',
             'x-component': EmbedSettingsTabSelect,
+            default: Array.isArray(currentProps.enabledTabKeys) ? currentProps.enabledTabKeys : undefined,
           },
           collectionPath: {
             title: t('Collection'),
             type: 'string',
             'x-decorator': 'FormItem',
             'x-component': EmbedSettingsCollectionSelect,
-            default: encodeCollectionPath(ctx.model.props.dataSourceName, ctx.model.props.collectionName),
+            default: allowCollection
+              ? encodeCollectionPath(currentProps.dataSourceName, currentProps.collectionName)
+              : undefined,
             'x-reactions': (field: ReactionField) => {
-              const requiresCollection = pluginRequiresCollection(ctx.app, field.form.values?.pluginName);
+              const selectedPlugin = field.form.values?.pluginName;
+              const requiresCollection = pluginRequiresCollection(ctx.app, selectedPlugin);
               field.hidden = !requiresCollection;
               field.required = requiresCollection;
-              if (!requiresCollection && field.value) {
+              if (!requiresCollection && field.value && canClearCollectionSelection(ctx.app, selectedPlugin)) {
                 field.setValue(undefined);
               }
             },
           },
         };
       },
+      async beforeParamsSave(ctx, params) {
+        if (
+          canClearCollectionSelection(
+            ctx.app as SettingsManagerHost | undefined,
+            typeof params.pluginName === 'string' ? params.pluginName : undefined,
+          )
+        ) {
+          delete params.collectionPath;
+        }
+        applySelectPluginStepParams(ctx as unknown as SelectPluginStepContext, params as Record<string, unknown>);
+      },
       async handler(ctx, params) {
-        const { pluginName, enabledTabKeys, collectionPath } = params;
-        const requiresCollection = ctx.app?.pluginSettingsManager
-          ? pluginRequiresCollection(ctx.app, pluginName)
-          : Boolean(collectionPath);
-        const { dataSourceName, collectionName } =
-          requiresCollection && collectionPath
-            ? decodeCollectionPath(collectionPath)
-            : { dataSourceName: undefined, collectionName: undefined };
-        ctx.model.setProps({
-          pluginName,
-          enabledTabKeys: Array.isArray(enabledTabKeys) ? enabledTabKeys : undefined,
-          dataSourceName,
-          collectionName,
-        });
+        applySelectPluginStepParams(ctx as unknown as SelectPluginStepContext, params as Record<string, unknown>);
       },
     },
   },
