@@ -13,16 +13,27 @@ import defaultMap from 'antd/es/theme/themes/default';
 import seed from 'antd/es/theme/themes/seed';
 import formatToken from 'antd/es/theme/util/alias';
 
-export default function getDesignToken(config: ThemeConfig = {}): GlobalToken {
-  const seedToken = { ...seed, ...config.token };
-  const mapFn = config.algorithm ?? defaultMap;
+const EMPTY_CONFIG: ThemeConfig = {};
+const tokenCache = new WeakMap<ThemeConfig, GlobalToken>();
+
+export default function getDesignToken(config: ThemeConfig = EMPTY_CONFIG): GlobalToken {
+  const cacheKey = config ?? EMPTY_CONFIG;
+  const cached = tokenCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const seedToken = { ...seed, ...cacheKey.token };
+  const mapFn = cacheKey.algorithm ?? defaultMap;
   const mapToken = Array.isArray(mapFn)
-    ? mapFn.reduce<MapToken>((result, fn) => fn(seedToken, result), undefined as any)
+    ? mapFn.reduce<MapToken>((result, fn) => fn(seedToken, result), undefined as unknown as MapToken)
     : mapFn(seedToken);
   const mergedMapToken = {
     ...mapToken,
-    ...config.components,
-    override: config.token ?? {},
+    ...cacheKey.components,
+    override: cacheKey.token ?? {},
   };
-  return formatToken(mergedMapToken);
+  const computed = formatToken(mergedMapToken);
+  tokenCache.set(cacheKey, computed);
+  return computed;
 }

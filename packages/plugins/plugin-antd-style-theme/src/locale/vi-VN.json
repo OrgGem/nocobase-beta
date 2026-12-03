@@ -109,5 +109,17 @@
   "Button Border Radius": "Bo góc nút",
   "auto": "tự động",
   "Logo": "Logo",
-  "Sign In": "Đăng nhập"
+  "Sign In": "Đăng nhập",
+  "Apply": "Áp dụng",
+  "Applied successfully": "Đã áp dụng chủ đề thành công",
+  "Live preview": "Xem trực tiếp",
+  "Panel width": "Độ rộng khung",
+  "Compact width": "Gọn",
+  "Wide width": "Rộng",
+  "Extra wide width": "Rất rộng",
+  "Resize theme editor panel": "Kéo để thay đổi độ rộng khung cấu hình chủ đề",
+  "Modified only": "Chỉ hiện đã sửa",
+  "Show preview": "Hiện xem trước",
+  "Hide preview": "Ẩn xem trước",
+  "Show more icons": "Xem thêm"
 }

@@ -109,5 +109,17 @@
   "Button Border Radius": "Button Border Radius",
   "auto": "auto",
   "Logo": "Logo",
-  "Sign In": "Sign In"
+  "Sign In": "Sign In",
+  "Apply": "Apply",
+  "Applied successfully": "Applied successfully",
+  "Live preview": "Live preview",
+  "Panel width": "Panel width",
+  "Compact width": "Compact",
+  "Wide width": "Wide",
+  "Extra wide width": "XL",
+  "Resize theme editor panel": "Resize theme editor panel",
+  "Modified only": "Modified only",
+  "Show preview": "Show preview",
+  "Hide preview": "Hide preview",
+  "Show more icons": "Show more"
 }

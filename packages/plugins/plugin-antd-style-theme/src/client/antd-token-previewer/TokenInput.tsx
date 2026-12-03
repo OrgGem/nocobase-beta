@@ -7,13 +7,14 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import { Button, Dropdown, Input, InputNumber } from 'antd';
+import { Button, Input, InputNumber } from 'antd';
 import classNames from 'classnames';
 import type { FC } from 'react';
 import React, { useEffect, useRef, useState } from 'react';
 import { useDebouncyFn } from 'use-debouncy';
 import ColorPanel from './ColorPanel';
 import ColorPreview from './ColorPreview';
+import { StablePopover } from './StablePopover';
 import type { MutableTheme } from './interface';
 import { useLocale } from './locale';
 import isColor from './utils/isColor';
@@ -114,7 +115,7 @@ const TokenInput: FC<TokenInputProps> = ({
 
   const debouncedOnChange = useDebouncyFn((newValue: number | string) => {
     onChange?.(newValue);
-  }, 500);
+  }, 120);
 
   const handleTokenChange = (newValue: number | string) => {
     if (!readonly) {
@@ -166,12 +167,15 @@ const TokenInput: FC<TokenInputProps> = ({
         value={String(tokenValue)}
         disabled={readonly}
         addonBefore={
-          <Dropdown
-            trigger={['click']}
-            overlay={
+          <StablePopover
+            trigger="click"
+            placement="bottomLeft"
+            overlayInnerStyle={{ padding: 0 }}
+            content={
               <ColorPanel
                 alpha
                 color={String(tokenValue)}
+                style={{ border: 'none' }}
                 onChange={(v: string) => {
                   handleTokenChange(v);
                 }}
@@ -187,7 +191,7 @@ const TokenInput: FC<TokenInputProps> = ({
                 verticalAlign: 'top',
               }}
             />
-          </Dropdown>
+          </StablePopover>
         }
         onChange={(e) => {
           handleTokenChange(e.target.value);

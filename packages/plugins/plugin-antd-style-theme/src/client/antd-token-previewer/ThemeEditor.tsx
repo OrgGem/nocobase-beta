@@ -47,10 +47,11 @@ export type ThemeEditorProps = {
   style?: React.CSSProperties;
   darkAlgorithm?: DerivativeFunc<any, any>;
   locale?: any;
+  embedded?: boolean;
 };
 
 const ThemeEditor = forwardRef<ThemeEditorRef, ThemeEditorProps>(
-  ({ theme: customTheme, onThemeChange, className, style, darkAlgorithm, locale = zhCN }, ref) => {
+  ({ theme: customTheme, onThemeChange, className, style, darkAlgorithm, locale = zhCN, embedded }, ref) => {
     const [wrapSSR, hashId] = useStyle();
     const [selectedTokens, setSelectedTokens] = useState<SelectedToken>({
       seed: ['colorPrimary'],
@@ -120,19 +121,21 @@ const ThemeEditor = forwardRef<ThemeEditorRef, ThemeEditorProps>(
         <div className={classNames(hashId, 'antd-theme-editor', className)} style={style}>
           <div
             style={{
-              flex: 1,
+              flex: '1 1 0',
+              minWidth: 0,
+              width: '100%',
               height: '100%',
               backgroundColor: '#F7F8FA',
               backgroundImage: 'linear-gradient(180deg, #FFFFFF 0%, rgba(246,247,249,0.00) 100%)',
               display: 'flex',
-              transition: 'all 0.3s',
             }}
           >
             <TokenPanelPro
               aliasOpen={aliasOpen}
               onAliasOpenChange={(open) => setAliasOpen(open)}
               theme={theme}
-              style={{ flex: 1 }}
+              style={{ flex: 1, minWidth: 0 }}
+              embedded={embedded}
               selectedTokens={selectedTokens}
               onTokenSelect={handleTokenSelect}
               infoFollowPrimary={infoFollowPrimary}

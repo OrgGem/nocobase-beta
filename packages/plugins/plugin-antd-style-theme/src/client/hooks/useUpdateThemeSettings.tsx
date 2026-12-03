@@ -7,30 +7,39 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import { useApp } from '@nocobase/client-v2';
+import { useApp, useCurrentUserContext } from '@nocobase/client-v2';
+import { useFlowEngine } from '@nocobase/flow-engine';
 import { error } from '@nocobase/utils/client';
 import { useCallback } from 'react';
-import { THEME_STORAGE_KEY } from '../../client-v2/themeApi';
+import {
+  dispatchThemeRefresh,
+  invalidateThemesCache,
+  setUserThemeIdInMemory,
+  updateUserTheme,
+} from '../../client-v2/themeApi';
 import type { ThemeId } from '../../types';
 
 export function useUpdateThemeSettings() {
-  const api = useApp().apiClient;
+  const app = useApp();
+  const api = app.apiClient;
+  const currentUser = useCurrentUserContext();
+  const flowEngine = useFlowEngine({ throwError: false });
 
   const updateUserThemeSettings = useCallback(
     async (themeId: ThemeId | null) => {
       try {
-        await api.resource('users').updateAntdStyleTheme({
-          values: {
-            themeId,
-          },
-        });
-        api.auth.setOption(THEME_STORAGE_KEY, null);
-        window.location.reload();
+        const v2User = currentUser?.data?.data;
+        const engineUser = flowEngine?.context?.user ?? app?.flowEngine?.context?.user;
+        setUserThemeIdInMemory(v2User, themeId);
+        setUserThemeIdInMemory(engineUser, themeId);
+        invalidateThemesCache(api);
+        await updateUserTheme(api, themeId);
+        dispatchThemeRefresh({ themeId });
       } catch (err) {
         error(err);
       }
     },
-    [api],
+    [api, app?.flowEngine?.context?.user, currentUser?.data?.data, flowEngine?.context?.user],
   );
 
   return { updateUserThemeSettings };

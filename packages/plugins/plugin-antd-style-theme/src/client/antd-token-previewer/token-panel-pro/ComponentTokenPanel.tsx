@@ -7,11 +7,24 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import { EyeInvisibleOutlined, EyeOutlined, UndoOutlined } from '@ant-design/icons';
 import { StablePopover } from '../../theme-compat';
-import { Collapse, ConfigProvider, Empty, Input, InputNumber, Select, Tooltip, Typography } from 'antd';
+import {
+  Button,
+  Collapse,
+  ConfigProvider,
+  Empty,
+  Input,
+  InputNumber,
+  Select,
+  Switch,
+  Tag,
+  Tooltip,
+  Typography,
+} from 'antd';
 import classNames from 'classnames';
 import type { FC } from 'react';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDebouncyFn } from 'use-debouncy';
 import { MutableTheme } from '../../../types';
 import { useTranslation } from '../../locale';
@@ -28,62 +41,99 @@ type ComponentTokenValue = string | number | boolean | undefined;
 type ComponentTokenRecord = Record<string, ComponentTokenValue>;
 type ComponentsConfigMap = Record<string, ComponentTokenRecord | undefined>;
 
+const POPULAR_COMPONENTS = [
+  'Menu',
+  'Table',
+  'Button',
+  'Card',
+  'Input',
+  'Select',
+  'Tabs',
+  'Modal',
+  'Drawer',
+  'Form',
+  'Tag',
+] as const;
+
 const useStyle = makeStyle('ComponentTokenPanel', (token) => ({
   '.component-token-panel': {
     height: '100%',
     display: 'flex',
     flexDirection: 'column',
+    contain: 'layout style paint',
 
     '.component-token-panel-header': {
-      padding: '16px 16px 8px',
+      padding: '12px 16px 8px',
       flex: 'none',
+      borderBottom: `1px solid ${token.colorBorderSecondary}`,
+      backgroundColor: token.colorBgContainer,
+    },
+
+    '.component-token-panel-quick-tags': {
+      display: 'flex',
+      flexWrap: 'wrap',
+      gap: 4,
+      marginBottom: 8,
+    },
+
+    '.component-token-panel-toolbar': {
+      display: 'flex',
+      alignItems: 'center',
+      gap: 8,
+      flexWrap: 'wrap',
     },
 
     '.component-token-panel-content': {
       flex: 1,
       overflow: 'auto',
-      padding: '0 16px 16px',
+      padding: '12px 16px 20px',
     },
 
     '.component-token-panel-token-item': {
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'space-between',
-      padding: '6px 0',
+      padding: '7px 4px',
       borderBottom: `1px solid ${token.colorBorderSecondary}`,
-      gap: 8,
+      gap: 12,
+      contentVisibility: 'auto',
+      containIntrinsicSize: 'auto 42px',
+      '@supports not (content-visibility: auto)': {
+        contain: 'layout style paint',
+      },
 
       '&:last-child': {
         borderBottom: 'none',
       },
 
       '.component-token-panel-token-name': {
-        flex: '1 1 auto',
+        flex: '1 1 160px',
         minWidth: 0,
-        overflow: 'hidden',
-        textOverflow: 'ellipsis',
-        whiteSpace: 'nowrap',
+        wordBreak: 'break-word',
+        lineHeight: 1.35,
       },
 
       '.component-token-panel-token-value': {
         flex: '0 0 auto',
         display: 'flex',
         alignItems: 'center',
-        gap: 4,
+        gap: 6,
       },
     },
 
     '.component-token-panel-preview': {
       borderRadius: token.borderRadius,
       border: `1px solid ${token.colorBorderSecondary}`,
-      padding: 16,
+      padding: 14,
       marginBottom: 12,
       backgroundColor: token.colorBgContainer,
+      overflow: 'auto',
+      maxHeight: 220,
+      contain: 'layout style paint',
     },
   },
 }));
 
-// Build a flat list of all component names from antdComponents mapping
 const allComponentNames = Object.values(antdComponents).flat().sort();
 
 const isColorToken = (tokenName: string): boolean => {
@@ -91,7 +141,7 @@ const isColorToken = (tokenName: string): boolean => {
   return (
     lower.includes('color') ||
     lower.includes('bg') ||
-    (lower.includes('border') && !lower.includes('radius') && !lower.includes('width')) ||
+    (lower.includes('border') && !lower.includes('radius') && !lower.includes('width') && !lower.includes('style')) ||
     lower.endsWith('shadow')
   );
 };
@@ -116,103 +166,167 @@ type TokenEditorProps = {
   tokenName: string;
   value: ComponentTokenValue;
   defaultValue: ComponentTokenValue;
-  onChange: (value: ComponentTokenValue) => void;
-  onReset: () => void;
+  onChange: (tokenName: string, value: ComponentTokenValue) => void;
+  onReset: (tokenName: string) => void;
   isModified: boolean;
   resetLabel: string;
 };
 
-const TokenEditor: FC<TokenEditorProps> = ({
-  tokenName,
-  value,
-  defaultValue,
-  onChange,
-  onReset,
-  isModified,
-  resetLabel,
-}) => {
-  const displayValue = value ?? defaultValue;
+const TokenEditor: FC<TokenEditorProps> = React.memo(
+  ({ tokenName, value, defaultValue, onChange, onReset, isModified, resetLabel }) => {
+    const resolvedExternal = value ?? defaultValue;
+    const [draft, setDraft] = useState<ComponentTokenValue>(resolvedExternal);
+    const focusedRef = useRef(false);
 
-  if (isColorToken(tokenName) && typeof displayValue === 'string') {
-    return (
-      <div className="component-token-panel-token-value">
-        {isModified && (
-          <Typography.Link style={{ fontSize: 12 }} onClick={onReset}>
-            {resetLabel}
-          </Typography.Link>
-        )}
-        <StablePopover
-          trigger="click"
-          placement="bottomRight"
-          overlayInnerStyle={{ padding: 0 }}
-          content={<ColorPanel color={displayValue} onChange={onChange} style={{ border: 'none' }} />}
-        >
-          <button
-            type="button"
-            aria-label={`${tokenName}: ${displayValue}`}
-            style={{
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              border: `1px solid ${isModified ? '#1677ff' : '#d9d9d9'}`,
-              borderRadius: 4,
-              padding: '2px 8px',
-              background: 'transparent',
-            }}
-          >
-            <div
-              style={{
-                width: 16,
-                height: 16,
-                borderRadius: 2,
-                backgroundColor: displayValue,
-                boxShadow: 'inset 0 0 0 1px rgba(0,0,0,0.1)',
-              }}
-            />
-            <Text style={{ fontSize: 12, fontFamily: 'Monaco, monospace' }}>{displayValue}</Text>
-          </button>
-        </StablePopover>
-      </div>
+    useEffect(() => {
+      if (!focusedRef.current) {
+        setDraft(resolvedExternal);
+      }
+    }, [resolvedExternal]);
+
+    const debouncedEmit = useDebouncyFn((nextValue: ComponentTokenValue) => {
+      onChange(tokenName, nextValue);
+    }, 120);
+
+    const commitDraft = useCallback(
+      (nextValue: ComponentTokenValue) => {
+        setDraft(nextValue);
+        debouncedEmit(nextValue);
+      },
+      [debouncedEmit],
     );
-  }
 
-  if (isNumberToken(tokenName, displayValue)) {
+    const handleResetClick = useCallback(() => {
+      focusedRef.current = false;
+      setDraft(defaultValue);
+      onReset(tokenName);
+    }, [defaultValue, onReset, tokenName]);
+
+    const resetButton = isModified ? (
+      <Tooltip title={resetLabel}>
+        <Button
+          type="text"
+          size="small"
+          aria-label={`${resetLabel} ${tokenName}`}
+          icon={<UndoOutlined style={{ fontSize: 12 }} />}
+          onClick={handleResetClick}
+        />
+      </Tooltip>
+    ) : null;
+
+    if (isColorToken(tokenName) && (typeof resolvedExternal === 'string' || resolvedExternal === undefined)) {
+      const colorStr = typeof draft === 'string' ? draft : '';
+      return (
+        <div className="component-token-panel-token-value">
+          {resetButton}
+          <StablePopover
+            trigger="click"
+            placement="bottomRight"
+            overlayInnerStyle={{ padding: 0 }}
+            content={
+              <ColorPanel
+                alpha
+                color={colorStr || '#ffffff'}
+                onChange={(nextColor) => commitDraft(nextColor)}
+                style={{ border: 'none' }}
+              />
+            }
+          >
+            <button
+              type="button"
+              aria-label={`${tokenName}: ${colorStr || 'auto'}`}
+              style={{
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                border: `1px solid ${isModified ? '#1677ff' : '#d9d9d9'}`,
+                borderRadius: 4,
+                padding: 3,
+                background: '#fff',
+              }}
+            >
+              <span
+                style={{
+                  width: 18,
+                  height: 18,
+                  borderRadius: 3,
+                  backgroundColor: colorStr || 'transparent',
+                  boxShadow: 'inset 0 0 0 1px rgba(0,0,0,0.12)',
+                }}
+              />
+            </button>
+          </StablePopover>
+          <Input
+            size="small"
+            aria-label={tokenName}
+            value={colorStr}
+            onFocus={() => {
+              focusedRef.current = true;
+            }}
+            onBlur={() => {
+              focusedRef.current = false;
+            }}
+            onChange={(e) => commitDraft(e.target.value)}
+            style={{
+              width: 118,
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+              fontSize: 12,
+              borderColor: isModified ? '#1677ff' : undefined,
+            }}
+          />
+        </div>
+      );
+    }
+
+    if (isNumberToken(tokenName, resolvedExternal)) {
+      return (
+        <div className="component-token-panel-token-value">
+          {resetButton}
+          <InputNumber
+            size="small"
+            aria-label={tokenName}
+            value={typeof draft === 'number' ? draft : undefined}
+            onFocus={() => {
+              focusedRef.current = true;
+            }}
+            onBlur={() => {
+              focusedRef.current = false;
+            }}
+            onChange={(val) => {
+              if (val === null) {
+                handleResetClick();
+                return;
+              }
+              commitDraft(val);
+            }}
+            style={{ width: 96, borderColor: isModified ? '#1677ff' : undefined }}
+          />
+        </div>
+      );
+    }
+
     return (
       <div className="component-token-panel-token-value">
-        {isModified && (
-          <Typography.Link style={{ fontSize: 12 }} onClick={onReset}>
-            {resetLabel}
-          </Typography.Link>
-        )}
-        <InputNumber
+        {resetButton}
+        <Input
           size="small"
           aria-label={tokenName}
-          value={typeof displayValue === 'number' ? displayValue : undefined}
-          onChange={(val) => val !== null && onChange(val)}
-          style={{ width: 80, borderColor: isModified ? '#1677ff' : undefined }}
+          value={draft != null ? String(draft) : ''}
+          onFocus={() => {
+            focusedRef.current = true;
+          }}
+          onBlur={() => {
+            focusedRef.current = false;
+          }}
+          onChange={(e) => commitDraft(e.target.value)}
+          style={{ width: 148, borderColor: isModified ? '#1677ff' : undefined }}
         />
       </div>
     );
-  }
-
-  return (
-    <div className="component-token-panel-token-value">
-      {isModified && (
-        <Typography.Link style={{ fontSize: 12 }} onClick={onReset}>
-          {resetLabel}
-        </Typography.Link>
-      )}
-      <Input
-        size="small"
-        aria-label={tokenName}
-        value={displayValue != null ? String(displayValue) : ''}
-        onChange={(e) => onChange(e.target.value)}
-        style={{ width: 120, borderColor: isModified ? '#1677ff' : undefined }}
-      />
-    </div>
-  );
-};
+  },
+);
+TokenEditor.displayName = 'TokenEditor';
 
 export type ComponentTokenPanelProps = {
   theme: MutableTheme;
@@ -223,9 +337,13 @@ const ComponentTokenPanel: FC<ComponentTokenPanelProps> = ({ theme, style }) => 
   const [wrapSSR, hashId] = useStyle();
   const [selectedComponent, setSelectedComponent] = useState<string>('Menu');
   const [searchText, setSearchText] = useState('');
+  const [modifiedOnly, setModifiedOnly] = useState(false);
+  const [showPreview, setShowPreview] = useState(true);
   const { t } = useTranslation();
 
-  // Get component token info from antd's token.json
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+
   const componentTokenInfo = useMemo(() => {
     return getComponentToken(selectedComponent) as { component?: ComponentTokenRecord } | undefined;
   }, [selectedComponent]);
@@ -238,19 +356,33 @@ const ComponentTokenPanel: FC<ComponentTokenPanelProps> = ({ theme, style }) => 
     return (theme.config.components as ComponentsConfigMap | undefined) || {};
   }, [theme.config.components]);
 
-  // Get current theme config for this component
   const currentComponentConfig = useMemo<ComponentTokenRecord>(() => {
     return componentsMap[selectedComponent] || {};
   }, [componentsMap, selectedComponent]);
 
-  // Filtered token list based on search
-  const filteredTokens = useMemo(() => {
-    const tokens = Object.keys(componentTokens);
-    if (!searchText) return tokens;
-    return tokens.filter((tokenName) => tokenName.toLowerCase().includes(searchText.toLowerCase()));
-  }, [componentTokens, searchText]);
+  const selectOptions = useMemo(() => {
+    return allComponentNames.map((name) => {
+      const count = Object.keys(componentsMap[name] || {}).length;
+      return {
+        label: count > 0 ? `${name} (${count})` : name,
+        value: name,
+      };
+    });
+  }, [componentsMap]);
 
-  // Categorize tokens
+  const filteredTokens = useMemo(() => {
+    const query = searchText.trim().toLowerCase();
+    return Object.keys(componentTokens).filter((tokenName) => {
+      if (modifiedOnly && !(tokenName in currentComponentConfig)) {
+        return false;
+      }
+      if (query && !tokenName.toLowerCase().includes(query)) {
+        return false;
+      }
+      return true;
+    });
+  }, [componentTokens, currentComponentConfig, modifiedOnly, searchText]);
+
   const categorizedTokens = useMemo(() => {
     const categories: Record<string, string[]> = {
       Colors: [],
@@ -271,97 +403,138 @@ const ComponentTokenPanel: FC<ComponentTokenPanelProps> = ({ theme, style }) => 
     return Object.entries(categories).filter(([, tokens]) => tokens.length > 0);
   }, [filteredTokens, componentTokens]);
 
-  const debouncedOnChange = useDebouncyFn((component: string, tokenName: string, value: ComponentTokenValue) => {
-    const existingComponents = (theme.config.components as ComponentsConfigMap | undefined) || {};
-    theme.onThemeChange?.(
-      {
-        ...theme.config,
-        components: {
-          ...existingComponents,
-          [component]: {
-            ...(existingComponents[component] || {}),
-            [tokenName]: value,
-          },
-        },
-      },
-      ['components', component, tokenName],
-    );
-  }, 300);
-
   const handleTokenChange = useCallback(
     (tokenName: string, value: ComponentTokenValue) => {
-      debouncedOnChange(selectedComponent, tokenName, value);
-    },
-    [selectedComponent, debouncedOnChange],
-  );
-
-  const handleTokenReset = useCallback(
-    (tokenName: string) => {
-      const existingComponents = (theme.config.components as ComponentsConfigMap | undefined) || {};
-      const currentConfig = existingComponents[selectedComponent] || {};
-      const newConfig: ComponentTokenRecord = { ...currentConfig };
-      delete newConfig[tokenName];
-      theme.onThemeChange?.(
+      const latestTheme = themeRef.current;
+      const existingComponents = (latestTheme.config.components as ComponentsConfigMap | undefined) || {};
+      latestTheme.onThemeChange?.(
         {
-          ...theme.config,
+          ...latestTheme.config,
           components: {
             ...existingComponents,
-            [selectedComponent]: Object.keys(newConfig).length > 0 ? newConfig : undefined,
+            [selectedComponent]: {
+              ...(existingComponents[selectedComponent] || {}),
+              [tokenName]: value,
+            },
           },
         },
         ['components', selectedComponent, tokenName],
       );
     },
-    [selectedComponent, theme],
+    [selectedComponent],
   );
 
-  // Count modified tokens
+  const handleTokenReset = useCallback(
+    (tokenName: string) => {
+      const latestTheme = themeRef.current;
+      const existingComponents = (latestTheme.config.components as ComponentsConfigMap | undefined) || {};
+      const currentConfig = existingComponents[selectedComponent] || {};
+      const newConfig: ComponentTokenRecord = { ...currentConfig };
+      delete newConfig[tokenName];
+      const nextComponents: ComponentsConfigMap = { ...existingComponents };
+      if (Object.keys(newConfig).length > 0) {
+        nextComponents[selectedComponent] = newConfig;
+      } else {
+        delete nextComponents[selectedComponent];
+      }
+      latestTheme.onThemeChange?.(
+        {
+          ...latestTheme.config,
+          components: nextComponents,
+        },
+        ['components', selectedComponent, tokenName],
+      );
+    },
+    [selectedComponent],
+  );
+
   const modifiedCount = Object.keys(currentComponentConfig).length;
 
-  // Reset all tokens for current component
   const handleResetAll = useCallback(() => {
+    const latestTheme = themeRef.current;
     const newComponents: ComponentsConfigMap = {
-      ...((theme.config.components as ComponentsConfigMap | undefined) || {}),
+      ...((latestTheme.config.components as ComponentsConfigMap | undefined) || {}),
     };
     delete newComponents[selectedComponent];
-    theme.onThemeChange?.(
+    latestTheme.onThemeChange?.(
       {
-        ...theme.config,
+        ...latestTheme.config,
         components: newComponents,
       },
       ['components', selectedComponent],
     );
-  }, [selectedComponent, theme]);
+  }, [selectedComponent]);
 
   const resetLabel = t('Reset');
+  const hasPreview = Boolean(ComponentDemos[selectedComponent]?.[0]?.demo);
 
   return wrapSSR(
     <div className={classNames(hashId, 'component-token-panel')} style={style}>
       <div className="component-token-panel-header">
+        <div className="component-token-panel-quick-tags" role="group" aria-label={t('Select Component')}>
+          {POPULAR_COMPONENTS.filter((name) => allComponentNames.includes(name)).map((name) => {
+            const count = Object.keys(componentsMap[name] || {}).length;
+            const active = selectedComponent === name;
+            return (
+              <Tag.CheckableTag
+                key={name}
+                checked={active}
+                onChange={() => setSelectedComponent(name)}
+                style={{
+                  border: active ? '1px solid transparent' : '1px solid #d9d9d9',
+                  marginInlineEnd: 0,
+                  userSelect: 'none',
+                }}
+              >
+                {count > 0 ? `${name} · ${count}` : name}
+              </Tag.CheckableTag>
+            );
+          })}
+        </div>
+
         <Select
           showSearch
           aria-label={t('Select Component')}
           style={{ width: '100%', marginBottom: 8 }}
           value={selectedComponent}
           onChange={setSelectedComponent}
-          options={allComponentNames.map((name) => ({
-            label: name,
-            value: name,
-          }))}
+          options={selectOptions}
           placeholder={t('Select Component')}
-          filterOption={(input, option) => (option?.label as string)?.toLowerCase().includes(input.toLowerCase())}
+          filterOption={(input, option) =>
+            String(option?.value ?? '')
+              .toLowerCase()
+              .includes(input.toLowerCase())
+          }
         />
-        <Input
-          size="small"
-          aria-label={t('Search tokens...')}
-          placeholder={t('Search tokens...')}
-          value={searchText}
-          onChange={(e) => setSearchText(e.target.value)}
-          allowClear
-          style={{ marginBottom: 8 }}
-        />
+
+        <div className="component-token-panel-toolbar">
+          <Input
+            size="small"
+            aria-label={t('Search tokens...')}
+            placeholder={t('Search tokens...')}
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+            allowClear
+            style={{ flex: '1 1 160px', minWidth: 120 }}
+          />
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, cursor: 'pointer' }}>
+            <Switch size="small" checked={modifiedOnly} onChange={setModifiedOnly} />
+            <span>{t('Modified only')}</span>
+          </label>
+          {hasPreview && (
+            <Button
+              type="text"
+              size="small"
+              icon={showPreview ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+              onClick={() => setShowPreview((prev) => !prev)}
+            >
+              {showPreview ? t('Hide preview') : t('Show preview')}
+            </Button>
+          )}
+        </div>
+
         {modifiedCount > 0 && (
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 6 }}>
             <Text type="secondary" style={{ fontSize: 12 }}>
               {t('{{count}} token(s) modified', { count: modifiedCount })}
             </Text>
@@ -373,8 +546,7 @@ const ComponentTokenPanel: FC<ComponentTokenPanelProps> = ({ theme, style }) => 
       </div>
 
       <div className="component-token-panel-content">
-        {/* Component Preview */}
-        {ComponentDemos[selectedComponent] && (
+        {hasPreview && showPreview && (
           <div className="component-token-panel-preview">
             <ConfigProvider theme={theme.config}>{ComponentDemos[selectedComponent]?.[0]?.demo}</ConfigProvider>
           </div>
@@ -383,14 +555,14 @@ const ComponentTokenPanel: FC<ComponentTokenPanelProps> = ({ theme, style }) => 
         {categorizedTokens.length === 0 ? (
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description={searchText ? t('No matching tokens') : t('No component tokens available')}
+            description={searchText || modifiedOnly ? t('No matching tokens') : t('No component tokens available')}
           />
         ) : (
-          <Collapse defaultActiveKey={categorizedTokens.map(([key]) => key)} ghost size="small">
+          <Collapse defaultActiveKey={['Colors', 'Sizes & Spacing', 'Other']} ghost size="small">
             {categorizedTokens.map(([category, tokens]) => (
               <Panel
                 header={
-                  <span style={{ fontWeight: 500 }}>
+                  <span style={{ fontWeight: 600 }}>
                     {t(category)} ({tokens.length})
                   </span>
                 }
@@ -403,25 +575,23 @@ const ComponentTokenPanel: FC<ComponentTokenPanelProps> = ({ theme, style }) => 
 
                   return (
                     <div className="component-token-panel-token-item" key={tokenName}>
-                      <Tooltip title={tokenName} placement="left">
-                        <div className="component-token-panel-token-name">
-                          <Text
-                            style={{
-                              fontSize: 12,
-                              fontWeight: isModified ? 600 : 'normal',
-                              color: isModified ? '#1677ff' : undefined,
-                            }}
-                          >
-                            {tokenName}
-                          </Text>
-                        </div>
-                      </Tooltip>
+                      <div className="component-token-panel-token-name">
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: isModified ? 600 : 'normal',
+                            color: isModified ? '#1677ff' : undefined,
+                          }}
+                        >
+                          {tokenName}
+                        </Text>
+                      </div>
                       <TokenEditor
                         tokenName={tokenName}
                         value={currentValue}
                         defaultValue={defaultValue}
-                        onChange={(val) => handleTokenChange(tokenName, val)}
-                        onReset={() => handleTokenReset(tokenName)}
+                        onChange={handleTokenChange}
+                        onReset={handleTokenReset}
                         isModified={isModified}
                         resetLabel={resetLabel}
                       />

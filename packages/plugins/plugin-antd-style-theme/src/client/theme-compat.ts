@@ -7,9 +7,10 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import { theme, Popover } from 'antd';
+import { theme } from 'antd';
 import { createStyles } from 'antd-style';
 import type { CustomToken } from '@nocobase/client-v2';
+import { StablePopover } from './antd-token-previewer/StablePopover';
 
 interface UseTokenResult extends ReturnType<typeof theme.useToken> {
   token: CustomToken;
@@ -19,5 +20,4 @@ export const useToken = () => {
   return theme.useToken() as UseTokenResult;
 };
 
-export { createStyles };
-export const StablePopover = Popover;
+export { createStyles, StablePopover };

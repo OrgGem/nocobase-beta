@@ -23,18 +23,38 @@ import LayoutStylePanel from './LayoutStylePanel';
 import LoginStylePanel from './LoginStylePanel';
 import TokenContent from './TokenContent';
 
+const CUSTOM_TAB_KEYS = new Set(['components', 'layout', 'login']);
+
 const useStyle = makeStyle('TokenPanelPro', (token) => ({
   '.token-panel-pro': {
     height: '100%',
+    width: '100%',
+    minWidth: 0,
     display: 'flex',
+    position: 'relative',
     borderInlineEnd: `1px solid ${token.colorBorderSecondary}`,
     [`.token-panel-pro-tabs${token.rootCls}-tabs`]: {
       height: '100%',
-      overflow: 'auto',
+      minWidth: 0,
+      display: 'flex',
+      flexDirection: 'column',
+      [`> ${token.rootCls}-tabs-nav`]: {
+        margin: 0,
+        padding: '0 12px',
+        flex: 'none',
+        backgroundColor: token.colorBgContainer,
+        borderBottom: `1px solid ${token.colorBorderSecondary}`,
+      },
+      [`${token.rootCls}-tabs-content-holder`]: {
+        flex: 1,
+        minHeight: 0,
+        overflow: 'hidden',
+      },
       [`${token.rootCls}-tabs-content`]: {
         height: '100%',
         [`${token.rootCls}-tabs-tabpane`]: {
           height: '100%',
+          overflow: 'hidden',
         },
       },
     },
@@ -52,6 +72,7 @@ export type TokenPanelProProps = {
   aliasOpen?: boolean;
   onAliasOpenChange?: (value: boolean) => void;
   activeTheme?: string;
+  embedded?: boolean;
 };
 
 const TokenPanelPro: FC<TokenPanelProProps> = ({
@@ -66,6 +87,7 @@ const TokenPanelPro: FC<TokenPanelProProps> = ({
   onAliasOpenChange,
 }) => {
   const [wrapSSR, hashId] = useStyle();
+  const [activeTab, setActiveTab] = useState<string>('Color');
   const [activeGroup, setActiveGroup] = useState<string>('brandColor');
   const { t } = useTranslation();
 
@@ -76,19 +98,27 @@ const TokenPanelPro: FC<TokenPanelProProps> = ({
   }, [activeGroup]);
 
   useEffect(() => {
-    onTokenSelect?.(activeCategory?.seedToken ?? [], 'seed');
-  }, [activeCategory, onTokenSelect]);
+    if (!CUSTOM_TAB_KEYS.has(activeTab)) {
+      onTokenSelect?.(activeCategory?.seedToken ?? [], 'seed');
+    }
+  }, [activeCategory, activeTab, onTokenSelect]);
+
+  const showAliasPanel = !CUSTOM_TAB_KEYS.has(activeTab);
 
   return wrapSSR(
     <div className={classNames(hashId, className, 'token-panel-pro')} style={style}>
       <Tabs
-        defaultActiveKey="color"
-        tabBarGutter={32}
-        tabBarStyle={{ padding: '0 16px', margin: 0 }}
-        style={{ height: '100%', flex: '0 0 540px' }}
+        activeKey={activeTab}
+        tabBarGutter={14}
+        size="small"
+        style={{ height: '100%', flex: '1 1 0', minWidth: 0 }}
         className="token-panel-pro-tabs"
         onChange={(key) => {
-          setActiveGroup(tokenCategory.find((category) => category.nameEn === key)?.groups[0].key ?? '');
+          setActiveTab(key);
+          const matchedCategory = tokenCategory.find((category) => category.nameEn === key);
+          if (matchedCategory?.groups[0]?.key) {
+            setActiveGroup(matchedCategory.groups[0].key);
+          }
         }}
         items={[
           ...tokenCategory.map((category) => ({
@@ -124,16 +154,22 @@ const TokenPanelPro: FC<TokenPanelProProps> = ({
           },
         ]}
       />
-      <AliasPanel
-        open={aliasOpen}
-        description={activeCategory?.aliasTokenDescription}
-        onOpenChange={(value) => onAliasOpenChange?.(value)}
-        activeSeeds={activeCategory?.seedToken}
-        theme={theme}
-        style={{ flex: aliasOpen ? '0 0 320px' : 'none', width: 0 }}
-        selectedTokens={selectedTokens}
-        onTokenSelect={onTokenSelect}
-      />
+      {showAliasPanel && (
+        <AliasPanel
+          open={aliasOpen}
+          description={activeCategory?.aliasTokenDescription}
+          onOpenChange={(value) => onAliasOpenChange?.(value)}
+          activeSeeds={activeCategory?.seedToken}
+          theme={theme}
+          style={{
+            flex: aliasOpen ? '0 0 min(300px, 38%)' : '0 0 28px',
+            minWidth: aliasOpen ? 220 : 28,
+            maxWidth: aliasOpen ? '42%' : 28,
+          }}
+          selectedTokens={selectedTokens}
+          onTokenSelect={onTokenSelect}
+        />
+      )}
     </div>,
   );
 };

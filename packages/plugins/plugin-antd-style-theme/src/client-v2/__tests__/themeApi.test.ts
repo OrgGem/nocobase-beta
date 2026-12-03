@@ -6,10 +6,12 @@ import {
   deserializeTheme,
   getEffectiveTheme,
   getUserThemeId,
+  invalidateThemesCache,
   isSameThemeId,
   listThemes,
   normalizeTheme,
   serializeTheme,
+  setUserThemeIdInMemory,
   updateUserTheme,
 } from '../themeApi';
 
@@ -93,5 +95,21 @@ describe('V2 custom theme persistence', () => {
       method: 'post',
       data: { themeId: '9007199254740993' },
     });
+  });
+
+  it('deduplicates concurrent listThemes calls per api client and updates user preference in memory', async () => {
+    const request = vi.fn().mockResolvedValue({ data: { data: [{ id: 3, config: { name: 'Cached' } }] } });
+    const api = { request };
+    const [first, second] = await Promise.all([listThemes(api), listThemes(api)]);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(first).toEqual(second);
+
+    invalidateThemesCache(api);
+    await listThemes(api);
+    expect(request).toHaveBeenCalledTimes(2);
+
+    const user: { systemSettings?: Record<string, unknown> } = {};
+    setUserThemeIdInMemory(user, 42);
+    expect(getUserThemeId(user)).toBe(42);
   });
 });

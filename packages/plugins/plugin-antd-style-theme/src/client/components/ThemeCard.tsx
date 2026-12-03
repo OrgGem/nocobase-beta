@@ -39,11 +39,12 @@ interface Props {
   onChange?: (params: { type: HandleTypes; item: ThemeItem }) => void;
 }
 
-const Overview = ({ theme }: { theme: ThemeConfig }) => {
+const Overview = React.memo(({ theme }: { theme: ThemeConfig }) => {
   const { token } = useToken();
+  const isolatedTheme = useMemo(() => ({ ...theme, inherit: false }), [theme]);
 
   return (
-    <ConfigProvider theme={{ ...theme, inherit: false }}>
+    <ConfigProvider theme={isolatedTheme}>
       <div
         style={{
           display: 'flex',
@@ -53,6 +54,7 @@ const Overview = ({ theme }: { theme: ThemeConfig }) => {
           height: 129,
           borderRadius: token.borderRadiusLG,
           overflow: 'hidden',
+          contain: 'layout style paint',
         }}
       >
         <Space
@@ -68,7 +70,8 @@ const Overview = ({ theme }: { theme: ThemeConfig }) => {
       </div>
     </ConfigProvider>
   );
-};
+});
+Overview.displayName = 'Overview';
 
 const ThemeCard = (props: Props) => {
   const {

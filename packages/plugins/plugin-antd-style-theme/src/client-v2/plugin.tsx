@@ -32,7 +32,7 @@ export class PluginAntdStyleThemeClient extends Plugin<Record<string, never>, Ap
       key: 'index',
       title: this.t('Antd Style Theme'),
       aclSnippet,
-      componentLoader: () => import('../client/components/ThemeListPage'),
+      componentLoader: () => import('./pages/ThemeListPage'),
     });
   }
 }

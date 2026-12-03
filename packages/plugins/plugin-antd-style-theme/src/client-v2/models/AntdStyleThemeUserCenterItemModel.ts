@@ -2,7 +2,15 @@
 
 import { UserCenterSelectItemModel } from '@nocobase/client-v2';
 import type { ThemeId } from '../../types';
-import { getEffectiveTheme, getUserThemeId, listThemes, THEME_STORAGE_KEY, updateUserTheme } from '../themeApi';
+import {
+  dispatchThemeRefresh,
+  getEffectiveTheme,
+  getUserThemeId,
+  listThemes,
+  setUserThemeIdInMemory,
+  updateUserTheme,
+  type ThemeItem,
+} from '../themeApi';
 
 export default class AntdStyleThemeUserCenterItemModel extends UserCenterSelectItemModel {
   static itemId = 'theme';
@@ -10,9 +18,11 @@ export default class AntdStyleThemeUserCenterItemModel extends UserCenterSelectI
   sort = 310;
   label = 'Theme';
   private themeIdMap = new Map<string, ThemeId>();
+  private themesSnapshot: ThemeItem[] = [];
 
   async prepare() {
     const items = await listThemes(this.context.api);
+    this.themesSnapshot = items;
     const selected = getEffectiveTheme(items, getUserThemeId(this.context.user));
     const optionalItems = items.filter((item) => item.optional && item.config);
     this.themeIdMap.clear();
@@ -31,8 +41,12 @@ export default class AntdStyleThemeUserCenterItemModel extends UserCenterSelectI
   async onChange(value: string) {
     const rawId = this.themeIdMap.get(value);
     if (rawId === undefined) return;
+    this.value = value;
+    setUserThemeIdInMemory(this.context.user, rawId);
+    dispatchThemeRefresh({
+      themeId: rawId,
+      themes: this.themesSnapshot.length ? this.themesSnapshot : undefined,
+    });
     await updateUserTheme(this.context.api, rawId);
-    this.context.api.auth.setOption(THEME_STORAGE_KEY, null);
-    window.location.reload();
   }
 }

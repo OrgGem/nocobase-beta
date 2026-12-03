@@ -93,16 +93,90 @@ export function getUserThemeId(user: unknown): ThemeId | undefined {
   }
 }
 
+export interface ThemeRefreshEventDetail {
+  themeId?: ThemeId | null;
+  themes?: ThemeItem[];
+}
+
+interface ThemeCacheEntry {
+  items?: ThemeItem[];
+  inflight?: Promise<ThemeItem[]>;
+  expiresAt: number;
+}
+
+const THEME_CACHE_TTL_MS = 5000;
+const themeCache = new WeakMap<ThemeApi, ThemeCacheEntry>();
+
 export function getEffectiveTheme(items: ThemeItem[], id?: ThemeId): ThemeItem | undefined {
   return items.find((item) => isSameThemeId(item.id, id)) || items.find((item) => item.default);
 }
 
-export async function listThemes(api: ThemeApi): Promise<ThemeItem[]> {
-  const response = await api.request<{ data: StoredThemeItem[] }>({
-    url: 'antdStyleThemeConfig:list',
-    params: { sort: 'id', paginate: false },
+export function setCachedThemes(api: ThemeApi, items: ThemeItem[]): void {
+  themeCache.set(api, {
+    items,
+    expiresAt: Date.now() + THEME_CACHE_TTL_MS,
   });
-  return response.data.data.map(deserializeTheme);
+}
+
+export function invalidateThemesCache(api: ThemeApi): void {
+  themeCache.delete(api);
+}
+
+export async function listThemes(api: ThemeApi, options?: { force?: boolean }): Promise<ThemeItem[]> {
+  const now = Date.now();
+  const existing = themeCache.get(api);
+  if (!options?.force) {
+    if (existing?.items && existing.expiresAt > now) {
+      return existing.items;
+    }
+    if (existing?.inflight) {
+      return existing.inflight;
+    }
+  }
+
+  const inflight = api
+    .request<{ data: StoredThemeItem[] }>({
+      url: 'antdStyleThemeConfig:list',
+      params: { sort: 'id', paginate: false },
+    })
+    .then((response) => {
+      const items = (response?.data?.data || []).map(deserializeTheme);
+      themeCache.set(api, { items, expiresAt: Date.now() + THEME_CACHE_TTL_MS });
+      return items;
+    })
+    .catch((err) => {
+      const current = themeCache.get(api);
+      if (current?.inflight === inflight) {
+        themeCache.delete(api);
+      }
+      throw err;
+    });
+
+  themeCache.set(api, {
+    items: existing?.items,
+    inflight,
+    expiresAt: existing?.expiresAt ?? 0,
+  });
+  return inflight;
+}
+
+export function setUserThemeIdInMemory(user: unknown, themeId: ThemeId | null): void {
+  if (!user || typeof user !== 'object') return;
+  const record = user as { systemSettings?: Record<string, unknown> | null };
+  if (!record.systemSettings || typeof record.systemSettings !== 'object') {
+    record.systemSettings = {};
+  }
+  record.systemSettings.antdStyleThemeId = themeId;
+  record.systemSettings.themeId = themeId;
+}
+
+export function dispatchThemeRefresh(detail?: ThemeRefreshEventDetail, eventBus?: EventTarget | null): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent<ThemeRefreshEventDetail>(ANTD_STYLE_THEME_REFRESH_EVENT, { detail }));
+  }
+  if (eventBus && typeof eventBus.dispatchEvent === 'function') {
+    eventBus.dispatchEvent(new CustomEvent<ThemeRefreshEventDetail>(ANTD_STYLE_THEME_REFRESH_EVENT, { detail }));
+  }
 }
 
 export async function updateUserTheme(api: ThemeApi, themeId: ThemeId | null) {

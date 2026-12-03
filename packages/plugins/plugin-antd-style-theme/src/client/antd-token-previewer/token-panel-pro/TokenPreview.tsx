@@ -20,6 +20,9 @@ export type TokenPreviewProps = {
 };
 
 const TokenPreview: FC<TokenPreviewProps> = ({ theme, tokenName, type }) => {
+  const designTokens = getDesignToken(theme) as unknown as Record<string, string | number | undefined>;
+  const tokenVal = designTokens[tokenName];
+
   if (type === 'Color') {
     return (
       <div
@@ -34,7 +37,7 @@ const TokenPreview: FC<TokenPreviewProps> = ({ theme, tokenName, type }) => {
           style={{
             height: '100%',
             width: '100%',
-            backgroundColor: (getDesignToken(theme) as any)[tokenName],
+            backgroundColor: typeof tokenVal === 'string' ? tokenVal : undefined,
             transition: 'background-color 0.2s',
           }}
         />
@@ -53,7 +56,7 @@ const TokenPreview: FC<TokenPreviewProps> = ({ theme, tokenName, type }) => {
           justifyContent: 'center',
           overflow: 'hidden',
           background: `${getColorBgImg(false)} 0% 0% / 28px`,
-          fontSize: (getDesignToken(theme) as any)[tokenName],
+          fontSize: tokenVal,
           fontWeight: 700,
         }}
       >
@@ -78,8 +81,8 @@ const TokenPreview: FC<TokenPreviewProps> = ({ theme, tokenName, type }) => {
       >
         <span
           style={{
-            fontSize: (getDesignToken(theme) as any)[tokenName.replace('lineHeight', 'fontSize')],
-            lineHeight: (getDesignToken(theme) as any)[tokenName],
+            fontSize: designTokens[tokenName.replace('lineHeight', 'fontSize')],
+            lineHeight: tokenVal,
             background: '#fff2f0',
             paddingInline: 8,
           }}
@@ -90,7 +93,7 @@ const TokenPreview: FC<TokenPreviewProps> = ({ theme, tokenName, type }) => {
     );
   }
   if (type === 'Margin') {
-    const margin = (getDesignToken(theme) as any)[tokenName];
+    const margin = tokenVal ?? 0;
     return (
       <div
         style={{
@@ -124,7 +127,7 @@ const TokenPreview: FC<TokenPreviewProps> = ({ theme, tokenName, type }) => {
     );
   }
   if (type === 'Padding') {
-    const padding = (getDesignToken(theme) as any)[tokenName];
+    const padding = tokenVal ?? 0;
     return (
       <div
         style={{
@@ -176,7 +179,7 @@ const TokenPreview: FC<TokenPreviewProps> = ({ theme, tokenName, type }) => {
             transform: 'translate(30%, 30%)',
             border: '2px solid rgba(0,0,0,0.45)',
             background: '#fff',
-            borderRadius: (getDesignToken(theme) as any)[tokenName],
+            borderRadius: tokenVal,
           }}
         />
       </div>
@@ -203,7 +206,7 @@ const TokenPreview: FC<TokenPreviewProps> = ({ theme, tokenName, type }) => {
             borderRadius: 6,
             background: '#fff',
             border: '1px solid #d9d9d9',
-            boxShadow: (getDesignToken(theme) as any)[tokenName],
+            boxShadow: typeof tokenVal === 'string' ? tokenVal : undefined,
           }}
         />
       </div>
@@ -212,4 +215,4 @@ const TokenPreview: FC<TokenPreviewProps> = ({ theme, tokenName, type }) => {
   return null;
 };
 
-export default TokenPreview;
+export default React.memo(TokenPreview);

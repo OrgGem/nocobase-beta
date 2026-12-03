@@ -284,7 +284,7 @@ const SeedTokenPreview: FC<SeedTokenProps> = ({ theme, tokenName, disabled, alph
       },
       ['token', tokenName],
     );
-  }, 500);
+  }, 120);
 
   const handleChange = (value: any) => {
     setTokenValue(value);
@@ -369,70 +369,71 @@ export type MapTokenCollapseContentProps = {
   type?: string;
 };
 
-const MapTokenCollapseContent: FC<MapTokenCollapseContentProps> = ({
-  mapTokens,
-  theme,
-  onTokenSelect,
-  selectedTokens,
-  type,
-}) => {
-  const locale = useLocale();
+const MapTokenCollapseContent: FC<MapTokenCollapseContentProps> = React.memo(
+  ({ mapTokens, theme, onTokenSelect, selectedTokens, type }) => {
+    const locale = useLocale();
+    const designTokens = useMemo(
+      () => getDesignToken(theme.config) as unknown as Record<string, React.ReactNode>,
+      [theme.config],
+    );
 
-  return (
-    <Collapse className="token-panel-pro-token-collapse-map-collapse">
-      {mapTokens?.map((mapToken) => (
-        <Panel
-          header={
-            <div style={{ display: 'flex', alignItems: 'center' }}>
-              <div
-                style={{
-                  flex: 1,
-                  whiteSpace: 'nowrap',
-                  width: 0,
-                  overflow: 'hidden',
-                  display: 'flex',
-                  alignItems: 'center',
-                  marginRight: 8,
-                }}
-              >
-                {locale._lang === 'zh-CN' && (
-                  <span style={{ fontWeight: 500, flex: 'none' }}>{(tokenMeta as any)[mapToken]?.name}</span>
-                )}
-                <span className="token-panel-pro-token-collapse-map-collapse-token" style={{ flex: 'none' }}>
-                  {mapToken}
-                </span>
-                <span className="token-panel-pro-token-collapse-map-collapse-count">
-                  {(getDesignToken(theme.config) as any)[mapToken]}
-                </span>
-              </div>
-              <div className="token-panel-pro-token-collapse-map-collapse-preview">
-                <div className="token-panel-pro-token-collapse-map-collapse-preview-color">
-                  <TokenPreview theme={theme.config} tokenName={mapToken} type={type} />
+    return (
+      <Collapse className="token-panel-pro-token-collapse-map-collapse">
+        {mapTokens?.map((mapToken) => (
+          <Panel
+            header={
+              <div style={{ display: 'flex', alignItems: 'center' }}>
+                <div
+                  style={{
+                    flex: 1,
+                    whiteSpace: 'nowrap',
+                    width: 0,
+                    overflow: 'hidden',
+                    display: 'flex',
+                    alignItems: 'center',
+                    marginRight: 8,
+                  }}
+                >
+                  {locale._lang === 'zh-CN' && (
+                    <span style={{ fontWeight: 500, flex: 'none' }}>
+                      {(tokenMeta as Record<string, { name?: string } | undefined>)[mapToken]?.name}
+                    </span>
+                  )}
+                  <span className="token-panel-pro-token-collapse-map-collapse-token" style={{ flex: 'none' }}>
+                    {mapToken}
+                  </span>
+                  <span className="token-panel-pro-token-collapse-map-collapse-count">{designTokens[mapToken]}</span>
+                </div>
+                <div className="token-panel-pro-token-collapse-map-collapse-preview">
+                  <div className="token-panel-pro-token-collapse-map-collapse-preview-color">
+                    <TokenPreview theme={theme.config} tokenName={mapToken} type={type} />
+                  </div>
+                </div>
+                <div
+                  style={{ flex: 'none', margin: 4 }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onTokenSelect?.(mapToken, 'map');
+                  }}
+                >
+                  <Pick
+                    className={classNames('token-panel-pro-token-pick', {
+                      'token-panel-pro-token-picked': selectedTokens?.map?.includes(mapToken),
+                    })}
+                  />
                 </div>
               </div>
-              <div
-                style={{ flex: 'none', margin: 4 }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onTokenSelect?.(mapToken, 'map');
-                }}
-              >
-                <Pick
-                  className={classNames('token-panel-pro-token-pick', {
-                    'token-panel-pro-token-picked': selectedTokens?.map?.includes(mapToken),
-                  })}
-                />
-              </div>
-            </div>
-          }
-          key={mapToken}
-        >
-          <TokenDetail style={{ margin: 8 }} themes={[theme]} path={['token']} tokenName={mapToken} />
-        </Panel>
-      ))}
-    </Collapse>
-  );
-};
+            }
+            key={mapToken}
+          >
+            <TokenDetail style={{ margin: 8 }} themes={[theme]} path={['token']} tokenName={mapToken} />
+          </Panel>
+        ))}
+      </Collapse>
+    );
+  },
+);
+MapTokenCollapseContent.displayName = 'MapTokenCollapseContent';
 
 export type MapTokenCollapseProps = {
   theme: MutableTheme;

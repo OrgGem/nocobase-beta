@@ -7,7 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import { CaretRightOutlined, QuestionCircleOutlined, RightOutlined, ShrinkOutlined } from '@ant-design/icons';
+import { CaretRightOutlined, LeftOutlined, QuestionCircleOutlined, ShrinkOutlined } from '@ant-design/icons';
 import { Button, Collapse, Empty, Tooltip } from 'antd';
 import classNames from 'classnames';
 import useMergedState from 'rc-util/es/hooks/useMergedState';
@@ -82,34 +82,33 @@ const useStyle = makeStyle('TokenPanelProAlias', (token) => ({
 
     '.token-panel-pro-color-alias-expand': {
       height: '100%',
-      width: 20,
-      transform: 'translateX(-50%)',
+      width: 28,
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'center',
-
-      '&:hover': {
-        '.token-panel-pro-color-alias-expand-handler': {
-          opacity: 1,
-        },
-      },
+      borderInlineStart: `1px solid ${token.colorBorderSecondary}`,
+      backgroundColor: token.colorBgLayout,
 
       '.token-panel-pro-color-alias-expand-handler': {
-        height: 100,
-        width: 16,
+        height: 96,
+        width: 20,
         borderRadius: 999,
-        border: `1px solid ${token.colorSplit}`,
-        backgroundColor: '#fff',
+        border: `1px solid ${token.colorBorderSecondary}`,
+        backgroundColor: token.colorBgContainer,
+        color: token.colorTextSecondary,
         margin: 'auto',
+        padding: 0,
         cursor: 'pointer',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        opacity: 0,
-        transition: 'box-shadow 0.2s',
+        opacity: 0.85,
+        transition: 'box-shadow 0.2s, opacity 0.2s, color 0.2s',
 
         '&:hover': {
-          boxShadow: token.boxShadow,
+          opacity: 1,
+          color: token.colorPrimary,
+          boxShadow: token.boxShadowSecondary,
         },
       },
     },
@@ -228,9 +227,16 @@ const AliasPanel: FC<AliasPanelProps> = ({
         </>
       ) : (
         <div className="token-panel-pro-color-alias-expand">
-          <div className="token-panel-pro-color-alias-expand-handler" onClick={() => setOpen(true)}>
-            <RightOutlined style={{ fontSize: 12 }} />
-          </div>
+          <Tooltip title="Alias Token" placement="left">
+            <button
+              type="button"
+              aria-label="Alias Token"
+              className="token-panel-pro-color-alias-expand-handler"
+              onClick={() => setOpen(true)}
+            >
+              <LeftOutlined style={{ fontSize: 11 }} />
+            </button>
+          </Tooltip>
         </div>
       )}
     </div>,

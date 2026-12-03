@@ -12,12 +12,14 @@ import { useFlowEngine } from '@nocobase/flow-engine';
 import { error } from '@nocobase/utils/client';
 import React, { useEffect, useMemo } from 'react';
 import {
+  ANTD_STYLE_THEME_REFRESH_EVENT,
   deserializeTheme,
   getEffectiveTheme,
   getUserThemeId,
   normalizeTheme,
   serializeTheme,
   THEME_STORAGE_KEY,
+  type ThemeRefreshEventDetail,
 } from '../../client-v2/themeApi';
 import type { ThemeId } from '../../types';
 import { useThemeListContext } from './ThemeListProvider';
@@ -42,9 +44,25 @@ const InitializeTheme: React.FC<React.PropsWithChildren> = ({ children }) => {
   const { run, data, loading } = useThemeListContext();
   const defaultTheme = useMemo(() => data?.find((item) => item.default), [data]);
   const resolvedUser = currentUser?.data?.data ?? flowEngine?.context?.user ?? app?.flowEngine?.context?.user;
-  const userThemeId = getUserThemeId(resolvedUser);
+  const [overrideThemeId, setOverrideThemeId] = React.useState<ThemeId | null | undefined>(undefined);
+  const userThemeId = overrideThemeId !== undefined ? overrideThemeId ?? undefined : getUserThemeId(resolvedUser);
   const selectedTheme = useMemo(() => (data ? getEffectiveTheme(data, userThemeId) : undefined), [data, userThemeId]);
   const api = app.apiClient;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleRefresh = (event: Event) => {
+      const detail = event instanceof CustomEvent ? (event.detail as ThemeRefreshEventDetail | undefined) : undefined;
+      if (detail && 'themeId' in detail) {
+        setOverrideThemeId(detail.themeId ?? null);
+      }
+      run();
+    };
+    window.addEventListener(ANTD_STYLE_THEME_REFRESH_EVENT, handleRefresh);
+    return () => {
+      window.removeEventListener(ANTD_STYLE_THEME_REFRESH_EVENT, handleRefresh);
+    };
+  }, [run]);
 
   useEffect(() => {
     const storageTheme = api.auth.getOption(THEME_STORAGE_KEY);

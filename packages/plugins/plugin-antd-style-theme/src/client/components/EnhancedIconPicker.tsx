@@ -86,8 +86,11 @@ function IconField(props: IconPickerProps) {
     return opts;
   }, [groupIconData, t]);
 
+  const filteredSet = useMemo(() => new Set(filteredIcons), [filteredIcons]);
+
   const IconContent = () => {
     const currentGroup = groupIconData[type] || [];
+    const matched = currentGroup.filter((key) => filteredSet.has(key)).slice(0, 200);
     return (
       <Flex vertical gap="middle">
         <Radio.Group
@@ -100,24 +103,20 @@ function IconField(props: IconPickerProps) {
           }}
         />
         <div>
-          {currentGroup.map((key) => {
-            if (filteredIcons.includes(key)) {
-              return (
-                <span
-                  key={key}
-                  title={key.replace(/outlined|filled|twotone$/i, '')}
-                  style={{ fontSize: iconSize, marginRight: 10, cursor: 'pointer' }}
-                  onClick={() => {
-                    onChange(key);
-                    setVisible(false);
-                  }}
-                >
-                  <Icon type={key} />
-                </span>
-              );
-            }
-          })}
-          {currentGroup.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('No icons')} />}
+          {matched.map((key) => (
+            <span
+              key={key}
+              title={key.replace(/outlined|filled|twotone$/i, '')}
+              style={{ fontSize: iconSize, marginRight: 10, cursor: 'pointer' }}
+              onClick={() => {
+                onChange?.(key);
+                setVisible(false);
+              }}
+            >
+              <Icon type={key} />
+            </span>
+          ))}
+          {matched.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('No icons')} />}
         </div>
       </Flex>
     );

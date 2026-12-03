@@ -109,5 +109,17 @@
   "Button Border Radius": "按钮圆角",
   "auto": "自动",
   "Logo": "Logo",
-  "Sign In": "登录"
+  "Sign In": "登录",
+  "Apply": "应用",
+  "Applied successfully": "主题应用成功",
+  "Live preview": "实时预览",
+  "Panel width": "面板宽度",
+  "Compact width": "紧凑",
+  "Wide width": "宽屏",
+  "Extra wide width": "超宽",
+  "Resize theme editor panel": "拖拽调整主题编辑面板宽度",
+  "Modified only": "仅显示已修改",
+  "Show preview": "显示预览",
+  "Hide preview": "隐藏预览",
+  "Show more icons": "加载更多"
 }

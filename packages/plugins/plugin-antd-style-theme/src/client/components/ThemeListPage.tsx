@@ -20,6 +20,8 @@ import CustomTheme from './theme-editor';
 const useStyles = createStyles(({ css, token }) => {
   return {
     editor: css`
+      height: 100%;
+      flex: none;
       overflow: hidden;
       border-left: 1px solid ${token.colorBorderSecondary};
       animation: 0.1s ease-out 0s 1 slideInFromRight;
