@@ -132,10 +132,26 @@ function parseJsonFromContent(content: unknown): unknown {
   }
 }
 
+/** Tool-calling providers put the structured payload in `tool_calls[].args` or `tool_use` content blocks, not text. */
+function toolCallArgs(raw: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (Array.isArray(raw.tool_calls)) {
+    for (const call of raw.tool_calls) {
+      if (isRecord(call) && isRecord(call.args)) return call.args;
+    }
+  }
+  if (Array.isArray(raw.content)) {
+    for (const block of raw.content) {
+      if (isRecord(block) && block.type === 'tool_use' && isRecord(block.input)) return block.input;
+    }
+  }
+  return undefined;
+}
+
 export function extractStructuredResult(response: unknown) {
   const wrapper = isRecord(response) ? response : {};
   const raw = isRecord(wrapper.raw) ? wrapper.raw : wrapper;
-  const structuredContent = wrapper.parsed != null ? wrapper.parsed : parseJsonFromContent(raw.content);
+  const structuredContent =
+    wrapper.parsed != null ? wrapper.parsed : toolCallArgs(raw) ?? parseJsonFromContent(raw.content);
   const content =
     typeof raw.content === 'string' && raw.content.trim()
       ? raw.content

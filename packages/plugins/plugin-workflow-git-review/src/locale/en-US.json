@@ -167,6 +167,7 @@
   "Used only when publish mode is set to manual approval in Git Manager.": "Used only when publish mode is set to manual approval in Git Manager.",
   "Approver IDs": "Approver IDs",
   "Pinned diff": "Pinned diff",
+  "Numbered diff": "Numbered diff",
   "Review instructions": "Review instructions",
   "Head SHA": "Head SHA",
   "Base SHA": "Base SHA",

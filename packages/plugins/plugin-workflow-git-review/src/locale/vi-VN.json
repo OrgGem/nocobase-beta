@@ -167,6 +167,7 @@
   "Used only when publish mode is set to manual approval in Git Manager.": "Chỉ áp dụng khi chế độ đăng trong Git Manager đặt là duyệt thủ công.",
   "Approver IDs": "ID người phê duyệt",
   "Pinned diff": "Diff cố định",
+  "Numbered diff": "Diff có đánh số dòng",
   "Review instructions": "Hướng dẫn đánh giá",
   "Head SHA": "Commit SHA",
   "Base SHA": "SHA cơ sở",

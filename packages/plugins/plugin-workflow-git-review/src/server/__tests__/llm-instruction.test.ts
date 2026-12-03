@@ -210,6 +210,18 @@ describe('Git review LLM instruction helpers', () => {
       raw: { id: 'msg-2', content: `\`\`\`json\n${JSON.stringify(parsed)}\n\`\`\`` },
     });
     expect(fromFencedText.structuredContent).toEqual(parsed);
+
+    const fromUnparsedToolCall = extractStructuredResult({
+      parsed: null,
+      raw: { id: 'msg-3', content: '', tool_calls: [{ name: 'code_review', args: parsed }] },
+    });
+    expect(fromUnparsedToolCall.structuredContent).toEqual(parsed);
+
+    const fromToolUseBlock = extractStructuredResult({
+      parsed: null,
+      raw: { id: 'msg-4', content: [{ type: 'tool_use', name: 'code_review', input: parsed }] },
+    });
+    expect(fromToolUseBlock.structuredContent).toEqual(parsed);
   });
 
   it('formats provider errors with status while redacting credentials', () => {

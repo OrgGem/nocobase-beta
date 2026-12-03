@@ -167,6 +167,7 @@
   "Used only when publish mode is set to manual approval in Git Manager.": "仅在 Git 管理器中将发布模式设为人工审批时生效。",
   "Approver IDs": "批准人 ID",
   "Pinned diff": "固定差异",
+  "Numbered diff": "带行号的差异",
   "Review instructions": "审查说明",
   "Head SHA": "提交 SHA",
   "Base SHA": "基准 SHA",

@@ -3,7 +3,7 @@
 import { createHash } from 'crypto';
 import { Instruction, JOB_STATUS, type FlowNodeModel, type IJob, type Processor } from '@nocobase/plugin-workflow';
 import { isRecord, reviewService, type ID } from './contracts';
-import { parseReview, renderReview, validateFindingLocations } from './review-result';
+import { enforceFindingLocations, numberDiff, parseReview, renderReview } from './review-result';
 import { assertSafeWorkflow, assertSafeNodes, verifyManualDecision, type SafeNode } from './safe-graph';
 import { claimPublishStep, claimReviewResultStep } from './checkpoint';
 import { reviewTestContext } from './manual-test';
@@ -84,12 +84,6 @@ function summarizeSeverities(findings: Array<{ severity: string }>) {
   return counts;
 }
 
-function parseFindingLocationError(error: unknown): { invalidLocation?: string } | undefined {
-  const message = error instanceof Error ? error.message : String(error);
-  const match = /Finding location is not present in the reviewed diff:\s*(.+)$/.exec(message);
-  return match ? { invalidLocation: match[1].trim() } : undefined;
-}
-
 export class ReviewContextInstruction extends Instruction {
   async run(_node: FlowNodeModel, _input: unknown, processor: Processor) {
     const startedAt = new Date();
@@ -113,6 +107,7 @@ export class ReviewContextInstruction extends Instruction {
           status: JOB_STATUS.RESOLVED,
           result: {
             ...test,
+            numberedDiff: numberDiff(test.diff),
             _input: { mode: 'manual-test', workflowId: processor.execution.workflowId },
             _outputSummary: {
               targetType: test.targetType,
@@ -182,6 +177,7 @@ export class ReviewContextInstruction extends Instruction {
         status: JOB_STATUS.RESOLVED,
         result: {
           ...context,
+          numberedDiff: numberDiff(context.diff),
           instructions: context.instructions ?? '',
           approverIds: resolvedApprovers,
           _input: {
@@ -261,15 +257,18 @@ export class ReviewResultInstruction extends Instruction {
       stage = 'parse_synthesis';
       activePassKey = 'configured_value';
       const value: unknown = processor.getParsedValue(node.config.value, node.id);
-      const review = parseReview(value);
+      const synthesis = parseReview(value);
       stage = 'validate_synthesis_locations';
-      validateFindingLocations(review, context.diff);
+      const { review, omitted } = enforceFindingLocations(synthesis, context.diff);
       logs.push(
         logLine(
           'SYNTHESIS',
-          `Validated primary review output verdict=${review.verdict} findings=${review.findings.length}`,
+          `Validated primary review output verdict=${review.verdict} findings=${review.findings.length} omitted=${omitted.length}`,
         ),
       );
+      for (const finding of omitted) {
+        logs.push(logLine('OMITTED', `Finding location is not in the reviewed diff: ${finding.file}:${finding.line}`));
+      }
       const perPassSummary: Array<{ nodeKey: string; nodeId: ID; verdict: string; findingsCount: number }> = [];
       for (const llm of nodes.filter((item) => item.type === 'git-review-llm')) {
         stage = 'validate_llm_pass';
@@ -281,30 +280,20 @@ export class ReviewResultInstruction extends Instruction {
         if (jobs.length !== 1 || jobs[0].status !== JOB_STATUS.RESOLVED || !isRecord(jobs[0].result)) {
           throw new Error('Every review pass must finish successfully');
         }
+        // Passes feed the synthesis; their findings are not re-merged so the synthesis' deduplication stands.
         const pass = parseReview(jobs[0].result.structuredContent);
-        validateFindingLocations(pass, context.diff);
         perPassSummary.push({
           nodeKey: activePassKey,
           nodeId: llm.id,
           verdict: pass.verdict,
           findingsCount: pass.findings.length,
         });
-        for (const finding of pass.findings) {
-          if (
-            !review.findings.some(
-              (item) => item.file === finding.file && item.line === finding.line && item.title === finding.title,
-            )
-          ) {
-            review.findings.push(finding);
-          }
-        }
         for (const limitation of pass.coverage.limitations) {
           if (!review.coverage.limitations.includes(limitation)) review.coverage.limitations.push(limitation);
         }
       }
       activePassKey = null;
       activePassNodeId = null;
-      if (review.findings.length) review.verdict = 'findings';
       stage = 'validate_coverage';
       if (
         !context.coverage ||
@@ -350,6 +339,7 @@ export class ReviewResultInstruction extends Instruction {
               findingsCount: review.findings.length,
               severityCounts,
               perPassSummary,
+              omittedFindingsCount: omitted.length,
               markdownChars: markdown.length,
             },
             _meta: {
@@ -408,6 +398,7 @@ export class ReviewResultInstruction extends Instruction {
             findingsCount: review.findings.length,
             severityCounts,
             perPassSummary,
+            omittedFindingsCount: omitted.length,
             coverageComplete: context.coverage.complete,
             limitationsCount: review.coverage.limitations.length,
             markdownChars: markdown.length,
@@ -427,11 +418,9 @@ export class ReviewResultInstruction extends Instruction {
         filter: { executionId: processor.execution.id, nodeId: node.id, status: JOB_STATUS.RESOLVED },
       });
       if (existing) return;
-      const locationDetails = parseFindingLocationError(error);
       const details: Record<string, unknown> = {
         ...(activePassKey ? { failedPassKey: activePassKey } : {}),
         ...(activePassNodeId != null ? { failedPassNodeId: activePassNodeId } : {}),
-        ...(locationDetails ?? {}),
       };
       return errorJob({
         stage,

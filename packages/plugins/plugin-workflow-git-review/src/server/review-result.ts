@@ -33,7 +33,9 @@ export const REVIEW_SCHEMA = {
   },
 };
 
-type Finding = {
+const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
+
+export type Finding = {
   title: string;
   severity: string;
   file: string;
@@ -51,82 +53,209 @@ function nonempty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function onlyKeys(value: Record<string, unknown>, keys: string[]): boolean {
-  return Object.keys(value).every((key) => keys.includes(key));
+function lineNumber(value: unknown): number | null {
+  const line = typeof value === 'string' && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
+  return typeof line === 'number' && Number.isSafeInteger(line) && line >= 1 ? line : null;
 }
 
+/**
+ * Parse an LLM review into a fresh, normalized object. Unknown keys are dropped (never rendered), the verdict is derived
+ * from the findings, and blank limitations are ignored, so harmless provider deviations do not fail the review.
+ */
 export function parseReview(value: unknown): StructuredReview {
-  if (
-    !isRecord(value) ||
-    !onlyKeys(value, ['verdict', 'findings', 'coverage']) ||
-    !Array.isArray(value.findings) ||
-    !isRecord(value.coverage) ||
-    !onlyKeys(value.coverage, ['summary', 'limitations'])
-  ) {
+  if (!isRecord(value) || !Array.isArray(value.findings) || !isRecord(value.coverage)) {
     throw new Error('Review output must be structured and include findings and coverage');
   }
-  const { verdict, findings, coverage } = value;
-  if (verdict !== 'findings' && verdict !== 'no_findings') {
-    throw new Error('Review verdict is missing or invalid');
-  }
-  if ((verdict === 'no_findings') !== (findings.length === 0)) {
-    throw new Error('Review verdict does not match its findings');
-  }
-  if (!nonempty(coverage.summary) || !Array.isArray(coverage.limitations) || !coverage.limitations.every(nonempty)) {
+  const { findings, coverage } = value;
+  if (!nonempty(coverage.summary) || (coverage.limitations != null && !Array.isArray(coverage.limitations))) {
     throw new Error('Review coverage and limitations are required');
   }
-  for (const finding of findings) {
+  const limitations = Array.isArray(coverage.limitations)
+    ? coverage.limitations.filter(nonempty).map((item) => item.trim())
+    : [];
+  const normalized = findings.map((finding: unknown): Finding => {
+    const severity =
+      isRecord(finding) && typeof finding.severity === 'string' ? finding.severity.trim().toLowerCase() : '';
+    const line = isRecord(finding) ? lineNumber(finding.line) : null;
     if (
       !isRecord(finding) ||
-      !onlyKeys(finding, ['title', 'severity', 'file', 'line', 'description', 'recommendation']) ||
       !nonempty(finding.title) ||
       !nonempty(finding.file) ||
       !nonempty(finding.description) ||
       !nonempty(finding.recommendation) ||
-      typeof finding.line !== 'number' ||
-      !Number.isSafeInteger(finding.line) ||
-      finding.line < 1 ||
-      !['critical', 'high', 'medium', 'low', 'info'].includes(String(finding.severity))
+      line === null ||
+      !SEVERITIES.includes(severity)
     ) {
       throw new Error('Each finding requires severity, file, line, description, and recommendation');
     }
-  }
-  return value as StructuredReview;
+    return {
+      title: finding.title.trim(),
+      severity,
+      file: finding.file.trim(),
+      line,
+      description: finding.description.trim(),
+      recommendation: finding.recommendation.trim(),
+    };
+  });
+  return {
+    verdict: normalized.length ? 'findings' : 'no_findings',
+    findings: normalized,
+    coverage: { summary: coverage.summary.trim(), limitations },
+  };
 }
 
-export function validateFindingLocations(review: StructuredReview, diff: string): void {
-  const locations = new Map<string, Set<number>>();
-  let file = '';
+const ESCAPES: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+
+/** Decode a C-style quoted git path (`"b/t\303\240i.md"`), which git emits for non-ASCII names by default. */
+function unquoteGitPath(value: string): string {
+  if (value.length < 2 || !value.startsWith('"') || !value.endsWith('"')) return value;
+  const body = value.slice(1, -1);
+  const bytes: number[] = [];
+  for (let index = 0; index < body.length; index += 1) {
+    const char = String.fromCodePoint(body.codePointAt(index) ?? 0);
+    if (char !== '\\' || index + 1 >= body.length) {
+      bytes.push(...Buffer.from(char, 'utf8'));
+      index += char.length - 1;
+      continue;
+    }
+    const octal = /^[0-3][0-7]{2}/.exec(body.slice(index + 1, index + 4));
+    if (octal) {
+      bytes.push(parseInt(octal[0], 8));
+      index += 3;
+    } else if (body[index + 1] in ESCAPES) {
+      bytes.push(ESCAPES[body[index + 1]]);
+      index += 1;
+    } else {
+      bytes.push(92);
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function normalizePath(value: string): string {
+  const path = unquoteGitPath(value.trim()).replace(/^(?:\.\/|\/)+/, '');
+  return path.startsWith('b/') ? path.slice(2) : path;
+}
+
+function headerPath(row: string): string | null {
+  const raw = row.slice(4);
+  const path = raw.startsWith('"') ? raw.slice(0, raw.lastIndexOf('"') + 1) : raw.split('\t')[0];
+  return path === '/dev/null' ? null : normalizePath(path);
+}
+
+type DiffRow = { kind: 'meta' } | { kind: 'removed' } | { kind: 'line'; file: string | null; line: number };
+
+const HUNK = /^(@{2,}) ((?:-\d+(?:,\d+)? )+)\+(\d+)(?:,(\d+))? \1/;
+
+/**
+ * Walk a unified or combined (`@@@`) diff, tracking the hunk line counts so blank context lines, `+++`-looking content
+ * and trailing removals are classified correctly.
+ */
+function walkDiff(diff: string, visit: (row: string, info: DiffRow) => void): void {
+  let file: string | null = null;
+  let parents = 0;
+  let oldRemaining: number[] = [];
+  let newRemaining = 0;
   let line = 0;
-  let inHunk = false;
   for (const row of diff.split(/\r?\n/)) {
+    if (parents > 0 && (newRemaining > 0 || oldRemaining.some((count) => count > 0))) {
+      if (row.startsWith('\\')) {
+        visit(row, { kind: 'meta' });
+        continue;
+      }
+      const prefix = row.slice(0, parents).padEnd(parents, ' ');
+      if (/^[ +-]+$/.test(prefix)) {
+        // A removed line belongs to the parents marked '-'; a result line belongs to the parents marked ' '.
+        const removed = prefix.includes('-');
+        for (let index = 0; index < parents; index += 1) {
+          if (prefix[index] === (removed ? '-' : ' ')) oldRemaining[index] -= 1;
+        }
+        if (removed) {
+          visit(row, { kind: 'removed' });
+        } else {
+          visit(row, { kind: 'line', file, line });
+          line += 1;
+          newRemaining -= 1;
+        }
+        continue;
+      }
+      parents = 0;
+    }
     if (row.startsWith('+++ ')) {
-      const path = row.slice(4).split('\t')[0];
-      file = path.startsWith('b/') ? path.slice(2) : path;
-      inHunk = false;
-      continue;
+      file = headerPath(row);
+      parents = 0;
+    } else if (row.startsWith('diff ')) {
+      file = null;
+      parents = 0;
+    } else {
+      const hunk = HUNK.exec(row);
+      const ranges = hunk ? [...hunk[2].matchAll(/-\d+(?:,(\d+))?/g)] : [];
+      if (hunk && ranges.length === hunk[1].length - 1) {
+        parents = ranges.length;
+        oldRemaining = ranges.map((range) => Number(range[1] ?? 1));
+        line = Number(hunk[3]);
+        newRemaining = Number(hunk[4] ?? 1);
+      }
     }
-    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(row);
-    if (hunk) {
-      line = Number(hunk[1]);
-      inHunk = true;
-      continue;
-    }
-    if (!inHunk || !file || file === '/dev/null') continue;
-    if (row.startsWith(' ') || row.startsWith('+')) {
-      if (!locations.has(file)) locations.set(file, new Set());
-      locations.get(file)?.add(line);
-      line += 1;
-    } else if (!row.startsWith('-') && !row.startsWith('\\')) {
-      inHunk = false;
-    }
+    visit(row, { kind: 'meta' });
   }
+}
+
+function diffLocations(diff: string): Map<string, Set<number>> {
+  const locations = new Map<string, Set<number>>();
+  walkDiff(diff, (_row, info) => {
+    if (info.kind !== 'line' || !info.file) return;
+    if (!locations.has(info.file)) locations.set(info.file, new Set());
+    locations.get(info.file)?.add(info.line);
+  });
+  return locations;
+}
+
+/** Prefix every line that exists in the new file with its line number, so the model can cite exact locations. */
+export function numberDiff(diff: string): string {
+  let max = 0;
+  walkDiff(diff, (_row, info) => {
+    if (info.kind === 'line') max = Math.max(max, info.line);
+  });
+  const width = String(max || 1).length;
+  const rows: string[] = [];
+  walkDiff(diff, (row, info) => {
+    if (info.kind === 'line') rows.push(`${String(info.line).padStart(width)} | ${row}`);
+    else if (info.kind === 'removed') rows.push(`${' '.repeat(width)} | ${row}`);
+    else rows.push(row);
+  });
+  return rows.join('\n');
+}
+
+/**
+ * Keep only findings that point at a line present in the new side of the reviewed diff. Others are omitted from the
+ * findings and recorded as coverage limitations, so one mis-cited line never fails the whole review.
+ */
+export function enforceFindingLocations(
+  review: StructuredReview,
+  diff: string,
+): { review: StructuredReview; omitted: Finding[] } {
+  const locations = diffLocations(diff);
+  const findings: Finding[] = [];
+  const omitted: Finding[] = [];
   for (const finding of review.findings) {
-    const path = finding.file.replace(/^b\//, '');
-    if (!locations.get(path)?.has(finding.line)) {
-      throw new Error(`Finding location is not present in the reviewed diff: ${finding.file}:${finding.line}`);
-    }
+    const file = normalizePath(finding.file);
+    if (locations.get(file)?.has(finding.line)) findings.push({ ...finding, file });
+    else omitted.push(finding);
   }
+  const limitations = [...review.coverage.limitations];
+  for (const finding of omitted) {
+    const note = `Omitted finding "${finding.title}" (${finding.severity}) at ${finding.file}:${finding.line}: that line is not part of the reviewed diff.`;
+    if (!limitations.includes(note)) limitations.push(note);
+  }
+  return {
+    review: {
+      verdict: findings.length ? 'findings' : 'no_findings',
+      findings,
+      coverage: { summary: review.coverage.summary, limitations },
+    },
+    omitted,
+  };
 }
 
 export function renderReview(review: StructuredReview, headSha: string): string {

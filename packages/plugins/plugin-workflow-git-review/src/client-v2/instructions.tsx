@@ -147,6 +147,7 @@ export function ContextFields() {
       outputs={[
         { name: 'headSha', labelKey: 'Head SHA' },
         { name: 'diff', labelKey: 'Pinned diff' },
+        { name: 'numberedDiff', labelKey: 'Numbered diff' },
         { name: 'instructions', labelKey: 'Review instructions' },
         { name: 'approverIds', labelKey: 'Approver IDs' },
         { name: 'targetType', labelKey: 'Target type' },
@@ -241,6 +242,7 @@ export function buildContextVariableOptions(key: string, title: string, tr: (lab
     children: [
       { value: 'approverIds', label: tr('Approver IDs') },
       { value: 'diff', label: tr('Pinned diff') },
+      { value: 'numberedDiff', label: tr('Numbered diff') },
       { value: 'instructions', label: tr('Review instructions') },
       { value: 'headSha', label: tr('Head SHA') },
       { value: 'baseSha', label: tr('Base SHA') },
