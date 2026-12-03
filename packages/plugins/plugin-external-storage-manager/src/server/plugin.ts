@@ -128,8 +128,8 @@ export class PluginExternalStorageManagerServer extends Plugin {
   /**
    * Resolve the appropriate storage adapter for a directory record using the Registry.
    */
-  private async getAdapter(directory: any): Promise<IStorageAdapter> {
-    const storageType = directory.get('storageType');
+  public async resolveDirectoryAdapter(directory: { get(key: string): unknown }): Promise<IStorageAdapter> {
+    const storageType = String(directory.get('storageType') || '');
 
     const factory = this.adapterFactories.get(storageType);
     if (!factory) {
@@ -137,6 +137,10 @@ export class PluginExternalStorageManagerServer extends Plugin {
     }
 
     return await factory(directory);
+  }
+
+  private async getAdapter(directory: { get(key: string): unknown }): Promise<IStorageAdapter> {
+    return await this.resolveDirectoryAdapter(directory);
   }
 
   async disable() {}

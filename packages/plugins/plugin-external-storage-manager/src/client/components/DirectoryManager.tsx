@@ -20,7 +20,7 @@ import {
   InputNumber,
 } from 'antd';
 import { PlusOutlined, EditOutlined, DeleteOutlined, ReloadOutlined } from '@ant-design/icons';
-import { useApp } from '@nocobase/client-v2';
+import { useAPIClient } from '@nocobase/client';
 import { useRequest } from 'ahooks';
 
 const { Text } = Typography;
@@ -31,7 +31,7 @@ const { TextArea } = Input;
  * and their per-role permissions.
  */
 export const DirectoryManager: React.FC = () => {
-  const api = useApp().apiClient;
+  const api = useAPIClient();
   const [dirModalOpen, setDirModalOpen] = useState(false);
   const [editingDir, setEditingDir] = useState<any>(null);
   const [configModalOpen, setConfigModalOpen] = useState(false);

@@ -151,7 +151,11 @@ export const FileBrowser: React.FC = () => {
   const getFileUrl = React.useCallback(
     (path: string, inline = false) => {
       if (!currentDir) return '';
-      const token = (api as any).auth?.token || '';
+      const auth = (api as { auth?: { token?: string | null }; axios?: { defaults?: { baseURL?: string } } })?.auth;
+      const rawBaseUrl = (api as { axios?: { defaults?: { baseURL?: string } } })?.axios?.defaults?.baseURL;
+      const apiBasePath =
+        typeof rawBaseUrl === 'string' && rawBaseUrl.trim() ? rawBaseUrl.trim().replace(/\/+$/, '') : '/api';
+      const token = auth?.token || '';
       const params = new URLSearchParams({
         directoryId: String(currentDir.id),
         path,
@@ -160,7 +164,7 @@ export const FileBrowser: React.FC = () => {
       if (token) {
         params.set('token', token);
       }
-      return `/api/extStorage:download?${params.toString()}`;
+      return `${apiBasePath}/extStorage:download?${params.toString()}`;
     },
     [api, currentDir],
   );
@@ -171,13 +175,14 @@ export const FileBrowser: React.FC = () => {
         .filter((file) => file.type === 'file')
         .map((file) => ({
           ...file,
+          directoryId: currentDir?.id,
           filename: file.name,
           title: file.name,
           extname: getExtname(file.name),
           url: getFileUrl(file.path, true),
           downloadUrl: getFileUrl(file.path, false),
         })),
-    [filteredFiles, getFileUrl],
+    [currentDir?.id, filteredFiles, getFileUrl],
   );
 
   const openPreview = (file: FileItem) => {

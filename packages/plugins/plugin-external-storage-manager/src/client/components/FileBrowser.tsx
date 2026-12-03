@@ -51,9 +51,14 @@ import {
   FileUnknownOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
-import { useApp } from '@nocobase/client-v2';
+import { useAPIClient } from '@nocobase/client';
 import { useTranslation } from 'react-i18next';
-import { filePreviewTypes } from '@nocobase/plugin-file-manager/client-v2';
+// @ts-ignore
+import { filePreviewTypes as legacyFilePreviewTypes } from '@nocobase/plugin-file-manager';
+import {
+  filePreviewTypes as modernFilePreviewTypes,
+  type FilePreviewerProps,
+} from '@nocobase/plugin-file-manager/client-v2';
 import { useFileBrowser, FileItem } from '../hooks/useFileBrowser';
 
 const { Sider, Content } = Layout;
@@ -96,7 +101,7 @@ const getFileIcon = (mimetype?: string) => {
 
 export const FileBrowser: React.FC = () => {
   const { t } = useTranslation('plugin-external-storage-manager');
-  const api = useApp().apiClient;
+  const api = useAPIClient();
   const browser = useFileBrowser();
   const {
     directories,
@@ -151,7 +156,11 @@ export const FileBrowser: React.FC = () => {
   const getFileUrl = React.useCallback(
     (path: string, inline = false) => {
       if (!currentDir) return '';
-      const token = (api as any).auth?.token || '';
+      const auth = (api as { auth?: { token?: string | null }; axios?: { defaults?: { baseURL?: string } } })?.auth;
+      const rawBaseUrl = (api as { axios?: { defaults?: { baseURL?: string } } })?.axios?.defaults?.baseURL;
+      const apiBasePath =
+        typeof rawBaseUrl === 'string' && rawBaseUrl.trim() ? rawBaseUrl.trim().replace(/\/+$/, '') : '/api';
+      const token = auth?.token || '';
       const params = new URLSearchParams({
         directoryId: String(currentDir.id),
         path,
@@ -160,7 +169,7 @@ export const FileBrowser: React.FC = () => {
       if (token) {
         params.set('token', token);
       }
-      return `/api/extStorage:download?${params.toString()}`;
+      return `${apiBasePath}/extStorage:download?${params.toString()}`;
     },
     [api, currentDir],
   );
@@ -171,13 +180,14 @@ export const FileBrowser: React.FC = () => {
         .filter((file) => file.type === 'file')
         .map((file) => ({
           ...file,
+          directoryId: currentDir?.id,
           filename: file.name,
           title: file.name,
           extname: getExtname(file.name),
           url: getFileUrl(file.path, true),
           downloadUrl: getFileUrl(file.path, false),
         })),
-    [filteredFiles, getFileUrl],
+    [currentDir?.id, filteredFiles, getFileUrl],
   );
 
   const openPreview = (file: FileItem) => {
@@ -718,7 +728,12 @@ export const FileBrowser: React.FC = () => {
             const isAudio = ['mp3', 'wav', 'oga', 'm4a'].includes(ext);
             const close = () => setPreviewOpen(false);
             // Keep native media controls; document previewers attach authentication and render Office/PDF/text.
-            const Previewer = !isVideo && !isAudio ? filePreviewTypes.getTypeByFile(previewFile)?.Previewer : null;
+            const Previewer = (
+              !isVideo && !isAudio
+                ? legacyFilePreviewTypes?.getTypeByFile?.(previewFile)?.Previewer ||
+                  modernFilePreviewTypes?.getTypeByFile?.(previewFile)?.Previewer
+                : null
+            ) as React.ComponentType<FilePreviewerProps> | null | undefined;
             if (Previewer) {
               return (
                 <Previewer
