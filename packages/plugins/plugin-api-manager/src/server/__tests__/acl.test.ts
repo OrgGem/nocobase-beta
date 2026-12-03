@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { MockServer } from '@nocobase/test';
 import {
@@ -128,5 +137,20 @@ describe('acl integration (apiManagerApiKeys -> role)', () => {
     expect(canRoleCallRoute(app, 'apim-live-role', 'live.route')).toBe(true);
     revokeRouteActionFromRole(acl, 'apim-live-role', 'live.route');
     expect(canRoleCallRoute(app, 'apim-live-role', 'live.route')).toBe(false);
+  });
+
+  it('lazily registers missing route snippets on peer HA nodes so newly created routes do not return 403 before PubSub arrives', () => {
+    const acl = app.acl;
+    const snippetMap = (acl as unknown as { snippetManager?: { snippets?: Map<string, unknown> } }).snippetManager
+      ?.snippets;
+    const freshRoute = 'ha.newly-created-route';
+    snippetMap?.delete(routeSnippetName(freshRoute));
+    expect(snippetMap?.has(routeSnippetName(freshRoute))).toBe(false);
+
+    const role = acl.define({ role: 'apim-ha-peer-role' });
+    role.snippets.add(routeSnippetName(freshRoute));
+
+    expect(canRoleCallRoute(app, 'apim-ha-peer-role', freshRoute)).toBe(true);
+    expect(snippetMap?.has(routeSnippetName(freshRoute))).toBe(true);
   });
 });

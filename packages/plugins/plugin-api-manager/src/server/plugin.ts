@@ -46,6 +46,21 @@ function toPlainRecord(value: unknown): Record<string, unknown> | null {
 }
 
 const SECRET_FIELDS = ['aesSecret', 'hmacSecret', 'jwtSecret'];
+export const ROUTE_ACL_SYNC_CHANNEL = 'apim.routes.acl-sync';
+
+interface HttpValidationError extends Error {
+  status: number;
+  statusCode: number;
+  logLevel: string;
+}
+
+function badRequestError(message: string): HttpValidationError {
+  const err = new Error(message) as HttpValidationError;
+  err.status = 400;
+  err.statusCode = 400;
+  err.logLevel = 'warn';
+  return err;
+}
 
 /**
  * inboundPath is appended to /api/apim/inbound/ to form the public URL, so it
@@ -54,14 +69,14 @@ const SECRET_FIELDS = ['aesSecret', 'hmacSecret', 'jwtSecret'];
  */
 function assertValidInboundPath(inboundPath: string): void {
   if (inboundPath.startsWith('/')) {
-    throw new Error('inboundPath must not start with "/"');
+    throw badRequestError('inboundPath must not start with "/"');
   }
   if (/[\s?#]/.test(inboundPath)) {
-    throw new Error('inboundPath must not contain whitespace, "?" or "#"');
+    throw badRequestError('inboundPath must not contain whitespace, "?" or "#"');
   }
   for (const segment of inboundPath.split('/')) {
     if (segment === '' || segment === '.' || segment === '..') {
-      throw new Error(`inboundPath "${inboundPath}" contains an invalid path segment`);
+      throw badRequestError(`inboundPath "${inboundPath}" contains an invalid path segment`);
     }
   }
 }
@@ -100,6 +115,7 @@ function stripKeyHash(body: unknown): unknown {
 
 export class PluginApiManagerServer extends Plugin {
   private pruneTimer?: NodeJS.Timeout;
+  private routeAclSyncSubscriber?: () => Promise<void>;
 
   async beforeLoad() {
     this.db.addMigrations({
@@ -116,11 +132,11 @@ export class PluginApiManagerServer extends Plugin {
       const routePartnerId =
         model.get('partnerId') == null || model.get('partnerId') === '' ? null : Number(model.get('partnerId'));
       if (routePartnerId == null || !Number.isFinite(routePartnerId) || routePartnerId <= 0) {
-        throw new Error('partnerId is required for a route');
+        throw badRequestError('partnerId is required for a route');
       }
       const name = String(model.get('name') ?? '');
       if (!ROUTE_NAME_PATTERN.test(name)) {
-        throw new Error('Route name may only contain letters, numbers, ".", "_" and "-"');
+        throw badRequestError('Route name may only contain letters, numbers, ".", "_" and "-"');
       }
 
       // Validate authMode: 'both' | 'api-key' | 'role'; anything else falls
@@ -130,7 +146,7 @@ export class PluginApiManagerServer extends Plugin {
 
       const targetUrl = model.get('targetUrl');
       if (targetUrl != null && targetUrl !== '' && !/^https?:\/\//i.test(String(targetUrl))) {
-        throw new Error('targetUrl must start with http:// or https://');
+        throw badRequestError('targetUrl must start with http:// or https://');
       }
 
       const retryCount = Number(model.get('retryCount'));
@@ -147,18 +163,18 @@ export class PluginApiManagerServer extends Plugin {
         .trim()
         .toUpperCase();
       if (direction === 'outbound' && rawMethod === 'ANY') {
-        throw new Error('Method ANY is only supported for inbound routes');
+        throw badRequestError('Method ANY is only supported for inbound routes');
       }
       const allowedMethods: readonly string[] = direction === 'inbound' ? INBOUND_HTTP_METHODS : HTTP_METHODS;
       if (!allowedMethods.includes(rawMethod)) {
-        throw new Error(`Unsupported HTTP method "${rawMethod}" for ${direction} route`);
+        throw badRequestError(`Unsupported HTTP method "${rawMethod}" for ${direction} route`);
       }
       model.set('method', rawMethod);
 
       if (direction === 'inbound') {
         const inboundPath = String(model.get('inboundPath') ?? '').trim();
         if (!inboundPath) {
-          throw new Error('inboundPath is required for inbound routes');
+          throw badRequestError('inboundPath is required for inbound routes');
         }
         assertValidInboundPath(inboundPath);
         model.set('inboundPath', inboundPath);
@@ -168,7 +184,7 @@ export class PluginApiManagerServer extends Plugin {
         const existingId = existing ? Number(existing.get('id')) : null;
         const currentId = model.get('id') == null ? null : Number(model.get('id'));
         if (existingId != null && existingId !== currentId) {
-          throw new Error(
+          throw badRequestError(
             `inboundPath "${inboundPath}" is already used by inbound route "${String(existing?.get('name'))}"`,
           );
         }
@@ -257,7 +273,7 @@ export class PluginApiManagerServer extends Plugin {
         const hasSecret = String(model.get('aesSecret') ?? '').trim() !== '';
         const hasKeyName = String(model.get('aesKeyName') ?? '').trim() !== '';
         if (!hasEnvVar && !hasSecret && !hasKeyName) {
-          throw new Error(
+          throw badRequestError(
             `${mode.toUpperCase()} routes require a shared secret: set aesKeyName, aesSecret, or aesSecretEnvVar`,
           );
         }
@@ -270,10 +286,10 @@ export class PluginApiManagerServer extends Plugin {
         const needsDecryptKey =
           (direction === 'inbound' && requestEncrypted) || (direction === 'outbound' && responseEncrypted);
         if (needsEncryptKey && !hasEncryptKey) {
-          throw new Error('PGP routes require pgpEncryptKeyName when encryption is enabled for that direction');
+          throw badRequestError('PGP routes require pgpEncryptKeyName when encryption is enabled for that direction');
         }
         if (needsDecryptKey && !hasDecryptKey) {
-          throw new Error('PGP routes require pgpDecryptKeyName when decryption is enabled for that direction');
+          throw badRequestError('PGP routes require pgpDecryptKeyName when decryption is enabled for that direction');
         }
       }
       if (mode === 'rsa-oaep') {
@@ -281,17 +297,17 @@ export class PluginApiManagerServer extends Plugin {
         const hasDecryptKey = String(model.get('rsaDecryptKeyName') ?? '').trim() !== '';
         if (direction === 'outbound') {
           if (requestEncrypted && !hasEncryptKey) {
-            throw new Error('RSA outbound routes require rsaEncryptKeyName when request encryption is enabled');
+            throw badRequestError('RSA outbound routes require rsaEncryptKeyName when request encryption is enabled');
           }
           if (responseEncrypted && !hasDecryptKey) {
-            throw new Error('RSA outbound routes require rsaDecryptKeyName when response decryption is enabled');
+            throw badRequestError('RSA outbound routes require rsaDecryptKeyName when response decryption is enabled');
           }
         } else {
           if (requestEncrypted && !hasDecryptKey) {
-            throw new Error('RSA inbound routes require rsaDecryptKeyName when request decryption is enabled');
+            throw badRequestError('RSA inbound routes require rsaDecryptKeyName when request decryption is enabled');
           }
           if (responseEncrypted && !hasEncryptKey) {
-            throw new Error('RSA inbound routes require rsaEncryptKeyName when response encryption is enabled');
+            throw badRequestError('RSA inbound routes require rsaEncryptKeyName when response encryption is enabled');
           }
         }
       }
@@ -303,27 +319,31 @@ export class PluginApiManagerServer extends Plugin {
         const needsDecryptKey =
           (direction === 'inbound' && requestEncrypted) || (direction === 'outbound' && responseEncrypted);
         if (needsEncryptKey && !hasEncryptKey) {
-          throw new Error(`${mode} routes require hybridEncryptKeyName when encryption is enabled for that direction`);
+          throw badRequestError(
+            `${mode} routes require hybridEncryptKeyName when encryption is enabled for that direction`,
+          );
         }
         if (needsDecryptKey && !hasDecryptKey) {
-          throw new Error(`${mode} routes require hybridDecryptKeyName when decryption is enabled for that direction`);
+          throw badRequestError(
+            `${mode} routes require hybridDecryptKeyName when decryption is enabled for that direction`,
+          );
         }
       }
       if (model.get('payloadSignEnabled')) {
         const hasSignKey = String(model.get('payloadSignKeyName') ?? '').trim() !== '';
         if (!hasSignKey) {
-          throw new Error('Sign-then-Encrypt routes require payloadSignKeyName');
+          throw badRequestError('Sign-then-Encrypt routes require payloadSignKeyName');
         }
       }
       if (model.get('mtlsEnabled')) {
         if (!/^https:\/\//i.test(String(model.get('targetUrl') ?? ''))) {
-          throw new Error('mTLS requires an https:// targetUrl');
+          throw badRequestError('mTLS requires an https:// targetUrl');
         }
         if (
           !String(model.get('mtlsClientCertPem') ?? '').trim() ||
           !String(model.get('mtlsClientKeyName') ?? '').trim()
         ) {
-          throw new Error('mTLS routes require both mtlsClientCertPem and mtlsClientKeyName');
+          throw badRequestError('mTLS routes require both mtlsClientCertPem and mtlsClientKeyName');
         }
       }
     });
@@ -448,14 +468,34 @@ export class PluginApiManagerServer extends Plugin {
         this.log.warn(`[api-manager] route ACL sync skipped: ${(error as Error).message ?? error}`);
       }
     };
+    const broadcastRouteAclSync = async () => {
+      try {
+        const pubSub = this.app.pubSubManager;
+        if (pubSub && (await pubSub.isConnected())) {
+          await pubSub.publish(ROUTE_ACL_SYNC_CHANNEL, { updatedAt: Date.now() });
+        }
+      } catch (error) {
+        this.log.warn(`[api-manager] route ACL PubSub broadcast failed: ${(error as Error).message ?? error}`);
+      }
+    };
+
+    this.routeAclSyncSubscriber = async () => {
+      await syncRouteAcl();
+    };
+    if (this.app.pubSubManager) {
+      await this.app.pubSubManager.subscribe(ROUTE_ACL_SYNC_CHANNEL, this.routeAclSyncSubscriber);
+    }
+
     this.app.on('afterStart', async () => {
       await syncRouteAcl();
     });
     this.db.on('apiRoutes.afterSave', async () => {
       await syncRouteAcl();
+      await broadcastRouteAclSync();
     });
     this.db.on('apiRoutes.afterDestroy', async () => {
       await syncRouteAcl();
+      await broadcastRouteAclSync();
     });
 
     this.app.on('afterStart', () => {
@@ -467,10 +507,14 @@ export class PluginApiManagerServer extends Plugin {
         PRUNE_INTERVAL_MS,
       );
     });
-    this.app.on('beforeStop', () => {
+    this.app.on('beforeStop', async () => {
       if (this.pruneTimer) {
         clearInterval(this.pruneTimer);
         this.pruneTimer = undefined;
+      }
+      if (this.routeAclSyncSubscriber && this.app.pubSubManager) {
+        await this.app.pubSubManager.unsubscribe(ROUTE_ACL_SYNC_CHANNEL, this.routeAclSyncSubscriber);
+        this.routeAclSyncSubscriber = undefined;
       }
     });
   }

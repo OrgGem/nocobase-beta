@@ -731,5 +731,21 @@ describe('gateway inbound', () => {
       expect(upstream.requests[postBefore].method).toBe('POST');
       expect(upstream.requests[postBefore].body.equals(plaintext)).toBe(true);
     });
+
+    it('records the matched route name, routeId, and partnerId in apiRequestLogs when rejecting 405 Method Not Allowed', async () => {
+      const res = await request.get(`${INBOUND_PREFIX}plain`).set('X-Debug-405', 'log-route-check');
+      expect(res.status).toBe(405);
+      expect(res.body?.error?.code).toBe('APIM_METHOD_NOT_ALLOWED');
+      const requestId = res.headers['x-request-id'];
+      expect(requestId).toBeTruthy();
+
+      const logRow = await app.db.getRepository('apiRequestLogs').findOne({ filter: { requestId } });
+      expect(logRow).toBeTruthy();
+      expect(logRow?.get('routeName')).toBe('in-plain');
+      expect(logRow?.get('routeId')).toBeTruthy();
+      expect(logRow?.get('partnerId')).toBeTruthy();
+      expect(logRow?.get('status')).toBe('rejected');
+      expect(logRow?.get('httpStatus')).toBe(405);
+    });
   });
 });

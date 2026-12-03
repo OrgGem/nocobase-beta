@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { randomBytes } from 'crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { MockServer } from '@nocobase/test';
 import { APIM_ACL } from '../../constants';
+import { ROUTE_ACL_SYNC_CHANNEL } from '../plugin';
 import { createTestApp, createTestRoute, createRsaKeyFixture, loginAgent } from './helpers';
 
 function unwrap(res: { body: unknown }): Record<string, unknown> {
@@ -395,5 +396,50 @@ describe('plugin-api-manager (smoke)', () => {
         targetUrl: 'http://127.0.0.1:9/echo',
       }),
     ).rejects.toThrow(/Unsupported HTTP method/);
+  });
+
+  it('returns HTTP 400 (not 500) over REST API when creating an outbound route with method ANY', async () => {
+    const partner = await app.db.getRepository('apiPartners').create({
+      values: { code: 'http400-partner', name: 'HTTP 400 Partner', enabled: true },
+    });
+    const res = await agent.resource('apiRoutes').create({
+      values: {
+        name: 'smoke-http-400-any',
+        direction: 'outbound',
+        method: 'ANY',
+        targetUrl: 'http://127.0.0.1:9/echo',
+        partnerId: partner.get('id'),
+        encryptionMode: 'none',
+      },
+    });
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(res.body)).toContain('Method ANY is only supported for inbound routes');
+  });
+
+  it('publishes route ACL sync event over pubSubManager when routes are saved or destroyed', async () => {
+    const publishSpy = vi.spyOn(app.pubSubManager, 'publish').mockResolvedValue(undefined);
+    const connectedSpy = vi.spyOn(app.pubSubManager, 'isConnected').mockResolvedValue(true);
+    try {
+      const route = await createTestRoute(app, {
+        name: 'smoke-pubsub-sync',
+        direction: 'inbound',
+        inboundPath: 'pubsub-sync-path',
+        method: 'POST',
+        targetUrl: 'http://127.0.0.1:9/echo',
+      });
+      expect(publishSpy).toHaveBeenCalledWith(
+        ROUTE_ACL_SYNC_CHANNEL,
+        expect.objectContaining({ updatedAt: expect.any(Number) }),
+      );
+      publishSpy.mockClear();
+      await app.db.getRepository('apiRoutes').destroy({ filterByTk: route.get('id') });
+      expect(publishSpy).toHaveBeenCalledWith(
+        ROUTE_ACL_SYNC_CHANNEL,
+        expect.objectContaining({ updatedAt: expect.any(Number) }),
+      );
+    } finally {
+      publishSpy.mockRestore();
+      connectedSpy.mockRestore();
+    }
   });
 });

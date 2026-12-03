@@ -382,6 +382,9 @@ export function createApimRouter(app: Application, state?: ApimRuntimeState): Mi
       }
       ctx.body = finalBody;
     } catch (error) {
+      if (!route && error instanceof ApimError && error.route) {
+        route = error.route;
+      }
       const apimError = toApimError(error);
       if (
         circuitKey &&

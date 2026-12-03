@@ -49,12 +49,18 @@ describe('route-resolver resolveGatewayRoute', () => {
     expect(route.get('name')).toBe('in-orders');
   });
 
-  it('throws a 405 ApimError with APIM_METHOD_NOT_ALLOWED on method mismatch', async () => {
-    await expect(resolveGatewayRoute(app.db, 'inbound', 'orders', 'GET')).rejects.toMatchObject({
-      name: 'ApimError',
-      httpStatus: 405,
-      code: 'APIM_METHOD_NOT_ALLOWED',
-    });
+  it('throws a 405 ApimError with APIM_METHOD_NOT_ALLOWED and matched route attached on method mismatch', async () => {
+    let caught: unknown;
+    try {
+      await resolveGatewayRoute(app.db, 'inbound', 'orders', 'GET');
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ApimError);
+    const apimErr = caught as ApimError;
+    expect(apimErr.httpStatus).toBe(405);
+    expect(apimErr.code).toBe('APIM_METHOD_NOT_ALLOWED');
+    expect(apimErr.route?.get('name')).toBe('in-orders');
   });
 
   it('throws a 404 ApimError with APIM_ROUTE_NOT_FOUND for unknown paths', async () => {

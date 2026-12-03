@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Application } from '@nocobase/server';
 import { ACL } from '@nocobase/acl';
 
@@ -48,6 +57,13 @@ export const APIM_ROUTES_ALL_SNIPPET = 'pm.plugin-api-manager.routes';
  */
 export function canRoleCallRoute(app: Application, roleName: string, routeName: string): boolean {
   const acl = app.acl as ACL;
+  // Lazy registration guard: in multi-node HA, an active route resolved from DB may not have had its per-route snippet
+  // registered on a peer node yet if the request arrives before the PubSub sync event.
+  const snippetMap = (acl as unknown as { snippetManager?: { snippets?: Map<string, unknown> } }).snippetManager
+    ?.snippets;
+  if (routeName && snippetMap && !snippetMap.has(routeSnippetName(routeName))) {
+    registerRouteSnippets(acl, [routeName]);
+  }
   return Boolean(
     acl.can({
       role: roleName,

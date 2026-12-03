@@ -35,7 +35,7 @@ export async function resolveGatewayRoute(
   const incomingMethod = method.toUpperCase();
   const methodAllowed = (direction === 'inbound' && routeMethod === 'ANY') || routeMethod === incomingMethod;
   if (!methodAllowed) {
-    throw new ApimError(ERROR_CODES.METHOD_NOT_ALLOWED, 'Method not allowed for this route', 405);
+    throw new ApimError(ERROR_CODES.METHOD_NOT_ALLOWED, 'Method not allowed for this route', 405, route);
   }
   return route;
 }
