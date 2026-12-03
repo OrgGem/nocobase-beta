@@ -1,4 +1,22 @@
 /**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
  * Docker Adapter — MVP implementation
  *
  * Uses dockerode to communicate with the Docker daemon via unix socket.
@@ -25,6 +43,11 @@ function getDockerode() {
 
 const LABEL_STACK = 'orchestrator.stack';
 const LABEL_MANAGED = 'orchestrator.managed';
+
+// The app container mounts the Docker socket to manage workers; a worker or sandbox inheriting it would get root on the host.
+export function inheritableBinds(binds: string[]): string[] {
+  return binds.filter((bind) => !bind.includes('docker.sock'));
+}
 
 export class DockerAdapter implements IOrchestratorAdapter {
   readonly name = 'docker';
@@ -148,7 +171,7 @@ export class DockerAdapter implements IOrchestratorAdapter {
         }
         // Inherit Volumes (Binds)
         if (myInfo?.HostConfig?.Binds) {
-          const inheritedBinds = myInfo.HostConfig.Binds as string[];
+          const inheritedBinds = inheritableBinds(myInfo.HostConfig.Binds as string[]);
           targetVolumes = Array.from(new Set([...inheritedBinds, ...targetVolumes]));
         }
       } catch (e: any) {

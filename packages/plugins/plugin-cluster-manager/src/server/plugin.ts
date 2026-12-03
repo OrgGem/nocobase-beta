@@ -41,6 +41,23 @@ import { healthActions } from './actions/health';
 import { createIdempotencyMiddleware } from './middlewares/idempotencyMiddleware';
 import { workerTemplateVariableActions } from './actions/worker-template-variables';
 import { WORKER_TEMPLATE_DEFAULTS } from './orchestrator/worker-template';
+import {
+  executeLocalHotReload,
+  globalPluginSnapshotStore,
+  HOT_RELOAD_PUBSUB_CHANNEL,
+  installHotReloadListenerTracking,
+  isRecord,
+  recordNodeHotReloadAck,
+  type HotReloadPubSubCommand,
+} from './services/plugin-hot-reload';
+
+let restartInProgress = false;
+let lastHandledRestartId = '';
+
+function onReinitializable(app: unknown, eventName: string, listener: (...args: unknown[]) => unknown): void {
+  (listener as unknown as Record<string, unknown>)._reinitializable = true;
+  (app as { on: (ev: string, fn: (...a: unknown[]) => unknown) => void }).on(eventName, listener);
+}
 
 export class PluginClusterManagerServer extends Plugin {
   public nodeRegistry: RedisNodeRegistry;
@@ -77,6 +94,12 @@ export class PluginClusterManagerServer extends Plugin {
   }
 
   async beforeLoad() {
+    installHotReloadListenerTracking(this.app);
+    // Core skips workerIdAllocator.getWorkerId() on soft-restart when _instanceId is already set, after disposeServices() released the lease.
+    if (this.workerIdAllocator && !this.workerIdAllocator.getStatus().healthy) {
+      const workerId = await this.workerIdAllocator.getWorkerId();
+      this.app.setInstanceId(workerId);
+    }
     await this.db.import({ directory: path.resolve(__dirname, 'collections') });
   }
 
@@ -98,8 +121,12 @@ export class PluginClusterManagerServer extends Plugin {
 
     this.nodeRegistry = new RedisNodeRegistry(this.app);
 
-    (this.app as any).on('afterStart', () => {
+    onReinitializable(this.app, 'afterStart', () => {
       this.nodeRegistry?.start();
+      globalPluginSnapshotStore.captureAllEnabled(this.app).catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.app.logger.warn(`[ClusterManager] Failed to capture initial plugin snapshots: ${msg}`);
+      });
 
       // Automatically install packages on boot for worker / sandbox nodes
       const isWorker =
@@ -162,7 +189,7 @@ export class PluginClusterManagerServer extends Plugin {
       }
     });
 
-    (this.app as any).on('beforeStop', () => {
+    onReinitializable(this.app, 'beforeStop', () => {
       this.nodeRegistry?.stop();
     });
 
@@ -273,40 +300,90 @@ export class PluginClusterManagerServer extends Plugin {
         }
       });
 
-      pubSub.subscribe('cluster-manager:restart', (msg: string) => {
+      pubSub.subscribe(HOT_RELOAD_PUBSUB_CHANNEL, async (msg: string) => {
         try {
-          let target = msg;
+          const raw: unknown = typeof msg === 'string' ? JSON.parse(msg) : msg;
+          if (!isRecord(raw)) {
+            return;
+          }
+          const cmd = raw as unknown as HotReloadPubSubCommand;
+          const localId = getLocalNodeId(this.app);
+          if (!cmd.requestId || !cmd.name || !cmd.packageName || cmd.coordinatorNodeId === localId) {
+            return;
+          }
+          const ack = await executeLocalHotReload(this.app, {
+            name: cmd.name,
+            packageName: cmd.packageName,
+            resolvedTier: cmd.resolvedTier,
+          });
+          await recordNodeHotReloadAck(this.app, cmd.requestId, ack);
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.app.logger.error(`[ClusterManager] Error handling plugin hot-reload message: ${message}`);
+        }
+      });
+
+      pubSub.subscribe('cluster-manager:restart', (msg: unknown) => {
+        try {
+          let target = '';
           let mode = 'hard';
           let targetNodeId = '';
+          let restartId = '';
 
-          if (msg.startsWith('{')) {
-            const parsed = JSON.parse(msg);
-            target = parsed.hostname || parsed.target || '';
-            targetNodeId = parsed.targetNodeId || '';
-            mode = parsed.mode || 'hard';
+          if (isRecord(msg)) {
+            target = String(msg.hostname || msg.target || '');
+            targetNodeId = String(msg.targetNodeId || '');
+            mode = String(msg.mode || 'hard');
+            restartId = String(msg.restartId || '');
+          } else if (typeof msg === 'string') {
+            if (msg.startsWith('{')) {
+              const parsed = JSON.parse(msg) as Record<string, unknown>;
+              target = String(parsed.hostname || parsed.target || '');
+              targetNodeId = String(parsed.targetNodeId || '');
+              mode = String(parsed.mode || 'hard');
+              restartId = String(parsed.restartId || '');
+            } else {
+              target = msg;
+            }
           }
 
           const myNodeId = getLocalNodeId(this.app);
           const shouldRestart = targetNodeId ? targetNodeId === myNodeId : target === os.hostname() || target === '*';
           if (shouldRestart) {
+            if (restartInProgress || (restartId && restartId === lastHandledRestartId)) {
+              return;
+            }
+            restartInProgress = true;
+            if (restartId) {
+              lastHandledRestartId = restartId;
+            }
             this.app.logger.warn(`[ClusterManager] Received ${mode} restart command for node ${os.hostname()}...`);
-            setTimeout(async () => {
-              try {
-                if (mode === 'soft') {
-                  this.app.logger.warn(`[ClusterManager] Triggering NocoBase Soft Restart...`);
-                  await this.app.restart();
-                } else {
-                  this.app.logger.warn(`[ClusterManager] Shutting down Node.js process for Hard Restart...`);
-                  await this.app.stop();
-                  process.exit(1);
+            const timer = setTimeout(() => {
+              const runRestart = async () => {
+                try {
+                  if (mode === 'soft') {
+                    this.app.logger.warn(`[ClusterManager] Triggering NocoBase Soft Restart...`);
+                    await this.app.restart();
+                  } else {
+                    this.app.logger.warn(`[ClusterManager] Shutting down Node.js process for Hard Restart...`);
+                    const forceExit = setTimeout(() => process.exit(1), 15_000);
+                    forceExit.unref?.();
+                    await this.app.stop();
+                    process.exit(1);
+                  }
+                } catch (err: unknown) {
+                  const reason = err instanceof Error ? err.message : String(err);
+                  this.app.logger.error(`[ClusterManager] ${mode} restart failed on ${os.hostname()}: ${reason}`);
+                } finally {
+                  restartInProgress = false;
                 }
-              } catch (e: any) {
-                // ignore
-              }
-            }, 1000); // 1-second delay so HTTP API can gracefully respond first
+              };
+              runRestart().catch(() => {});
+            }, 1000);
+            timer.unref?.();
           }
-        } catch (err) {
-          this.app.logger.error(`[ClusterManager] Parse error for restart message: ${msg}`);
+        } catch {
+          this.app.logger.error(`[ClusterManager] Parse error for restart message`);
         }
       });
     }
@@ -419,8 +496,10 @@ export class PluginClusterManagerServer extends Plugin {
     // Register DB hooks for invalidating cache versions
     registerCacheHooks(this.app);
 
+    // Must run after auth + ACL: keys are scoped by currentUser, and a replayed response skips next().
     this.app.resourcer.use(createIdempotencyMiddleware(this.app), {
       tag: 'clusterManagerIdempotency',
+      after: 'acl',
     });
 
     // Admin-only access
@@ -465,7 +544,7 @@ export class PluginClusterManagerServer extends Plugin {
       return;
     }
 
-    const adapter = new RedisPubSubAdapter(url, this.app.logger);
+    const adapter = new RedisPubSubAdapter(url, this.app.logger, this.app);
     this.app.pubSubManager.setAdapter(adapter);
     this.app.logger.info('[cluster-manager] Redis PubSub adapter registered');
   }
@@ -578,13 +657,13 @@ export class PluginClusterManagerServer extends Plugin {
     });
     await this.leaderElection.init();
 
-    (this.app as any).on('afterStart', async () => {
+    onReinitializable(this.app, 'afterStart', async () => {
       if (this.leaderElection) {
         await this.leaderElection.tryBecomeLeader();
       }
     });
 
-    (this.app as any).on('beforeStop', async () => {
+    onReinitializable(this.app, 'beforeStop', async () => {
       if (this.leaderElection) {
         await this.leaderElection.release();
       }

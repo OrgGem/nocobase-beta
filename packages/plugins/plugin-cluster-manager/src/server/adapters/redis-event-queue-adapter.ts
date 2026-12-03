@@ -1,8 +1,27 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Application, IEventQueueAdapter, QueueEventOptions, QueueMessageOptions } from '@nocobase/server';
 import { createClient } from 'redis';
 import { randomUUID } from 'crypto';
 import { workerModeServesProcess } from '../../shared/worker-processes';
 import { getLocalNodeId } from '../utils/node';
+import type { ConsumerState } from '../../shared/queue-coverage';
 
 const DEFAULT_INTERVAL_MS = 250;
 const DEFAULT_CONCURRENCY = 1;
@@ -38,11 +57,15 @@ function createTimeoutSignal(timeout: number): AbortSignal {
 
 export class RedisEventQueueAdapter implements IEventQueueAdapter {
   private readonly client: RedisClient;
+  // XREADGROUP BLOCK holds its connection for up to READ_BLOCK_MS, and node-redis queues every other command behind
+  // it, so each channel reads on its own connection and the shared client stays free for XADD/XACK/XCLAIM.
+  private readonly readers = new Map<string, RedisClient>();
   private readonly events = new Map<string, QueueEventOptions>();
   private readonly consuming = new Map<string, Promise<void>>();
   private readonly processing = new Map<string, Set<Promise<void>>>();
   private readonly initializedStreams = new Set<string>();
   private readonly consumerBackoff = new Map<string, number>();
+  private readonly lastReadAt = new Map<string, number>();
   private readonly consumerName: string;
   private connected = false;
 
@@ -64,8 +87,23 @@ export class RedisEventQueueAdapter implements IEventQueueAdapter {
     return this.connected && this.client.isReady;
   }
 
+  getConsumerState(channel: string): ConsumerState {
+    if (!this.isConnected()) return 'unverified';
+    const event = this.events.get(channel);
+    if (!event || !workerModeServesProcess(process.env.WORKER_MODE, channel)) return 'stopped';
+    if (this.processing.get(channel)?.size) return 'receiving';
+    const freshness = Math.max(10_000, 2 * ((event.interval || DEFAULT_INTERVAL_MS) + READ_BLOCK_MS));
+    const read = this.lastReadAt.get(channel);
+    return this.consuming.has(channel) && read !== undefined && Date.now() - read <= freshness
+      ? 'receiving'
+      : 'unverified';
+  }
+
   async connect(): Promise<void> {
     if (this.connected) return;
+    // Core's app.init() during reload leaves an orphaned EventQueue listener on afterStart; skip if superseded.
+    const activeAdapter = (this.options.app.eventQueue as unknown as { adapter?: unknown } | undefined)?.adapter;
+    if (activeAdapter && activeAdapter !== this) return;
     if (!this.client.isOpen) await this.client.connect();
     this.connected = true;
     for (const channel of this.events.keys()) this.startConsumer(channel);
@@ -74,10 +112,15 @@ export class RedisEventQueueAdapter implements IEventQueueAdapter {
 
   async close(): Promise<void> {
     this.connected = false;
+    this.lastReadAt.clear();
     await Promise.allSettled(Array.from(this.consuming.values()));
     const processing = Array.from(this.processing.values()).flatMap((items) => Array.from(items));
     await Promise.allSettled(processing);
-    if (this.client.isOpen) await this.client.quit().catch(() => this.client.destroy());
+    const clients = [this.client, ...this.readers.values()];
+    this.readers.clear();
+    await Promise.allSettled(
+      clients.filter((client) => client.isOpen).map((client) => client.quit().catch(() => client.destroy())),
+    );
     this.options.app.logger.info('[RedisEventQueueAdapter] Closed');
   }
 
@@ -88,6 +131,7 @@ export class RedisEventQueueAdapter implements IEventQueueAdapter {
 
   unsubscribe(channel: string): void {
     this.events.delete(channel);
+    this.lastReadAt.delete(channel);
   }
 
   async publish(channel: string, content: unknown, options: QueueMessageOptions = {}): Promise<void> {
@@ -136,7 +180,11 @@ export class RedisEventQueueAdapter implements IEventQueueAdapter {
       })
       .finally(() => {
         this.consuming.delete(channel);
-        if (this.connected && this.events.has(channel)) {
+        this.lastReadAt.delete(channel);
+        if (!this.events.has(channel)) {
+          // Unsubscribed (e.g. plugin hot-reload): the loop has finished its last read, so the reader can go.
+          this.closeReader(channel);
+        } else if (this.connected) {
           // Back off restarts so a persistent error cannot hot-loop against Redis.
           const attempts = (this.consumerBackoff.get(channel) || 0) + 1;
           this.consumerBackoff.set(channel, attempts);
@@ -167,6 +215,7 @@ export class RedisEventQueueAdapter implements IEventQueueAdapter {
 
       const reclaimed = await this.claimStale(channel, available);
       const entries = reclaimed.length ? reclaimed : await this.readNew(channel, available);
+      if (this.connected && this.events.get(channel) === event) this.lastReadAt.set(channel, Date.now());
       // A successful read cycle proves the stream/group is healthy again.
       this.consumerBackoff.delete(channel);
       if (entries.length === 0) {
@@ -194,8 +243,41 @@ export class RedisEventQueueAdapter implements IEventQueueAdapter {
     return workerModeServesProcess(process.env.WORKER_MODE, channel) && event.idle();
   }
 
+  private async getReader(channel: string): Promise<RedisClient> {
+    let reader = this.readers.get(channel);
+    if (!reader) {
+      reader = createClient({ url: this.options.url });
+      reader.on('error', (error) => {
+        this.options.app.logger.error(`[RedisEventQueueAdapter] Redis reader error for ${channel}: ${error.message}`);
+      });
+      this.readers.set(channel, reader);
+    }
+    if (!reader.isOpen) {
+      try {
+        await reader.connect();
+      } catch (error) {
+        // Drop the failed client so the backoff restart starts from a clean connection.
+        this.closeReader(channel);
+        throw error;
+      }
+    }
+    return reader;
+  }
+
+  private closeReader(channel: string): void {
+    const reader = this.readers.get(channel);
+    if (!reader) return;
+    this.readers.delete(channel);
+    // node-redis destroy() throws on a client that is not open, so only open clients need shutting down.
+    if (!reader.isOpen) return;
+    reader.quit().catch(() => {
+      if (reader.isOpen) reader.destroy();
+    });
+  }
+
   private async readNew(channel: string, count: number): Promise<StreamEntry[]> {
-    const response = await this.client.sendCommand([
+    const reader = await this.getReader(channel);
+    const response = await reader.sendCommand([
       'XREADGROUP',
       'GROUP',
       CONSUMER_GROUP,

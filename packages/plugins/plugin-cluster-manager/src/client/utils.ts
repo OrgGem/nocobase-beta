@@ -1,3 +1,21 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { useCallback } from 'react';
 import { useApp } from '@nocobase/client-v2';
 
@@ -8,7 +26,10 @@ const namespace = 'cluster-manager';
  */
 export function useT() {
   const app = useApp();
-  return useCallback((key: string) => app.i18n.t(key, { ns: namespace }), [app.i18n]);
+  return useCallback(
+    (key: string, options?: Record<string, unknown>) => app.i18n.t(key, { ns: namespace, ...options }),
+    [app.i18n],
+  );
 }
 
 /**

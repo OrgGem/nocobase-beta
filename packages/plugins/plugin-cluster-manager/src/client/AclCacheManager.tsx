@@ -1,3 +1,21 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useEffect, useState, useCallback } from 'react';
 import { Card, Row, Col, Statistic, Table, Tag, Button, Space, Popconfirm, message, Typography, Select } from 'antd';
 import {
@@ -76,7 +94,7 @@ export function AclCacheManager() {
   const handleClearAll = async () => {
     try {
       const res = await api.request({ url: 'clusterManagerAclCache:clear', method: 'post' });
-      message.success(t('Cleared {count} cache entries').replace('{count}', String(res.data?.deletedCount || 0)));
+      message.success(t('Cleared {count} cache entries').replace('{count}', String(res.data?.data?.deletedCount || 0)));
       fetchAll();
     } catch {
       message.error(t('Failed to clear cache'));
@@ -102,7 +120,7 @@ export function AclCacheManager() {
       });
       message.success(
         t('Cleared {count} entries for role "{role}"')
-          .replace('{count}', String(res.data?.deletedCount || 0))
+          .replace('{count}', String(res.data?.data?.deletedCount || 0))
           .replace('{role}', roleName),
       );
       fetchAll();

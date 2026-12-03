@@ -1,3 +1,21 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Context } from '@nocobase/actions';
 import { randomUUID } from 'crypto';
 import type { PluginClusterManagerServer } from '../plugin';
@@ -74,11 +92,22 @@ export const healthActions = {
       if (!allocator.adapter) throw new Error('Redis Worker ID allocator is not configured');
     });
 
+    // Core retains maintainingMessage after command_end; the command state is the maintenance authority.
+    const command = ctx.app.getMaintaining();
+    const maintaining =
+      command && (command.status !== 'command_end' || command.error)
+        ? ctx.app.maintainingMessage || command.status
+        : null;
+    checks.application = await runCheck(async () => {
+      if (maintaining) throw new Error('Application is in maintenance');
+      if (ctx.app.stopped || !(await ctx.app.isStarted())) throw new Error('Application is not started');
+    });
+
     const failed = Object.entries(checks)
       .filter(([, result]) => result.status === 'error')
       .map(([name]) => name);
-    const ready = failed.length === 0 && !ctx.app.maintainingMessage;
-    if (!ready) ctx.status = 503;
+    const ready = failed.length === 0;
+    ctx.status = ready ? 200 : 503;
 
     // This endpoint is public (load balancers and docker healthchecks call it
     // without a session). Raw check errors can expose internal topology
@@ -87,7 +116,7 @@ export const healthActions = {
     const includeDetails = Boolean(ctx.state?.currentUser);
     ctx.body = {
       status: ready ? 'ready' : 'not-ready',
-      maintaining: ctx.app.maintainingMessage || null,
+      maintaining,
       failed,
       timestamp: new Date().toISOString(),
       ...(includeDetails

@@ -238,6 +238,18 @@ function readClusterListPayload(response: any) {
   return { rows: [], meta: {} };
 }
 
+interface RollingRestartJobView {
+  restartId?: string;
+  status?: 'idle' | 'running' | 'completed' | 'failed';
+  mode?: 'soft' | 'hard';
+  role?: string;
+  totalTargets?: number;
+  completedCount?: number;
+  currentNode?: { id: string; name?: string; hostname?: string; role: string } | null;
+  published?: Array<Record<string, unknown>>;
+  error?: string;
+}
+
 export function ClusterNodes() {
   const t = useT();
   const api = useApp().apiClient;
@@ -254,6 +266,7 @@ export function ClusterNodes() {
   const [rollingMode, setRollingMode] = useState<'soft' | 'hard'>('soft');
   const [rollingDelayMs, setRollingDelayMs] = useState(5000);
   const [rolling, setRolling] = useState(false);
+  const [rollingJob, setRollingJob] = useState<RollingRestartJobView | null>(null);
 
   const fetchData = useCallback(async () => {
     setLoading(true);
@@ -287,6 +300,16 @@ export function ClusterNodes() {
         data: { hostname, mode },
       });
       const payload = res?.data?.data || res?.data;
+      if (payload?.status === 'running' && payload?.restartId) {
+        setRollingJob({
+          restartId: payload.restartId,
+          status: 'running',
+          mode: payload.mode || mode,
+          role: payload.role || 'app',
+          totalTargets: payload.totalTargets || 0,
+          completedCount: 0,
+        });
+      }
       if (payload?.singleNodeWarning && payload?.warning) {
         message.warning(payload.warning);
       } else {
@@ -316,11 +339,27 @@ export function ClusterNodes() {
           delayMs: rollingDelayMs,
         },
       });
-      const count = res?.data?.data?.published?.length || 0;
-      message.success(t('Rolling restart dispatched for {count} node(s)').replace('{count}', String(count)));
-      setTimeout(fetchData, 3000);
-    } catch (err: any) {
-      message.error(err?.response?.data?.errors?.[0]?.message || t('Failed to dispatch rolling restart'));
+      const payload = res?.data?.data || res?.data;
+      if (payload?.status === 'running' && payload?.restartId) {
+        const count = payload.totalTargets || 0;
+        setRollingJob({
+          restartId: payload.restartId,
+          status: 'running',
+          mode: payload.mode || rollingMode,
+          role: payload.role || rollingRole,
+          totalTargets: count,
+          completedCount: 0,
+        });
+        message.success(t('Rolling restart dispatched for {count} node(s)').replace('{count}', String(count)));
+      } else {
+        const count = payload?.published?.length || 0;
+        message.success(t('Rolling restart dispatched for {count} node(s)').replace('{count}', String(count)));
+        setTimeout(fetchData, 3000);
+      }
+    } catch (err: unknown) {
+      const apiErr = (err as { response?: { data?: { errors?: Array<{ message?: string }> } } })?.response?.data
+        ?.errors?.[0]?.message;
+      message.error(apiErr || t('Failed to dispatch rolling restart'));
     } finally {
       setRolling(false);
     }
@@ -328,7 +367,44 @@ export function ClusterNodes() {
 
   useEffect(() => {
     fetchData();
-  }, [fetchData]);
+    api
+      .request({ url: 'clusterManagerCluster:rollingRestartStatus' })
+      .then((res) => {
+        const job = (res?.data?.data || res?.data) as RollingRestartJobView | undefined;
+        if (job?.status === 'running') {
+          setRollingJob(job);
+        }
+      })
+      .catch(() => {});
+  }, [api, fetchData]);
+
+  useEffect(() => {
+    if (rollingJob?.status !== 'running' || !rollingJob.restartId) return;
+    const restartId = rollingJob.restartId;
+    const timer = setInterval(() => {
+      api
+        .request({ url: 'clusterManagerCluster:rollingRestartStatus', params: { restartId } })
+        .then((res) => {
+          const nextJob = (res?.data?.data || res?.data) as RollingRestartJobView | undefined;
+          if (!nextJob || !nextJob.status || nextJob.status === 'idle') return;
+          setRollingJob(nextJob);
+          if (nextJob.status === 'completed') {
+            const doneCount = nextJob.completedCount ?? nextJob.published?.length ?? 0;
+            message.success(
+              t('Rolling restart completed ({completed}/{total})')
+                .replace('{completed}', String(doneCount))
+                .replace('{total}', String(nextJob.totalTargets ?? doneCount)),
+            );
+            fetchData();
+          } else if (nextJob.status === 'failed') {
+            message.error(nextJob.error || t('Failed to dispatch rolling restart'));
+            fetchData();
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [api, fetchData, rollingJob?.restartId, rollingJob?.status, t]);
 
   useEffect(() => {
     if (!autoRefresh) return;
@@ -372,7 +448,7 @@ export function ClusterNodes() {
       render: (mode: string, record: any) => {
         const role = getNodeRole(record);
         if (role === 'sandbox') {
-          return <Tag color="purple">{t('SANDBOX')}</Tag>;
+          return <Tag color="purple">{t('Legacy sandbox node')}</Tag>;
         }
         if (role === 'app' && (isWorkerOnlyMode(mode) || !mode || mode === 'main')) {
           return (
@@ -542,8 +618,10 @@ export function ClusterNodes() {
               options={[
                 { value: 'worker', label: t('Worker nodes only') },
                 { value: 'app', label: t('App nodes only') },
-                { value: 'sandbox', label: t('Sandbox nodes only') },
                 { value: 'all', label: t('All nodes') },
+                ...(rollingRole === 'sandbox' || environments.some((node) => getNodeRole(node) === 'sandbox')
+                  ? [{ label: t('Compatibility'), options: [{ value: 'sandbox', label: t('Sandbox nodes only') }] }]
+                  : []),
               ]}
             />
             <Select
@@ -571,11 +649,38 @@ export function ClusterNodes() {
               okText={t('Start')}
               cancelText={t('Cancel')}
             >
-              <Button icon={<ReloadOutlined />} loading={rolling}>
+              <Button icon={<ReloadOutlined />} loading={rolling || rollingJob?.status === 'running'}>
                 {t('Rolling Restart')}
               </Button>
             </Popconfirm>
           </Space>
+          {rollingJob && rollingJob.status && rollingJob.status !== 'idle' && (
+            <Alert
+              style={{ marginTop: 12 }}
+              showIcon
+              closable={rollingJob.status !== 'running'}
+              onClose={() => setRollingJob(null)}
+              type={rollingJob.status === 'running' ? 'info' : rollingJob.status === 'completed' ? 'success' : 'error'}
+              message={
+                rollingJob.status === 'running'
+                  ? t('Rolling restart in progress ({completed}/{total})')
+                      .replace('{completed}', String(rollingJob.completedCount ?? 0))
+                      .replace('{total}', String(rollingJob.totalTargets ?? 0))
+                  : rollingJob.status === 'completed'
+                    ? t('Rolling restart completed ({completed}/{total})')
+                        .replace('{completed}', String(rollingJob.completedCount ?? 0))
+                        .replace('{total}', String(rollingJob.totalTargets ?? 0))
+                    : t('Rolling restart failed')
+              }
+              description={
+                rollingJob.status === 'running' && rollingJob.currentNode
+                  ? `${t('Current node')}: ${
+                      rollingJob.currentNode.name || rollingJob.currentNode.hostname || rollingJob.currentNode.id
+                    }`
+                  : rollingJob.error
+              }
+            />
+          )}
         </Card>
 
         {/* Health checks */}

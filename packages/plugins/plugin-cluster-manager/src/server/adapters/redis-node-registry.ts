@@ -1,7 +1,73 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import os from 'os';
 import { randomUUID } from 'crypto';
 import { scanKeys, getRedisClient, isClusterRedisConfigured } from '../utils/redis';
 import { getLocalNodeId } from '../utils/node';
+
+const VIRTUAL_IFACE_RE = /^(docker|br-|veth|cni|flannel|cali|kube-ipvs|lo)/i;
+
+// Kubernetes Deployment pods have non-DNS hostnames unless fronted by a Headless Service, so advertise the routable
+// Pod/container IP by default while letting CLUSTER_MANAGER_NODE_URL override it explicitly.
+export function resolveDefaultProbeUrl(
+  port: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces(),
+): string | null {
+  const configured = env.CLUSTER_MANAGER_NODE_URL?.trim();
+  if (configured) {
+    return configured;
+  }
+
+  const portNum = Number(port);
+  if (!Number.isInteger(portNum) || portNum <= 0) {
+    return null;
+  }
+
+  const podIp = env.POD_IP?.trim();
+  if (podIp) {
+    return `http://${podIp.includes(':') ? `[${podIp}]` : podIp}:${portNum}`;
+  }
+
+  const entries = Object.entries(interfaces).sort(([left], [right]) => {
+    const leftVirtual = VIRTUAL_IFACE_RE.test(left) ? 1 : 0;
+    const rightVirtual = VIRTUAL_IFACE_RE.test(right) ? 1 : 0;
+    return leftVirtual - rightVirtual;
+  });
+
+  let ipv6Fallback: string | null = null;
+  for (const [, addrs] of entries) {
+    if (!addrs) continue;
+    for (const info of addrs) {
+      if (info.internal || !info.address) continue;
+      if (info.family === 'IPv4') {
+        return `http://${info.address}:${portNum}`;
+      }
+      if (info.family === 'IPv6' && !ipv6Fallback && !info.address.toLowerCase().startsWith('fe80:')) {
+        const cleanIpv6 = info.address.split('%')[0];
+        ipv6Fallback = `http://[${cleanIpv6}]:${portNum}`;
+      }
+    }
+  }
+
+  return ipv6Fallback;
+}
 
 export class RedisNodeRegistry {
   private timer: NodeJS.Timeout | null = null;
@@ -79,7 +145,7 @@ export class RedisNodeRegistry {
       isSandbox: process.env.SKILL_HUB_SANDBOX === 'true',
       pid: process.pid,
       url: process.env.APP_PUBLIC_URL || null,
-      probeUrl: process.env.CLUSTER_MANAGER_NODE_URL || null,
+      probeUrl: resolveDefaultProbeUrl(port),
       available: true,
       lastHeartbeatAt: Date.now(),
       status: 'online', // Implicitly online since it just reported
@@ -147,14 +213,15 @@ export class RedisNodeRegistry {
         for (const val of values) {
           if (val) {
             try {
-              nodes.push(JSON.parse(val));
+              const node = JSON.parse(val);
+              if (typeof node?.id === 'string' && node.id) nodes.push(node);
             } catch (e) {
               // bad JSON, ignore
             }
           }
         }
       }
-      this.lastReadError = null;
+      this.lastReadError = nodes.length === rawKeys.length ? null : 'Incomplete cluster node records';
       return nodes;
     } catch (err: any) {
       this.lastReadError = err.message;

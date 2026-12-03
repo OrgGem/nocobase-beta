@@ -1,3 +1,21 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -61,11 +79,17 @@ interface VariableFormValues {
   sort: number;
 }
 
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function getResponseData<T>(response: unknown): T | undefined {
-  if (!response || typeof response !== 'object') return undefined;
-  const data = (response as { data?: unknown }).data;
-  if (!data || typeof data !== 'object') return undefined;
-  return (data as { data?: T }).data;
+  if (!isObjectRecord(response)) return undefined;
+  let current: unknown = response.data;
+  while (isObjectRecord(current) && 'data' in current) {
+    current = current.data;
+  }
+  return current as T | undefined;
 }
 
 function getResponseArray<T>(response: unknown): T[] {
@@ -87,6 +111,7 @@ export default function WorkerTemplateVariables() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
   const [previewStackId, setPreviewStackId] = useState<number>();
   const [preview, setPreview] = useState<Record<string, string>>();
 
@@ -114,6 +139,7 @@ export default function WorkerTemplateVariables() {
 
   const openCreate = useCallback(
     (scope: TemplateScope) => {
+      setEditingId(null);
       form.resetFields();
       form.setFieldsValue({
         scope,
@@ -132,6 +158,8 @@ export default function WorkerTemplateVariables() {
 
   const openEdit = useCallback(
     (variable: WorkerTemplateVariable) => {
+      setEditingId(variable.id);
+      form.resetFields();
       form.setFieldsValue({
         ...variable,
         value: variable.secret ? '' : variable.value,
@@ -166,7 +194,12 @@ export default function WorkerTemplateVariables() {
   const remove = useCallback(
     async (variable: WorkerTemplateVariable) => {
       try {
-        await api.request({ url: 'workerTemplate:destroy', method: 'post', data: { id: variable.id } });
+        await api.request({
+          url: 'workerTemplate:destroy',
+          method: 'post',
+          params: { filterByTk: variable.id },
+          data: { id: variable.id },
+        });
         message.success(t('Worker template variable removed'));
         await load();
       } catch {
@@ -241,8 +274,10 @@ export default function WorkerTemplateVariables() {
     [openEdit, remove, t],
   );
 
-  const globalVariables = variables.filter((variable) => variable.scope === 'global');
-  const stackVariables = variables.filter((variable) => variable.scope === 'stack');
+  const currentVariables = variables.filter(({ key }) => key !== 'SKILL_HUB_SANDBOX');
+  const legacyVariables = variables.filter(({ key }) => key === 'SKILL_HUB_SANDBOX');
+  const globalVariables = currentVariables.filter((variable) => variable.scope === 'global');
+  const stackVariables = currentVariables.filter((variable) => variable.scope === 'stack');
 
   return (
     <Space direction="vertical" size="large" style={{ display: 'flex', padding: 24 }}>
@@ -316,6 +351,29 @@ export default function WorkerTemplateVariables() {
             ),
           },
           {
+            key: 'compatibility',
+            label: t('Compatibility'),
+            children: (
+              <Table
+                rowKey="id"
+                loading={loading}
+                pagination={false}
+                dataSource={legacyVariables}
+                columns={[
+                  ...columns.slice(0, 4),
+                  {
+                    title: t('Scope'),
+                    render: (_, variable) =>
+                      variable.scope === 'global'
+                        ? t('Global')
+                        : stacks.find((stack) => stack.id === variable.stackId)?.name || `#${variable.stackId}`,
+                  },
+                  columns[4],
+                ]}
+              />
+            ),
+          },
+          {
             key: 'preview',
             label: t('Resolved preview'),
             children: (
@@ -349,11 +407,11 @@ export default function WorkerTemplateVariables() {
       />
       <Modal
         open={modalOpen}
-        title={form.getFieldValue('id') ? t('Edit worker template variable') : t('Add worker template variable')}
+        title={editingId !== null ? t('Edit worker template variable') : t('Add worker template variable')}
         onCancel={() => setModalOpen(false)}
         onOk={save}
         confirmLoading={saving}
-        destroyOnClose
+        forceRender
       >
         <Form form={form} layout="vertical">
           <Form.Item name="id" hidden>

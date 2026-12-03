@@ -29,6 +29,30 @@ Monitor and operate NocoBase cluster nodes, async tasks, workflow executions, ev
 
 ## Two-node HA configuration
 
+### Shared AI Sandbox runner
+
+Skill Hub uses a native workflow. Enable Workflow, Agent Orchestrator and AI Sandbox on nodes that process
+`workflow:process`. Deploy the AI Sandbox runner separately and configure `AI_SANDBOX_RUNNER_URL` and
+`AI_SANDBOX_RUNNER_TOKEN` on the app and worker processes that use it. Existing stacks can retain the legacy
+`skill-hub:sandbox` process and node role. Cluster Manager still supports their restart and package operations.
+See the [HA runner deployment guide](../../../docker/production-ha/ai-sandbox/README.md).
+
+Doctor lists the runner features on each app or workflow node, checks broker connectivity via the public
+`/health` endpoint and reports whether the node has a token. The cluster history shows the last successful
+AI Sandbox workflow job, Orchestrator Code Mode execution and Skill Hub workflow job. Each timestamp comes from
+stored execution records and may predate the current configuration. To verify a deployment, run the corresponding
+workflow, Code Mode conversation or Skill Hub test and check the timestamp in a new Doctor report.
+
+Doctor also shows each queue and the nodes receiving work. Redis consumers report recent reads or work in progress.
+Managed workflows report their workflow consumer and instructions. File Search and Agent Loop report their local
+poller state when available. Doctor warns when every discovered node confirms the queue has no consumer.
+Incomplete discovery, older nodes and unsupported adapters can leave a queue unverified.
+
+Worker Template → Compatibility contains existing global and per-stack `SKILL_HUB_SANDBOX` settings.
+Existing stacks and nodes retain their legacy queue selection and rolling restart controls.
+
+### Shared settings
+
 Both NocoBase app nodes must use the same values for `APP_NAME`, `APP_KEY`, `APP_AES_SECRET_KEY`, database, Redis endpoints, and plugin build. Each process receives a different Redis-leased Snowflake Worker ID.
 
 ```ini

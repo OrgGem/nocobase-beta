@@ -1,3 +1,21 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { createClient } from 'redis';
 import { IPubSubAdapter, PubSubCallback } from '@nocobase/server';
 
@@ -11,6 +29,7 @@ export class RedisPubSubAdapter implements IPubSubAdapter {
   constructor(
     private url: string,
     private logger?: any,
+    private app?: { pubSubManager?: unknown },
   ) {
     this.publisher = createClient({ url: this.url });
     this.subscriber = createClient({ url: this.url });
@@ -27,8 +46,13 @@ export class RedisPubSubAdapter implements IPubSubAdapter {
     return this.connected && this.publisher.isReady && this.subscriber.isReady;
   }
 
+  private isSuperseded(): boolean {
+    const activeAdapter = (this.app?.pubSubManager as { adapter?: unknown } | undefined)?.adapter;
+    return Boolean(activeAdapter && activeAdapter !== this);
+  }
+
   async connect() {
-    if (this.connected) return;
+    if (this.connected || this.isSuperseded()) return;
 
     try {
       await Promise.all([this.publisher.connect(), this.subscriber.connect()]);
@@ -43,14 +67,22 @@ export class RedisPubSubAdapter implements IPubSubAdapter {
 
   async close() {
     this.connected = false;
-    await Promise.allSettled([
-      this.subscriber.quit().catch(() => this.subscriber.destroy()),
-      this.publisher.quit().catch(() => this.publisher.destroy()),
-    ]);
-    this.logger?.info('[RedisPubSubAdapter] Connection closed');
+    this.subscriptions.clear();
+    const openClients = [this.subscriber, this.publisher].filter((client) => client.isOpen);
+    await Promise.allSettled(
+      openClients.map((client) =>
+        client.quit().catch(() => {
+          if (client.isOpen) client.destroy();
+        }),
+      ),
+    );
+    if (openClients.length > 0) {
+      this.logger?.info('[RedisPubSubAdapter] Connection closed');
+    }
   }
 
   async subscribe(channel: string, callback: PubSubCallback) {
+    if (this.isSuperseded()) return;
     let callbacks = this.subscriptions.get(channel);
 
     if (!callbacks) {
@@ -63,11 +95,17 @@ export class RedisPubSubAdapter implements IPubSubAdapter {
           // Dispatch to all registered callbacks
           const cbs = this.subscriptions.get(ch);
           if (cbs) {
+            // Core's pub-sub handler wrapper is async, so a sync try/catch would miss its rejections and Node would
+            // crash on the unhandled rejection; route both sync throws and rejections through one catch.
+            const logError = (err: unknown) => {
+              const reason = err instanceof Error ? err.message : String(err);
+              this.logger?.error(`[RedisPubSubAdapter] Callback error on channel ${ch}: ${reason}`);
+            };
             Array.from(cbs).forEach((cb) => {
               try {
-                cb(message);
-              } catch (err: any) {
-                this.logger?.error(`[RedisPubSubAdapter] Callback error on channel ${ch}: ${err.message}`);
+                Promise.resolve(cb(message)).catch(logError);
+              } catch (err: unknown) {
+                logError(err);
               }
             });
           }

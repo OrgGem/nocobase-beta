@@ -1,3 +1,21 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Context } from '@nocobase/actions';
 
 export const tasksActions = {
@@ -46,17 +64,16 @@ export const tasksActions = {
     const user = ctx.state?.currentUser?.nickname || ctx.state?.currentUser?.id || 'unknown';
     ctx.app.logger.info(`[cluster-manager] Canceling task ${filterByTk} by user ${user}`);
 
-    // Try to cancel via pub/sub for cross-instance support
-    const pluginName = '@nocobase/plugin-async-task-manager';
-    try {
-      await ctx.app.pubSubManager.publish(
-        `${pluginName}.task.cancel`,
-        JSON.stringify({
-          taskId: filterByTk,
-        }),
-      );
-    } catch {
-      // Fallback: direct DB update
+    // cancelTask stops the job locally, or broadcasts on the manager's own cancel channel when another node runs it,
+    // and marks the record canceled either way.
+    const taskManager = ctx.app.container?.get('AsyncTaskManager') as
+      | { cancelTask(taskId: unknown): Promise<void> }
+      | undefined;
+    if (taskManager) {
+      await taskManager.cancelTask(task.get('id'));
+      ctx.body = { success: true };
+      await next();
+      return;
     }
 
     await repo.update({
@@ -89,9 +106,22 @@ export const tasksActions = {
       ctx.throw(400, 'Only failed or canceled tasks can be retried');
     }
 
+    // The task manager consumes `${plugin.name}.task`; plugin.name is the short name, not the package name.
+    const taskManager = ctx.app.pm.get('@nocobase/plugin-async-task-manager');
+    if (!taskManager) {
+      ctx.throw(503, 'Async task manager plugin is not enabled');
+    }
+
     const user = ctx.state?.currentUser?.nickname || ctx.state?.currentUser?.id || 'unknown';
     ctx.app.logger.info(`[cluster-manager] Retrying task ${filterByTk} by user ${user}`);
 
+    const previous = {
+      status,
+      result: task.get('result'),
+      progressCurrent: task.get('progressCurrent'),
+      startedAt: task.get('startedAt'),
+      doneAt: task.get('doneAt'),
+    };
     await repo.update({
       filterByTk,
       values: {
@@ -103,14 +133,13 @@ export const tasksActions = {
       },
     });
 
-    // Re-queue the task
-    const pluginName = '@nocobase/plugin-async-task-manager';
     try {
-      await ctx.app.eventQueue.publish(`${pluginName}.task`, {
-        id: filterByTk,
-      });
-    } catch {
-      // Queue may not be available
+      await ctx.app.eventQueue.publish(`${taskManager.name}.task`, { id: filterByTk });
+    } catch (error) {
+      // Restore the previous record (including its error result) so the task is not stuck in Pending with nothing queued.
+      await repo.update({ filterByTk, values: previous });
+      ctx.app.logger.error(`[cluster-manager] Failed to re-queue task ${filterByTk}`, { error });
+      ctx.throw(503, 'Failed to re-queue the task');
     }
 
     ctx.body = { success: true };

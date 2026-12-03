@@ -105,8 +105,8 @@ export const WORKER_PROCESS_DEFINITIONS: WorkerProcessDefinition[] = [
   },
   {
     name: 'skill-hub:sandbox',
-    label: 'Skill Sandbox',
-    description: 'Execute Skill Hub sandbox tasks',
+    label: 'Skill Sandbox (legacy)',
+    description: 'Worker process used by older Skill Hub stacks',
     kind: 'pubsub',
     aliases: ['skill-hub.task'],
     pluginName: 'plugin-agent-orchestrator',

@@ -8,6 +8,8 @@
  */
 
 import { Context } from '@nocobase/actions';
+import type { ILock } from '@nocobase/lock-manager';
+import type { Application } from '@nocobase/server';
 import os from 'os';
 import { promises as fsp } from 'fs';
 import path from 'path';
@@ -16,18 +18,21 @@ import { get as httpGet } from 'http';
 import { get as httpsGet } from 'https';
 import { RedisNodeRegistry } from '../adapters/redis-node-registry';
 import { RedisLockAdapter } from '../adapters/redis-lock-adapter';
-import { getRedis } from '../utils/redis';
-import { getLocalNodeId, getNodeRoleFrom, isWorkerMode } from '../utils/node';
+import { getRedis, getRedisClient } from '../utils/redis';
+import { getLocalNodeId, getNodeRoleFrom } from '../utils/node';
 import { packagesFromConfig, type CustomPackageMap, type WorkerPackageMap } from '../../shared/packages';
 import {
   RollingRestartError,
   runRollingRestartSequence,
+  validateRollingRestartPreflight,
+  type RollingRestartErrorCode,
   type RollingRestartMode,
   type RollingRestartNode,
 } from '../services/rolling-restart';
 import { redactText } from './doctor';
 
 const LOG_RESPONSE_KEY_PREFIX = 'cluster-manager:log-response:';
+const ROLLING_RESTART_TTL_SECS = '3600';
 const LEGACY_MULTI_APP_PLUGINS = ['multi-app-manager', 'multi-app-share-collection'];
 
 interface ClusterNodeRecord {
@@ -203,9 +208,15 @@ function getReferenceVersion(nodes: ClusterNodeRecord[]) {
   return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || null;
 }
 
+function getClusterRegistryByApp(app: Application): RedisNodeRegistry {
+  const plugin = (
+    app as unknown as { pm?: { get?: (name: string) => { nodeRegistry?: RedisNodeRegistry } } }
+  ).pm?.get?.('plugin-cluster-manager');
+  return plugin?.nodeRegistry ?? new RedisNodeRegistry(app);
+}
+
 function getClusterRegistry(ctx: Context): RedisNodeRegistry {
-  const plugin = (ctx.app as any).pm?.get?.('plugin-cluster-manager') as any;
-  return plugin?.nodeRegistry ?? new RedisNodeRegistry(ctx.app);
+  return getClusterRegistryByApp(ctx.app);
 }
 
 async function getClusterNodes(ctx: Context): Promise<ClusterNodeRecord[]> {
@@ -277,16 +288,61 @@ type RollingRestartPayload = {
   allowSingleAppNode?: boolean;
 };
 
-type RollingRestartActionResult = {
+export type RollingRestartJobStatus = {
   restartId: string;
+  status: 'running' | 'completed' | 'failed';
   mode: RollingRestartMode;
   role: 'app' | 'worker' | 'sandbox' | 'all';
+  totalTargets: number;
+  completedCount: number;
+  stabilizationMs: number;
+  recoveryTimeoutMs: number;
+  currentNode?: { id: string; name?: string; hostname?: string; role: string } | null;
+  published: Array<Record<string, unknown>>;
+  coordinatorRestartScheduled: boolean;
+  singleNodeWarning?: boolean;
+  errorCode?: RollingRestartErrorCode | 'internal';
+  error?: string;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+};
+
+type RollingRestartActionResult = {
+  restartId: string;
+  status: 'running' | 'completed';
+  mode: RollingRestartMode;
+  role: 'app' | 'worker' | 'sandbox' | 'all';
+  totalTargets: number;
   stabilizationMs: number;
   recoveryTimeoutMs: number;
   published: Array<Record<string, unknown>>;
   coordinator?: RollingRestartNode;
   singleNodeWarning?: boolean;
 };
+
+function rollingRestartJobKey(app: Application, restartId: string): string {
+  const appName = process.env.APP_NAME || app.name || 'main';
+  return `nocobase:${appName}:cluster-manager:rolling-restart:job:${restartId}`;
+}
+
+function rollingRestartLatestKey(app: Application): string {
+  const appName = process.env.APP_NAME || app.name || 'main';
+  return `nocobase:${appName}:cluster-manager:rolling-restart:latest`;
+}
+
+async function saveRollingRestartJobStatus(app: Application, job: RollingRestartJobStatus): Promise<void> {
+  const redis = getRedisClient(app);
+  if (!redis) return;
+  await redis.sendCommand([
+    'SET',
+    rollingRestartJobKey(app, job.restartId),
+    JSON.stringify(job),
+    'EX',
+    ROLLING_RESTART_TTL_SECS,
+  ]);
+  await redis.sendCommand(['SET', rollingRestartLatestKey(app), job.restartId, 'EX', ROLLING_RESTART_TTL_SECS]);
+}
 
 function toRollingRestartNode(node: ClusterNodeRecord): RollingRestartNode | null {
   if (!node.id) return null;
@@ -304,23 +360,20 @@ function toRollingRestartNode(node: ClusterNodeRecord): RollingRestartNode | nul
   };
 }
 
-async function listRollingRestartNodes(ctx: Context): Promise<RollingRestartNode[]> {
-  return (await getClusterNodes(ctx))
+async function listRollingRestartNodesByApp(app: Application): Promise<RollingRestartNode[]> {
+  return ((await getClusterRegistryByApp(app).getNodes()) as ClusterNodeRecord[])
     .map(toRollingRestartNode)
     .filter((node): node is RollingRestartNode => node !== null);
 }
 
-function probeRollingRestartNode(node: RollingRestartNode, timeoutMs = 5000): Promise<boolean> {
-  const baseUrl = node.probeUrl || (node.hostname ? `http://${node.hostname}:${node.appPort || '13000'}` : '');
-  if (!baseUrl) return Promise.resolve(false);
+async function listRollingRestartNodes(ctx: Context): Promise<RollingRestartNode[]> {
+  return listRollingRestartNodesByApp(ctx.app);
+}
 
-  let targetUrl: URL;
-  try {
-    targetUrl = new URL('/api/app:getInfo', baseUrl);
-  } catch {
-    return Promise.resolve(false);
-  }
-
+function fetchProbeJson(
+  targetUrl: URL,
+  timeoutMs: number,
+): Promise<{ reachable: boolean; statusCode?: number; payload?: Record<string, unknown> }> {
   const get = targetUrl.protocol === 'https:' ? httpsGet : httpGet;
   return new Promise((resolve) => {
     const request = get(targetUrl, (response) => {
@@ -331,19 +384,73 @@ function probeRollingRestartNode(node: RollingRestartNode, timeoutMs = 5000): Pr
       });
       response.on('end', () => {
         try {
-          const payload = JSON.parse(body) as { data?: { version?: unknown } };
-          resolve(response.statusCode === 200 && typeof payload.data?.version === 'string');
+          const parsed: unknown = JSON.parse(body);
+          const payload = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : undefined;
+          resolve({ reachable: true, statusCode: response.statusCode, payload });
         } catch {
-          resolve(false);
+          resolve({ reachable: true, statusCode: response.statusCode });
         }
       });
     });
     request.setTimeout(timeoutMs, () => {
       request.destroy();
-      resolve(false);
+      resolve({ reachable: false });
     });
-    request.on('error', () => resolve(false));
+    request.on('error', () => resolve({ reachable: false }));
   });
+}
+
+// Probe via Pod/container IP (probeUrl) first so Kubernetes pod hostnames without DNS still pass readiness, and
+// fall back to /api/app:getInfo only when an older node returns 404 for /api/clusterManagerHealth:readiness.
+export async function probeRollingRestartNode(node: RollingRestartNode, timeoutMs = 5000): Promise<boolean> {
+  const hostnameFallback = node.hostname ? `http://${node.hostname}:${node.appPort || '13000'}` : '';
+  const candidates = Array.from(new Set([node.probeUrl || '', hostnameFallback].filter(Boolean)));
+  if (candidates.length === 0) return false;
+
+  for (const baseUrl of candidates) {
+    let readinessUrl: URL;
+    try {
+      readinessUrl = new URL('/api/clusterManagerHealth:readiness', baseUrl);
+    } catch {
+      continue;
+    }
+
+    const readiness = await fetchProbeJson(readinessUrl, timeoutMs);
+    if (!readiness.reachable) {
+      continue;
+    }
+    if (readiness.statusCode === 200) {
+      const inner = (readiness.payload?.data as Record<string, unknown> | undefined) || readiness.payload;
+      return inner?.status === 'ready';
+    }
+    if (readiness.statusCode !== 404) {
+      // A reachable 503 means the node is still booting or unhealthy — do not mask it with app:getInfo.
+      return false;
+    }
+
+    let legacyUrl: URL;
+    try {
+      legacyUrl = new URL('/api/app:getInfo', baseUrl);
+    } catch {
+      return false;
+    }
+    const legacy = await fetchProbeJson(legacyUrl, timeoutMs);
+    const data = legacy.payload?.data as Record<string, unknown> | undefined;
+    return legacy.reachable && legacy.statusCode === 200 && typeof data?.version === 'string';
+  }
+
+  return false;
+}
+
+function formatRollingRestartErrorText(error: RollingRestartError): string {
+  const node = error.node?.name || error.node?.hostname || error.node?.id || 'unknown';
+  if (error.code === 'generation-unavailable') {
+    return `Rolling restart generation is unavailable for node "${node}". Redeploy the updated plugin first.`;
+  }
+  if (error.code === 'no-ready-peer') {
+    return `Rolling restart stopped because no other healthy app node is available for "${node}".`;
+  }
+  return `Node "${node}" did not become healthy before the rolling restart timeout.`;
 }
 
 function rollingRestartErrorMessage(ctx: Context, error: RollingRestartError): string {
@@ -364,6 +471,152 @@ function rollingRestartErrorMessage(ctx: Context, error: RollingRestartError): s
     ns: 'cluster-manager',
     node,
   });
+}
+
+function scheduleCoordinatorRestartByApp(
+  app: Application,
+  params: { restartId: string; mode: RollingRestartMode; coordinator?: RollingRestartNode },
+  delayMs = 2000,
+): void {
+  if (!params.coordinator) return;
+  const pubSub = (app as unknown as { pubSubManager?: { publish: (channel: string, payload: string) => unknown } })
+    .pubSubManager;
+  if (!pubSub) return;
+  const timer = setTimeout(() => {
+    Promise.resolve(
+      pubSub.publish(
+        'cluster-manager:restart',
+        JSON.stringify({
+          restartId: params.restartId,
+          targetNodeId: params.coordinator?.id,
+          hostname: params.coordinator?.hostname,
+          mode: params.mode,
+        }),
+      ),
+    ).catch((error: unknown) => {
+      app.logger.error(
+        `[ClusterManager] Failed to restart rolling-restart coordinator ${params.coordinator?.id}: ${getErrorMessage(
+          error,
+        )}`,
+      );
+    });
+  }, delayMs);
+  timer.unref?.();
+}
+
+async function runBackgroundRollingRestart(params: {
+  app: Application;
+  lock: ILock;
+  pubSub: { publish: (channel: string, payload: string) => unknown };
+  initialJob: RollingRestartJobStatus;
+  nodes: RollingRestartNode[];
+  coordinatorId: string;
+  allowSingleAppNode: boolean;
+}): Promise<void> {
+  const { app, lock, pubSub, initialJob, nodes, coordinatorId, allowSingleAppNode } = params;
+  let currentJob: RollingRestartJobStatus = { ...initialJob };
+  let completedCoordinator: RollingRestartNode | undefined;
+
+  try {
+    await lock.runExclusive(async () => {
+      const result = await runRollingRestartSequence(
+        {
+          restartId: initialJob.restartId,
+          mode: initialJob.mode,
+          nodes,
+          coordinatorId,
+          stabilizationMs: initialJob.stabilizationMs,
+          recoveryTimeoutMs: initialJob.recoveryTimeoutMs,
+          pollIntervalMs: 2000,
+          heartbeatMaxAgeMs: 25000,
+          allowSingleAppNode,
+        },
+        {
+          listNodes: () => listRollingRestartNodesByApp(app),
+          probeNode: probeRollingRestartNode,
+          restartNode: async (node, restartMode, currentRestartId) => {
+            await Promise.resolve(
+              pubSub.publish(
+                'cluster-manager:restart',
+                JSON.stringify({
+                  restartId: currentRestartId,
+                  targetNodeId: node.id,
+                  hostname: node.hostname,
+                  mode: restartMode,
+                }),
+              ),
+            );
+          },
+          sleep,
+          now: Date.now,
+          onProgress: async ({ current, published }) => {
+            currentJob = {
+              ...currentJob,
+              completedCount: published.length,
+              currentNode: current
+                ? { id: current.id, name: current.name, hostname: current.hostname, role: current.role }
+                : null,
+              published: published.map((item) => ({ ...item })),
+              updatedAt: new Date().toISOString(),
+            };
+            await saveRollingRestartJobStatus(app, currentJob).catch(() => {});
+          },
+        },
+      );
+
+      const published: Array<Record<string, unknown>> = result.published.map((node) => ({ ...node }));
+      if (result.coordinator) {
+        published.push({
+          id: result.coordinator.id,
+          name: result.coordinator.name,
+          hostname: result.coordinator.hostname,
+          role: result.coordinator.role,
+          mode: initialJob.mode,
+          scheduled: true,
+          coordinator: true,
+        });
+      }
+
+      completedCoordinator = result.coordinator;
+      const nowIso = new Date().toISOString();
+      currentJob = {
+        ...currentJob,
+        status: 'completed',
+        completedCount: published.length,
+        currentNode: null,
+        published,
+        coordinatorRestartScheduled: Boolean(result.coordinator),
+        singleNodeWarning: result.singleNodeWarning,
+        updatedAt: nowIso,
+        finishedAt: nowIso,
+      };
+      // Persist final status before releasing the lock and restarting the coordinator so peers serve the completed state.
+      await saveRollingRestartJobStatus(app, currentJob).catch(() => {});
+    }, 30000);
+
+    if (completedCoordinator) {
+      scheduleCoordinatorRestartByApp(app, {
+        restartId: initialJob.restartId,
+        mode: initialJob.mode,
+        coordinator: completedCoordinator,
+      });
+    }
+  } catch (error: unknown) {
+    const nowIso = new Date().toISOString();
+    const errorCode = error instanceof RollingRestartError ? error.code : 'internal';
+    const errorText =
+      error instanceof RollingRestartError ? formatRollingRestartErrorText(error) : getErrorMessage(error);
+    app.logger.error(`[ClusterManager] Background rolling restart ${initialJob.restartId} failed: ${errorText}`);
+    await saveRollingRestartJobStatus(app, {
+      ...currentJob,
+      status: 'failed',
+      currentNode: null,
+      errorCode,
+      error: errorText,
+      updatedAt: nowIso,
+      finishedAt: nowIso,
+    }).catch(() => {});
+  }
 }
 
 async function performRollingRestart(
@@ -408,8 +661,10 @@ async function performRollingRestart(
     );
     return {
       restartId,
+      status: 'completed',
       mode,
       role,
+      totalTargets: 1,
       stabilizationMs,
       recoveryTimeoutMs,
       published: [
@@ -437,79 +692,144 @@ async function performRollingRestart(
 
   const restartId = crypto.randomBytes(8).toString('hex');
   const coordinatorId = getLocalNodeId(ctx.app);
+  const allowSingleAppNode = Boolean(payload.allowSingleAppNode);
   const lockAdapter = new RedisLockAdapter({ app: ctx.app });
 
+  let heldLock: ILock | null = null;
   try {
-    const lock = await lockAdapter.tryAcquire('cluster-manager:rolling-restart', 0);
-    const result = await lock.runExclusive(
-      () =>
-        runRollingRestartSequence(
-          {
-            restartId,
-            mode,
-            nodes,
-            coordinatorId,
-            stabilizationMs,
-            recoveryTimeoutMs,
-            pollIntervalMs: 2000,
-            heartbeatMaxAgeMs: 25000,
-            allowSingleAppNode: Boolean(payload.allowSingleAppNode),
-          },
-          {
-            listNodes: () => listRollingRestartNodes(ctx),
-            probeNode: probeRollingRestartNode,
-            restartNode: async (node, restartMode, currentRestartId) => {
-              await Promise.resolve(
-                pubSub.publish(
-                  'cluster-manager:restart',
-                  JSON.stringify({
-                    restartId: currentRestartId,
-                    targetNodeId: node.id,
-                    hostname: node.hostname,
-                    mode: restartMode,
-                  }),
-                ),
-              );
-            },
-            sleep,
-            now: Date.now,
-          },
-        ),
-      30000,
+    const preflight = await validateRollingRestartPreflight(
+      {
+        restartId,
+        mode,
+        nodes,
+        coordinatorId,
+        stabilizationMs,
+        recoveryTimeoutMs,
+        pollIntervalMs: 2000,
+        heartbeatMaxAgeMs: 25000,
+        allowSingleAppNode,
+      },
+      {
+        listNodes: () => listRollingRestartNodes(ctx),
+        probeNode: probeRollingRestartNode,
+        now: Date.now,
+      },
     );
 
-    const published: Array<Record<string, unknown>> = result.published.map((node) => ({ ...node }));
-    if (result.coordinator) {
-      published.push({
-        id: result.coordinator.id,
-        name: result.coordinator.name,
-        hostname: result.coordinator.hostname,
-        role: result.coordinator.role,
+    const lock = await lockAdapter.tryAcquire('cluster-manager:rolling-restart', 0);
+    heldLock = lock;
+
+    // Single coordinator target finishes without waiting on remote replacements; complete immediately.
+    if (preflight.remoteNodes.length === 0) {
+      const published: Array<Record<string, unknown>> = [];
+      if (preflight.coordinator) {
+        published.push({
+          id: preflight.coordinator.id,
+          name: preflight.coordinator.name,
+          hostname: preflight.coordinator.hostname,
+          role: preflight.coordinator.role,
+          mode,
+          scheduled: true,
+          coordinator: true,
+        });
+      }
+      const nowIso = new Date().toISOString();
+      await saveRollingRestartJobStatus(ctx.app, {
+        restartId,
+        status: 'completed',
         mode,
-        scheduled: true,
-        coordinator: true,
-      });
+        role,
+        totalTargets: published.length,
+        completedCount: published.length,
+        currentNode: null,
+        stabilizationMs,
+        recoveryTimeoutMs,
+        published,
+        coordinatorRestartScheduled: Boolean(preflight.coordinator),
+        singleNodeWarning: preflight.singleNodeWarning,
+        startedAt: nowIso,
+        updatedAt: nowIso,
+        finishedAt: nowIso,
+      }).catch(() => {});
+      heldLock = null;
+      await lock.release();
+
+      if (preflight.singleNodeWarning) {
+        ctx.app.logger.warn(
+          `[ClusterManager] Proceeding with single-node ${mode} restart on ${
+            preflight.coordinator?.hostname || preflight.coordinator?.id || 'local'
+          }; temporary downtime is expected.`,
+        );
+      }
+
+      return {
+        restartId,
+        status: 'completed',
+        mode,
+        role,
+        totalTargets: published.length,
+        stabilizationMs,
+        recoveryTimeoutMs,
+        published,
+        coordinator: preflight.coordinator,
+        singleNodeWarning: preflight.singleNodeWarning,
+      };
     }
 
-    if (result.singleNodeWarning) {
-      ctx.app.logger.warn(
-        `[ClusterManager] Proceeding with single-node ${mode} restart on ${
-          result.coordinator?.hostname || result.coordinator?.id || 'local'
-        }; temporary downtime is expected.`,
-      );
-    }
+    // Multi-node sequences can run for N * recoveryTimeoutMs (far past Nginx's 60s read timeout), so run in background.
+    const startedAt = new Date().toISOString();
+    const initialJob: RollingRestartJobStatus = {
+      restartId,
+      status: 'running',
+      mode,
+      role,
+      totalTargets: preflight.orderedNodes.length,
+      completedCount: 0,
+      currentNode: {
+        id: preflight.remoteNodes[0].id,
+        name: preflight.remoteNodes[0].name,
+        hostname: preflight.remoteNodes[0].hostname,
+        role: preflight.remoteNodes[0].role,
+      },
+      stabilizationMs,
+      recoveryTimeoutMs,
+      published: [],
+      coordinatorRestartScheduled: Boolean(preflight.coordinator),
+      singleNodeWarning: preflight.singleNodeWarning,
+      startedAt,
+      updatedAt: startedAt,
+    };
+    await saveRollingRestartJobStatus(ctx.app, initialJob);
+
+    heldLock = null;
+    runBackgroundRollingRestart({
+      app: ctx.app,
+      lock,
+      pubSub,
+      initialJob,
+      nodes,
+      coordinatorId,
+      allowSingleAppNode,
+    }).catch((err: unknown) => {
+      ctx.app.logger.error(`[ClusterManager] Unhandled rolling restart runner error: ${getErrorMessage(err)}`);
+    });
 
     return {
       restartId,
+      status: 'running',
       mode,
       role,
+      totalTargets: preflight.orderedNodes.length,
       stabilizationMs,
       recoveryTimeoutMs,
-      published,
-      coordinator: result.coordinator,
-      singleNodeWarning: result.singleNodeWarning,
+      published: [],
+      coordinator: preflight.coordinator,
+      singleNodeWarning: preflight.singleNodeWarning,
     };
   } catch (error: unknown) {
+    if (heldLock) {
+      await heldLock.release().catch(() => {});
+    }
     if (error instanceof RollingRestartError) {
       ctx.throw(error.code === 'node-recovery-timeout' ? 504 : 409, rollingRestartErrorMessage(ctx, error));
     }
@@ -522,30 +842,11 @@ async function performRollingRestart(
 }
 
 function scheduleCoordinatorRestart(ctx: Context, result: RollingRestartActionResult, delayMs = 2000): void {
-  if (!result.coordinator) return;
-  const pubSub = (ctx.app as unknown as { pubSubManager: { publish: (channel: string, payload: string) => unknown } })
-    .pubSubManager;
-  const logger = ctx.app.logger;
-  const timer = setTimeout(() => {
-    Promise.resolve(
-      pubSub.publish(
-        'cluster-manager:restart',
-        JSON.stringify({
-          restartId: result.restartId,
-          targetNodeId: result.coordinator?.id,
-          hostname: result.coordinator?.hostname,
-          mode: result.mode,
-        }),
-      ),
-    ).catch((error: unknown) => {
-      logger.error(
-        `[ClusterManager] Failed to restart rolling-restart coordinator ${result.coordinator?.id}: ${getErrorMessage(
-          error,
-        )}`,
-      );
-    });
-  }, delayMs);
-  timer.unref?.();
+  scheduleCoordinatorRestartByApp(
+    ctx.app,
+    { restartId: result.restartId, mode: result.mode, coordinator: result.coordinator },
+    delayMs,
+  );
 }
 
 /**
@@ -1048,17 +1349,24 @@ export const clusterActions = {
             { ns: 'cluster-manager' },
           )
         : undefined;
+      if (result.status === 'running') {
+        ctx.status = 202;
+      }
       ctx.body = {
         success: true,
+        status: result.status,
         restartId: result.restartId,
         mode: result.mode,
         role: result.role,
+        totalTargets: result.totalTargets,
         published: result.published,
         coordinatorRestartScheduled: Boolean(result.coordinator),
         ...(warning ? { singleNodeWarning: true, warning } : {}),
       };
       await next();
-      scheduleCoordinatorRestart(ctx, result);
+      if (result.status === 'completed') {
+        scheduleCoordinatorRestart(ctx, result);
+      }
       return;
     }
 
@@ -1080,19 +1388,64 @@ export const clusterActions = {
    */
   async rollingRestart(ctx: Context, next: () => Promise<void>) {
     const result = await performRollingRestart(ctx, getPayload(ctx) as RollingRestartPayload);
+    if (result.status === 'running') {
+      ctx.status = 202;
+    }
 
     ctx.body = {
       success: true,
+      status: result.status,
       restartId: result.restartId,
       mode: result.mode,
       role: result.role,
+      totalTargets: result.totalTargets,
       stabilizationMs: result.stabilizationMs,
       recoveryTimeoutMs: result.recoveryTimeoutMs,
       published: result.published,
       coordinatorRestartScheduled: Boolean(result.coordinator),
     };
     await next();
-    scheduleCoordinatorRestart(ctx, result);
+    if (result.status === 'completed') {
+      scheduleCoordinatorRestart(ctx, result);
+    }
+  },
+
+  /**
+   * GET /clusterManagerCluster:rollingRestartStatus?restartId=xxx
+   * Reads background rolling restart progress from Redis (falls back to latest run when restartId is omitted).
+   */
+  async rollingRestartStatus(ctx: Context, next: () => Promise<void>) {
+    const redis = getRedisClient(ctx.app);
+    if (!redis) {
+      ctx.body = { status: 'idle' };
+      await next();
+      return;
+    }
+
+    let restartId = typeof ctx.action.params.restartId === 'string' ? ctx.action.params.restartId.trim() : '';
+    if (!restartId) {
+      const latest = await redis.sendCommand(['GET', rollingRestartLatestKey(ctx.app)]);
+      restartId = typeof latest === 'string' ? latest : '';
+    }
+    if (!restartId) {
+      ctx.body = { status: 'idle' };
+      await next();
+      return;
+    }
+
+    const raw = await redis.sendCommand(['GET', rollingRestartJobKey(ctx.app, restartId)]);
+    if (typeof raw !== 'string' || !raw) {
+      ctx.body = { status: 'idle' };
+      await next();
+      return;
+    }
+
+    try {
+      ctx.body = JSON.parse(raw) as RollingRestartJobStatus;
+    } catch {
+      ctx.body = { status: 'idle' };
+    }
+    await next();
   },
 
   /**

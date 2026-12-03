@@ -1,3 +1,21 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Context } from '@nocobase/actions';
 import type { StackConfig } from '../orchestrator/types';
 import {
@@ -60,16 +78,19 @@ function validateValues(values: Record<string, unknown>, existing?: WorkerTempla
 
   const secret = parseBoolean(values.secret, existing?.secret || false);
   const replacementValue = values.value;
+  const rawValueType = String(values.valueType || existing?.valueType || 'string');
   return {
     key,
-    value: secret ? undefined : replacementValue == null ? existing?.value || '' : String(replacementValue),
-    secretValue:
-      secret && replacementValue !== undefined && replacementValue !== ''
+    // '' / null (not undefined) so toggling secret clears the inactive column on update.
+    value: secret ? '' : replacementValue == null ? existing?.value || '' : String(replacementValue),
+    secretValue: !secret
+      ? null
+      : replacementValue !== undefined && replacementValue !== '' && replacementValue !== SECRET_MASK
         ? encryptWorkerTemplateSecret(String(replacementValue))
         : existing?.secretValue,
     valueType: secret
       ? 'secret'
-      : (String(values.valueType || existing?.valueType || 'string') as WorkerTemplateVariable['valueType']),
+      : ((rawValueType === 'secret' ? 'string' : rawValueType) as WorkerTemplateVariable['valueType']),
     category: String(values.category || existing?.category || 'custom'),
     scope,
     stackId: scope === 'stack' ? Number(stackId) : null,
@@ -160,10 +181,11 @@ export const workerTemplateVariableActions = {
     if (duplicate && String(duplicate.get('id')) !== String(id || '')) {
       ctx.throw(409, `Variable ${variable.key} already exists in this scope`);
     }
+    // Repository.update resolves to an array of instances; take the single updated row.
     const stored = existingModel
-      ? await repo.update({ filterByTk: String(id), values: variable })
-      : await repo.create({ values: variable });
-    ctx.body = { data: maskWorkerTemplateVariable(toVariable(stored as ModelLike)) };
+      ? ((await repo.update({ filterByTk: String(id), values: variable })) as ModelLike[])[0]
+      : ((await repo.create({ values: variable })) as ModelLike);
+    ctx.body = { data: maskWorkerTemplateVariable(toVariable(stored)) };
     await next();
   },
 

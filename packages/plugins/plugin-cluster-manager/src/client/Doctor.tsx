@@ -1,3 +1,21 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -25,8 +43,11 @@ import {
 } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
 import { useT } from './utils';
+import type { QueueCoverageRow } from '../shared/queue-coverage';
+import type { RunnerReport } from '../shared/sandbox-runner';
 
 const { Text } = Typography;
+const queueStateLabels = { receiving: 'Receiving work', stopped: 'No consumer', unverified: 'Unverified' };
 
 interface DoctorRun {
   runId: string;
@@ -67,13 +88,15 @@ interface DoctorSummary {
 }
 
 interface DoctorReport {
+  queueDiagnostics?: { coverage?: { required?: string[]; processes?: QueueCoverageRow[] } };
+  runnerDiagnostics?: RunnerReport;
   runId: string;
   startedAt: string;
   finishedAt: string;
   durationMs: number;
   finishReason: string;
   summary: DoctorSummary;
-  recommendations?: Array<{ level: string; code: string; message: string }>;
+  recommendations?: Array<{ level: string; code: string; message: string; nodeIds?: string[]; queues?: string[] }>;
   logAnalysis?: {
     topSignatures?: Array<{
       signature: string;
@@ -278,7 +301,14 @@ export function Doctor() {
     [report],
   );
   const packageDrifts = report?.packageDiagnostics?.packageDrifts || [];
-  const recommendations = report?.recommendations || [];
+  const coverage = report?.queueDiagnostics?.coverage;
+  const legacyCoverage = coverage && !coverage.processes;
+  const queueRows: QueueCoverageRow[] =
+    coverage?.processes ?? (coverage?.required || []).map((process) => ({ process, state: 'unverified', nodes: [] }));
+  const recommendations = (report?.recommendations || []).filter(
+    (item) =>
+      !legacyCoverage || !['worker_process_coverage_missing', 'agent_loop_worker_not_served'].includes(item.code),
+  );
 
   const signatureColumns: ColumnsType<(typeof topSignatures)[number]> = [
     {
@@ -474,7 +504,12 @@ export function Doctor() {
                 key={item.code}
                 type={item.level === 'critical' ? 'error' : 'warning'}
                 showIcon
-                message={item.message}
+                message={
+                  item.queues
+                    ? t('No node is receiving work for {{queues}}.', { queues: item.queues.join(', ') })
+                    : t(item.code, { defaultValue: item.message })
+                }
+                description={item.nodeIds?.join(', ')}
               />
             ))}
           </Space>
@@ -483,6 +518,69 @@ export function Doctor() {
 
       {report && (
         <>
+          {queueRows.length > 0 && (
+            <Card title={t('Queue consumers')} size="small">
+              <Table<QueueCoverageRow>
+                rowKey="process"
+                size="small"
+                pagination={false}
+                dataSource={queueRows}
+                columns={[
+                  { title: t('Queue'), dataIndex: 'process' },
+                  { title: t('Status'), render: (_, row) => t(queueStateLabels[row.state]) },
+                  {
+                    title: t('Node'),
+                    render: (_, row) =>
+                      row.nodes.map((node) => (
+                        <div key={node.nodeId} title={node.nodeId}>
+                          {node.hostname} · {t(queueStateLabels[node.state])}
+                          {node.route && ' · ' + node.route}
+                        </div>
+                      )),
+                  },
+                ]}
+              />
+            </Card>
+          )}
+          {report.runnerDiagnostics && (
+            <Card title={t('Shared AI Sandbox runner')} size="small">
+              <Table
+                rowKey="nodeId"
+                size="small"
+                pagination={false}
+                dataSource={report.runnerDiagnostics.nodes}
+                columns={[
+                  { title: t('Node'), dataIndex: 'hostname' },
+                  {
+                    title: t('Runner features'),
+                    render: (_, row) => row.runner?.features.map((name) => t(name)).join(', ') || '—',
+                  },
+                  { title: t('Broker connection'), render: (_, row) => t(row.runner?.connection ?? 'Unknown') },
+                  {
+                    title: t('Runner token'),
+                    render: (_, row) =>
+                      row.runner && row.runner.features.length
+                        ? t(row.runner.tokenConfigured ? 'Configured' : 'Missing')
+                        : '—',
+                  },
+                ]}
+              />
+              <Table
+                rowKey="feature"
+                size="small"
+                pagination={false}
+                dataSource={report.runnerDiagnostics.history}
+                columns={[
+                  { title: t('Runner feature'), render: (_, row) => t(row.feature) },
+                  {
+                    title: t('Last successful execution in cluster'),
+                    render: (_, row) =>
+                      row.lastSuccessAt ? new Date(row.lastSuccessAt).toLocaleString() : t(row.status),
+                  },
+                ]}
+              />
+            </Card>
+          )}
           <Card title={t('Node Log Distribution')} size="small">
             <Table
               rowKey="nodeId"

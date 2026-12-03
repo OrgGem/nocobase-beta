@@ -1,3 +1,21 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Context } from '@nocobase/actions';
 import { scanKeys, deleteKeysChunked } from '../utils/redis';
 import { cacheVersionManager } from '../utils/versionManager';
@@ -37,6 +55,24 @@ function getCacheKey(options: {
 }): string {
   const { appName, dataSource, globalVersion, roleVersion, role, userId, resource, action } = options;
   return `${ACL_CACHE_PREFIX}${appName}:${dataSource}:g${globalVersion}:r${roleVersion}:${role}:u${userId}:${resource}:${action}`;
+}
+
+type RedisCommandClient = { isOpen?: boolean; sendCommand(args: string[]): Promise<unknown> };
+
+// The middleware stores entries through app.cache (CACHE_REDIS_URL || REDIS_URL), which in the HA stacks is a
+// different Redis DB from the coordination connection, so admin actions must scan the cache store's own client.
+// Returns null for the memory store.
+function getCacheRedis(app: Context['app']): RedisCommandClient | null {
+  const cache = app.cache as unknown as { store?: { store?: { client?: RedisCommandClient } } } | undefined;
+  const client = cache?.store?.store?.client;
+  return client?.isOpen ? client : null;
+}
+
+// Stored keys carry the cache prefix (e.g. `main:acl:can:...`), so parse from the ACL prefix rather than the key start.
+function parseAclKey(key: string) {
+  const parts = key.slice(key.indexOf(ACL_CACHE_PREFIX) + ACL_CACHE_PREFIX.length).split(':');
+  // Layout: app:dataSource:g<v>:r<v>:role:u<id>:resource:action
+  return { role: parts[4] || '', resource: parts[6] || '', action: parts.slice(7).join(':') };
 }
 
 function recordStat(role: string, hit: boolean) {
@@ -187,9 +223,9 @@ export const aclCacheActions = {
     // Count cached keys using SCAN (production-safe)
     let cachedKeys = 0;
     try {
-      const redis = (ctx.app as any).redisConnectionManager?.getConnection();
+      const redis = getCacheRedis(ctx.app);
       if (redis) {
-        const keys = await scanKeys(redis, `*${ACL_CACHE_PREFIX}*`);
+        const keys = await scanKeys(redis, ctx.app.cache.key(`${ACL_CACHE_PREFIX}*`));
         cachedKeys = keys.length;
       }
     } catch {
@@ -214,18 +250,11 @@ export const aclCacheActions = {
     const keys: { key: string; role: string; resource: string; action: string }[] = [];
 
     try {
-      const redis = (ctx.app as any).redisConnectionManager?.getConnection();
+      const redis = getCacheRedis(ctx.app);
       if (redis) {
-        const rawKeys = await scanKeys(redis, `*${ACL_CACHE_PREFIX}*`);
+        const rawKeys = await scanKeys(redis, ctx.app.cache.key(`${ACL_CACHE_PREFIX}*`));
         for (const key of rawKeys) {
-          // Key layout after the prefix: app:dataSource:g<v>:r<v>:role:u<id>:resource:action
-          const parts = key.replace(ACL_CACHE_PREFIX, '').split(':');
-          keys.push({
-            key,
-            role: parts[4] || '',
-            resource: parts[6] || '',
-            action: parts.slice(7).join(':'),
-          });
+          keys.push({ key, ...parseAclKey(key) });
         }
       }
     } catch {
@@ -245,41 +274,23 @@ export const aclCacheActions = {
     ctx.app.logger.info(`[cluster-manager] Clearing all ACL cache by user ${user}`);
     let deletedCount = 0;
 
-    try {
-      const redis = (ctx.app as any).redisConnectionManager?.getConnection();
-      if (redis) {
-        const rawKeys = await scanKeys(redis, `*${ACL_CACHE_PREFIX}*`);
-        if (rawKeys.length > 0) {
-          deletedCount = await deleteKeysChunked(redis, rawKeys);
-        }
-      }
-    } catch {
-      // Fallback: clear through app cache
-      try {
-        await ctx.app.cache.reset?.();
-      } catch {
-        // Ignore
-      }
-    }
+    // Cache keys embed the global ACL version, so bumping it invalidates every entry on any store and every node.
+    await cacheVersionManager.incrementAllAclVersions(ctx.app);
 
-    // Also clear role caches
+    // Best-effort cleanup of the now-orphaned entries (and role caches) when the cache store is Redis.
     try {
-      const redis = (ctx.app as any).redisConnectionManager?.getConnection();
+      const redis = getCacheRedis(ctx.app);
       if (redis) {
-        const roleKeys = await scanKeys(redis, 'roles:*');
-        if (roleKeys.length > 0) {
-          deletedCount += await deleteKeysChunked(redis, roleKeys);
-        }
-        // Also clear system settings cache
-        try {
-          await redis.sendCommand(['DEL', 'app:systemSettings']);
-          deletedCount++;
-        } catch {
-          // Ignore if clear fails
+        const rawKeys = await scanKeys(redis, ctx.app.cache.key(`${ACL_CACHE_PREFIX}*`));
+        const roleKeys = await scanKeys(redis, ctx.app.cache.key('roles:*'));
+        const allKeys = [...rawKeys, ...roleKeys];
+        if (allKeys.length > 0) {
+          deletedCount = await deleteKeysChunked(redis, allKeys);
         }
       }
+      await ctx.app.cache.del('app:systemSettings');
     } catch {
-      // Redis not available
+      // Entries are already unreachable through the version bump
     }
 
     ctx.body = { success: true, deletedCount };
@@ -312,13 +323,13 @@ export const aclCacheActions = {
     }
 
     let deletedCount = 0;
+    await cacheVersionManager.incrementAclVersion(ctx.app, roleName);
     try {
-      const redis = (ctx.app as any).redisConnectionManager?.getConnection();
+      const redis = getCacheRedis(ctx.app);
       if (redis) {
-        // The role is the 5th segment after the prefix (app:dataSource:g<v>:r<v>:role:...),
-        // so scan the whole namespace and filter by segment instead of pattern.
-        const rawKeys = await scanKeys(redis, `*${ACL_CACHE_PREFIX}*`);
-        const roleKeys = rawKeys.filter((key) => key.replace(ACL_CACHE_PREFIX, '').split(':')[4] === roleName);
+        // The role is a middle segment of the key, so scan the whole namespace and filter by segment.
+        const rawKeys = await scanKeys(redis, ctx.app.cache.key(`${ACL_CACHE_PREFIX}*`));
+        const roleKeys = rawKeys.filter((key) => parseAclKey(key).role === roleName);
         if (roleKeys.length > 0) {
           deletedCount = await deleteKeysChunked(redis, roleKeys);
         }

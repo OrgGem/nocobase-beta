@@ -41,6 +41,10 @@ export interface RollingRestartDependencies {
   restartNode: (node: RollingRestartNode, mode: RollingRestartMode, restartId: string) => Promise<void>;
   sleep: (milliseconds: number) => Promise<void>;
   now: () => number;
+  onProgress?: (progress: {
+    current: RollingRestartNode | null;
+    published: RestartedNodeResult[];
+  }) => Promise<void> | void;
 }
 
 export interface RollingRestartOptions {
@@ -177,6 +181,40 @@ async function ensureAppPeerOrSingleNodeAllowed(
   throw new RollingRestartError('no-ready-peer', target);
 }
 
+export async function validateRollingRestartPreflight(
+  options: RollingRestartOptions,
+  dependencies: Pick<RollingRestartDependencies, 'listNodes' | 'probeNode' | 'now'>,
+): Promise<{
+  orderedNodes: RollingRestartNode[];
+  remoteNodes: RollingRestartNode[];
+  coordinator?: RollingRestartNode;
+  singleNodeWarning: boolean;
+}> {
+  const orderedNodes = orderNodes(options.nodes, options.coordinatorId);
+  const coordinator = orderedNodes.find((node) => node.id === options.coordinatorId);
+  const remoteNodes = orderedNodes.filter((node) => node.id !== options.coordinatorId);
+
+  for (const target of remoteNodes) {
+    if (!target.generationId) {
+      throw new RollingRestartError('generation-unavailable', target);
+    }
+  }
+
+  let singleNodeWarning = false;
+  const firstAppTarget =
+    remoteNodes.find((node) => node.role === 'app') || (coordinator?.role === 'app' ? coordinator : undefined);
+  if (firstAppTarget) {
+    singleNodeWarning = await ensureAppPeerOrSingleNodeAllowed(
+      firstAppTarget,
+      orderedNodes,
+      options,
+      dependencies as RollingRestartDependencies,
+    );
+  }
+
+  return { orderedNodes, remoteNodes, coordinator, singleNodeWarning };
+}
+
 export async function runRollingRestartSequence(
   options: RollingRestartOptions,
   dependencies: RollingRestartDependencies,
@@ -196,6 +234,7 @@ export async function runRollingRestartSequence(
         (await ensureAppPeerOrSingleNodeAllowed(target, orderedNodes, options, dependencies)) || singleNodeWarning;
     }
 
+    await dependencies.onProgress?.({ current: target, published: [...published] });
     const restartedAt = dependencies.now();
     await dependencies.restartNode(target, options.mode, options.restartId);
     const replacement = await waitForReplacement(target, target.generationId, restartedAt, options, dependencies);
@@ -210,6 +249,7 @@ export async function runRollingRestartSequence(
       restartedAt: new Date(restartedAt).toISOString(),
       readyAt: new Date(dependencies.now()).toISOString(),
     });
+    await dependencies.onProgress?.({ current: null, published: [...published] });
   }
 
   if (coordinator?.role === 'app') {

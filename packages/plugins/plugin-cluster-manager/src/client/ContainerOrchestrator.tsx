@@ -129,9 +129,6 @@ export function isAdapterConfigured(adapterType?: string): boolean {
 const DEFAULT_WORKER_MODE = '*';
 
 const COMMON_WORKER_MODES = getCommonWorkerProcesses();
-// Sandbox processes are excluded from the common set but must stay selectable,
-// otherwise dedicated sandbox stacks can only be configured by hand-typing env vars.
-const SANDBOX_WORKER_MODES = WORKER_PROCESS_DEFINITIONS.filter((definition) => definition.sandbox);
 const ALL_WORKER_MODE = { name: '*', label: 'All processes', description: 'Consume every worker process' };
 
 const DEFAULT_WORKER_ENV = {
@@ -266,19 +263,10 @@ function formValuesToStack(values: any) {
     throw new Error('Container worker stacks cannot include app process "!"');
   }
 
-  const envVars = parseJsonText(values.envVars, {}, 'Environment variables');
-  if (envVars.SKILL_HUB_SANDBOX === undefined) {
-    // shouldRunSkillSandbox() in plugin-agent-orchestrator treats SKILL_HUB_SANDBOX='false'
-    // as a hard disable regardless of WORKER_MODE, so stacks that explicitly select a sandbox
-    // process get the env enabled by default.
-    const servesSandbox = workerMode.split(',').some((token) => getWorkerProcessDefinition(token)?.sandbox);
-    envVars.SKILL_HUB_SANDBOX = servesSandbox ? 'true' : 'false';
-  }
-
   return {
     ...values,
     workerMode,
-    envVars,
+    envVars: parseJsonText(values.envVars, {}, 'Environment variables'),
     resourceLimits: parseJsonText(values.resourceLimits, {}, 'Resource limits'),
     k8sEnv: parseJsonText(values.k8sEnv, [], 'Kubernetes env'),
     k8sEnvFrom: parseJsonText(values.k8sEnvFrom, [], 'Kubernetes envFrom'),
@@ -728,10 +716,18 @@ export function ContainerOrchestrator() {
     },
   ];
 
+  const savedModes = splitWorkerMode(getStackWorkerMode(stackModal.stack));
+  const savedSandboxModes = WORKER_PROCESS_DEFINITIONS.filter((mode) => mode.sandbox && savedModes.includes(mode.name));
+  const discoveredModes = queueOptions.filter(
+    (queue) => !getWorkerProcessDefinition(queue.workerProcessName || queue.name)?.sandbox,
+  );
   const workerModeSelectOptions = Array.from(
     new Map(
-      [ALL_WORKER_MODE, ...COMMON_WORKER_MODES, ...SANDBOX_WORKER_MODES, ...queueOptions].map((queue) => {
-        const workerProcessName = 'workerProcessName' in queue ? queue.workerProcessName : undefined;
+      [ALL_WORKER_MODE, ...COMMON_WORKER_MODES, ...savedSandboxModes, ...discoveredModes].map((queue) => {
+        const workerProcessName =
+          'workerProcessName' in queue && typeof queue.workerProcessName === 'string'
+            ? queue.workerProcessName
+            : undefined;
         const processName = workerProcessName || resolveWorkerProcessName(queue.name);
         return [
           processName,
@@ -747,6 +743,7 @@ export function ContainerOrchestrator() {
       }),
     ).values(),
   );
+  const legacyOptions = workerModeSelectOptions.filter((option) => getWorkerProcessDefinition(option.value)?.sandbox);
 
   if (!pingResult) {
     return (
@@ -853,7 +850,13 @@ export function ContainerOrchestrator() {
                       {stack.image}
                     </Text>
                     <Tooltip title={t('Edit worker stack')}>
-                      <Button size="small" type="text" icon={<EditOutlined />} onClick={() => openStackModal(stack)} />
+                      <Button
+                        aria-label={t('Edit worker stack')}
+                        size="small"
+                        type="text"
+                        icon={<EditOutlined />}
+                        onClick={() => openStackModal(stack)}
+                      />
                     </Tooltip>
                   </Space>
                 }
@@ -1029,7 +1032,9 @@ export function ContainerOrchestrator() {
           <Form.Item
             name="workerMode"
             label={t('Processes / queues')}
-            extra={t('Saved as WORKER_MODE. Use tags for custom process keys that are not discovered yet.')}
+            extra={t(
+              'Use tags for custom process keys. Skill Hub uses workflow:process and a separately configured AI Sandbox runner.',
+            )}
             rules={[
               {
                 validator: (_: unknown, value: string[] | string | undefined) =>
@@ -1042,7 +1047,14 @@ export function ContainerOrchestrator() {
             <Select
               mode="tags"
               loading={queuesLoading}
-              options={workerModeSelectOptions}
+              options={
+                legacyOptions.length
+                  ? [
+                      ...workerModeSelectOptions.filter((option) => !getWorkerProcessDefinition(option.value)?.sandbox),
+                      { label: t('Compatibility'), options: legacyOptions },
+                    ]
+                  : workerModeSelectOptions
+              }
               placeholder={DEFAULT_WORKER_MODE}
               tokenSeparators={[',']}
               showSearch
@@ -1140,9 +1152,7 @@ export function ContainerOrchestrator() {
                     <Form.Item
                       name="dockerSecurityOpt"
                       label={t('Docker security options JSON')}
-                      extra={t(
-                        'Leave empty to keep the default no-new-privileges:true. Set [] only for stacks that need the bubblewrap setuid fallback (skill-hub sandbox).',
-                      )}
+                      extra={t('Leave empty to keep the default no-new-privileges:true.')}
                     >
                       <Input.TextArea rows={4} placeholder='["no-new-privileges:true"]' />
                     </Form.Item>

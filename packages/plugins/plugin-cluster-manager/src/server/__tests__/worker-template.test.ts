@@ -1,5 +1,26 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import type { Context } from '@nocobase/actions';
 import type { StackConfig } from '../orchestrator/types';
+import { workerTemplateVariableActions } from '../actions/worker-template-variables';
 import {
+  decryptWorkerTemplateSecret,
   encryptWorkerTemplateSecret,
   maskWorkerTemplateVariable,
   resolveWorkerTemplate,
@@ -105,5 +126,77 @@ describe('worker template resolver', () => {
 
     expect(resolved.image).toBe('nocobase/nocobase:2.1.30-full');
     expect(resolved.warnings).toHaveLength(2);
+  });
+
+  it('handles repo.update array returns, wipes plaintext on secret=true, preserves mask, and wipes secretValue on secret=false', async () => {
+    process.env.ENCRYPTION_FIELD_KEY = 'worker-template-test-key';
+    let row: Record<string, unknown> = {
+      id: 11,
+      key: 'EXT_API_KEY',
+      value: 'plain-v1',
+      secretValue: null,
+      valueType: 'string',
+      category: 'custom',
+      scope: 'global',
+      stackId: null,
+      secret: false,
+      enabled: true,
+      overridable: true,
+      required: false,
+      systemManaged: false,
+      sort: 0,
+    };
+
+    const makeModel = (data: Record<string, unknown>) => ({
+      get: (k: string) => data[k],
+      toJSON: () => ({ ...data }),
+    });
+
+    const repo = {
+      findOne: async ({ filterByTk }: { filterByTk?: string }) =>
+        filterByTk === '11' || !filterByTk ? makeModel(row) : null,
+      // Core Repository.update returns an array of updated model instances (N1)
+      update: async ({ values }: { values: Record<string, unknown> }) => {
+        row = { ...row, ...values };
+        return [makeModel(row)];
+      },
+      create: async ({ values }: { values: Record<string, unknown> }) => makeModel(values),
+    };
+
+    const runUpsert = async (values: Record<string, unknown>) => {
+      const ctx = {
+        action: { params: { values } },
+        db: { getRepository: () => repo },
+        body: undefined as { data?: WorkerTemplateVariable } | undefined,
+        throw: (code: number, msg: string) => {
+          throw Object.assign(new Error(msg), { status: code });
+        },
+      } as unknown as Context;
+      await workerTemplateVariableActions.upsert(ctx, async () => {});
+      return ctx.body?.data;
+    };
+
+    // 1. Switch to secret=true: wipes plaintext `value` and encrypts `secretValue`
+    const masked1 = await runUpsert({ id: 11, key: 'EXT_API_KEY', scope: 'global', secret: true, value: 's3cr3t-1' });
+    expect(masked1?.value).toBe('••••••••');
+    expect(row.value).toBe('');
+    expect(decryptWorkerTemplateSecret(String(row.secretValue))).toBe('s3cr3t-1');
+
+    // 2. Re-save with SECRET_MASK ('••••••••'): keeps real encrypted secret intact
+    await runUpsert({ id: 11, key: 'EXT_API_KEY', scope: 'global', secret: true, value: '••••••••', sort: 5 });
+    expect(row.sort).toBe(5);
+    expect(decryptWorkerTemplateSecret(String(row.secretValue))).toBe('s3cr3t-1');
+
+    // 3. Switch back to secret=false: wipes `secretValue` to null and resets valueType to 'string'
+    const plainAgain = await runUpsert({
+      id: 11,
+      key: 'EXT_API_KEY',
+      scope: 'global',
+      secret: false,
+      value: 'public-v2',
+    });
+    expect(plainAgain?.valueType).toBe('string');
+    expect(row.value).toBe('public-v2');
+    expect(row.secretValue).toBeNull();
   });
 });

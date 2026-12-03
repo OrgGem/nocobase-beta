@@ -1,3 +1,21 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Context } from '@nocobase/actions';
 import Application from '@nocobase/server';
 import crypto from 'crypto';
@@ -5,13 +23,21 @@ import { promises as fsp } from 'fs';
 import os from 'os';
 import path from 'path';
 import { RedisNodeRegistry } from '../adapters/redis-node-registry';
+import {
+  checkLocalRunner,
+  getRunnerHistory,
+  getSkillHubFindings,
+  type SkillHubNodeCheck,
+} from '../services/skill-hub-diagnostics';
+import { collectQueueObservations, summarizeQueues } from '../services/queue-coverage';
+import type { QueueObservation } from '../../shared/queue-coverage';
+import type { RunnerReport, RunnerSnapshot } from '../../shared/sandbox-runner';
 import type { ContainerInfo, StackConfig } from '../orchestrator/types';
 import { getLocalNodeId, getNodeRoleFrom } from '../utils/node';
 import { getRedisClient, scanKeys } from '../utils/redis';
 import { packagesFromConfig, type CustomPackageMap, type WorkerPackageMap } from '../../shared/packages';
 import {
   getWorkerProcessDefinition,
-  normalizeWorkerMode,
   resolveWorkerProcessName,
   WORKER_PROCESS_DEFINITIONS,
 } from '../../shared/worker-processes';
@@ -131,7 +157,10 @@ interface PluginSnapshot {
 }
 
 interface DoctorNodeSnapshot {
+  queueConsumers?: Record<string, QueueObservation>;
   nodeId: string;
+  skillHub?: SkillHubNodeCheck['status'];
+  runner?: RunnerSnapshot;
   node: {
     hostname: string;
     pid: number;
@@ -566,6 +595,8 @@ export async function collectLocalDoctorSnapshot(
 
   return {
     nodeId: getLocalNodeId(app),
+    ...(await checkLocalRunner(app, node.role)),
+    queueConsumers: await collectQueueObservations(app),
     node,
     memory: process.memoryUsage(),
     os: {
@@ -711,10 +742,20 @@ async function updateRun(app: Application, runId: string, values: Record<string,
   await repo.update({ filter: { runId }, values });
 }
 
-async function getClusterNodes(app: Application): Promise<DoctorNodeRecord[]> {
+async function getClusterNodes(app: Application) {
   const plugin = getApp(app).pm?.get('plugin-cluster-manager') as { nodeRegistry?: RedisNodeRegistry } | null;
   const registry = plugin?.nodeRegistry ?? new RedisNodeRegistry(app);
-  return registry.getNodes();
+  const nodes: DoctorNodeRecord[] = await registry.getNodes();
+  const status = registry.getStatus?.();
+  const localId = getLocalNodeId(app);
+  const complete = Boolean(
+    status?.connected &&
+      !status.lastReadError &&
+      !status.lastHeartbeatError &&
+      nodes.some((node) => node.id === localId),
+  );
+  if (!nodes.some((node) => node.id === localId)) nodes.push({ id: localId, hostname: os.hostname() });
+  return { nodes, complete };
 }
 
 async function requestRemoteSnapshot(
@@ -757,7 +798,7 @@ async function requestRemoteSnapshot(
     if (typeof raw === 'string' && raw) {
       await redis.sendCommand(['DEL', responseKey]);
       const snapshot = parseJson<Partial<DoctorNodeSnapshot>>(raw, {});
-      if (snapshot.node && snapshot.logs) {
+      if (snapshot.nodeId === targetNodeId && snapshot.node && snapshot.logs) {
         return snapshot as DoctorNodeSnapshot;
       }
       throw new Error(snapshot.error || 'Invalid diagnostic snapshot response payload.');
@@ -1105,7 +1146,12 @@ async function getRedisDiagnostics(app: Application) {
   }
 }
 
-async function getQueueDiagnostics(app: Application) {
+function getQueueDiagnostics(
+  app: Application,
+  snapshots: DoctorNodeSnapshot[],
+  complete: boolean,
+  plugins: Record<string, unknown>[],
+) {
   const eventQueue = getApp(app).eventQueue as unknown as
     | {
         isConnected?(): boolean;
@@ -1115,18 +1161,14 @@ async function getQueueDiagnostics(app: Application) {
       }
     | undefined;
 
-  if (!eventQueue) {
-    return { available: false };
-  }
-
-  const adapter = eventQueue.adapter as
+  const adapter = eventQueue?.adapter as
     | { constructor?: { name?: string }; queues?: Map<string, unknown[]> }
     | undefined;
   const channels = [];
   const requiredProcesses = new Set<string>();
-  for (const [channel, options] of eventQueue.events || new Map()) {
+  for (const [channel, options] of eventQueue?.events || []) {
     let pending: number | null = null;
-    if (adapter?.queues && eventQueue.getFullChannel) {
+    if (adapter?.queues && eventQueue?.getFullChannel) {
       const fullChannel = eventQueue.getFullChannel(channel, options.shared);
       pending = adapter.queues.get(fullChannel)?.length || 0;
     }
@@ -1145,79 +1187,20 @@ async function getQueueDiagnostics(app: Application) {
   }
 
   for (const definition of WORKER_PROCESS_DEFINITIONS) {
-    if (definition.common && definition.pluginName) {
-      try {
-        if ((app as any).pm?.get?.(definition.pluginName)) {
-          requiredProcesses.add(definition.name);
-        }
-      } catch {
-        // Ignore plugin-manager lookup errors.
-      }
+    const provider = definition.pluginName ?? definition.aliases?.[0]?.split('.')[0];
+    if (definition.common && plugins.some((p) => p.enabled && (p.name === provider || p.packageName === provider))) {
+      requiredProcesses.add(definition.name);
     }
   }
-
-  const coverage = await getWorkerProcessCoverage(app, Array.from(requiredProcesses));
-
+  const coverage = summarizeQueues(requiredProcesses, snapshots, complete);
   return {
-    available: true,
-    connected: eventQueue.isConnected?.() || false,
+    available: Boolean(eventQueue),
+    connected: eventQueue?.isConnected?.() || false,
     adapter: adapter?.constructor?.name || 'unknown',
     channels,
     coverage,
     totalPending: channels.reduce((sum, item) => sum + (item.pending || 0), 0),
   };
-}
-
-async function getWorkerProcessCoverage(app: Application, requiredProcesses: string[]) {
-  const result = {
-    required: requiredProcesses,
-    covered: [] as string[],
-    missing: [] as string[],
-    wildcard: false,
-    stacks: [] as Array<{ id: unknown; name: unknown; workerMode: string }>,
-    appFallbackNodes: [] as Array<{ id?: string; name?: string; workerMode?: string }>,
-  };
-
-  try {
-    const repo = app.db.getRepository('orchestratorStacks');
-    const stacks = await repo.find({ filter: { enabled: true } });
-
-    const covered = new Set<string>();
-    for (const stack of stacks) {
-      const envVars = stack.get?.('envVars') as { WORKER_MODE?: string } | undefined;
-      const workerMode =
-        normalizeWorkerMode((stack.get?.('workerMode') as string | undefined) || envVars?.WORKER_MODE) || '*';
-      result.stacks.push({
-        id: stack.get?.('id'),
-        name: stack.get?.('name'),
-        workerMode,
-      });
-      if (workerMode === '*') {
-        result.wildcard = true;
-      }
-      for (const token of workerMode.split(',').filter(Boolean)) {
-        covered.add(token);
-      }
-    }
-
-    // APP_ROLE=app plus an empty WORKER_MODE is NocoBase's all-queue fallback.
-    // Heartbeats serialize an empty mode as "main", so recognize both forms.
-    const nodes = await getClusterNodes(app);
-    for (const node of nodes) {
-      const workerMode = String(node.workerMode || '');
-      if (node.appRole === 'app' && (workerMode === '' || workerMode === 'main')) {
-        result.wildcard = true;
-        result.appFallbackNodes.push({ id: node.id, name: node.name, workerMode });
-      }
-    }
-
-    result.covered = Array.from(covered);
-    result.missing = result.wildcard ? [] : requiredProcesses.filter((processName) => !covered.has(processName));
-  } catch {
-    result.missing = requiredProcesses;
-  }
-
-  return result;
 }
 
 // Mirrors LoopRunStateMachine in plugin-agent-orchestrator: only these statuses hold a worker
@@ -1235,15 +1218,13 @@ type AgentLoopDiagnostics =
       activeRuns: number | null;
       expiredLeaseRuns: number | null;
       pendingSkillExecutions: number | null;
-      sandbox: {
-        stackProviders: string[];
-        sandboxNodes: number;
-        appFallbackNodes: number;
-        hasCapacity: boolean;
-      };
+      sandbox: { nodes: SkillHubNodeCheck[] };
     };
 
-async function getAgentLoopDiagnostics(app: Application, nodes: DoctorNodeRecord[]): Promise<AgentLoopDiagnostics> {
+async function getAgentLoopDiagnostics(
+  app: Application,
+  snapshots: DoctorNodeSnapshot[],
+): Promise<AgentLoopDiagnostics> {
   let installed = false;
   try {
     installed = Boolean(getApp(app).pm?.get?.('plugin-agent-orchestrator'));
@@ -1276,32 +1257,10 @@ async function getAgentLoopDiagnostics(app: Application, nodes: DoctorNodeRecord
     status: { $in: AGENT_LOOP_ACTIVE_STATUSES },
     $or: [{ lockedUntil: null }, { lockedUntil: { $lt: new Date(now) } }],
   });
-  const pendingSkillExecutions = await safeCount(app, 'skillExecutions', { status: 'pending' });
-
-  const sandboxStackProviders: string[] = [];
-  try {
-    const repo = getRepository(app, 'orchestratorStacks');
-    const stacks = await repo.find({ filter: { enabled: true } });
-    for (const stack of stacks) {
-      const envVars = stack.get?.('envVars') as { WORKER_MODE?: string; SKILL_HUB_SANDBOX?: string } | undefined;
-      // shouldRunSkillSandbox() treats SKILL_HUB_SANDBOX='false' as a hard disable.
-      if (envVars?.SKILL_HUB_SANDBOX === 'false') continue;
-      const workerMode =
-        normalizeWorkerMode((stack.get?.('workerMode') as string | undefined) || envVars?.WORKER_MODE) || '*';
-      if (workerMode === '*' || workerMode.split(',').includes('skill-hub:sandbox')) {
-        sandboxStackProviders.push(String(stack.get?.('name') || stack.get?.('id')));
-      }
-    }
-  } catch {
-    // Orchestrator stacks not available
-  }
-
-  // Heartbeats serialize an empty WORKER_MODE as "main"; app nodes in that fallback mode serve
-  // every process, so they count as assumed sandbox capacity.
-  const sandboxNodes = nodes.filter((node) => node.isSandbox).length;
-  const appFallbackNodes = nodes.filter(
-    (node) => node.appRole === 'app' && (!node.workerMode || node.workerMode === 'main'),
-  ).length;
+  const pendingSkillExecutions = await safeCount(app, 'skillExecutions', {
+    workflowKey: 'skill-hub-execution',
+    status: 'pending',
+  });
 
   return {
     available: true,
@@ -1311,10 +1270,7 @@ async function getAgentLoopDiagnostics(app: Application, nodes: DoctorNodeRecord
     expiredLeaseRuns,
     pendingSkillExecutions,
     sandbox: {
-      stackProviders: sandboxStackProviders,
-      sandboxNodes,
-      appFallbackNodes,
-      hasCapacity: sandboxStackProviders.length > 0 || sandboxNodes > 0 || appFallbackNodes > 0,
+      nodes: snapshots.map(({ nodeId, skillHub }) => ({ nodeId, status: skillHub ?? 'unknown' })),
     },
   };
 }
@@ -1432,6 +1388,7 @@ async function getOrchestratorDiagnostics(app: Application, options: DoctorSnaps
 }
 
 function buildRecommendations(params: {
+  runnerNodes: RunnerReport['nodes'];
   snapshotErrors: number;
   topErrors: number;
   versionDrift: boolean;
@@ -1447,7 +1404,7 @@ function buildRecommendations(params: {
     staleQueuedRuns: number | null;
     expiredLeaseRuns: number | null;
     pendingSkillExecutions: number | null;
-    sandbox: { hasCapacity: boolean };
+    sandbox: { nodes: SkillHubNodeCheck[] };
   };
   docUnderstanding?: {
     orphanedActiveJobs: number | null;
@@ -1455,6 +1412,25 @@ function buildRecommendations(params: {
   };
 }) {
   const recommendations = [];
+  const misconfigured = params.runnerNodes.filter(
+    ({ runner }) =>
+      runner?.features.length && (!runner.tokenConfigured || runner.connection === 'Invalid or missing URL'),
+  );
+  const unreachable = params.runnerNodes.filter(({ runner }) => runner?.connection === 'Broker unreachable');
+  if (misconfigured.length)
+    recommendations.push({
+      level: 'warning',
+      code: 'shared_runner_configuration',
+      message: 'Check the runner URL and token on the listed nodes.',
+      nodeIds: misconfigured.map(({ nodeId }) => nodeId),
+    });
+  if (unreachable.length)
+    recommendations.push({
+      level: 'warning',
+      code: 'shared_runner_connection',
+      message: 'The listed nodes could not reach the AI Sandbox broker.',
+      nodeIds: unreachable.map(({ nodeId }) => nodeId),
+    });
   if (!params.redisAvailable) {
     recommendations.push({
       level: 'critical',
@@ -1508,7 +1484,8 @@ function buildRecommendations(params: {
     recommendations.push({
       level: 'warning',
       code: 'worker_process_coverage_missing',
-      message: `No explicit worker stack covers: ${params.queueCoverageMissing.join(', ')}.`,
+      message: `No node is receiving work for ${params.queueCoverageMissing.join(', ')}.`,
+      queues: params.queueCoverageMissing,
     });
   }
   if (params.agentLoop) {
@@ -1532,16 +1509,13 @@ function buildRecommendations(params: {
           'Check worker capacity and concurrency limits.',
       });
     }
-    const pendingSkills = params.agentLoop.pendingSkillExecutions || 0;
-    if (pendingSkills > 0 && !params.agentLoop.sandbox.hasCapacity) {
-      recommendations.push({
-        level: 'warning',
-        code: 'skill_sandbox_no_capacity',
-        message:
-          `${pendingSkills} skill execution(s) are pending but no node or stack serves "skill-hub:sandbox". ` +
-          'Enable a sandbox stack (SKILL_HUB_SANDBOX=true) or run an app node with an empty WORKER_MODE.',
-      });
-    }
+    recommendations.push(
+      ...getSkillHubFindings(
+        params.agentLoop.sandbox.nodes,
+        params.agentLoop.pendingSkillExecutions,
+        new Set(params.runnerNodes.filter(({ runner }) => runner).map(({ nodeId }) => nodeId)),
+      ),
+    );
   }
   if (params.docUnderstanding) {
     const orphaned = params.docUnderstanding.orphanedActiveJobs || 0;
@@ -1572,7 +1546,7 @@ async function buildDoctorReport(app: Application, run: Record<string, unknown>,
   const finishedAt = new Date();
   const sinceMs = startedAt.getTime();
   const untilMs = finishedAt.getTime();
-  const nodes = await getClusterNodes(app);
+  const { nodes, complete } = await getClusterNodes(app);
   const snapshots = await collectNodeSnapshots(app, nodes, {
     runId,
     sinceMs,
@@ -1585,13 +1559,18 @@ async function buildDoctorReport(app: Application, run: Record<string, unknown>,
   const packageDiagnostics = await getPackageDiagnostics(app, nodes);
   const databaseDiagnostics = await getDatabaseDiagnostics(app);
   const redisDiagnostics = await getRedisDiagnostics(app);
-  const queueDiagnostics = await getQueueDiagnostics(app);
+  const queueDiagnostics = getQueueDiagnostics(app, snapshots, complete, pluginRows);
   const orchestratorDiagnostics = await getOrchestratorDiagnostics(app, { sinceMs, untilMs });
-  const agentLoopDiagnostics = await getAgentLoopDiagnostics(app, nodes);
+  const agentLoopDiagnostics = await getAgentLoopDiagnostics(app, snapshots);
+  const runnerDiagnostics: RunnerReport = {
+    nodes: snapshots.map(({ nodeId, node, runner }) => ({ nodeId, hostname: node.hostname, runner })),
+    history: await getRunnerHistory(app),
+  };
   const docUnderstandingDiagnostics = await getDocUnderstandingDiagnostics(app);
   const topSignatures = aggregateTopSignatures(snapshots, orchestratorDiagnostics);
   const snapshotErrors = snapshots.filter((snapshot) => snapshot.error).length;
   const recommendations = buildRecommendations({
+    runnerNodes: runnerDiagnostics.nodes,
     snapshotErrors,
     topErrors: topSignatures.length,
     versionDrift: Boolean(versionDiagnostics.versionDrift),
@@ -1643,6 +1622,7 @@ async function buildDoctorReport(app: Application, run: Record<string, unknown>,
     queueDiagnostics,
     orchestratorDiagnostics,
     agentLoopDiagnostics,
+    runnerDiagnostics,
     docUnderstandingDiagnostics,
     logAnalysis: {
       topSignatures,
