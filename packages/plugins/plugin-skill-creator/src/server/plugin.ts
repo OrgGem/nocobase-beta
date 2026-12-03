@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Plugin } from '@nocobase/server';
 import { existsSync, readFileSync } from 'fs';
 import { resolve } from 'path';
@@ -24,21 +33,28 @@ function parseSkillMarkdown(markdown: string) {
 }
 
 export class PluginSkillCreatorServer extends Plugin {
+  readonly hotReloadMeta = {
+    supported: true as const,
+  };
+
+  private readonly syncSkillOnLifecycle = async () => {
+    this.registerSkill();
+    await this.ensureSkillDefinition();
+  };
+
   async afterAdd() {}
   async beforeLoad() {}
   async load() {
     this.registerSkill();
     await this.ensureSkillDefinition();
 
-    this.app.on('afterLoad', async () => {
-      this.registerSkill();
-      await this.ensureSkillDefinition();
-    });
+    this.app.on('afterLoad', this.syncSkillOnLifecycle);
+    this.app.on('afterStart', this.syncSkillOnLifecycle);
+  }
 
-    this.app.on('afterStart', async () => {
-      this.registerSkill();
-      await this.ensureSkillDefinition();
-    });
+  async beforeHotReload() {
+    this.app.off('afterLoad', this.syncSkillOnLifecycle);
+    this.app.off('afterStart', this.syncSkillOnLifecycle);
   }
 
   async install() {
