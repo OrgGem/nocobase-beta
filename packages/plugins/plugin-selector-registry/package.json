@@ -4,7 +4,7 @@
   "displayName.zh-CN": "选择器注册中心",
   "displayName.vi-VN": "Registry Selector",
   "description": "Self-healing UI selector registry for web automation: resolves broken selectors with heuristics and LLM, tracks confidence and lifecycle, and serves cached selectors to automation clients.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [

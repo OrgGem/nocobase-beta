@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { resolve } from 'path';
 
 import { Plugin } from '@nocobase/server';
@@ -18,13 +27,19 @@ const COLLECTION_RESOURCES = [
 ];
 
 export class PluginSelectorRegistryServer extends Plugin {
+  readonly hotReloadMeta = {
+    supported: true as const,
+  };
+
   private settingsService!: SelectorSettingsService;
   private pipeline!: ResolvePipeline;
   private feedbackService!: FeedbackService;
   private maintenanceJob: ReturnType<typeof this.app.cronJobManager.addJob> | null = null;
 
   async beforeLoad() {
-    await this.db.import({ directory: resolve(__dirname, 'collections') });
+    if (!this.options?.hotReloading && !this.db.hasCollection('selectorApps')) {
+      await this.db.import({ directory: resolve(__dirname, 'collections') });
+    }
   }
 
   async load() {
@@ -95,6 +110,10 @@ export class PluginSelectorRegistryServer extends Plugin {
       this.app.cronJobManager.removeJob(this.maintenanceJob);
       this.maintenanceJob = null;
     }
+  }
+
+  async beforeHotReload() {
+    await this.beforeStop();
   }
 
   private async pruneLogs(): Promise<{ removedResolveLogs: number; removedFeedbacks: number }> {
