@@ -1,6 +1,6 @@
 # AI Sandbox
 
-Standalone NocoBase 2 plugin. It adds browser MicroPython execution to AI Employee chat and a Python/Node.js workflow node. It does not require or modify Agent Orchestrator or replace SES/RunJS.
+Standalone NocoBase 2 plugin. It adds embedded browser MicroPython WebAssembly execution and zero-API-key client-side browser search/automation (`Cap'n Web`) to AI Employee chat, plus an isolated Python/Node.js workflow node. All WebAssembly and JS runtimes (`micropython.wasm`, `micropython.mjs`, `capnweb.mjs`) are vendored directly inside `runtime/` — zero external CDN or runtime package downloads are required. It does not require or modify Agent Orchestrator or replace SES/RunJS.
 
 ## Execution paths
 
@@ -86,7 +86,7 @@ Containers share the host kernel with the default OCI runtime. These controls ma
 
 ## Browser boundary and limits
 
-Runtime assets are bundled and version pinned: MicroPython WASM `1.29.0-6`; no CDN/runtime package downloads. `scripts/prepare-runtime.mjs` verifies the upstream npm archive SHA-512 before extracting the two known assets. The public GET-only `aiSandbox:asset` action serves an exact filename allowlist, with CORS only for these nonsecret static assets.
+Runtime assets are embedded directly in the plugin (`runtime/micropython.mjs` + `runtime/micropython.wasm` `1.29.0-6` and `runtime/capnweb.mjs` `0.13.1`); no CDN or npm registry downloads occur during installation, build or browser execution. `scripts/prepare-runtime.mjs` verifies the embedded files offline against pinned SHA-256 digests and WebAssembly binary headers. The public GET-only `aiSandbox:asset` action serves an exact filename allowlist directly from the plugin's `runtime/` folder, with CORS only for these nonsecret static assets.
 
 Version 0.2.1 constructs asset URLs from the request protocol and host rather than Koa's `origin` accessor (the browser's Origin header in this NocoBase runtime). This fixes HTTP 500 / `ERR_INVALID_URL` for absent or opaque `Origin: null`, and prevents a caller-supplied Origin from selecting the runtime asset endpoint. Forwarded host/protocol must be set by the trusted reverse proxy.
 
@@ -95,6 +95,8 @@ The iframe has `sandbox="allow-scripts"` without `allow-same-origin`. Its respon
 Code/input/result limits are 64000/256000/64000 characters; logs are truncated to 16000 characters per stream. At most ten output files, 1 MB each and 2 MB total. Python starts with an 8 MiB GC heap; this is **not a hard limit on total browser memory**. A parent-side watchdog terminates the worker/frame, including CPU-bound loops; browser throttling/background suspension can delay timers. Closing or refreshing the page ends browser work. Client results are untrusted tool output, never backend authorization or trusted business validation.
 
 ## Development verification
+
+Code Mode for Agent Orchestrator uses the authenticated `/v1/code` broker route and one disposable OCI container per batch. Plugin, broker and runtime version 0.5.0 add allowlisted diagnostic codes and broker-measured container timings. Generated JavaScript is a function body with an explicit `return`; `console.log` alone fails with `CODE_MODE_MISSING_RETURN`. Tools stay on the application side: the guest receives no broker credentials and each RPC is authorized/audited by Orchestrator. This is separate from the browser sandbox. See [the Code Mode operations guide](../plugin-agent-orchestrator/docs/code-mode-operations.vi.md) for consent, SDK results and deployment compatibility.
 
 From the repository root (server tests sequential):
 
@@ -109,8 +111,8 @@ node --test packages/plugins/plugin-ai-sandbox/runner/__tests__/runner.test.mjs
 $env:PLAYWRIGHT_CHANNEL='chrome' # Or msedge; omit when Playwright Chromium is installed.
 yarn playwright test --config packages/plugins/plugin-ai-sandbox/playwright.config.ts
 node --max-old-space-size=10000 packages/plugins/plugin-ai-sandbox/scripts/typecheck.mjs
-docker build -t nocobase-ai-sandbox-runtime:0.2.0 packages/plugins/plugin-ai-sandbox/runner/runtime
-$env:SANDBOX_TEST_IMAGE='nocobase-ai-sandbox-runtime:0.2.0'
+docker build -t nocobase-ai-sandbox-runtime:0.5.0 packages/plugins/plugin-ai-sandbox/runner/runtime
+$env:SANDBOX_TEST_IMAGE='nocobase-ai-sandbox-runtime:0.5.0'
 node --test packages/plugins/plugin-ai-sandbox/runner/__tests__/container.integration.test.mjs
 yarn nocobase build plugin-ai-sandbox --no-dts
 ```

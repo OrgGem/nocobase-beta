@@ -8,7 +8,7 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /opt/sandbox/node_modules /opt/sandbox/node_modules
 COPY requirements.lock.txt /opt/sandbox/requirements.txt
 RUN pip install --no-cache-dir -r /opt/sandbox/requirements.txt
-COPY entry.py python-task.py node-task.cjs nb.py skill-entry.py /opt/sandbox/
+COPY entry.py python-task.py node-task.cjs code-task.cjs code-errors.cjs nb.py skill-entry.py /opt/sandbox/
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 MPLBACKEND=Agg MPLCONFIGDIR=/tmp/matplotlib HOME=/tmp OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 USER 65532:65532
 WORKDIR /tmp

@@ -1,9 +1,19 @@
 {
-  "version": "1.29.0-6",
-  "url": "https://registry.npmjs.org/@micropython/micropython-webassembly-pyscript/-/micropython-webassembly-pyscript-1.29.0-6.tgz",
-  "integrity": "kLwGPJFsLY/2aUPmzZxpvauFSmKc0SlJWVvvEttULR0poVQ6W9HV//1fUJyxrGWAxCVDw9aYqJ0LAog0ZLjYVA==",
+  "bundled": true,
+  "cdn": false,
+  "runtimes": {
+    "micropython": {
+      "version": "1.29.0-6",
+      "files": ["micropython.mjs", "micropython.wasm"]
+    },
+    "capnweb": {
+      "version": "0.13.1",
+      "files": ["capnweb.mjs"]
+    }
+  },
   "hashes": {
     "micropython.mjs": "26cc7a99064a16518ab9a695e848efb248bfce504aee56ae73b2af35f3dcbf8b",
-    "micropython.wasm": "d5913c9327072e71d3e7a2e9384ea326f7d784bcc2f50a01b602c52bd2bdcafd"
+    "micropython.wasm": "d5913c9327072e71d3e7a2e9384ea326f7d784bcc2f50a01b602c52bd2bdcafd",
+    "capnweb.mjs": "bcde163637a5eb059c4d6cbdc43d26fa875ef3ad6dae7156d9afa33e09b715f4"
   }
 }

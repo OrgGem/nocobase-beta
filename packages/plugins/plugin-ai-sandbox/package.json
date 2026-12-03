@@ -3,8 +3,8 @@
   "displayName": "AI Sandbox",
   "displayName.zh-CN": "AI 沙箱",
   "displayName.vi-VN": "Sandbox AI",
-  "description": "Browser MicroPython tools for AI Employee and isolated Python/Node.js workflow execution.",
-  "version": "0.2.1",
+  "description": "Browser MicroPython and Cap'n Web search/automation sandbox tools for AI Employee, plus isolated workflow execution.",
+  "version": "0.5.0",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [
@@ -17,7 +17,6 @@
     "dist",
     "runtime",
     "runner",
-    "scripts/prepare-runtime.mjs",
     "README.md",
     "client.js",
     "client-v2.js",
@@ -30,7 +29,8 @@
     "editionLevel": 0
   },
   "dependencies": {
-    "zod": "4.3.5"
+    "zod": "4.3.5",
+    "ws": "8.23.1"
   },
   "peerDependencies": {
     "@nocobase/ai": "2.x",

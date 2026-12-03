@@ -10,3 +10,6 @@
 export { default } from './plugin';
 export { safeSkillPath, validateSkillFiles } from './skill-runner';
 export type { SkillRequest, SkillResult, SkillFile } from './skill-runner';
+
+export { executeCodeRemote } from './code-runner';
+export type { CodeRequest, CodeCall, CodeResult, CodeInvoke } from './code-runner';

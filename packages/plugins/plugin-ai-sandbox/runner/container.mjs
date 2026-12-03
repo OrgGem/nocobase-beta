@@ -37,7 +37,7 @@ export function containerArguments(name, image, deadline, runtime, skill = false
   ];
 }
 
-function docker(args, { input, signal, maxBytes = 3000000, timeout = 10000 } = {}) {
+export function docker(args, { input, signal, maxBytes = 3000000, timeout = 10000 } = {}) {
   return new Promise((resolve, reject) => {
     const process = spawn('docker', args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, signal });
     const chunks = [];

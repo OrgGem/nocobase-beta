@@ -1,46 +1,66 @@
-// Fetch only the pinned upstream WASM distribution; verify the entire npm archive before extracting known files.
+// Verify the embedded MicroPython WebAssembly and Cap'n Web runtime files bundled directly inside runtime/.
+// Zero network, CDN, or external registry downloads are performed.
 import { createHash } from 'node:crypto';
-import { gunzipSync } from 'node:zlib';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
-const version = '1.29.0-6';
-const url = `https://registry.npmjs.org/@micropython/micropython-webassembly-pyscript/-/micropython-webassembly-pyscript-${version}.tgz`;
-const integrity = 'kLwGPJFsLY/2aUPmzZxpvauFSmKc0SlJWVvvEttULR0poVQ6W9HV//1fUJyxrGWAxCVDw9aYqJ0LAog0ZLjYVA==';
-const response = await fetch(url);
-if (!response.ok) throw new Error(`Runtime download failed: ${response.status}`);
-const archive = Buffer.from(await response.arrayBuffer());
-if (createHash('sha512').update(archive).digest('base64') !== integrity) throw new Error('Runtime checksum mismatch');
-const tar = gunzipSync(archive);
+const EMBEDDED_RUNTIMES = {
+  'micropython.mjs': {
+    package: '@micropython/micropython-webassembly-pyscript',
+    version: '1.29.0-6',
+    sha256: '26cc7a99064a16518ab9a695e848efb248bfce504aee56ae73b2af35f3dcbf8b',
+  },
+  'micropython.wasm': {
+    package: '@micropython/micropython-webassembly-pyscript',
+    version: '1.29.0-6',
+    sha256: 'd5913c9327072e71d3e7a2e9384ea326f7d784bcc2f50a01b602c52bd2bdcafd',
+    wasmMagic: true,
+  },
+  'capnweb.mjs': {
+    package: 'capnweb',
+    version: '0.13.1',
+    sha256: 'bcde163637a5eb059c4d6cbdc43d26fa875ef3ad6dae7156d9afa33e09b715f4',
+  },
+};
+
 const directory = new URL('../runtime/', import.meta.url);
-await mkdir(directory, { recursive: true });
 const hashes = {};
-for (let offset = 0; offset + 512 <= tar.length; ) {
-  const name = tar
-    .subarray(offset, offset + 100)
-    .toString()
-    .replace(/\0.*$/s, '');
-  const size = parseInt(
-    tar
-      .subarray(offset + 124, offset + 136)
-      .toString()
-      .replace(/\0.*$/s, '')
-      .trim() || '0',
-    8,
-  );
-  if (!Number.isFinite(size) || size < 0 || offset + 512 + size > tar.length)
-    throw new Error('Invalid runtime archive');
-  const file = name.replace(/^package\//, '');
-  if (['micropython.mjs', 'micropython.wasm', 'LICENSE'].includes(file)) {
-    const content = tar.subarray(offset + 512, offset + 512 + size);
-    await writeFile(new URL(file, directory), content);
-    hashes[file] = createHash('sha256').update(content).digest('hex');
+
+for (const [filename, meta] of Object.entries(EMBEDDED_RUNTIMES)) {
+  const content = await readFile(new URL(filename, directory));
+  if (meta.wasmMagic) {
+    if (
+      content.length < 8 ||
+      content[0] !== 0x00 ||
+      content[1] !== 0x61 ||
+      content[2] !== 0x73 ||
+      content[3] !== 0x6d
+    ) {
+      throw new Error(`Invalid WebAssembly binary header in ${filename}`);
+    }
   }
-  offset += 512 + Math.ceil(size / 512) * 512;
+  const actual = createHash('sha256').update(content).digest('hex');
+  if (meta.sha256 && actual !== meta.sha256) {
+    throw new Error(`Embedded runtime checksum mismatch for ${filename}: expected ${meta.sha256}, got ${actual}`);
+  }
+  hashes[filename] = actual;
 }
-if (!hashes['micropython.mjs'] || !hashes['micropython.wasm']) throw new Error('Runtime files missing');
+
 await writeFile(
   new URL('manifest.json', directory),
-  JSON.stringify({ version, url, integrity, hashes }, null, 2) + '\n',
+  JSON.stringify(
+    {
+      bundled: true,
+      cdn: false,
+      runtimes: {
+        micropython: { version: '1.29.0-6', files: ['micropython.mjs', 'micropython.wasm'] },
+        capnweb: { version: '0.13.1', files: ['capnweb.mjs'] },
+      },
+      hashes,
+    },
+    null,
+    2,
+  ) + '\n',
 );
-console.log(`Verified MicroPython ${version}: ${fileURLToPath(directory)}`);
+
+console.log(`Verified embedded offline runtimes in ${fileURLToPath(directory)}:`, Object.keys(hashes).join(', '));

@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { attachCodeServer } from './code-server.mjs';
 import { timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { executeContainer, reapExpired } from './container.mjs';
@@ -20,7 +21,14 @@ export function validateJob(value) {
   return { language: value.language, code: value.code, input: value.input ?? null, timeoutMs: value.timeoutMs };
 }
 
-export function createRunner({ token, image, runtime, execute = executeContainer, concurrency = 2 }) {
+export function createRunner({
+  token,
+  image,
+  runtime = undefined,
+  execute = executeContainer,
+  concurrency = 2,
+  executeCode = undefined,
+}) {
   if (typeof token !== 'string' || token.length < 32)
     throw new Error('SANDBOX_TOKEN must contain at least 32 characters');
   const authorization = Buffer.from(`Bearer ${token}`);
@@ -82,6 +90,23 @@ export function createRunner({ token, image, runtime, execute = executeContainer
       active--;
     }
   });
+  attachCodeServer(server, {
+    authorization,
+    image,
+    runtime,
+    executeCode,
+    acquire: () => {
+      if (active >= concurrency) return undefined;
+      active++;
+      const controller = new AbortController();
+      controllers.add(controller);
+      return controller;
+    },
+    release: (controller) => {
+      controller.abort();
+      if (controllers.delete(controller)) active--;
+    },
+  });
   server.headersTimeout = 10000;
   server.requestTimeout = 10000;
   server.keepAliveTimeout = 5000;
@@ -97,7 +122,7 @@ export function createRunner({ token, image, runtime, execute = executeContainer
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { server, abortAll } = createRunner({
     token: process.env.SANDBOX_TOKEN,
-    image: process.env.SANDBOX_IMAGE ?? 'nocobase-ai-sandbox-runtime:0.2.0',
+    image: process.env.SANDBOX_IMAGE ?? 'nocobase-ai-sandbox-runtime:0.4.0',
     runtime: process.env.SANDBOX_OCI_RUNTIME,
   });
   await reapExpired();

@@ -8,6 +8,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { browserActTool, browserOpenTool, browserSandboxTools, browserSearchTool } from '../browser-tools';
 import { browserTool } from '../tool';
 
 describe('AI Employee browser execution', () => {
@@ -49,5 +50,37 @@ describe('AI Employee browser execution', () => {
         status: 'error',
       });
     }
+  });
+  it('registers client-only browser search, open and act tools with expected permissions and no backend fetch', async () => {
+    expect(browserSandboxTools).toHaveLength(3);
+    expect(browserSearchTool.execution).toBe('frontend');
+    expect(browserSearchTool.defaultPermission).toBe('ALLOW');
+    expect(browserOpenTool.execution).toBe('frontend');
+    expect(browserOpenTool.defaultPermission).toBe('ALLOW');
+    expect(browserActTool.execution).toBe('frontend');
+    expect(browserActTool.defaultPermission).toBe('ASK');
+
+    const ctx = {
+      action: {
+        params: {
+          values: {
+            toolCallResults: [{ id: 'search-1', result: { status: 'success', content: '{"ok":true,"view":"serp"}' } }],
+          },
+        },
+      },
+      t: (key: string) => key,
+    } as unknown as Parameters<typeof browserSearchTool.invoke>[0];
+
+    expect(
+      await browserSearchTool.invoke(ctx, { query: 'capnweb' }, { toolCallId: 'search-1', writer: () => {} }),
+    ).toEqual({
+      status: 'success',
+      content: '{"ok":true,"view":"serp"}',
+    });
+    expect(await browserOpenTool.invoke(ctx, { ref: 'e1' }, { toolCallId: 'missing', writer: () => {} })).toMatchObject(
+      {
+        status: 'error',
+      },
+    );
   });
 });
