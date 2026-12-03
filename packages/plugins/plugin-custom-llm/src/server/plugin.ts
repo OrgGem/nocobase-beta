@@ -5,6 +5,11 @@ import PluginAIServer from '@nocobase/plugin-ai';
 import { customLLMProviderOptions } from './llm-providers/custom-llm';
 
 export class PluginCustomLLMServer extends Plugin {
+  readonly hotReloadMeta = {
+    supported: true as const,
+    registeredLlmProviders: ['custom-llm'],
+  };
+
   async afterAdd() {}
 
   async beforeLoad() {}
@@ -20,6 +25,8 @@ export class PluginCustomLLMServer extends Plugin {
   async afterDisable() {}
 
   async remove() {}
+
+  async beforeHotReload() {}
 
   private get aiPlugin(): PluginAIServer {
     return this.app.pm.get('ai');
