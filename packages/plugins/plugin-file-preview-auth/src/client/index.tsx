@@ -17,15 +17,26 @@ import { Modal, Button, Spin, Alert, Space, message, Tabs, Tag } from 'antd';
 import { Plugin, useAPIClient, attachmentFileTypes, matchMimetype, useComponent } from '@nocobase/client';
 // @ts-ignore
 import { filePreviewTypes } from '@nocobase/plugin-file-manager';
+import { filePreviewTypes as filePreviewTypesV2 } from '@nocobase/plugin-file-manager/client-v2';
 import { useT } from './locale';
 import { AIFilePreviewAction, registerFilePreviewAIWorkContext } from './AIFilePreviewAction';
 import { DocumentPreviewController } from '../shared/DocumentPreviewModal';
-import type { DocumentPreviewHandle, DocumentPreviewSource } from '../shared/documentPreview';
 import {
+  buildAuthSessionCacheKey,
+  buildDocumentRequestHeaders,
+  resolveApiActionUrl,
+  type DocumentPreviewApiClientLike,
+  type DocumentPreviewHandle,
+  type DocumentPreviewSource,
+} from '../shared/documentPreview';
+import {
+  combineTitleAndExt,
   createLruBlobCache,
   ensurePreviewModalStyles,
   getPreviewModalWidth,
   isInternalAuthenticatedDownloadUrl,
+  normalizeMimeTypeValue,
+  parseExtStorageDownloadUrl,
   parseXlsxSheetsToRows,
   PREVIEW_MODAL_CLASS,
   PREVIEW_MODAL_STYLE,
@@ -38,7 +49,15 @@ export type { DocumentPreviewHandle, DocumentPreviewSource };
 // ─── Supported MIME types ────────────────────────────────────────────
 
 const PDF_MIME_TYPES = ['application/pdf'];
-const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml', 'image/bmp'];
+const IMAGE_MIME_TYPES = [
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/svg+xml',
+  'image/bmp',
+  'image/avif',
+];
 const TEXT_MIME_TYPES = [
   'text/plain',
   'text/csv',
@@ -58,7 +77,7 @@ const XLSX_MIME_TYPES = [
 ];
 
 const PDF_EXTS = ['pdf'];
-const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'];
+const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'avif'];
 const TEXT_EXTS = ['txt', 'csv', 'html', 'css', 'js', 'json', 'xml', 'log', 'md', 'yaml', 'yml', 'xaml'];
 const DOCX_EXTS = ['docx'];
 const XLSX_EXTS = ['xlsx', 'xls'];
@@ -72,6 +91,7 @@ const IMAGE_PLACEHOLDER_ICON_MAP: Record<string, string> = {
   webp: 'png-200-200.png',
   bmp: 'png-200-200.png',
   svg: 'svg-200-200.png',
+  avif: 'png-200-200.png',
 };
 const MIME_IMAGE_PLACEHOLDER_ICON_MAP: Record<string, string> = {
   'image/png': IMAGE_PLACEHOLDER_ICON_MAP.png,
@@ -81,12 +101,17 @@ const MIME_IMAGE_PLACEHOLDER_ICON_MAP: Record<string, string> = {
   'image/webp': IMAGE_PLACEHOLDER_ICON_MAP.webp,
   'image/bmp': IMAGE_PLACEHOLDER_ICON_MAP.bmp,
   'image/svg+xml': IMAGE_PLACEHOLDER_ICON_MAP.svg,
+  'image/avif': IMAGE_PLACEHOLDER_ICON_MAP.avif,
 };
 
 // ─── Utility functions ──────────────────────────────────────────────
 
+function isBlobInstance(value: unknown): value is Blob {
+  return typeof Blob !== 'undefined' && value instanceof Blob;
+}
+
 function getPreviewFileRecord(file: any) {
-  if (!file || typeof file === 'string') {
+  if (!file || typeof file === 'string' || isBlobInstance(file)) {
     return file;
   }
 
@@ -101,6 +126,7 @@ function getPreviewFileRecord(file: any) {
     id: file.id ?? response.id,
     uid: file.uid ?? response.uid,
     url: file.url ?? response.url,
+    downloadUrl: file.downloadUrl ?? response.downloadUrl,
     preview: file.preview || response.preview,
     filename: file.filename ?? response.filename,
     name: file.name ?? response.name,
@@ -109,6 +135,7 @@ function getPreviewFileRecord(file: any) {
     mimetype: file.mimetype ?? response.mimetype,
     size: file.size ?? response.size,
     path: file.path ?? response.path,
+    directoryId: file.directoryId ?? response.directoryId,
     storageId: file.storageId ?? response.storageId,
     storageType: file.storageType ?? response.storageType ?? file.storage?.type ?? response.storage?.type,
     storageName: file.storageName ?? response.storageName ?? file.storage?.name ?? response.storage?.name,
@@ -116,6 +143,22 @@ function getPreviewFileRecord(file: any) {
     collectionName: file.collectionName ?? response.collectionName,
     lastModified: file.lastModified ?? response.lastModified,
   };
+}
+
+function getOriginBlob(file: unknown): Blob | null {
+  if (isBlobInstance(file)) {
+    return file;
+  }
+  const record = getPreviewFileRecord(file);
+  if (isObjectRecord(record)) {
+    if (isBlobInstance(record.originFileObj)) {
+      return record.originFileObj;
+    }
+    if (isBlobInstance(record.blob)) {
+      return record.blob;
+    }
+  }
+  return null;
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -165,10 +208,23 @@ export function getOcrAttachmentId(file: unknown): string | number | null {
 // Server-side OCR (runOcr/getOcrStatus) only queries the `attachments` collection,
 // so files from other collections (e.g. aiFiles in the AI chat) must skip OCR to
 // avoid 404s from filePreviewAuth:getOcrStatus.
-export function isOcrCapableCollection(file: unknown): boolean {
+export function isOcrCapableCollection(file: unknown, apiBaseUrl?: string): boolean {
   const inputRecord = isObjectRecord(file) ? file : {};
   const previewRecord = getPreviewFileRecord(file);
   const normalizedPreviewRecord = isObjectRecord(previewRecord) ? previewRecord : {};
+  if (
+    normalizedPreviewRecord.directoryId != null ||
+    inputRecord.directoryId != null ||
+    parseExtStorageDownloadUrl(
+      normalizedPreviewRecord.url ??
+        normalizedPreviewRecord.downloadUrl ??
+        normalizedPreviewRecord.preview ??
+        inputRecord.url,
+      apiBaseUrl,
+    )
+  ) {
+    return false;
+  }
   const collectionName = normalizedPreviewRecord.collectionName ?? inputRecord.collectionName;
   return collectionName == null || collectionName === '' || collectionName === 'attachments';
 }
@@ -176,8 +232,10 @@ export function isOcrCapableCollection(file: unknown): boolean {
 const getFileExt = (file: any): string => {
   const record = getPreviewFileRecord(file);
   const value =
-    typeof record === 'string' ? record : record?.extname || record?.name || record?.filename || record?.url || '';
-  const clean = value.split('?')[0].split('#')[0];
+    typeof record === 'string'
+      ? record
+      : record?.extname || record?.name || record?.filename || record?.url || record?.path || '';
+  const clean = String(value).split('?')[0].split('#')[0];
   const index = clean.lastIndexOf('.');
   return index !== -1
     ? clean
@@ -187,23 +245,58 @@ const getFileExt = (file: any): string => {
     : '';
 };
 
-const resolveFileUrl = (file: any): string => {
+const getNormalizedMimeType = (file: unknown): string => {
+  const blob = getOriginBlob(file);
+  if (blob?.type) {
+    const normalizedBlobMime = normalizeMimeTypeValue(blob.type);
+    if (normalizedBlobMime) {
+      return normalizedBlobMime;
+    }
+  }
   const record = getPreviewFileRecord(file);
-  const url = typeof record === 'string' ? record : record?.url || record?.preview || record?.path;
-  if (!url) {
+  if (!isObjectRecord(record)) {
     return '';
   }
-  return url.startsWith('https://') || url.startsWith('http://') ? url : `${location.origin}/${url.replace(/^\//, '')}`;
+  return normalizeMimeTypeValue(record.mimetype) || normalizeMimeTypeValue(record.type);
+};
+
+const resolveFileUrl = (file: any): string => {
+  const record = getPreviewFileRecord(file);
+  const url =
+    typeof record === 'string' ? record : record?.url || record?.preview || record?.downloadUrl || record?.path;
+  if (!url || typeof url !== 'string') {
+    return '';
+  }
+  if (/^(blob|data|https?):/i.test(url)) {
+    return url;
+  }
+  const origin = typeof location !== 'undefined' ? location.origin : 'http://local';
+  return `${origin}/${url.replace(/^\//, '')}`;
+};
+
+const hasPreviewSource = (file: unknown): boolean => {
+  if (getOriginBlob(file) || resolveFileUrl(file)) {
+    return true;
+  }
+  const record = getPreviewFileRecord(file);
+  return Boolean(isObjectRecord(record) && (record.id != null || record.uid != null));
 };
 
 const getFileDependencyKey = (file: any): string => {
+  const blob = getOriginBlob(file);
+  if (blob) {
+    const fileName = typeof File !== 'undefined' && blob instanceof File ? blob.name : '';
+    return `blob:${fileName}:${blob.size}:${blob.type}`;
+  }
   if (typeof file === 'string') return file;
   const record = getPreviewFileRecord(file);
   if (!record) return '';
   return [
     record.id,
     record.uid,
+    record.directoryId,
     record.url,
+    record.downloadUrl,
     record.preview,
     record.path,
     record.storageId,
@@ -218,44 +311,45 @@ const getFileDependencyKey = (file: any): string => {
 };
 
 const isPdfFile = (file: any): boolean => {
-  const record = getPreviewFileRecord(file);
-  if (record?.mimetype && PDF_MIME_TYPES.includes(record.mimetype)) return true;
+  const mime = getNormalizedMimeType(file);
+  if (mime && PDF_MIME_TYPES.includes(mime)) return true;
   const ext = getFileExt(file);
   return !!ext && PDF_EXTS.includes(ext);
 };
 
 const isImageFile = (file: any): boolean => {
   const record = getPreviewFileRecord(file);
-  if (record?.mimetype && IMAGE_MIME_TYPES.includes(record.mimetype)) return true;
-  if (record?.mimetype && matchMimetype(record, 'image/*')) return true;
+  const mime = getNormalizedMimeType(file);
+  if (mime && IMAGE_MIME_TYPES.includes(mime)) return true;
+  if (mime && isObjectRecord(record) && matchMimetype({ ...record, mimetype: mime }, 'image/*')) return true;
   const ext = getFileExt(file);
   return !!ext && IMAGE_EXTS.includes(ext);
 };
 
 const isTextFile = (file: any): boolean => {
-  const record = getPreviewFileRecord(file);
-  if (record?.mimetype && TEXT_MIME_TYPES.includes(record.mimetype)) return true;
+  const mime = getNormalizedMimeType(file);
+  if (mime && TEXT_MIME_TYPES.includes(mime)) return true;
   const ext = getFileExt(file);
   return !!ext && TEXT_EXTS.includes(ext);
 };
 
 const isDocxFile = (file: any): boolean => {
-  const record = getPreviewFileRecord(file);
-  if (record?.mimetype && DOCX_MIME_TYPES.includes(record.mimetype)) return true;
+  const mime = getNormalizedMimeType(file);
+  if (mime && DOCX_MIME_TYPES.includes(mime)) return true;
   const ext = getFileExt(file);
   return !!ext && DOCX_EXTS.includes(ext);
 };
 
 const isXlsxFile = (file: any): boolean => {
-  const record = getPreviewFileRecord(file);
-  if (record?.mimetype && XLSX_MIME_TYPES.includes(record.mimetype)) return true;
+  const mime = getNormalizedMimeType(file);
+  if (mime && XLSX_MIME_TYPES.includes(mime)) return true;
   const ext = getFileExt(file);
   return !!ext && XLSX_EXTS.includes(ext);
 };
 
 const isPptxFile = (file: any): boolean => {
-  const record = getPreviewFileRecord(file);
-  if (record?.mimetype && PPTX_MIME_TYPES.includes(record.mimetype)) return true;
+  const mime = getNormalizedMimeType(file);
+  if (mime && PPTX_MIME_TYPES.includes(mime)) return true;
   const ext = getFileExt(file);
   return !!ext && PPTX_EXTS.includes(ext);
 };
@@ -300,11 +394,17 @@ export function extractOcrStatusRecord(response: unknown): OcrStatusRecord | nul
   return null;
 }
 
-const getFileDisplayName = (file: any): string => {
+export const getFileDisplayName = (file: unknown): string => {
+  if (typeof File !== 'undefined' && file instanceof File && file.name) {
+    return file.name;
+  }
   const record = getPreviewFileRecord(file);
-  if (!record) return 'download';
-  if (record.title && record.extname) return `${record.title}${record.extname}`;
-  return record.filename || record.name || record.title || 'download';
+  if (!isObjectRecord(record)) return 'download';
+  if (record.title && record.extname) {
+    const combined = combineTitleAndExt(record.title, record.extname);
+    if (combined) return combined;
+  }
+  return String(record.filename || record.name || record.title || 'download');
 };
 
 const loadedBlobCache = createLruBlobCache(20);
@@ -313,8 +413,13 @@ function getBlobCacheKey(file: any, downloadUrl: string): string {
   return `${getFileDependencyKey(file) || downloadUrl}`;
 }
 
-function normalizeFileForServer(file: any) {
+function normalizeFileForServer(file: any, apiBaseUrl?: string) {
   const record = getPreviewFileRecord(file);
+  const extStorageTarget = parseExtStorageDownloadUrl(
+    record?.url ?? record?.downloadUrl ?? record?.preview,
+    apiBaseUrl,
+  );
+  const mimetype = getNormalizedMimeType(file) || undefined;
   return {
     id: record?.id,
     uid: record?.uid,
@@ -324,9 +429,10 @@ function normalizeFileForServer(file: any) {
     name: record?.name || record?.filename,
     title: record?.title,
     extname: record?.extname,
-    mimetype: record?.mimetype,
+    mimetype,
     size: record?.size,
-    path: record?.path,
+    path: record?.path ?? extStorageTarget?.path,
+    directoryId: record?.directoryId ?? extStorageTarget?.directoryId,
     storageId: record?.storageId ?? record?.storage_id ?? record?.storage?.id,
     storage_id: record?.storage_id,
     storageType: record?.storageType || record?.storage?.type,
@@ -348,15 +454,15 @@ function getPublicAssetUrl(path: string): string {
 function getImageThumbnailPlaceholderUrl(file: any): string {
   const record = getPreviewFileRecord(file);
   const ext = getFileExt(record);
-  const mimetype = typeof record?.mimetype === 'string' ? record.mimetype.toLowerCase() : '';
+  const mimetype = getNormalizedMimeType(record);
   const icon = IMAGE_PLACEHOLDER_ICON_MAP[ext] || MIME_IMAGE_PLACEHOLDER_ICON_MAP[mimetype] || 'unknown-200-200.png';
   return getPublicAssetUrl(`file-placeholder/${icon}`);
 }
 
-function getSafeImageThumbnailUrl(file: any): string {
+function getSafeImageThumbnailUrl(file: any, apiBaseUrl?: string): string {
   const record = getPreviewFileRecord(file);
   const thumbnailUrl = [record?.preview, record?.url].find((url) => typeof url === 'string' && url);
-  if (thumbnailUrl && !isInternalAuthenticatedDownloadUrl(thumbnailUrl)) {
+  if (thumbnailUrl && !isInternalAuthenticatedDownloadUrl(thumbnailUrl, apiBaseUrl)) {
     return thumbnailUrl;
   }
   return getImageThumbnailPlaceholderUrl(record);
@@ -383,7 +489,11 @@ function isAttachmentStreamCandidate(file: any, sourceUrl: string): boolean {
   return collection === 'attachments' && !sourceUrl;
 }
 
-function buildAttachmentStreamUrl(file: any, mode: 'inline' | 'attachment'): string {
+function buildAttachmentStreamUrl(
+  file: any,
+  mode: 'inline' | 'attachment',
+  apiClient?: DocumentPreviewApiClientLike,
+): string {
   const normalized = normalizeFileForServer(typeof file === 'string' ? { url: file } : file || {});
   const id = normalized.id || normalized.uid;
   if (id == null) {
@@ -395,18 +505,23 @@ function buildAttachmentStreamUrl(file: any, mode: 'inline' | 'attachment'): str
     mode,
     collection: normalized.collectionName || 'attachments',
   });
-  return `/api/attachments:stream?${params.toString()}`;
+  return resolveApiActionUrl(apiClient, `attachments:stream?${params.toString()}`);
 }
 
-function buildAuthenticatedDownloadUrl(file: any, mode: 'inline' | 'attachment' = 'inline'): string {
+export function buildAuthenticatedDownloadUrl(
+  file: any,
+  mode: 'inline' | 'attachment' = 'inline',
+  apiClient?: DocumentPreviewApiClientLike,
+): string {
   const normalized = normalizeFileForServer(typeof file === 'string' ? { url: file } : file || {});
   const sourceUrl = resolveFileUrl(file);
-  if (sourceUrl && isInternalAuthenticatedDownloadUrl(sourceUrl)) {
+  const apiBaseUrl = apiClient?.axios?.defaults?.baseURL;
+  if (sourceUrl && (/^(blob|data):/i.test(sourceUrl) || isInternalAuthenticatedDownloadUrl(sourceUrl, apiBaseUrl))) {
     return sourceUrl;
   }
 
   if (isAttachmentStreamCandidate(file, sourceUrl)) {
-    return buildAttachmentStreamUrl(file, mode);
+    return buildAttachmentStreamUrl(file, mode, apiClient);
   }
 
   const id = normalized.id || normalized.uid;
@@ -423,24 +538,46 @@ function buildAuthenticatedDownloadUrl(file: any, mode: 'inline' | 'attachment' 
       params.set('storageId', String(storageId));
     }
     if (normalized.filename || normalized.name) {
-      params.set('filename', normalized.filename || normalized.name);
+      params.set('filename', String(normalized.filename || normalized.name));
     }
     if (normalized.mimetype) {
       params.set('mimetype', normalized.mimetype);
     }
-    return `/api/filePreviewAuth:download?${params.toString()}`;
+    return resolveApiActionUrl(apiClient, `filePreviewAuth:download?${params.toString()}`);
   }
 
   return sourceUrl || '';
 }
 
-// ─── fetchFileAsBlob: fetch with Bearer auth ────────────────────────
+type AuthContextInput = DocumentPreviewApiClientLike | string | undefined;
 
-async function fetchFileAsBlob(url: string, token: string): Promise<Blob> {
-  const headers: Record<string, string> = {};
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
+function normalizeAuthContext(input: AuthContextInput): {
+  apiClient: DocumentPreviewApiClientLike | undefined;
+  explicitToken: string | undefined;
+} {
+  if (typeof input === 'string') {
+    return { apiClient: undefined, explicitToken: input };
   }
+  return { apiClient: input, explicitToken: undefined };
+}
+
+// ─── fetchFileAsBlob: fetch with full NocoBase auth & role headers ──
+
+async function fetchFileAsBlob(url: string, authInput: AuthContextInput): Promise<Blob> {
+  if (/^(blob|data):/i.test(url)) {
+    const localResponse = await fetch(url);
+    if (!localResponse.ok) {
+      throw new Error(`Failed to fetch file: ${localResponse.status} ${localResponse.statusText}`);
+    }
+    return localResponse.blob();
+  }
+
+  const { apiClient, explicitToken } = normalizeAuthContext(authInput);
+  const { headers } = buildDocumentRequestHeaders(apiClient);
+  if (explicitToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${explicitToken}`);
+  }
+
   const response = await fetch(url, {
     method: 'GET',
     headers,
@@ -452,19 +589,30 @@ async function fetchFileAsBlob(url: string, token: string): Promise<Blob> {
   return response.blob();
 }
 
-async function getLoadedFileBlob(file: any, token: string, mode: 'inline' | 'attachment' = 'inline'): Promise<Blob> {
-  const downloadUrl = buildAuthenticatedDownloadUrl(file, mode);
+export async function getLoadedFileBlob(
+  file: unknown,
+  authInput: AuthContextInput,
+  mode: 'inline' | 'attachment' = 'inline',
+): Promise<Blob> {
+  const directBlob = getOriginBlob(file);
+  if (directBlob) {
+    return directBlob;
+  }
+
+  const { apiClient, explicitToken } = normalizeAuthContext(authInput);
+  const downloadUrl = buildAuthenticatedDownloadUrl(file, mode === 'attachment' ? 'inline' : mode, apiClient);
   if (!downloadUrl || downloadUrl.endsWith('?')) {
     throw new Error('No file URL');
   }
+  const sessionKey = buildAuthSessionCacheKey(apiClient, explicitToken);
   const cacheKey = getBlobCacheKey(file, downloadUrl);
-  return loadedBlobCache.getOrLoad(token, cacheKey, () => fetchFileAsBlob(downloadUrl, token));
+  return loadedBlobCache.getOrLoad(sessionKey, cacheKey, () => fetchFileAsBlob(downloadUrl, authInput));
 }
 
 // ─── Authenticated download helper ─────────────────────────────────
 
-async function downloadFileWithAuth(file: any, token: string): Promise<void> {
-  const blob = await getLoadedFileBlob(file, token, 'attachment');
+async function downloadFileWithAuth(file: unknown, authInput: AuthContextInput): Promise<void> {
+  const blob = await getLoadedFileBlob(file, authInput, 'attachment');
   const fileName = getFileDisplayName(file);
   const a = document.createElement('a');
   const objectUrl = URL.createObjectURL(blob);
@@ -479,7 +627,7 @@ async function downloadFileWithAuth(file: any, token: string): Promise<void> {
 
 // ─── useBlobUrl hook ────────────────────────────────────────────────
 
-function useBlobUrl(file: any, token: string, options?: { forcePdfMime?: boolean }) {
+function useBlobUrl(file: unknown, apiClient: DocumentPreviewApiClientLike, options?: { forcePdfMime?: boolean }) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -487,16 +635,13 @@ function useBlobUrl(file: any, token: string, options?: { forcePdfMime?: boolean
   const fileRef = useRef(file);
   fileRef.current = file;
   const fileDependencyKey = getFileDependencyKey(file);
+  const sessionKey = buildAuthSessionCacheKey(apiClient);
   const forcePdfMime = Boolean(options?.forcePdfMime);
 
   useEffect(() => {
     let cancelled = false;
     const currentFile = fileRef.current;
-    const hasSource = !!(
-      resolveFileUrl(currentFile) ||
-      (typeof currentFile !== 'string' && (currentFile?.id || currentFile?.uid))
-    );
-    if (!hasSource) {
+    if (!hasPreviewSource(currentFile)) {
       setLoading(false);
       setError('No file URL');
       return;
@@ -505,7 +650,7 @@ function useBlobUrl(file: any, token: string, options?: { forcePdfMime?: boolean
     setLoading(true);
     setError(null);
 
-    getLoadedFileBlob(currentFile, token)
+    getLoadedFileBlob(currentFile, apiClient)
       .then((blob) => {
         if (cancelled) return;
         const safeBlob = forcePdfMime ? toPdfBlob(blob) : blob;
@@ -514,9 +659,9 @@ function useBlobUrl(file: any, token: string, options?: { forcePdfMime?: boolean
         setBlobUrl(objectUrl);
         setLoading(false);
       })
-      .catch((err) => {
+      .catch((err: unknown) => {
         if (cancelled) return;
-        setError(err.message || 'Failed to load');
+        setError(err instanceof Error ? err.message : 'Failed to load');
         setLoading(false);
       });
 
@@ -527,29 +672,26 @@ function useBlobUrl(file: any, token: string, options?: { forcePdfMime?: boolean
         blobUrlRef.current = null;
       }
     };
-  }, [fileDependencyKey, token, forcePdfMime]);
+  }, [apiClient, fileDependencyKey, sessionKey, forcePdfMime]);
 
   return { blobUrl, loading, error };
 }
 
 // ─── useTextContent hook ────────────────────────────────────────────
 
-function useTextContent(file: any, token: string) {
+function useTextContent(file: unknown, apiClient: DocumentPreviewApiClientLike) {
   const [text, setText] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef(file);
   fileRef.current = file;
   const fileDependencyKey = getFileDependencyKey(file);
+  const sessionKey = buildAuthSessionCacheKey(apiClient);
 
   useEffect(() => {
     let cancelled = false;
     const currentFile = fileRef.current;
-    const hasSource = !!(
-      resolveFileUrl(currentFile) ||
-      (typeof currentFile !== 'string' && (currentFile?.id || currentFile?.uid))
-    );
-    if (!hasSource) {
+    if (!hasPreviewSource(currentFile)) {
       setLoading(false);
       setError('No file URL');
       return;
@@ -558,23 +700,23 @@ function useTextContent(file: any, token: string) {
     setLoading(true);
     setError(null);
 
-    getLoadedFileBlob(currentFile, token)
+    getLoadedFileBlob(currentFile, apiClient)
       .then((blob) => blob.text())
       .then((content) => {
         if (cancelled) return;
         setText(content);
         setLoading(false);
       })
-      .catch((err) => {
+      .catch((err: unknown) => {
         if (cancelled) return;
-        setError(err.message || 'Failed to load');
+        setError(err instanceof Error ? err.message : 'Failed to load');
         setLoading(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [fileDependencyKey, token]);
+  }, [apiClient, fileDependencyKey, sessionKey]);
 
   return { text, loading, error };
 }
@@ -659,8 +801,7 @@ function PreviewModalTitle({
 function AuthPdfInlinePreviewer({ file }: any) {
   const apiClient = useAPIClient();
   const t = useT();
-  const token = apiClient.auth?.token || '';
-  const { blobUrl, loading, error } = useBlobUrl(file, token, { forcePdfMime: true });
+  const { blobUrl, loading, error } = useBlobUrl(file, apiClient, { forcePdfMime: true });
 
   if (loading) return <LoadingIndicator message={t('Loading preview...')} />;
   if (error || !blobUrl) return <ErrorMessage message={t('Failed to load file preview')} />;
@@ -672,8 +813,7 @@ function AuthPdfInlinePreviewer({ file }: any) {
 function AuthImageInlinePreviewer({ file }: any) {
   const apiClient = useAPIClient();
   const t = useT();
-  const token = apiClient.auth?.token || '';
-  const { blobUrl, loading, error } = useBlobUrl(file, token);
+  const { blobUrl, loading, error } = useBlobUrl(file, apiClient);
 
   if (loading) return <LoadingIndicator message={t('Loading preview...')} />;
   if (error || !blobUrl) return <ErrorMessage message={t('Failed to load file preview')} />;
@@ -681,7 +821,7 @@ function AuthImageInlinePreviewer({ file }: any) {
     <img
       src={blobUrl}
       style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }}
-      alt={file?.title || file?.filename || ''}
+      alt={getFileDisplayName(file)}
     />
   );
 }
@@ -689,8 +829,7 @@ function AuthImageInlinePreviewer({ file }: any) {
 function AuthTextInlinePreviewer({ file }: any) {
   const apiClient = useAPIClient();
   const t = useT();
-  const token = apiClient.auth?.token || '';
-  const { text, loading, error } = useTextContent(file, token);
+  const { text, loading, error } = useTextContent(file, apiClient);
 
   if (loading) return <LoadingIndicator message={t('Loading preview...')} />;
   if (error || text === null) return <ErrorMessage message={t('Failed to load file preview')} />;
@@ -718,7 +857,7 @@ function AuthTextInlinePreviewer({ file }: any) {
 function AuthDocxInlinePreviewer({ file }: any) {
   const apiClient = useAPIClient();
   const t = useT();
-  const token = apiClient.auth?.token || '';
+  const sessionKey = buildAuthSessionCacheKey(apiClient);
   const containerRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef(file);
   fileRef.current = file;
@@ -729,11 +868,7 @@ function AuthDocxInlinePreviewer({ file }: any) {
   useEffect(() => {
     let cancelled = false;
     const currentFile = fileRef.current;
-    const hasSource = !!(
-      resolveFileUrl(currentFile) ||
-      (typeof currentFile !== 'string' && (currentFile?.id || currentFile?.uid))
-    );
-    if (!hasSource || !containerRef.current) {
+    if (!hasPreviewSource(currentFile) || !containerRef.current) {
       setLoading(false);
       setError('No file URL');
       return;
@@ -742,9 +877,9 @@ function AuthDocxInlinePreviewer({ file }: any) {
     setLoading(true);
     setError(null);
 
-    (async () => {
+    const renderDocx = async () => {
       try {
-        const blob = await getLoadedFileBlob(currentFile, token);
+        const blob = await getLoadedFileBlob(currentFile, apiClient);
         if (cancelled) return;
         // Dynamic import for code-splitting (bundled, no CDN needed)
         // @ts-ignore
@@ -768,17 +903,18 @@ function AuthDocxInlinePreviewer({ file }: any) {
           renderEndnotes: true,
         });
         setLoading(false);
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (cancelled) return;
-        setError(err.message || 'Failed to render DOCX');
+        setError(err instanceof Error ? err.message : 'Failed to render DOCX');
         setLoading(false);
       }
-    })();
+    };
+    renderDocx();
 
     return () => {
       cancelled = true;
     };
-  }, [fileDependencyKey, token]);
+  }, [apiClient, fileDependencyKey, sessionKey]);
 
   return (
     <div style={{ width: '100%', height: '100%', position: 'relative' }}>
@@ -800,7 +936,7 @@ function AuthDocxInlinePreviewer({ file }: any) {
 function AuthXlsxInlinePreviewer({ file }: any) {
   const apiClient = useAPIClient();
   const t = useT();
-  const token = apiClient.auth?.token || '';
+  const sessionKey = buildAuthSessionCacheKey(apiClient);
   const containerRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef(file);
   fileRef.current = file;
@@ -814,11 +950,7 @@ function AuthXlsxInlinePreviewer({ file }: any) {
   useEffect(() => {
     let cancelled = false;
     const currentFile = fileRef.current;
-    const hasSource = !!(
-      resolveFileUrl(currentFile) ||
-      (typeof currentFile !== 'string' && (currentFile?.id || currentFile?.uid))
-    );
-    if (!hasSource) {
+    if (!hasPreviewSource(currentFile)) {
       setLoading(false);
       setError('No file URL');
       return;
@@ -829,7 +961,7 @@ function AuthXlsxInlinePreviewer({ file }: any) {
 
     const loadWorkbook = async () => {
       try {
-        const blob = await getLoadedFileBlob(currentFile, token);
+        const blob = await getLoadedFileBlob(currentFile, apiClient);
         if (cancelled) return;
         // @ts-ignore
         const XLSX = await import('xlsx');
@@ -843,9 +975,9 @@ function AuthXlsxInlinePreviewer({ file }: any) {
         setActiveSheet(parsed.sheetNames[0] || '');
         setSheetsRows(parsed.sheetsRows);
         setLoading(false);
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (cancelled) return;
-        setError(err.message || 'Failed to render XLSX');
+        setError(err instanceof Error ? err.message : 'Failed to render XLSX');
         setLoading(false);
       }
     };
@@ -854,7 +986,7 @@ function AuthXlsxInlinePreviewer({ file }: any) {
     return () => {
       cancelled = true;
     };
-  }, [fileDependencyKey, token]);
+  }, [apiClient, fileDependencyKey, sessionKey]);
 
   const activeRows = sheetsRows[activeSheet] || [];
   const columnCount = activeRows.reduce((max, row) => Math.max(max, row.length), 0);
@@ -966,11 +1098,11 @@ function AuthXlsxInlinePreviewer({ file }: any) {
 function AuthPptxInlinePreviewer({ file }: any) {
   const apiClient = useAPIClient();
   const t = useT();
-  const token = apiClient.auth?.token || '';
+  const sessionKey = buildAuthSessionCacheKey(apiClient);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [fileBlob, setFileBlob] = useState<Blob | null>(null);
-  const [PptxPreviewer, setPptxPreviewer] = useState<any>(null);
+  const [PptxPreviewer, setPptxPreviewer] = useState<React.ComponentType<{ file: Blob | null }> | null>(null);
   const fileRef = useRef(file);
   fileRef.current = file;
   const fileDependencyKey = getFileDependencyKey(file);
@@ -978,11 +1110,7 @@ function AuthPptxInlinePreviewer({ file }: any) {
   useEffect(() => {
     let cancelled = false;
     const currentFile = fileRef.current;
-    const hasSource = !!(
-      resolveFileUrl(currentFile) ||
-      (typeof currentFile !== 'string' && (currentFile?.id || currentFile?.uid))
-    );
-    if (!hasSource) {
+    if (!hasPreviewSource(currentFile)) {
       setLoading(false);
       setError('No file URL');
       return;
@@ -991,28 +1119,29 @@ function AuthPptxInlinePreviewer({ file }: any) {
     setLoading(true);
     setError(null);
 
-    (async () => {
+    const renderPptx = async () => {
       try {
         const [blob, module] = await Promise.all([
-          getLoadedFileBlob(currentFile, token),
+          getLoadedFileBlob(currentFile, apiClient),
           // @ts-ignore
-          import('react-pptx-preview-kit'),
+          import('react-pptx-preview-kit') as Promise<{ PptxPreview: React.ComponentType<{ file: Blob | null }> }>,
         ]);
         if (cancelled) return;
         setFileBlob(blob);
         setPptxPreviewer(() => module.PptxPreview);
         setLoading(false);
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (cancelled) return;
-        setError(err.message || 'Failed to render PPTX');
+        setError(err instanceof Error ? err.message : 'Failed to render PPTX');
         setLoading(false);
       }
-    })();
+    };
+    renderPptx();
 
     return () => {
       cancelled = true;
     };
-  }, [fileDependencyKey, token]);
+  }, [apiClient, fileDependencyKey, sessionKey]);
 
   return (
     <div style={{ width: '100%', height: '100%', position: 'relative' }}>
@@ -1048,13 +1177,12 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<any>) => {
 
     // Override onDownload with authenticated version
     const authOnDownload = useCallback(
-      async (fileOverride?: any) => {
+      async (fileOverride?: unknown) => {
         const target = fileOverride || file;
         if (!target) return;
-        const token = apiClient.auth?.token || '';
         try {
-          await downloadFileWithAuth(target, token);
-        } catch (err) {
+          await downloadFileWithAuth(target, apiClient);
+        } catch {
           message.error(t('Failed to download file'));
         }
       },
@@ -1067,8 +1195,9 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<any>) => {
 
     const title = getFileDisplayName(file);
     const canPreview = isPreviewableFile(file) || previewMode === 'raw';
-    const canPrev = typeof index === 'number' && !!onSwitchIndex && index > 0;
-    const canNext = typeof index === 'number' && !!onSwitchIndex && index < list.length - 1;
+    const hasListNav = Array.isArray(list) && list.length > 1 && typeof index === 'number' && Boolean(onSwitchIndex);
+    const canPrev = hasListNav && index > 0;
+    const canNext = hasListNav && index < list.length - 1;
 
     return (
       <Modal
@@ -1098,16 +1227,26 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<any>) => {
                 {previewMode === 'visual' ? t('View Raw Parsed Text') : t('View Visual Preview')}
               </Button>
             </div>
-            <Space size={14} style={{ fontSize: '20px' }}>
-              <LeftOutlined
-                style={{ cursor: canPrev ? 'pointer' : 'not-allowed' }}
-                onClick={() => canPrev && onSwitchIndex?.(index - 1)}
-              />
-              <RightOutlined
-                style={{ cursor: canNext ? 'pointer' : 'not-allowed' }}
-                onClick={() => canNext && onSwitchIndex?.(index + 1)}
-              />
-              <DownloadOutlined onClick={() => authOnDownload(file)} />
+            <Space size={8} wrap>
+              {hasListNav && (
+                <>
+                  <Button
+                    icon={<LeftOutlined />}
+                    disabled={!canPrev}
+                    aria-label={t('Previous')}
+                    onClick={() => canPrev && onSwitchIndex?.(index - 1)}
+                  />
+                  <Button
+                    icon={<RightOutlined />}
+                    disabled={!canNext}
+                    aria-label={t('Next')}
+                    onClick={() => canNext && onSwitchIndex?.(index + 1)}
+                  />
+                </>
+              )}
+              <Button icon={<DownloadOutlined />} aria-label={t('Download')} onClick={() => authOnDownload(file)}>
+                {t('Download')}
+              </Button>
             </Space>
           </div>
         }
@@ -1140,6 +1279,32 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<any>) => {
   };
 };
 
+const EMPTY_PARSED_TEXT_SENTINEL =
+  'The user is previewing this file, but no extractable text content was found by the server parser.';
+
+export function extractCleanRawText(response: unknown): string {
+  const outer = isObjectRecord(response) ? response : {};
+  const data = isObjectRecord(outer.data) ? outer.data : outer;
+  const payload = isObjectRecord(data.data) ? data.data : data;
+
+  if (typeof payload.rawText === 'string') {
+    return payload.rawText.trim();
+  }
+
+  const fallback = typeof payload.content === 'string' ? payload.content : '';
+  const openEnd = fallback.indexOf('>');
+  const closeStart = fallback.toLowerCase().lastIndexOf('</file_preview>');
+  const inner =
+    fallback.toLowerCase().startsWith('<file_preview') && openEnd !== -1 && closeStart > openEnd
+      ? fallback.slice(openEnd + 1, closeStart).trim()
+      : fallback.trim();
+
+  if (inner === EMPTY_PARSED_TEXT_SENTINEL) {
+    return '';
+  }
+  return inner.replace(/&lt;\/file_preview/gi, '</file_preview');
+}
+
 function AuthRawTextPreviewer({ file }: any) {
   const apiClient = useAPIClient();
   const t = useT();
@@ -1149,6 +1314,7 @@ function AuthRawTextPreviewer({ file }: any) {
   const fileRef = useRef(file);
   fileRef.current = file;
   const fileDependencyKey = getFileDependencyKey(file);
+  const sessionKey = buildAuthSessionCacheKey(apiClient);
 
   // Use NocoBase's Markdown renderer if available (e.g. from plugin-field-markdown-vditor)
   const MarkdownVditor = useComponent('MarkdownVditor');
@@ -1162,21 +1328,15 @@ function AuthRawTextPreviewer({ file }: any) {
       setLoading(true);
       setError(null);
       try {
-        const record = getPreviewFileRecord(currentFile);
-        const normalized = normalizeFileForServer(currentFile);
+        const apiBaseUrl = apiClient?.axios?.defaults?.baseURL;
+        const normalized = normalizeFileForServer(currentFile, apiBaseUrl);
         const sourceUrl = resolveFileUrl(currentFile);
-        const localBlob =
-          record?.originFileObj instanceof Blob
-            ? record.originFileObj
-            : currentFile instanceof Blob
-              ? currentFile
-              : null;
+        const localBlob = getOriginBlob(currentFile);
         const isLocalOnly = Boolean(localBlob) || (Boolean(sourceUrl) && /^(blob|data):/i.test(sourceUrl));
 
-        let response: any;
+        let response: unknown;
         if (isLocalOnly) {
-          const token = apiClient.auth?.token || '';
-          const blob = localBlob || (await getLoadedFileBlob(currentFile, token));
+          const blob = localBlob || (await getLoadedFileBlob(currentFile, apiClient));
           if (cancelled) return;
           const formData = new FormData();
           formData.append('file', blob, getFileDisplayName(currentFile));
@@ -1195,20 +1355,11 @@ function AuthRawTextPreviewer({ file }: any) {
           });
         }
         if (cancelled) return;
-        const text = response?.data?.data?.content || '';
-
-        // Strip the <file_preview> wrapper tags returned for AI context to display clean raw text.
-        let cleanText = text;
-        const match = text.match(/<file_preview[^>]*>([\s\S]*?)<\/file_preview>/i);
-        if (match) {
-          cleanText = match[1].trim();
-        }
-
-        setContent(cleanText);
+        setContent(extractCleanRawText(response));
         setLoading(false);
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (cancelled) return;
-        setError(err.message || 'Failed to fetch raw text');
+        setError(err instanceof Error && err.message ? err.message : 'Failed to fetch raw text');
         setLoading(false);
       }
     };
@@ -1217,7 +1368,7 @@ function AuthRawTextPreviewer({ file }: any) {
     return () => {
       cancelled = true;
     };
-  }, [fileDependencyKey, apiClient]);
+  }, [fileDependencyKey, apiClient, sessionKey]);
 
   if (loading) return <Spin size="large" tip={t('Extracting raw text...')} style={{ marginTop: '40px' }} />;
   if (error) return <Alert type="error" message={error} style={{ width: '100%', margin: '20px' }} />;
@@ -1253,7 +1404,7 @@ function AuthRawTextPreviewer({ file }: any) {
       try {
         document.execCommand('copy');
         message.success(t('Copied to clipboard'));
-      } catch (err) {
+      } catch {
         message.error(t('Failed to copy'));
       }
       document.body.removeChild(textArea);
@@ -1262,30 +1413,23 @@ function AuthRawTextPreviewer({ file }: any) {
 
   return (
     <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', position: 'relative' }}>
-      <span
+      <Button
+        size="small"
+        icon={<CopyOutlined />}
+        aria-label={t('Copy')}
         onClick={handleCopy}
         style={{
           position: 'absolute',
           top: '20px',
           right: '25px',
           zIndex: 10,
-          cursor: 'pointer',
-          padding: '4px 10px',
           background: 'rgba(255, 255, 255, 0.85)',
-          border: '1px solid #e8e8e8',
-          borderRadius: '4px',
           color: '#1890ff',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '6px',
           boxShadow: '0 2px 4px rgba(0,0,0,0.05)',
-          fontSize: '13px',
         }}
-        title={t('Copy')}
       >
-        <CopyOutlined />
         {t('Copy')}
-      </span>
+      </Button>
       <div style={{ flex: 1, overflow: 'auto', padding: '20px', textAlign: 'left' }}>
         <style>
           {`
@@ -1299,7 +1443,7 @@ function AuthRawTextPreviewer({ file }: any) {
         </style>
         <div className="hide-vditor-toolbar" style={{ height: '100%' }}>
           {MarkdownVditor ? (
-            <MarkdownVditor value={content} disabled={false} />
+            <MarkdownVditor value={content} disabled={true} />
           ) : MarkdownVoid ? (
             <MarkdownVoid content={content} />
           ) : (
@@ -1336,7 +1480,10 @@ function AuthCatchAllModalPreviewer({ index, list, onSwitchIndex }: any) {
   const [ocrStatus, setOcrStatus] = useState<string>('no-ocr');
   const [ocrResultId, setOcrResultId] = useState<string | number | null>(null);
   const [ocrError, setOcrError] = useState<string | null>(null);
-  const ocrAttachmentId = useMemo(() => (isOcrCapableCollection(file) ? getOcrAttachmentId(file) : null), [file]);
+  const ocrAttachmentId = useMemo(
+    () => (isOcrCapableCollection(file, apiClient?.axios?.defaults?.baseURL) ? getOcrAttachmentId(file) : null),
+    [apiClient, file],
+  );
 
   const isOcrSupported = useMemo(() => {
     if (!file || !ocrAttachmentId) return false;
@@ -1474,14 +1621,13 @@ function AuthCatchAllModalPreviewer({ index, list, onSwitchIndex }: any) {
   };
 
   const onDownload = useCallback(
-    async (e: any) => {
+    async (e?: { preventDefault?: () => void; stopPropagation?: () => void }) => {
       e?.preventDefault?.();
       e?.stopPropagation?.();
-      const token = apiClient.auth?.token || '';
       setDownloading(true);
       try {
-        await downloadFileWithAuth(file, token);
-      } catch (err) {
+        await downloadFileWithAuth(file, apiClient);
+      } catch {
         message.error(t('Failed to download file'));
       } finally {
         setDownloading(false);
@@ -1649,7 +1795,7 @@ function AuthCatchAllModalPreviewer({ index, list, onSwitchIndex }: any) {
       title={
         <PreviewModalTitle
           file={file}
-          title={file?.title || file?.filename || file?.name || 'File'}
+          title={file ? getFileDisplayName(file) : 'File'}
           ocrStatus={ocrStatus}
           isOcrSupported={isOcrSupported}
         />
@@ -1734,10 +1880,9 @@ function AuthDownloadPreviewer({ file }: any) {
   const t = useT();
 
   const authDownload = useCallback(async () => {
-    const token = apiClient.auth?.token || '';
     try {
-      await downloadFileWithAuth(file, token);
-    } catch (err) {
+      await downloadFileWithAuth(file, apiClient);
+    } catch {
       message.error(t('Failed to download file'));
     }
   }, [file, apiClient, t]);
@@ -1758,6 +1903,14 @@ function AuthDownloadPreviewer({ file }: any) {
     />
   );
 }
+
+type FilePreviewRegistryLike = {
+  add: (descriptor: {
+    match: (file: unknown) => boolean;
+    Previewer: React.ComponentType<any>;
+    getThumbnailURL?: (file: unknown) => string | null;
+  }) => void;
+};
 
 // ─── Plugin class ───────────────────────────────────────────────────
 
@@ -1793,59 +1946,55 @@ export class PluginFilePreviewAuthClient extends Plugin {
     });
 
     // ────────────────────────────────────────────────────────────────
-    // 2) filePreviewTypes: Handlers for File Manager previews
-    //    Uses custom wrapWithAuthModalPreviewer that OVERRIDES the
-    //    onDownload prop from parent with authenticated fetch version.
-    //    This ensures the download icon (DownloadOutlined) in the
-    //    modal footer bar also uses Bearer token authentication.
+    // 2) filePreviewTypes: Handlers for File Manager & cross-plugin previews.
+    //    In client v1, @nocobase/plugin-file-manager and @nocobase/plugin-file-manager/client-v2
+    //    load as separate AMD bundles with distinct filePreviewTypes registries; register into both
+    //    so blocks (DisplayPreviewFieldModel/UploadFieldModel), Carbone, and External Storage share them.
     // ────────────────────────────────────────────────────────────────
+    const registries = Array.from(
+      new Set<FilePreviewRegistryLike>([filePreviewTypes, filePreviewTypesV2].filter(Boolean)),
+    );
 
-    // Catch-all for non-previewable files (download with auth)
-    filePreviewTypes.add({
-      match() {
-        return true; // Fallback for all files
+    const descriptors: Parameters<FilePreviewRegistryLike['add']>[0][] = [
+      {
+        match() {
+          return true; // Fallback for all files
+        },
+        Previewer: wrapWithAuthModalPreviewer(AuthDownloadPreviewer),
       },
-      Previewer: wrapWithAuthModalPreviewer(AuthDownloadPreviewer),
-    });
-
-    // PDF preview
-    filePreviewTypes.add({
-      match: isPdfFile,
-      Previewer: wrapWithAuthModalPreviewer(AuthPdfInlinePreviewer),
-    });
-
-    // Image preview
-    filePreviewTypes.add({
-      match: isImageFile,
-      getThumbnailURL(file: any) {
-        return getSafeImageThumbnailUrl(file);
+      {
+        match: isPdfFile,
+        Previewer: wrapWithAuthModalPreviewer(AuthPdfInlinePreviewer),
       },
-      Previewer: wrapWithAuthModalPreviewer(AuthImageInlinePreviewer),
-    });
+      {
+        match: isImageFile,
+        getThumbnailURL: (file: unknown) =>
+          getSafeImageThumbnailUrl(file, this.app?.apiClient?.axios?.defaults?.baseURL),
+        Previewer: wrapWithAuthModalPreviewer(AuthImageInlinePreviewer),
+      },
+      {
+        match: isTextFile,
+        Previewer: wrapWithAuthModalPreviewer(AuthTextInlinePreviewer),
+      },
+      {
+        match: isDocxFile,
+        Previewer: wrapWithAuthModalPreviewer(AuthDocxInlinePreviewer),
+      },
+      {
+        match: isXlsxFile,
+        Previewer: wrapWithAuthModalPreviewer(AuthXlsxInlinePreviewer),
+      },
+      {
+        match: isPptxFile,
+        Previewer: wrapWithAuthModalPreviewer(AuthPptxInlinePreviewer),
+      },
+    ];
 
-    // Text preview
-    filePreviewTypes.add({
-      match: isTextFile,
-      Previewer: wrapWithAuthModalPreviewer(AuthTextInlinePreviewer),
-    });
-
-    // DOCX preview
-    filePreviewTypes.add({
-      match: isDocxFile,
-      Previewer: wrapWithAuthModalPreviewer(AuthDocxInlinePreviewer),
-    });
-
-    // XLSX preview
-    filePreviewTypes.add({
-      match: isXlsxFile,
-      Previewer: wrapWithAuthModalPreviewer(AuthXlsxInlinePreviewer),
-    });
-
-    // PPTX preview
-    filePreviewTypes.add({
-      match: isPptxFile,
-      Previewer: wrapWithAuthModalPreviewer(AuthPptxInlinePreviewer),
-    });
+    for (const registry of registries) {
+      for (const descriptor of descriptors) {
+        registry.add(descriptor);
+      }
+    }
   }
 }
 

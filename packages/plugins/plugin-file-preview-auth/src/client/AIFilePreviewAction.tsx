@@ -3,57 +3,17 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { FileTextOutlined, RobotOutlined } from '@ant-design/icons';
 import { Button, Space, Tooltip, message } from 'antd';
-import type { Application } from '@nocobase/client';
+import { useAPIClient, type Application } from '@nocobase/client';
 import { useChatBoxActions, useAIConfigRepository, type AIEmployee } from '@nocobase/plugin-ai';
 import { useT } from './locale';
+import { buildFilePreviewWorkContext, FILE_PREVIEW_WORK_CONTEXT_TYPE } from '../shared/previewHelpers';
 
-export const FILE_PREVIEW_WORK_CONTEXT_TYPE = 'file-preview';
+export { FILE_PREVIEW_WORK_CONTEXT_TYPE };
 
 const AI_EMPLOYEE_STORAGE_KEY = 'plugin-file-preview-auth.aiEmployee';
 
-function getFileDisplayName(file: any): string {
-  if (!file) return 'file';
-  if (file.title && file.extname) return `${file.title}${file.extname}`;
-  return file.filename || file.name || file.title || 'file';
-}
-
-function getFileContextUid(file: any): string {
-  const stableValue = file?.id ?? file?.uid ?? file?.url ?? file?.path ?? getFileDisplayName(file);
-  return `file-preview:${String(stableValue)}`;
-}
-
-function normalizePreviewFile(file: any) {
-  return {
-    id: file?.id,
-    uid: file?.uid,
-    url: file?.url,
-    preview: file?.preview,
-    filename: file?.filename || file?.name,
-    name: file?.name || file?.filename,
-    title: file?.title,
-    extname: file?.extname,
-    mimetype: file?.mimetype,
-    size: file?.size,
-    path: file?.path,
-    storageId: file?.storageId ?? file?.storage_id ?? file?.storage?.id,
-    storage_id: file?.storage_id,
-    storageType: file?.storageType || file?.storage?.type,
-    storageName: file?.storageName || file?.storage?.name,
-    storage: file?.storage,
-    collectionName: file?.collectionName,
-  };
-}
-
-export function createFilePreviewWorkContext(file: any) {
-  return {
-    type: FILE_PREVIEW_WORK_CONTEXT_TYPE,
-    uid: getFileContextUid(file),
-    title: getFileDisplayName(file),
-    content: {
-      source: 'plugin-file-preview-auth',
-      file: normalizePreviewFile(file),
-    },
-  };
+export function createFilePreviewWorkContext(file: unknown, apiBaseUrl?: string) {
+  return buildFilePreviewWorkContext(file, apiBaseUrl);
 }
 
 function getStoredAIEmployeeUsername() {
@@ -90,8 +50,9 @@ class AIFilePreviewActionBoundary extends React.Component<{ children: React.Reac
   }
 }
 
-const AIFilePreviewActionInner: React.FC<{ file: any }> = ({ file }) => {
+const AIFilePreviewActionInner: React.FC<{ file: unknown }> = ({ file }) => {
   const t = useT();
+  const apiClient = useAPIClient();
   const aiConfigRepository = useAIConfigRepository();
   const { triggerTask } = useChatBoxActions();
   const [employees, setEmployees] = useState<AIEmployee[]>([]);
@@ -152,14 +113,17 @@ const AIFilePreviewActionInner: React.FC<{ file: any }> = ({ file }) => {
       setAsking(true);
       try {
         setStoredAIEmployeeUsername(employee.username);
+        const apiBaseUrl = (apiClient as { axios?: { defaults?: { baseURL?: string } } } | undefined)?.axios?.defaults
+          ?.baseURL;
+        const context = createFilePreviewWorkContext(file, apiBaseUrl);
         await triggerTask({
           aiEmployee: employee,
           tasks: [
             {
-              title: getFileDisplayName(file),
+              title: context.title,
               message: {
                 user: t('Please help me analyze the file currently open in preview.'),
-                workContext: [createFilePreviewWorkContext(file)],
+                workContext: [context],
               },
               autoSend: false,
             },
@@ -171,7 +135,7 @@ const AIFilePreviewActionInner: React.FC<{ file: any }> = ({ file }) => {
         setAsking(false);
       }
     },
-    [file, t, triggerTask],
+    [apiClient, file, t, triggerTask],
   );
 
   if (!loading && !orderedEmployees.length) {

@@ -50,5 +50,6 @@
   "Invalid document preview source.": "Nguồn tài liệu xem trước không hợp lệ.",
   "Unable to render document preview": "Không thể hiển thị bản xem trước tài liệu",
   "The file was loaded, but its preview could not be rendered. You can still download the original file.": "Tệp đã được tải về nhưng không thể hiển thị bản xem trước. Bạn vẫn có thể tải xuống tệp gốc.",
-  "Sheets": "Trang tính"
+  "Sheets": "Trang tính",
+  "Enable File OCR Workflows to run OCR.": "Vui lòng bật luồng công việc OCR tệp để chạy OCR."
 }

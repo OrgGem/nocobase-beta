@@ -5,6 +5,7 @@ import { Alert, Button, Modal, Space, Spin } from 'antd';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
+  buildAuthSessionCacheKey,
   createDocumentPreviewPdfUrl,
   DocumentPreviewError,
   fetchDocumentBlob,
@@ -62,6 +63,11 @@ type TranslateFn = (key: string) => string;
 
 function createTranslator(app: DocumentPreviewAppLike): TranslateFn {
   return (key: string) => app.i18n?.t(key, { ns: [NAMESPACE, 'client'], nsMode: 'fallback' }) || key;
+}
+
+function getActiveSessionKey(apiClient: DocumentPreviewAppLike['apiClient']): string {
+  const token = getCurrentAuthToken(apiClient);
+  return token ? buildAuthSessionCacheKey(apiClient, token) : '';
 }
 
 function getLocalizedErrorMessage(
@@ -690,14 +696,14 @@ export class DocumentPreviewController {
 
   openDocumentPreview = (source: DocumentPreviewSource): DocumentPreviewHandle => {
     const sourceKey = getDocumentSourceKey(source);
-    const currentToken = getCurrentAuthToken(this.app.apiClient);
+    const currentSessionKey = getActiveSessionKey(this.app.apiClient);
 
-    // Deduplicate double-clicks for the same document within the same authenticated session.
+    // Deduplicate double-clicks for the same document within the same authenticated session and active role.
     if (
       this.state.open &&
       this.state.sourceKey === sourceKey &&
-      this.state.sessionToken === currentToken &&
-      currentToken !== '' &&
+      this.state.sessionToken === currentSessionKey &&
+      currentSessionKey !== '' &&
       (this.state.status === 'loading' || this.state.status === 'ready')
     ) {
       return { close: this.close };
@@ -707,7 +713,7 @@ export class DocumentPreviewController {
     const requestId = ++this.requestSeq;
     const title = getDocumentInitialTitle(source);
 
-    if (!currentToken) {
+    if (!currentSessionKey) {
       this.stopAuthWatcher();
       this.setState({
         open: true,
@@ -729,7 +735,7 @@ export class DocumentPreviewController {
       open: true,
       requestId,
       sourceKey,
-      sessionToken: currentToken,
+      sessionToken: currentSessionKey,
       title,
       status: 'loading',
       document: null,
@@ -737,7 +743,7 @@ export class DocumentPreviewController {
       errorMessage: null,
     });
     this.startAuthWatcher();
-    this.loadDocument(requestId, source, sourceKey, currentToken, controller);
+    this.loadDocument(requestId, source, sourceKey, currentSessionKey, controller);
 
     return { close: this.close };
   };
@@ -816,8 +822,8 @@ export class DocumentPreviewController {
     if (!doc) {
       return;
     }
-    const currentToken = getCurrentAuthToken(this.app.apiClient);
-    if (!currentToken || currentToken !== this.state.sessionToken) {
+    const currentSessionKey = getActiveSessionKey(this.app.apiClient);
+    if (!currentSessionKey || currentSessionKey !== this.state.sessionToken) {
       this.close();
       return;
     }
@@ -828,8 +834,8 @@ export class DocumentPreviewController {
     if (requestId !== this.requestSeq || controller.signal.aborted) {
       return true;
     }
-    const currentToken = getCurrentAuthToken(this.app.apiClient);
-    return !currentToken || currentToken !== sessionToken;
+    const currentSessionKey = getActiveSessionKey(this.app.apiClient);
+    return !currentSessionKey || currentSessionKey !== sessionToken;
   }
 
   private abortInFlight(): void {
@@ -848,8 +854,8 @@ export class DocumentPreviewController {
       if (!this.state.open || !this.state.sessionToken) {
         return;
       }
-      const currentToken = getCurrentAuthToken(this.app.apiClient);
-      if (!currentToken || currentToken !== this.state.sessionToken) {
+      const currentSessionKey = getActiveSessionKey(this.app.apiClient);
+      if (!currentSessionKey || currentSessionKey !== this.state.sessionToken) {
         this.close();
       }
     };

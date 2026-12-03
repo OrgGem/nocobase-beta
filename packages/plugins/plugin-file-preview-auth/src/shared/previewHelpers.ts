@@ -2,17 +2,51 @@
 
 const MAX_CACHED_BLOBS = 20;
 
-const INTERNAL_AUTHENTICATED_DOWNLOAD_PATHS = [
-  '/api/filePreviewAuth:download',
-  '/api/extStorage:download',
-  '/api/skillHub:download',
-  '/api/worker-monitor',
-  '/api/carboneTemplates:download',
-  '/api/attachments:stream',
-  '/api/attachments:sftpStream',
+const INTERNAL_AUTHENTICATED_DOWNLOAD_ACTIONS = [
+  '/filePreviewAuth:download',
+  '/extStorage:download',
+  '/skillHub:download',
+  '/worker-monitor',
+  '/carboneTemplates:download',
+  '/attachments:stream',
+  '/attachments:sftpStream',
 ];
 
-export function isInternalAuthenticatedDownloadUrl(url: string): boolean {
+function getWindowPublicPath(): string {
+  if (typeof window === 'undefined') {
+    return '/';
+  }
+  const win = window as unknown as Record<string, unknown>;
+  const raw = win.__nocobase_dev_public_path__ ?? win.__nocobase_public_path__;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : '/';
+}
+
+function resolveApiPathPrefixes(apiBaseUrl?: string): string[] {
+  const prefixes = new Set<string>(['/api']);
+  const baseOrigin = typeof location !== 'undefined' ? location.origin : 'http://local';
+
+  if (typeof apiBaseUrl === 'string' && apiBaseUrl.trim()) {
+    try {
+      const parsedBase = new URL(apiBaseUrl.trim(), baseOrigin);
+      const normalized = parsedBase.pathname.replace(/\/+$/, '');
+      if (normalized) {
+        prefixes.add(normalized.startsWith('/') ? normalized : `/${normalized}`);
+      }
+    } catch {
+      // Ignore malformed baseURL values and keep default /api prefix.
+    }
+  }
+
+  const publicPath = getWindowPublicPath().replace(/\/+$/, '');
+  if (publicPath && publicPath !== '/') {
+    const normalizedPublic = publicPath.startsWith('/') ? publicPath : `/${publicPath}`;
+    prefixes.add(`${normalizedPublic}/api`);
+  }
+
+  return Array.from(prefixes);
+}
+
+export function isInternalAuthenticatedDownloadUrl(url: string, apiBaseUrl?: string): boolean {
   if (!url) return false;
   try {
     const baseOrigin = typeof location !== 'undefined' ? location.origin : 'http://local';
@@ -20,15 +54,131 @@ export function isInternalAuthenticatedDownloadUrl(url: string): boolean {
     if (parsed.origin !== baseOrigin) {
       return false;
     }
-    return INTERNAL_AUTHENTICATED_DOWNLOAD_PATHS.some(
-      (pathname) =>
-        parsed.pathname === pathname ||
-        parsed.pathname.startsWith(`${pathname}/`) ||
-        parsed.pathname.startsWith(`${pathname}:`),
+    const apiPrefixes = resolveApiPathPrefixes(apiBaseUrl);
+    return apiPrefixes.some((prefix) =>
+      INTERNAL_AUTHENTICATED_DOWNLOAD_ACTIONS.some((actionPath) => {
+        const pathname = `${prefix}${actionPath}`;
+        return (
+          parsed.pathname === pathname ||
+          parsed.pathname.startsWith(`${pathname}/`) ||
+          parsed.pathname.startsWith(`${pathname}:`)
+        );
+      }),
     );
   } catch {
     return false;
   }
+}
+
+export interface ExtStorageUrlTarget {
+  directoryId: string;
+  path: string;
+}
+
+export function parseExtStorageDownloadUrl(url: unknown, apiBaseUrl?: string): ExtStorageUrlTarget | null {
+  if (typeof url !== 'string' || !url.trim()) {
+    return null;
+  }
+  try {
+    const baseOrigin = typeof location !== 'undefined' ? location.origin : 'http://local';
+    const parsed = new URL(url, baseOrigin);
+    if (parsed.origin !== baseOrigin) {
+      return null;
+    }
+    const apiPrefixes = resolveApiPathPrefixes(apiBaseUrl);
+    const isExtStorageDownload =
+      apiPrefixes.some((prefix) => parsed.pathname === `${prefix}/extStorage:download`) ||
+      /(?:^|\/)api\/extStorage:download$/.test(parsed.pathname);
+    if (!isExtStorageDownload) {
+      return null;
+    }
+    const directoryId = (parsed.searchParams.get('directoryId') || parsed.searchParams.get('filterByTk') || '').trim();
+    const filePath = (parsed.searchParams.get('path') || '').trim();
+    if (!directoryId || !filePath) {
+      return null;
+    }
+    return { directoryId, path: filePath };
+  } catch {
+    return null;
+  }
+}
+
+export function combineTitleAndExt(title: unknown, extname: unknown): string {
+  const cleanTitle = typeof title === 'string' ? title.trim() : '';
+  const cleanExt = typeof extname === 'string' ? extname.trim() : '';
+  if (!cleanTitle) {
+    return '';
+  }
+  if (!cleanExt) {
+    return cleanTitle;
+  }
+  const normalizedExt = cleanExt.startsWith('.') ? cleanExt : `.${cleanExt}`;
+  if (cleanTitle.toLowerCase().endsWith(normalizedExt.toLowerCase())) {
+    return cleanTitle;
+  }
+  return `${cleanTitle}${normalizedExt}`;
+}
+
+export function normalizeMimeTypeValue(value: unknown): string {
+  if (typeof value !== 'string') {
+    return '';
+  }
+  const bare = value.split(';', 1)[0].trim().toLowerCase();
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(bare) ? bare : '';
+}
+
+export const FILE_PREVIEW_WORK_CONTEXT_TYPE = 'file-preview';
+
+export interface FilePreviewWorkContextPayload {
+  type: typeof FILE_PREVIEW_WORK_CONTEXT_TYPE;
+  uid: string;
+  title: string;
+  content: {
+    source: 'plugin-file-preview-auth';
+    file: Record<string, unknown>;
+  };
+}
+
+export function buildFilePreviewWorkContext(file: unknown, apiBaseUrl?: string): FilePreviewWorkContextPayload {
+  const source = file && typeof file === 'object' ? (file as Record<string, unknown>) : {};
+  const storage =
+    source.storage && typeof source.storage === 'object' ? (source.storage as Record<string, unknown>) : {};
+  const extStorageTarget = parseExtStorageDownloadUrl(source.url ?? source.downloadUrl ?? source.preview, apiBaseUrl);
+  const combinedTitle = source.title && source.extname ? combineTitleAndExt(source.title, source.extname) : '';
+  const title = String(combinedTitle || source.filename || source.name || source.title || 'file');
+  const fields = [
+    'id',
+    'uid',
+    'url',
+    'preview',
+    'title',
+    'extname',
+    'mimetype',
+    'size',
+    'path',
+    'directoryId',
+    'storage_id',
+    'storage',
+    'collectionName',
+  ];
+  const directoryId = source.directoryId ?? extStorageTarget?.directoryId;
+  const resolvedPath = source.path ?? extStorageTarget?.path;
+  const normalized: Record<string, unknown> = {
+    ...Object.fromEntries(fields.map((key) => [key, source[key]])),
+    ...(directoryId !== undefined ? { directoryId } : {}),
+    ...(resolvedPath !== undefined ? { path: resolvedPath } : {}),
+    filename: source.filename || source.name,
+    name: source.name || source.filename,
+    storageId: source.storageId ?? source.storage_id ?? storage.id,
+    storageType: source.storageType || storage.type,
+    storageName: source.storageName || storage.name,
+  };
+  return {
+    type: FILE_PREVIEW_WORK_CONTEXT_TYPE,
+    uid: `file-preview:${String(source.id ?? source.uid ?? source.url ?? resolvedPath ?? title)}`,
+    title,
+    content: { source: 'plugin-file-preview-auth', file: normalized },
+  };
 }
 
 export function toPdfBlob(blob: Blob): Blob {

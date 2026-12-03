@@ -17,10 +17,14 @@ import { createLruBlobCache, toPdfBlob } from '../../shared/previewHelpers';
 import {
   AuthXlsxInlinePreviewer,
   buildAuthenticatedDownloadUrl,
+  getFileDisplayName,
   getLoadedFileBlob,
+  getMimeType,
   isDocxFile,
+  isImageFile,
   isPptxFile,
   resetBlobCacheForTest,
+  setPreviewAppForTest,
   wrapWithAuthModalPreviewer,
 } from '../authenticatedPreviewTypes';
 
@@ -161,5 +165,127 @@ describe('client-v2 authenticatedPreviewTypes', () => {
     const compactDialog = screen.getByRole('dialog');
     expect(compactDialog.style.width).toBe('560px');
     expect(compactDialog.style.maxWidth).toBe('calc(100% - 32px)');
+  });
+
+  it('sends X-Role, X-Authenticator, X-App, and Authorization headers for External Storage and Carbone URLs and invalidates cache on role switch', async () => {
+    const authState = {
+      token: 'jwt-token-1',
+      role: 'storage-reader',
+      locale: 'vi-VN',
+      authenticator: 'basic',
+    };
+    setPreviewAppForTest({
+      name: 'subapp',
+      apiClient: {
+        appName: 'subapp',
+        auth: authState,
+        axios: { defaults: { baseURL: '/subpath/api/' } },
+        getHeaders: () => ({ 'X-Custom-Tenant': 'acme' }),
+      },
+    });
+
+    expect(
+      buildAuthenticatedDownloadUrl(
+        {
+          url: '/subpath/api/extStorage:download?directoryId=17&path=folder%2Freport.pdf&mode=inline',
+          type: 'file',
+          filename: 'report.pdf',
+          title: 'report.pdf',
+          extname: '.pdf',
+        },
+        'inline',
+      ),
+    ).toBe('/subpath/api/extStorage:download?directoryId=17&path=folder%2Freport.pdf&mode=inline');
+
+    expect(
+      buildAuthenticatedDownloadUrl(
+        {
+          url: '/subpath/api/carboneTemplates:download/42?versionId=7',
+          filename: 'invoice.docx',
+          title: 'invoice',
+          extname: '.docx',
+        },
+        'inline',
+      ),
+    ).toBe('/subpath/api/carboneTemplates:download/42?versionId=7');
+
+    const blobRoleA = new Blob(['role-a-bytes'], { type: 'application/pdf' });
+    const blobRoleB = new Blob(['role-b-bytes'], { type: 'application/pdf' });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, blob: async () => blobRoleA })
+      .mockResolvedValueOnce({ ok: true, blob: async () => blobRoleB });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const extFile = {
+      directoryId: 17,
+      path: 'folder/report.pdf',
+      type: 'file',
+      filename: 'report.pdf',
+      title: 'report.pdf',
+      extname: '.pdf',
+      url: '/subpath/api/extStorage:download?directoryId=17&path=folder%2Freport.pdf&mode=inline',
+    };
+
+    const firstBlob = await getLoadedFileBlob(extFile, 'inline');
+    expect(firstBlob).toBe(blobRoleA);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const sentHeaders = fetchMock.mock.calls[0][1].headers as Headers;
+    expect(sentHeaders.get('Authorization')).toBe('Bearer jwt-token-1');
+    expect(sentHeaders.get('X-Role')).toBe('storage-reader');
+    expect(sentHeaders.get('X-Authenticator')).toBe('basic');
+    expect(sentHeaders.get('X-Locale')).toBe('vi-VN');
+    expect(sentHeaders.get('X-App')).toBe('subapp');
+    expect(sentHeaders.get('X-Custom-Tenant')).toBe('acme');
+
+    // Switching active role must invalidate the cached blob so restricted roles cannot read stale blobs.
+    authState.role = 'restricted-member';
+    const secondBlob = await getLoadedFileBlob(extFile, 'inline');
+    expect(secondBlob).toBe(blobRoleB);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect((fetchMock.mock.calls[1][1].headers as Headers).get('X-Role')).toBe('restricted-member');
+  });
+
+  it('ignores non-MIME FileItem.type values, supports .avif images, and preserves inline Carbone blob rendering without Modal or fetch', async () => {
+    expect(getMimeType({ type: 'file', filename: 'report.pdf' })).toBe('');
+    expect(getMimeType({ type: 'directory', filename: 'docs' })).toBe('');
+    expect(getMimeType({ mimetype: 'application/pdf; charset=utf-8' })).toBe('application/pdf');
+    expect(isImageFile({ type: 'file', filename: 'hero.avif', extname: '.avif' })).toBe(true);
+    expect(getFileDisplayName({ title: 'report.docx', extname: '.docx' })).toBe('report.docx');
+    expect(getFileDisplayName({ title: 'invoice', extname: '.docx' })).toBe('invoice.docx');
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const carboneBlob = new Blob(['carbone-rendered'], { type: 'text/plain' });
+    const InlineBody = ({ file }: { file: unknown }) => {
+      const [loadedSize, setLoadedSize] = React.useState<number | null>(null);
+      React.useEffect(() => {
+        getLoadedFileBlob(file)
+          .then((b) => setLoadedSize(b.size))
+          .catch(() => setLoadedSize(-1));
+      }, [file]);
+      return <div data-testid="inline-carbone-body">{loadedSize}</div>;
+    };
+    const Wrapped = wrapWithAuthModalPreviewer(InlineBody);
+
+    render(
+      <Wrapped
+        file={{
+          url: 'blob:carbone-result',
+          filename: 'Invoice.docx',
+          name: 'Invoice.docx',
+          title: 'Invoice',
+          extname: '.docx',
+          blob: carboneBlob,
+        }}
+        index={0}
+        list={[]}
+        onDownload={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect((await screen.findByTestId('inline-carbone-body')).textContent).toBe(String(carboneBlob.size));
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { FileTextOutlined, RobotOutlined } from '@ant-design/icons';
 import { useApp, type Application } from '@nocobase/client-v2';
 import type PluginAIClientV2 from '@nocobase/plugin-ai/client-v2';
@@ -69,7 +78,9 @@ export default function AIFilePreviewAction({ file }: { file: unknown }) {
       /* Storage may be disabled. */
     }
     try {
-      const context = createFilePreviewWorkContext(file);
+      const apiBaseUrl = (app.apiClient as { axios?: { defaults?: { baseURL?: string } } } | undefined)?.axios?.defaults
+        ?.baseURL;
+      const context = createFilePreviewWorkContext(file, apiBaseUrl);
       manager.triggerTask({
         aiEmployee: employee,
         tasks: [

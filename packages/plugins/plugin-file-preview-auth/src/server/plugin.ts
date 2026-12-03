@@ -2,21 +2,91 @@
 
 import { Plugin } from '@nocobase/server';
 import type { Context } from '@nocobase/actions';
-import type { AttachmentLike, DocumentParseService } from 'plugin-document-parser';
 import { koaMulter as multer } from '@nocobase/utils';
 import crypto from 'crypto';
 import { readFile, unlink } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { col } from 'sequelize';
-const FILE_PREVIEW_WORK_CONTEXT_TYPE = 'file-preview';
+import { combineTitleAndExt, FILE_PREVIEW_WORK_CONTEXT_TYPE, normalizeMimeTypeValue } from '../shared/previewHelpers';
+
 const MAX_AI_CONTEXT_CHARS = 50000;
 const MAX_RAW_PARSE_UPLOAD_BYTES = 200 * 1024 * 1024;
 const OFFICE_PREVIEWER_PLUGIN_NAMES = ['file-previewer-office', '@nocobase/plugin-file-previewer-office'];
 const STREAM_DOCUMENT_COLLECTIONS = new Set(['aiFiles', 'attachments']);
 
+type AttachmentLike = {
+  id?: string | number;
+  filename?: string;
+  name?: string;
+  mimetype?: string;
+  extname?: string;
+  url?: string;
+  storageId?: number;
+  size?: number;
+  meta?: Record<string, unknown>;
+  [key: string]: unknown;
+};
+
+type DocumentParseResultLike = {
+  handled: boolean;
+  text: string;
+};
+
+type DocumentParseOptionsLike = {
+  useCase?: 'chat' | 'file-search' | 'api';
+  maxBytes?: number;
+};
+
+type DocumentParseService = {
+  parseAttachment(
+    ctx: Context,
+    attachment: AttachmentLike,
+    options?: DocumentParseOptionsLike,
+  ): Promise<DocumentParseResultLike>;
+  parseBuffer(
+    ctx: Context,
+    buffer: Buffer,
+    attachment: AttachmentLike,
+    options?: DocumentParseOptionsLike,
+  ): Promise<DocumentParseResultLike>;
+};
+
 type DocumentParserPlugin = {
   documentParseService?: DocumentParseService;
+};
+
+type ExternalStorageFileStatLike = {
+  name?: string;
+  path?: string;
+  type?: 'file' | 'directory';
+  size?: number;
+  modifiedAt?: number;
+  mimetype?: string;
+};
+
+type ExternalStorageGetStreamResult = {
+  stream: NodeJS.ReadableStream;
+  contentType?: string;
+  size?: number;
+  contentRange?: string;
+};
+
+type ExternalStorageAdapterLike = {
+  stat?: (remotePath: string) => Promise<ExternalStorageFileStatLike>;
+  getStream: (remotePath: string) => Promise<ExternalStorageGetStreamResult | NodeJS.ReadableStream>;
+};
+
+type ExternalStorageManagerPluginLike = {
+  resolveDirectoryAdapter?: (directory: { get(key: string): unknown }) => Promise<ExternalStorageAdapterLike>;
+};
+
+type ExtStorageTarget = {
+  directoryId: string;
+  path: string;
+  filename?: string;
+  mimetype?: string;
+  extname?: string;
 };
 
 export class PluginFilePreviewAuthServer extends Plugin {
@@ -93,39 +163,35 @@ export class PluginFilePreviewAuthServer extends Plugin {
             uploaded?.attachment || values.file || params.file || reqQuery.file || reqBody.file || params;
           let attachment: any;
           let cacheKey: string;
+          let text: string | null | undefined;
 
           if (uploaded) {
             attachment = uploaded.attachment;
             cacheKey = `document_parser_uploaded_text:${uploaded.cacheKey}`;
+            text = await this.cache.get(cacheKey);
+            if (text == null) {
+              text = await this.extractUploadedFileText(ctx, uploaded.buffer, attachment);
+              await this.cache.set(cacheKey, text, 86400000);
+            }
           } else {
-            attachment = await this.resolveAttachment(ctx, fileInput);
-            await this.assertCanAccessAttachment(ctx, attachment);
-            const attachmentCollection =
-              attachment?.constructor?.collection?.name ||
-              getAttachmentValue(attachment, 'collectionName') ||
-              'attachments';
-            const attachmentKey =
-              getAttachmentValue(attachment, 'id') ||
-              getAttachmentValue(attachment, 'key') ||
-              getAttachmentValue(attachment, 'url') ||
-              getAttachmentValue(attachment, 'path');
-            cacheKey = `document_parser_parsed_text:${attachmentCollection}:${attachmentKey}`;
+            const extTarget = extractExtStorageTarget(fileInput);
+            if (extTarget) {
+              const resolvedExt = await this.extractExtStorageText(ctx, extTarget);
+              attachment = resolvedExt.attachment;
+              text = resolvedExt.text;
+            } else {
+              attachment = await this.resolveAttachment(ctx, fileInput);
+              await this.assertCanAccessAttachment(ctx, attachment);
+              text = await this.getCachedAttachmentText(ctx, attachment);
+            }
           }
 
-          let text = await this.cache.get(cacheKey);
-
-          if (text == null) {
-            text = uploaded
-              ? await this.extractUploadedFileText(ctx, uploaded.buffer, attachment)
-              : await this.extractAttachmentText(ctx, attachment);
-            // Cache the extracted text for 1 day (86400000 ms), including empty results to avoid repeated parse loops.
-            await this.cache.set(cacheKey, text, 86400000);
-          }
-
+          const rawText = text || '';
           ctx.body = {
             filename: getAttachmentDisplayName(attachment),
             mimetype: getAttachmentValue(attachment, 'mimetype') || '',
-            content: this.formatAttachmentWorkContext(attachment, text),
+            rawText,
+            content: this.formatAttachmentWorkContext(attachment, rawText),
           };
 
           await next();
@@ -157,6 +223,50 @@ export class PluginFilePreviewAuthServer extends Plugin {
             fileInput.preview ||
             fileInput.path;
           const requestedId = values.id || params.id || reqQuery.id || reqBody.id || fileInput.id || fileInput.uid;
+          const extTarget = extractExtStorageTarget(
+            {
+              ...fileInput,
+              directoryId:
+                values.directoryId ??
+                params.directoryId ??
+                reqQuery.directoryId ??
+                reqBody.directoryId ??
+                fileInput.directoryId,
+              path: values.path ?? params.path ?? reqQuery.path ?? reqBody.path ?? fileInput.path,
+              filename:
+                values.filename || params.filename || reqQuery.filename || reqBody.filename || fileInput.filename,
+              mimetype:
+                values.mimetype || params.mimetype || reqQuery.mimetype || reqBody.mimetype || fileInput.mimetype,
+            },
+            rawUrl,
+          );
+
+          if (extTarget && !requestedId) {
+            const resolvedExt = await this.resolveExtStorageEntry(ctx, extTarget);
+            try {
+              const streamResult = unwrapExtStorageStreamResult(
+                await resolvedExt.adapter.getStream(resolvedExt.remotePath),
+              );
+              ctx.set('Cache-Control', 'private, no-store');
+              ctx.set('X-Content-Type-Options', 'nosniff');
+              ctx.type = String(
+                normalizeMimeTypeValue(streamResult.contentType) ||
+                  resolvedExt.attachment.mimetype ||
+                  'application/octet-stream',
+              );
+              ctx.attachment(getSafeDocumentDownloadName(resolvedExt.attachment));
+              ctx.body = streamResult.stream;
+            } catch (err: unknown) {
+              const message = err instanceof Error ? err.message : String(err);
+              if (isExtStorageNotFoundError(err)) {
+                ctx.throw(404, 'File not found');
+              }
+              ctx.throw(500, `Failed to fetch the file from external storage: ${message}`);
+            }
+            await next();
+            return;
+          }
+
           if (!rawUrl && !requestedId) {
             ctx.throw(400, 'url or id is required');
           }
@@ -507,62 +617,6 @@ export class PluginFilePreviewAuthServer extends Plugin {
     });
   }
 
-  private async upsertOcrResult(attachmentId: number | string, values: Record<string, any>) {
-    const repo = this.db.getRepository('attachmentOcrResults');
-    if (!repo) {
-      throw new Error('attachmentOcrResults repository not found');
-    }
-
-    const nextValues = {
-      attachmentId,
-      ...values,
-    };
-
-    const existing = await repo.findOne({
-      filter: {
-        attachmentId,
-      },
-    });
-
-    if (existing) {
-      await repo.update({
-        filterByTk: existing.get('id'),
-        values: nextValues,
-      });
-      return repo.findOne({
-        filterByTk: existing.get('id'),
-        appends: ['attachment'],
-      });
-    }
-
-    try {
-      const created = await repo.create({
-        values: nextValues,
-      });
-
-      return repo.findOne({
-        filterByTk: created.get('id'),
-        appends: ['attachment'],
-      });
-    } catch (err: any) {
-      if (!isUniqueConstraintError(err)) {
-        throw err;
-      }
-      const raced = await repo.findOne({ filter: { attachmentId } });
-      if (!raced) {
-        throw err;
-      }
-      await repo.update({
-        filterByTk: raced.get('id'),
-        values: nextValues,
-      });
-      return repo.findOne({
-        filterByTk: raced.get('id'),
-        appends: ['attachment'],
-      });
-    }
-  }
-
   private serializeOcrResult(record: any, attachmentId: number | string) {
     if (!record) {
       return {
@@ -600,9 +654,14 @@ export class PluginFilePreviewAuthServer extends Plugin {
         resolve: async (ctx: any, contextItem: any) => {
           this.assertAuthenticated(ctx);
           const file = contextItem?.content?.file || contextItem?.content || contextItem;
+          const extTarget = extractExtStorageTarget(file);
+          if (extTarget) {
+            const { attachment, text } = await this.extractExtStorageText(ctx, extTarget);
+            return this.formatAttachmentWorkContext(attachment, text);
+          }
           const attachment = await this.resolveAttachment(ctx, file);
           await this.assertCanAccessAttachment(ctx, attachment);
-          const text = await this.extractAttachmentText(ctx, attachment);
+          const text = await this.getCachedAttachmentText(ctx, attachment);
           return this.formatAttachmentWorkContext(attachment, text);
         },
       });
@@ -951,6 +1010,30 @@ export class PluginFilePreviewAuthServer extends Plugin {
     return '';
   }
 
+  private async getCachedAttachmentText(ctx: Context, attachment: any): Promise<string> {
+    const attachmentCollection =
+      attachment?.constructor?.collection?.name || getAttachmentValue(attachment, 'collectionName') || 'attachments';
+    const attachmentKey =
+      getAttachmentValue(attachment, 'id') ||
+      getAttachmentValue(attachment, 'key') ||
+      getAttachmentValue(attachment, 'url') ||
+      getAttachmentValue(attachment, 'path');
+    const updatedMarker = String(
+      getAttachmentValue(attachment, 'updatedAt') ?? getAttachmentValue(attachment, 'size') ?? '',
+    );
+    const cacheKey = updatedMarker
+      ? `document_parser_parsed_text:${attachmentCollection}:${attachmentKey}:${updatedMarker}`
+      : `document_parser_parsed_text:${attachmentCollection}:${attachmentKey}`;
+    const cached = await this.cache?.get?.(cacheKey);
+    if (cached != null) {
+      return String(cached);
+    }
+    const text = await this.extractAttachmentText(ctx, attachment);
+    // Cache the extracted text for 1 day (86400000 ms), including empty results to avoid repeated parse loops.
+    await this.cache?.set?.(cacheKey, text, 86400000);
+    return text;
+  }
+
   private async readAttachmentAsText(attachment: any): Promise<string> {
     const fileManager = (this.pm.get('@nocobase/plugin-file-manager') || this.pm.get('file-manager')) as any;
     if (!fileManager?.getFileStream) {
@@ -959,11 +1042,10 @@ export class PluginFilePreviewAuthServer extends Plugin {
     const attachmentObj = await this.prepareAttachmentForFileManager(attachment, fileManager);
 
     const { stream } = await fileManager.getFileStream(attachmentObj);
-    const chunks: Buffer[] = [];
-    for await (const chunk of stream) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    return Buffer.concat(chunks as any[]).toString('utf-8');
+    const buffer = await readStreamBounded(stream, MAX_RAW_PARSE_UPLOAD_BYTES, () => {
+      throw Object.assign(new Error('File exceeds maximum parseable size'), { status: 413 });
+    });
+    return buffer.toString('utf-8');
   }
 
   private async prepareAttachmentForFileManager(attachment: any, fileManager: any, recordCollection?: any) {
@@ -1225,7 +1307,7 @@ export class PluginFilePreviewAuthServer extends Plugin {
     const mimetype = sanitizeXmlAttr(getAttachmentValue(attachment, 'mimetype') || '');
     const extname = sanitizeXmlAttr(getAttachmentValue(attachment, 'extname') || '');
     const size = sanitizeXmlAttr(getAttachmentValue(attachment, 'size') || '');
-    const content = truncateForContext(text?.trim() || '');
+    const content = truncateForContext(text?.trim() || '').replace(/<\/file_preview/gi, '&lt;/file_preview');
 
     if (!content) {
       return [
@@ -1241,23 +1323,184 @@ export class PluginFilePreviewAuthServer extends Plugin {
       '</file_preview>',
     ].join('\n');
   }
+
+  private async resolveExtStorageEntry(ctx: any, target: ExtStorageTarget) {
+    this.assertAuthenticated(ctx);
+
+    const targetDb = ctx.db || this.db;
+    const directoryRepo = targetDb?.getRepository?.('externalStorageDirectories');
+    if (!directoryRepo) {
+      ctx.throw(404, 'Directory not found');
+    }
+
+    let directory: any = null;
+    const aclInstance = ctx.acl || (typeof ctx.can !== 'function' ? this.app?.acl : null);
+
+    if (typeof aclInstance?.resolveActionParams === 'function') {
+      let mergedParams: Record<string, unknown>;
+      try {
+        ({ mergedParams } = await aclInstance.resolveActionParams(ctx, {
+          resourceName: 'externalStorageDirectories',
+          actionName: 'view',
+          params: { filterByTk: target.directoryId },
+        }));
+      } catch (err: unknown) {
+        if (err && typeof err === 'object' && (err as { name?: string }).name === 'NoPermissionError') {
+          ctx.throw(403, 'Permission denied');
+        }
+        throw err;
+      }
+      directory = await directoryRepo.findOne({
+        ...mergedParams,
+        context: ctx,
+      });
+    } else if (typeof ctx.can === 'function') {
+      const canAccess = ctx.can({
+        resource: 'externalStorageDirectories',
+        action: 'view',
+      });
+      if (!canAccess) {
+        ctx.throw(403, 'Permission denied');
+      }
+      directory = await directoryRepo.findOne({
+        filterByTk: target.directoryId,
+        filter: canAccess.params?.filter || {},
+        context: ctx,
+      });
+    } else {
+      ctx.throw(403, 'Permission denied');
+    }
+
+    if (!directory || !getAttachmentValue(directory, 'enabled')) {
+      ctx.throw(404, 'Directory not found or access denied by ACL Data Scope');
+    }
+
+    const subPath = sanitizeExtStoragePath(target.path);
+    if (!subPath || subPath === '/') {
+      ctx.throw(400, 'File path is required');
+    }
+
+    const extStoragePlugin = (this.pm.get('plugin-external-storage-manager') ||
+      this.pm.get('@nocobase/plugin-external-storage-manager') ||
+      this.pm.get('external-storage-manager')) as ExternalStorageManagerPluginLike | undefined;
+
+    if (!extStoragePlugin?.resolveDirectoryAdapter) {
+      ctx.throw(503, 'External storage manager plugin is not available');
+    }
+
+    const adapter = await extStoragePlugin.resolveDirectoryAdapter(directory);
+    const rootPath = String(getAttachmentValue(directory, 'rootPath') || '/');
+    const remotePath = resolveExtStorageRemotePath(rootPath, subPath);
+
+    let stat: ExternalStorageFileStatLike | null = null;
+    if (typeof adapter.stat === 'function') {
+      try {
+        stat = await adapter.stat(remotePath);
+      } catch (err: unknown) {
+        if (isExtStorageNotFoundError(err)) {
+          ctx.throw(404, 'File not found');
+        }
+        throw err;
+      }
+      if (stat?.type === 'directory') {
+        ctx.throw(400, 'Cannot preview a directory');
+      }
+    }
+
+    const basename = path.posix.basename(subPath);
+    const rawExt = path.posix.extname(basename) || (target.extname ? String(target.extname).trim() : '');
+    const extname = rawExt ? (rawExt.startsWith('.') ? rawExt.toLowerCase() : `.${rawExt.toLowerCase()}`) : '';
+    const filename = (target.filename && String(target.filename).trim()) || basename || 'file';
+    const mimetype =
+      normalizeMimeTypeValue(stat?.mimetype) || normalizeMimeTypeValue(target.mimetype) || guessExtStorageMime(extname);
+
+    const attachment: AttachmentLike = {
+      filename,
+      name: filename,
+      title: filename,
+      extname,
+      mimetype,
+      size: typeof stat?.size === 'number' ? stat.size : undefined,
+      path: subPath,
+    };
+
+    return {
+      directory,
+      adapter,
+      subPath,
+      remotePath,
+      stat,
+      attachment,
+    };
+  }
+
+  private async extractExtStorageText(
+    ctx: any,
+    target: ExtStorageTarget,
+  ): Promise<{ attachment: AttachmentLike; text: string }> {
+    const resolved = await this.resolveExtStorageEntry(ctx, target);
+    if (typeof resolved.stat?.size === 'number' && resolved.stat.size > MAX_RAW_PARSE_UPLOAD_BYTES) {
+      ctx.throw(413, 'File exceeds maximum parseable size');
+    }
+    const cacheKey = [
+      'document_parser_ext_storage_text',
+      String(getAttachmentValue(resolved.directory, 'id') ?? target.directoryId),
+      resolved.subPath,
+      String(resolved.stat?.modifiedAt ?? ''),
+      String(resolved.stat?.size ?? ''),
+    ].join(':');
+
+    const cached = await this.cache?.get?.(cacheKey);
+    if (cached != null) {
+      return { attachment: resolved.attachment, text: String(cached) };
+    }
+
+    let stream: NodeJS.ReadableStream | undefined;
+    try {
+      const rawStreamResult = await resolved.adapter.getStream(resolved.remotePath);
+      const unwrapped = unwrapExtStorageStreamResult(rawStreamResult);
+      stream = unwrapped.stream;
+      const streamMime = normalizeMimeTypeValue(unwrapped.contentType);
+      if (
+        streamMime &&
+        (!resolved.attachment.mimetype || resolved.attachment.mimetype === 'application/octet-stream')
+      ) {
+        resolved.attachment.mimetype = streamMime;
+      }
+      if (typeof unwrapped.size === 'number' && unwrapped.size > MAX_RAW_PARSE_UPLOAD_BYTES) {
+        const destroyable = stream as NodeJS.ReadableStream & { destroy?: () => void };
+        destroyable.destroy?.();
+        ctx.throw(413, 'File exceeds maximum parseable size');
+      }
+    } catch (err: unknown) {
+      if (err && typeof err === 'object' && 'status' in err && (err as { status?: number }).status === 413) {
+        throw err;
+      }
+      if (isExtStorageNotFoundError(err)) {
+        ctx.throw(404, 'File not found');
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      ctx.throw(500, `Failed to fetch the file from external storage: ${message}`);
+    }
+    if (!stream) {
+      ctx.throw(500, 'Failed to fetch the file from external storage');
+      return { attachment: resolved.attachment, text: '' };
+    }
+
+    const buffer = await readStreamBounded(stream, MAX_RAW_PARSE_UPLOAD_BYTES, () => {
+      ctx.throw(413, 'File exceeds maximum parseable size');
+    });
+    if (resolved.attachment.size === undefined) {
+      resolved.attachment.size = buffer.length;
+    }
+
+    const text = await this.extractUploadedFileText(ctx, buffer, resolved.attachment);
+    await this.cache?.set?.(cacheKey, text, 86400000);
+    return { attachment: resolved.attachment, text };
+  }
 }
 
 export default PluginFilePreviewAuthServer;
-
-function isUniqueConstraintError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') {
-    return false;
-  }
-  const err = error as { name?: string; original?: { code?: string }; parent?: { code?: string } };
-  return (
-    err.name === 'SequelizeUniqueConstraintError' ||
-    err.original?.code === '23505' ||
-    err.parent?.code === '23505' ||
-    err.original?.code === 'SQLITE_CONSTRAINT' ||
-    err.original?.code === 'ER_DUP_ENTRY'
-  );
-}
 
 function safeDebugJson(value: unknown): string {
   try {
@@ -1460,7 +1703,12 @@ function isMissingFileValue(value: unknown) {
 function getAttachmentDisplayName(attachment: any): string {
   const title = getAttachmentValue(attachment, 'title');
   const extname = getAttachmentValue(attachment, 'extname');
-  if (title && extname) return `${title}${extname}`;
+  if (title && extname) {
+    const combined = combineTitleAndExt(String(title), String(extname));
+    if (combined) {
+      return combined;
+    }
+  }
   return getAttachmentValue(attachment, 'filename') || getAttachmentValue(attachment, 'name') || 'file';
 }
 
@@ -1468,14 +1716,8 @@ function getSafeDocumentDownloadName(attachment: any): string {
   const title = String(getAttachmentValue(attachment, 'title') || '').trim();
   const extname = String(getAttachmentValue(attachment, 'extname') || '').trim();
   const filename = String(getAttachmentValue(attachment, 'filename') || '').trim();
-  if (title && extname) {
-    const normalizedExt = extname.startsWith('.') ? extname : `.${extname}`;
-    if (title.toLowerCase().endsWith(normalizedExt.toLowerCase())) {
-      return title;
-    }
-    return `${title}${normalizedExt}`;
-  }
-  return filename || title || 'document';
+  const combined = title && extname ? combineTitleAndExt(title, extname) : '';
+  return combined || filename || title || 'document';
 }
 
 function isLikelyRecordId(value: any): boolean {
@@ -1585,4 +1827,178 @@ function sanitizeXmlAttr(value: any): string {
     .replace(/"/g, '&quot;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
+}
+
+function sanitizeExtStoragePath(inputPath: string): string {
+  if (typeof inputPath !== 'string') {
+    return '/';
+  }
+  const normalized = inputPath.replace(/\\/g, '/');
+  const parts = normalized.split('/').filter((segment) => segment !== '..' && segment !== '.');
+  return '/' + parts.filter(Boolean).join('/');
+}
+
+function resolveExtStorageRemotePath(rootPath: string, subPath: string): string {
+  const normalizedRoot = rootPath.replace(/\/+$/, '') || '';
+  const normalizedSub = sanitizeExtStoragePath(subPath);
+  return normalizedRoot + normalizedSub;
+}
+
+function parseExtStorageUrlParams(rawUrl: unknown): { directoryId: string; path: string } | null {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return null;
+  }
+  try {
+    const parsed = new URL(decodePossiblyEncodedUrl(rawUrl.trim()), 'http://local');
+    if (!/(?:^|\/)api\/extStorage:download$/.test(parsed.pathname)) {
+      return null;
+    }
+    const directoryId = (parsed.searchParams.get('directoryId') || parsed.searchParams.get('filterByTk') || '').trim();
+    const filePath = (parsed.searchParams.get('path') || '').trim();
+    if (!directoryId || !filePath) {
+      return null;
+    }
+    return { directoryId, path: filePath };
+  } catch {
+    return null;
+  }
+}
+
+function extractExtStorageTarget(input: unknown, fallbackUrl?: unknown): ExtStorageTarget | null {
+  let raw = input;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        raw = JSON.parse(trimmed);
+      } catch {
+        raw = { url: trimmed };
+      }
+    } else {
+      raw = { url: trimmed };
+    }
+  }
+
+  const outer = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const file = outer.file && typeof outer.file === 'object' ? (outer.file as Record<string, unknown>) : outer;
+
+  const urlParsed =
+    parseExtStorageUrlParams(fallbackUrl) ||
+    parseExtStorageUrlParams(file.url) ||
+    parseExtStorageUrlParams(file.downloadUrl) ||
+    parseExtStorageUrlParams(file.preview);
+
+  const hasExplicitCollection = Boolean(file.collectionName || file.collection);
+  const rawDirectoryId = !hasExplicitCollection ? file.directoryId : undefined;
+  const directoryId =
+    rawDirectoryId !== undefined && rawDirectoryId !== null && String(rawDirectoryId).trim()
+      ? String(rawDirectoryId).trim()
+      : urlParsed?.directoryId || '';
+  const filePath =
+    (!hasExplicitCollection && typeof file.path === 'string' && file.path.trim() ? file.path.trim() : '') ||
+    urlParsed?.path ||
+    '';
+
+  if (!directoryId || !filePath) {
+    return null;
+  }
+
+  return {
+    directoryId,
+    path: filePath,
+    filename: typeof file.filename === 'string' ? file.filename : typeof file.name === 'string' ? file.name : undefined,
+    mimetype: typeof file.mimetype === 'string' ? file.mimetype : undefined,
+    extname: typeof file.extname === 'string' ? file.extname : undefined,
+  };
+}
+
+const EXT_STORAGE_MIME_FALLBACKS: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.xls': 'application/vnd.ms-excel',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.csv': 'text/csv',
+  '.json': 'application/json',
+  '.xml': 'application/xml',
+  '.yaml': 'text/yaml',
+  '.yml': 'text/yaml',
+  '.log': 'text/plain',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+};
+
+function guessExtStorageMime(extname: string): string {
+  return EXT_STORAGE_MIME_FALLBACKS[extname.toLowerCase()] || 'application/octet-stream';
+}
+
+function isExtStorageNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const err = error as {
+    code?: string | number;
+    name?: string;
+    status?: number;
+    statusCode?: number;
+    $metadata?: { httpStatusCode?: number };
+    message?: string;
+  };
+  if (
+    err.status === 404 ||
+    err.statusCode === 404 ||
+    err.$metadata?.httpStatusCode === 404 ||
+    err.code === 'ENOENT' ||
+    err.code === 'NoSuchKey' ||
+    err.code === 'NotFound' ||
+    err.code === 2 ||
+    err.name === 'NoSuchKey' ||
+    err.name === 'NotFound'
+  ) {
+    return true;
+  }
+  return typeof err.message === 'string' && /no such file|not found|nosuchkey/i.test(err.message);
+}
+
+function unwrapExtStorageStreamResult(
+  result: ExternalStorageGetStreamResult | NodeJS.ReadableStream,
+): ExternalStorageGetStreamResult {
+  if (result && typeof result === 'object' && 'stream' in result && result.stream) {
+    return result;
+  }
+  return { stream: result as NodeJS.ReadableStream };
+}
+
+async function readStreamBounded(
+  stream: NodeJS.ReadableStream,
+  maxBytes: number,
+  onLimitExceeded: () => never,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  for await (const chunk of stream as AsyncIterable<Buffer | Uint8Array | string>) {
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : typeof chunk === 'string'
+        ? Buffer.from(chunk)
+        : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    totalBytes += buf.length;
+    if (totalBytes > maxBytes) {
+      const destroyable = stream as NodeJS.ReadableStream & { destroy?: () => void };
+      destroyable.destroy?.();
+      onLimitExceeded();
+    }
+    chunks.push(buf);
+  }
+
+  return Buffer.concat(chunks);
 }

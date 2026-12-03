@@ -16,6 +16,12 @@ export type DocumentPreviewSource =
       execId: string;
       filename: string;
       displayName?: string;
+    }
+  | {
+      kind: 'extStorage';
+      directoryId: string | number;
+      path: string;
+      displayName?: string;
     };
 
 export interface DocumentPreviewHandle {
@@ -105,6 +111,9 @@ export function getDocumentSourceKey(source: DocumentPreviewSource): string {
   if (source.kind === 'record') {
     return `record:${source.collection}:${String(source.id).trim()}`;
   }
+  if (source.kind === 'extStorage') {
+    return `extStorage:${String(source.directoryId).trim()}:${source.path.trim()}`;
+  }
   return `skillHub:${source.execId.trim()}:${source.filename.trim()}`;
 }
 
@@ -114,6 +123,12 @@ export function getDocumentInitialTitle(source: DocumentPreviewSource): string {
   }
   if (source.kind === 'skillHub' && source.filename.trim()) {
     return source.filename.trim();
+  }
+  if (source.kind === 'extStorage' && source.path.trim()) {
+    const basename = source.path.replace(/\\/g, '/').split('/').pop()?.trim();
+    if (basename) {
+      return basename;
+    }
   }
   return 'Document';
 }
@@ -166,6 +181,20 @@ export function buildDocumentRequestUrl(
     return resolveApiActionUrl(apiClient, `skillHub:download?${params.toString()}`);
   }
 
+  if (source.kind === 'extStorage') {
+    const directoryId = String(source.directoryId ?? '').trim();
+    const filePath = String(source.path ?? '').trim();
+    if (!directoryId || !filePath) {
+      throw new DocumentPreviewError('INVALID_SOURCE', 'Missing External Storage directoryId or path');
+    }
+    const params = new URLSearchParams({
+      directoryId,
+      path: filePath,
+      mode: 'inline',
+    });
+    return resolveApiActionUrl(apiClient, `extStorage:download?${params.toString()}`);
+  }
+
   throw new DocumentPreviewError('INVALID_SOURCE', 'Unsupported document preview source');
 }
 
@@ -183,6 +212,26 @@ export function getCurrentAuthToken(apiClient: DocumentPreviewApiClientLike | un
     }
   }
   return '';
+}
+
+export function buildAuthSessionCacheKey(
+  apiClient: DocumentPreviewApiClientLike | undefined,
+  explicitToken?: string,
+): string {
+  const token = (explicitToken ?? getCurrentAuthToken(apiClient)).trim();
+  const clientHeaders = apiClient?.getHeaders?.() || {};
+  const role = (apiClient?.auth?.role || clientHeaders['X-Role'] || clientHeaders['x-role'] || '').trim();
+  const authenticator = (
+    apiClient?.auth?.authenticator ||
+    clientHeaders['X-Authenticator'] ||
+    clientHeaders['x-authenticator'] ||
+    ''
+  ).trim();
+  const appName = (apiClient?.appName || clientHeaders['X-App'] || clientHeaders['x-app'] || '').trim();
+  if (!role && !authenticator && !appName) {
+    return token;
+  }
+  return [token, role, authenticator, appName].join('|');
 }
 
 export function buildDocumentRequestHeaders(apiClient: DocumentPreviewApiClientLike | undefined): {
@@ -402,7 +451,10 @@ export async function fetchDocumentBlob(
   const contentType = response.headers?.get?.('content-type') || '';
   const contentDisposition = response.headers?.get?.('content-disposition') || '';
   const serverFilename = parseContentDispositionFilename(contentDisposition);
-  const fallbackFilename = source.kind === 'skillHub' ? source.filename : source.displayName || 'document';
+  const extStorageBasename =
+    source.kind === 'extStorage' ? source.path.replace(/\\/g, '/').split('/').pop()?.trim() || '' : '';
+  const fallbackFilename =
+    source.kind === 'skillHub' ? source.filename : source.displayName || extStorageBasename || 'document';
   const filename = serverFilename || sanitizeDownloadFilename(fallbackFilename) || 'document';
 
   const blob = await response.blob();

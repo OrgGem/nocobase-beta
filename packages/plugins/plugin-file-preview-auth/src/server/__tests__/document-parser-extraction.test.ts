@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Context } from '@nocobase/actions';
 import { describe, expect, it, vi } from 'vitest';
 import { PluginFilePreviewAuthServer } from '../plugin';
@@ -93,5 +102,22 @@ describe('Document Parser extraction', () => {
 
     expect(pm.get).toHaveBeenCalledWith('plugin-document-parser');
     expect(pm.get).not.toHaveBeenCalledWith('@nocobase/plugin-document-parser');
+  });
+
+  it('rejects oversized plain-text fallback streams with 413 instead of buffering unbounded RAM', async () => {
+    const { Readable } = await import('stream');
+    const plugin = Object.create(PluginFilePreviewAuthServer.prototype) as any;
+    const chunk = Buffer.alloc(64 * 1024 * 1024, 0x61);
+    const getFileStream = vi.fn(async () => ({
+      stream: Readable.from([chunk, chunk, chunk, chunk]),
+    }));
+    Object.defineProperties(plugin, {
+      pm: { value: { get: vi.fn(() => ({ getFileStream })) }, configurable: true },
+      prepareAttachmentForFileManager: { value: vi.fn(async (att: unknown) => att), configurable: true },
+    });
+
+    await expect(
+      plugin.readAttachmentAsText({ id: 9, filename: 'huge.log', extname: '.log', mimetype: 'text/plain' }),
+    ).rejects.toMatchObject({ status: 413 });
   });
 });

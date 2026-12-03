@@ -687,4 +687,72 @@ describe('DocumentPreviewController — Real viewer fixtures & fallback guarante
 
     aiChatLayoutStyle.remove();
   });
+
+  it('builds authenticated extStorage download URLs with full role headers in openDocumentPreview', async () => {
+    const app = createAppMock('jwt-ext', 'ext-reader', 'main');
+    expect(
+      buildDocumentRequestUrl(app.apiClient, {
+        kind: 'extStorage',
+        directoryId: 17,
+        path: 'folder/report.txt',
+      }),
+    ).toBe('/api/extStorage:download?directoryId=17&path=folder%2Freport.txt&mode=inline');
+
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      createMockResponse({
+        contentType: 'text/plain',
+        contentDisposition: 'inline; filename="report.txt"',
+        bytes: 'External storage preview text',
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new DocumentPreviewController(app);
+    activeControllers.push(controller);
+    controller.openDocumentPreview({
+      kind: 'extStorage',
+      directoryId: 17,
+      path: 'folder/report.txt',
+    });
+
+    expect(await screen.findByText('External storage preview text')).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [requestUrl, requestInit] = fetchMock.mock.calls[0];
+    expect(requestUrl).toBe('/api/extStorage:download?directoryId=17&path=folder%2Freport.txt&mode=inline');
+    expect((requestInit.headers as Headers).get('Authorization')).toBe('Bearer jwt-ext');
+    expect((requestInit.headers as Headers).get('X-Role')).toBe('ext-reader');
+  });
+
+  it('falls back to extStorage path basename when Content-Disposition is omitted and closes preview on role switch within the same JWT session', async () => {
+    const app = createAppMock('jwt-same-token', 'ext-reader', 'main');
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      createMockResponse({
+        contentType: 'application/octet-stream',
+        // Omit Content-Disposition (e.g. unexposed CORS header) — viewer must still infer notes.txt from path.
+        bytes: 'Path basename fallback text',
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new DocumentPreviewController(app);
+    activeControllers.push(controller);
+    controller.openDocumentPreview({
+      kind: 'extStorage',
+      directoryId: 17,
+      path: 'nested/notes.txt',
+    });
+
+    expect(await screen.findByText('Path basename fallback text')).toBeTruthy();
+    expect(screen.getByText('notes.txt')).toBeTruthy();
+
+    // Switch active role while keeping the same JWT token; storage event must close the stale role's preview modal.
+    if (app.apiClient?.auth) {
+      app.apiClient.auth.role = 'restricted-viewer';
+    }
+    window.dispatchEvent(new Event('storage'));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+  });
 });
