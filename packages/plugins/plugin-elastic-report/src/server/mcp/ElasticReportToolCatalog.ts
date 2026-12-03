@@ -422,7 +422,8 @@ export function createElasticReportToolCatalog(
           },
           published: {
             type: 'boolean',
-            description: 'Whether the report is published for selection in page blocks (default true).',
+            description:
+              'Publish for selection in blocks. Defaults to true for new reports. Omit to retain the current state on update.',
           },
           allowedRoles: {
             type: 'array',
@@ -441,9 +442,9 @@ export function createElasticReportToolCatalog(
           {
             ...(args.id !== undefined ? { id: requireId(args.id, 'id') } : {}),
             title: typeof args.title === 'string' ? args.title : '',
-            description: typeof args.description === 'string' ? args.description : null,
+            ...(typeof args.description === 'string' ? { description: args.description } : {}),
             dataViewId: requireId(args.dataViewId, 'dataViewId'),
-            published: args.published !== false,
+            ...(typeof args.published === 'boolean' ? { published: args.published } : {}),
             ...(args.allowedRoles !== undefined ? { allowedRoles: normalizeRoleList(args.allowedRoles) } : {}),
             spec: isRecord(args.spec) ? args.spec : { visualization: 'table' },
           },
@@ -451,8 +452,9 @@ export function createElasticReportToolCatalog(
         );
         return {
           report: saved,
-          usageHint:
-            'Report saved and published. Users can open any NocoBase /v/ page, click Add Block -> Elastic Report, and select this report from the dropdown.',
+          usageHint: app.i18n.t(saved.published ? 'Published report ready for blocks' : 'Draft saved in Settings', {
+            ns: 'plugin-elastic-report',
+          }),
         };
       },
     },
@@ -629,7 +631,9 @@ export function createElasticReportToolCatalog(
         const createdReports = [];
         for (const panel of panels) {
           if (!isRecord(panel)) continue;
-          const rawSpec = isRecord(panel.spec) ? { ...panel.spec } : { visualization: 'table' };
+          const rawSpec: Record<string, unknown> = isRecord(panel.spec)
+            ? { ...panel.spec }
+            : { visualization: 'table' };
           if (sharedLockedFilters && !Array.isArray(rawSpec.lockedFilters)) {
             rawSpec.lockedFilters = sharedLockedFilters;
           }

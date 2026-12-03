@@ -30,6 +30,7 @@ import {
   normalizeRoleList,
 } from './acl-guard';
 import { ElasticReportMcpServer } from './mcp/ElasticReportMcpServer';
+import { createReportBlockTools } from './report-block-tools';
 import { createElasticReportToolCatalog, type ElasticReportToolDefinition } from './mcp/ElasticReportToolCatalog';
 import { ElasticsearchConnectionService } from './services/ElasticsearchConnectionService';
 import { ElasticReportService, extractCurrentUserId, extractServerUserContext } from './services/ElasticReportService';
@@ -110,7 +111,7 @@ export class PluginElasticReportServer extends Plugin {
     this.exportService = new ReportExportService(this.connectionService, this.reportService);
     this.toolsCatalog = createElasticReportToolCatalog(this.app, this.reportService);
     this.mcpServer = new ElasticReportMcpServer({
-      version: this.options?.version || '0.7.0',
+      version: this.options?.version || '0.8.0',
       tools: this.toolsCatalog,
       logger: this.app.logger,
     });
@@ -515,7 +516,7 @@ export class PluginElasticReportServer extends Plugin {
     }
 
     toolsManager.registerTools(
-      this.toolsCatalog.map((tool) => ({
+      [...this.toolsCatalog, ...createReportBlockTools(this.app, this.reportService)].map((tool) => ({
         scope: 'CUSTOM',
         defaultPermission: tool.defaultPermission,
         execution: 'backend',
@@ -576,13 +577,12 @@ export class PluginElasticReportServer extends Plugin {
       columns = await queryInterface.describeTable(tableName);
     }
 
-    const attributes = collection.model.rawAttributes as Record<string, Record<string, unknown> & { field?: string }>;
-    for (const [attributeName, attribute] of Object.entries(attributes)) {
+    for (const [attributeName, attribute] of Object.entries(collection.model.rawAttributes)) {
       const columnName = attribute.field || attributeName;
       if (columns && columnName in columns) {
         continue;
       }
-      const columnDefinition = { ...attribute };
+      const columnDefinition: typeof attribute & { Model?: unknown; fieldName?: string } = { ...attribute };
       delete columnDefinition.Model;
       delete columnDefinition.fieldName;
       await queryInterface.addColumn(tableName, columnName, columnDefinition);

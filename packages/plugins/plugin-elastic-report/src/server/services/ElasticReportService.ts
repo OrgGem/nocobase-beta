@@ -8,6 +8,7 @@
  */
 
 import type { Context } from '@nocobase/actions';
+import type { Transaction } from '@nocobase/database';
 import type { Application } from '@nocobase/server';
 import {
   DATA_VIEWS_COLLECTION,
@@ -252,16 +253,22 @@ export class ElasticReportService {
     return rows.map(serializeReport);
   }
 
-  async getReport(reportId: ID): Promise<EsReportRecord> {
+  async findReport(reportId: ID, transaction?: Transaction): Promise<EsReportRecord | null> {
     const repo = this.app.db.getRepository(REPORTS_COLLECTION);
     const row = await repo.findOne({
       filterByTk: reportId,
       appends: ['dataView'],
+      transaction,
     });
-    if (!row) {
+    return row ? serializeReport(row) : null;
+  }
+
+  async getReport(reportId: ID): Promise<EsReportRecord> {
+    const report = await this.findReport(reportId);
+    if (!report) {
       throw new Error(`Report "${String(reportId)}" was not found`);
     }
-    return serializeReport(row);
+    return report;
   }
 
   async saveReport(input: SaveReportInput, userId?: ID): Promise<EsReportRecord> {
@@ -278,11 +285,11 @@ export class ElasticReportService {
 
     const values: Record<string, unknown> = {
       title,
-      description: input.description ?? null,
+      ...(input.description !== undefined ? { description: input.description } : {}),
       dataViewId: dataView.id,
       visualization: spec.visualization,
       spec,
-      published: input.published !== false,
+      ...(input.published !== undefined ? { published: input.published } : {}),
       ...(input.allowedRoles !== undefined ? { allowedRoles: normalizeRoleList(input.allowedRoles) } : {}),
       ...(userId !== undefined ? { updatedById: userId } : {}),
     };
@@ -295,6 +302,7 @@ export class ElasticReportService {
       return this.getReport(input.id);
     }
 
+    values.published ??= true;
     if (values.allowedRoles === undefined) {
       values.allowedRoles = [];
     }

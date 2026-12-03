@@ -46,7 +46,7 @@ const mocks = vi.hoisted(() => {
   class MockPlugin {
     options: Record<string, unknown>;
     app: Record<string, unknown>;
-    flowEngine = { registerModelLoaders, flowSettings: { registerComponents } };
+    flowEngine = { registerModelLoaders, getModel: vi.fn(), flowSettings: { registerComponents } };
     pluginSettingsManager = {
       addMenuItem,
       addPageTabItem,
@@ -107,6 +107,7 @@ import { HighlightText } from '../components/HighlightText';
 import { ElasticFilterBarBlockModel } from '../models/ElasticFilterBarBlockModel';
 import { ElasticReportBlockModel } from '../models/ElasticReportBlockModel';
 import { PluginElasticReportClient } from '../plugin';
+import { reportDestinationContext } from '../report-destination';
 
 function renderWithoutMotion(ui: React.ReactElement) {
   return render(<ConfigProvider theme={{ token: { motion: false }, hashed: false }}>{ui}</ConfigProvider>);
@@ -178,6 +179,93 @@ describe('plugin-elastic-report client-v2', () => {
         }),
       ]),
     );
+  });
+
+  it('attaches the chosen tab and published report from an empty page to the user message', async () => {
+    const onAdd = vi.fn();
+    const onRemove = vi.fn();
+    const close = vi.fn();
+    const routes = [
+      {
+        type: 'group',
+        title: 'QA',
+        children: [
+          {
+            type: 'flowPage',
+            title: 'Overview',
+            schemaUid: 'single-page',
+            enableTabs: false,
+            children: [{ type: 'tabs', hidden: true, schemaUid: 'implicit-tab' }],
+          },
+          {
+            type: 'flowPage',
+            title: 'Sales',
+            schemaUid: 'page',
+            enableTabs: true,
+            children: [
+              { type: 'tabs', title: 'First', schemaUid: 'first' },
+              { type: 'tabs', title: 'Second', schemaUid: 'second' },
+            ],
+          },
+        ],
+      },
+    ];
+    mocks.request.mockResolvedValue({ data: { data: [{ id: 12, title: 'Revenue', visualization: 'metric' }] } });
+    const dialog = vi.fn();
+    reportDestinationContext.menu.onClick({
+      ctx: { t: (key: string) => key, routeRepository: { listAccessible: () => routes }, viewer: { dialog } } as never,
+      contextItems: [{ type: 'elastic-report-destination', uid: 'first' }],
+      onAdd,
+      onRemove,
+    });
+    await act(async () => {
+      renderWithoutMotion(dialog.mock.calls[0][0].content({ close }));
+    });
+    const user = userEvent.setup();
+    const attach = screen.getByRole('button', { name: 'Attach destination' });
+    expect(attach).toBeDisabled();
+    await act(async () => {
+      await user.click(screen.getByRole('combobox', { name: 'Page and tab' }));
+    });
+    expect(screen.getByText('QA / Overview')).toBeTruthy();
+    await act(async () => {
+      await user.click(screen.getByText('QA / Sales / Second'));
+    });
+    await act(async () => {
+      await user.click(screen.getByRole('combobox', { name: 'Report' }));
+    });
+    await act(async () => {
+      await user.click(screen.getByText('Revenue'));
+    });
+    await act(async () => {
+      await user.click(attach);
+    });
+    await waitFor(() =>
+      expect(onAdd).toHaveBeenCalledWith(
+        expect.objectContaining({
+          uid: 'second',
+          content: { pageUid: 'page', tabUid: 'second', reportId: 12 },
+        }),
+      ),
+    );
+    expect(onRemove).toHaveBeenCalledWith('first');
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('updates the mounted report block settings on notification', async () => {
+    const eventBus = new EventTarget();
+    const plugin = new PluginElasticReportClient({} as never, { eventBus } as never);
+    const target = { use: 'ElasticReportBlockModel', setStepParams: vi.fn(), setProps: vi.fn() };
+    vi.mocked(plugin.flowEngine.getModel).mockReturnValue(target as never);
+    await plugin.load();
+    eventBus.dispatchEvent(
+      new CustomEvent('ws:message:elastic-report:block-settings', {
+        detail: { blockUid: 'selected', changes: { compact: true } },
+      }),
+    );
+    expect(plugin.flowEngine.getModel).toHaveBeenCalledWith('selected', true);
+    expect(target.setStepParams).toHaveBeenCalledWith('elasticReportBlockSettings', 'editReport', { compact: true });
+    expect(target.setProps).toHaveBeenCalledWith({ compact: true });
   });
 
   it('renders Elasticsearch highlights safely with <mark> without injecting raw HTML', () => {

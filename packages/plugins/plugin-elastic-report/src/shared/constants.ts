@@ -9,6 +9,9 @@
 
 export const PLUGIN_NAME = 'plugin-elastic-report';
 export const SETTINGS_MENU_KEY = 'elastic-report';
+export const BLOCK_SETTINGS_EVENT = 'elastic-report:block-settings';
+export const BLOCK_ADDED_EVENT = 'elastic-report:block-added';
+export const REPORT_DESTINATION_CONTEXT = 'elastic-report-destination';
 export const ACL_SNIPPET = 'pm.elastic-report';
 
 export const DATA_VIEWS_COLLECTION = 'esReportDataViews';

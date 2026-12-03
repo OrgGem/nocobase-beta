@@ -8,12 +8,47 @@
  */
 
 import { Application, Plugin } from '@nocobase/client-v2';
-import { ACL_SNIPPET, PLUGIN_NAME, SETTINGS_MENU_KEY } from '../shared/constants';
+import type PluginAIClient from '@nocobase/plugin-ai/client-v2';
+import {
+  ACL_SNIPPET,
+  BLOCK_ADDED_EVENT,
+  BLOCK_SETTINGS_EVENT,
+  PLUGIN_NAME,
+  REPORT_DESTINATION_CONTEXT,
+  SETTINGS_MENU_KEY,
+} from '../shared/constants';
 import { ReportSelect } from './components/ReportSelect';
+import { reportDestinationContext } from './report-destination';
+import type { ElasticReportBlockModelProps } from './models/ElasticReportBlockModel';
 import type { WorkflowClientRegistry } from './workflow/instructions';
 
 export class PluginElasticReportClient extends Plugin<Record<string, never>, Application> {
   async load() {
+    this.app.pm
+      ?.get<PluginAIClient>('ai')
+      ?.aiManager?.registerWorkContext(REPORT_DESTINATION_CONTEXT, reportDestinationContext);
+    this.app.eventBus?.addEventListener(`ws:message:${BLOCK_ADDED_EVENT}`, async (event: Event) => {
+      const detail = (event as CustomEvent<{ gridUid: string; blockUid: string }>).detail;
+      const grid = detail && this.flowEngine.getModel(detail.gridUid, true);
+      if (grid?.use !== 'BlockGridModel' || grid.findSubModel('items', (item) => item.uid === detail.blockUid)) return;
+      const child = await grid.flowEngine.loadModel({ uid: detail.blockUid });
+      if (
+        child?.use === 'ElasticReportBlockModel' &&
+        child.parentId === grid.uid &&
+        !grid.findSubModel('items', (item) => item.uid === child.uid)
+      ) {
+        grid.addSubModel('items', child);
+        grid.refresh();
+      }
+    });
+    this.app.eventBus?.addEventListener(`ws:message:${BLOCK_SETTINGS_EVENT}`, (event: Event) => {
+      const detail = (event as CustomEvent<{ blockUid: string; changes: ElasticReportBlockModelProps }>).detail;
+      const model = detail && this.flowEngine.getModel(detail.blockUid, true);
+      if (model?.use === 'ElasticReportBlockModel') {
+        model.setStepParams('elasticReportBlockSettings', 'editReport', { ...detail.changes });
+        model.setProps(detail.changes);
+      }
+    });
     this.flowEngine.flowSettings?.registerComponents?.({
       ElasticReportSelect: ReportSelect,
     });
