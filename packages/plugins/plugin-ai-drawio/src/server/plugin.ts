@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { InstallOptions, Plugin } from '@nocobase/server';
 import type { ToolsOptions } from '@nocobase/ai';
 import { resolve } from 'path';
@@ -13,11 +22,27 @@ import {
 } from './tools';
 import type { DrawioToolDefinition } from './tools/types';
 
+const DRAWIO_TOOLS: readonly DrawioToolDefinition[] = [
+  inspectDiagramTool,
+  displayModelDiagramTool,
+  displayDiagramTool,
+  editDiagramTool,
+  appendDiagramTool,
+  getShapeLibraryTool,
+];
+
 export class PluginAIDrawioServer extends Plugin {
+  readonly hotReloadMeta = {
+    supported: true as const,
+    registeredAiTools: DRAWIO_TOOLS.map((item) => `${item.groupName}-${item.tool.name}`),
+  };
+
   private readonly schemaCollections = ['aiDrawioConfig'];
 
   async load() {
-    await this.importCollections(resolve(__dirname, 'collections'));
+    if (!this.options?.hotReloading && !this.db.hasCollection('aiDrawioConfig')) {
+      await this.importCollections(resolve(__dirname, 'collections'));
+    }
 
     this.app.resourceManager.define({
       name: 'aiDrawio',
@@ -50,14 +75,7 @@ export class PluginAIDrawioServer extends Plugin {
     }
 
     const autoApprovedFrontendTools = new Set(['inspect_active_diagram']);
-    const tools = [
-      inspectDiagramTool,
-      displayModelDiagramTool,
-      displayDiagramTool,
-      editDiagramTool,
-      appendDiagramTool,
-      getShapeLibraryTool,
-    ].map((item) => this.toRegisteredTool(item, autoApprovedFrontendTools));
+    const tools = DRAWIO_TOOLS.map((item) => this.toRegisteredTool(item, autoApprovedFrontendTools));
     toolsManager.registerTools(tools);
   }
 
@@ -84,6 +102,8 @@ export class PluginAIDrawioServer extends Plugin {
   async install(options?: InstallOptions) {}
 
   async upgrade() {}
+
+  async beforeHotReload() {}
 }
 
 export default PluginAIDrawioServer;
