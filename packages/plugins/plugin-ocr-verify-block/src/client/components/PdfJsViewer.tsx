@@ -1,147 +1,670 @@
-import React, { useEffect, useRef, useState } from 'react';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { RotateLeftOutlined, RotateRightOutlined, ZoomInOutlined, ZoomOutOutlined } from '@ant-design/icons';
+import { useAPIClient } from '@nocobase/client';
 import { Alert, Spin } from 'antd';
-import { NormalizedOcrItem, OcrPoint, OcrRect } from '../../shared/types';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import {
+  getOverlayPoints,
+  getRotatedDimensions,
+  normalizeRotation,
+  type RotationAngle,
+} from '../../client-v2/components/pdfGeometry';
+import {
+  fetchAuthenticatedPreview,
+  resolvePreviewAuthUrl,
+  type PreviewMediaKind,
+} from '../../client-v2/components/pdfSource';
+import type { NormalizedOcrItem } from '../../shared/types';
 import { useT } from '../locale';
 
 type Props = {
   url?: string;
+  attachmentId?: string | number | null;
+  filename?: string;
+  mimetype?: string;
   pdfjsCdnUrl?: string;
   pdfjsWorkerUrl?: string;
+  items?: NormalizedOcrItem[];
   selected?: NormalizedOcrItem | null;
+  onSelectItem?: (id: string) => void;
   scale?: number;
 };
 
-function rectToPoints(rect: OcrRect, pageWidth: number, pageHeight: number, scale: number): OcrPoint[] {
-  const factor = rect.unit === 'normalized' ? 1 : rect.unit === 'point' ? scale : scale;
-  const x = rect.unit === 'normalized' ? rect.x * pageWidth : rect.x * factor;
-  const y = rect.unit === 'normalized' ? rect.y * pageHeight : rect.y * factor;
-  const width = rect.unit === 'normalized' ? rect.width * pageWidth : rect.width * factor;
-  const height = rect.unit === 'normalized' ? rect.height * pageHeight : rect.height * factor;
-  return [
-    { x, y },
-    { x: x + width, y },
-    { x: x + width, y: y + height },
-    { x, y: y + height },
-  ];
+type PdfViewport = { width: number; height: number };
+
+type PdfPage = {
+  rotate?: number;
+  getViewport: (options: { scale: number; rotation?: number }) => PdfViewport;
+  render: (options: { canvasContext: CanvasRenderingContext2D; viewport: PdfViewport }) => {
+    promise: Promise<unknown>;
+  };
+};
+
+type PdfLoadingTask = {
+  promise: Promise<{
+    numPages: number;
+    getPage: (number: number) => Promise<PdfPage>;
+  }>;
+  destroy: () => Promise<unknown>;
+};
+
+type PdfJsModule = {
+  GlobalWorkerOptions: { workerSrc: string };
+  getDocument: (options: { data?: Uint8Array; url?: string }) => PdfLoadingTask;
+};
+
+type LoadedPreviewSource = {
+  kind: PreviewMediaKind;
+  bytes: Uint8Array;
+  objectUrl?: string;
+};
+
+const ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3] as const;
+const DEFAULT_ZOOM_INDEX = 2;
+const MAX_IMAGE_BASE_WIDTH = 800;
+
+const TOOLBAR_STYLES = `
+.ocr-verify-preview-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  background: #fff;
+  border-bottom: 1px solid #e8e8e8;
+}
+.ocr-verify-preview-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.ocr-verify-preview-sep {
+  display: inline-block;
+  block-size: 18px;
+  border-inline-start: 1px solid #d9d9d9;
+  margin-inline: 2px;
+}
+.ocr-verify-preview-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 28px;
+  min-block-size: 28px;
+  padding: 2px 8px;
+  border: 1px solid #d9d9d9;
+  border-radius: 6px;
+  background: #fff;
+  color: rgba(0, 0, 0, 0.88);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+@media (pointer: coarse) {
+  .ocr-verify-preview-btn {
+    min-inline-size: 40px;
+    min-block-size: 40px;
+  }
+}
+@media (hover: hover) {
+  .ocr-verify-preview-btn:not([aria-disabled="true"]):hover {
+    border-color: #1677ff;
+    color: #1677ff;
+  }
+}
+.ocr-verify-preview-btn:focus-visible {
+  outline: 2px solid #1677ff;
+  outline-offset: 2px;
+}
+.ocr-verify-preview-btn[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+@media (forced-colors: active) {
+  .ocr-verify-preview-btn {
+    color: ButtonText;
+    border-color: ButtonText;
+  }
+  .ocr-verify-preview-btn:focus-visible {
+    outline-color: Highlight;
+  }
+}
+`;
+
+const SR_ONLY_STYLE: React.CSSProperties = {
+  position: 'absolute',
+  width: 1,
+  height: 1,
+  padding: 0,
+  margin: -1,
+  overflow: 'hidden',
+  clip: 'rect(0, 0, 0, 0)',
+  whiteSpace: 'nowrap',
+  border: 0,
+};
+
+function collectClientHeaders(
+  api:
+    | {
+        getHeaders?: () => Record<string, unknown>;
+        auth?: { token?: string | null; role?: string | null; locale?: string | null; authenticator?: string | null };
+      }
+    | undefined,
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const raw = api?.getHeaders?.() || {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === 'string' && value.trim()) {
+      headers[key] = value;
+    }
+  }
+  if (api?.auth?.token && !headers.Authorization && !headers.authorization) {
+    headers.Authorization = `Bearer ${api.auth.token}`;
+  }
+  if (api?.auth?.role && !headers['X-Role'] && !headers['x-role']) {
+    headers['X-Role'] = api.auth.role;
+  }
+  if (api?.auth?.locale && !headers['X-Locale'] && !headers['x-locale']) {
+    headers['X-Locale'] = api.auth.locale;
+  }
+  if (api?.auth?.authenticator && !headers['X-Authenticator'] && !headers['x-authenticator']) {
+    headers['X-Authenticator'] = api.auth.authenticator;
+  }
+  return headers;
 }
 
-function pointsToCss(points: OcrPoint[] | undefined, pageWidth: number, pageHeight: number, scale: number) {
-  if (!points?.length) return '';
-  return points
-    .map((point) => {
-      const x = point.x <= 1 ? point.x * pageWidth : point.x * scale;
-      const y = point.y <= 1 ? point.y * pageHeight : point.y * scale;
-      return `${x},${y}`;
-    })
-    .join(' ');
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Failed to decode image preview'));
+    img.src = src;
+  });
 }
 
-export const PdfJsViewer = ({ url, pdfjsCdnUrl, pdfjsWorkerUrl, selected, scale = 1.25 }: Props) => {
+function drawRotatedImage(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  unrotatedWidth: number,
+  unrotatedHeight: number,
+  rotation: RotationAngle,
+) {
+  ctx.save();
+  if (rotation === 90) {
+    ctx.translate(unrotatedHeight, 0);
+    ctx.rotate(Math.PI / 2);
+  } else if (rotation === 180) {
+    ctx.translate(unrotatedWidth, unrotatedHeight);
+    ctx.rotate(Math.PI);
+  } else if (rotation === 270) {
+    ctx.translate(0, unrotatedWidth);
+    ctx.rotate((3 * Math.PI) / 2);
+  }
+  ctx.drawImage(img, 0, 0, unrotatedWidth, unrotatedHeight);
+  ctx.restore();
+}
+
+export const PdfJsViewer = ({
+  url,
+  attachmentId,
+  filename,
+  mimetype,
+  pdfjsCdnUrl,
+  pdfjsWorkerUrl,
+  items,
+  selected,
+  onSelectItem,
+  scale = 1.25,
+}: Props) => {
+  const api = useAPIClient();
   const t = useT();
+  const viewportId = useId();
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const [loading, setLoading] = useState(false);
+  const [loadedSource, setLoadedSource] = useState<LoadedPreviewSource | null>(null);
+  const [fetching, setFetching] = useState(false);
+  const [rendering, setRendering] = useState(false);
   const [error, setError] = useState('');
   const [renderVersion, setRenderVersion] = useState(0);
+  const [zoomIndex, setZoomIndex] = useState(DEFAULT_ZOOM_INDEX);
+  const [rotation, setRotation] = useState<RotationAngle>(0);
+  const [announcement, setAnnouncement] = useState('');
+
+  const token = api?.auth?.token;
+  const role = api?.auth?.role;
+  const baseURL = api?.axios?.defaults?.baseURL;
+  const resolvedUrl = resolvePreviewAuthUrl({ url, attachmentId, baseURL });
+  const zoom = ZOOM_STEPS[zoomIndex] ?? 1;
+  const atMinZoom = zoomIndex <= 0;
+  const atMaxZoom = zoomIndex >= ZOOM_STEPS.length - 1;
   const selectedPage = selected?.page || 1;
 
   useEffect(() => {
-    if (!url || !pdfjsCdnUrl || !pdfjsWorkerUrl || !containerRef.current) return;
-    let cancelled = false;
-    const container = containerRef.current;
+    const bar = toolbarRef.current;
+    if (!bar || typeof HTMLElement === 'undefined' || 'focusGroup' in HTMLElement.prototype) {
+      return;
+    }
+    const getItems = () => Array.from(bar.querySelectorAll<HTMLButtonElement>('button'));
+    getItems().forEach((btn, idx) => {
+      btn.tabIndex = idx === 0 ? 0 : -1;
+    });
+    const handleFocusIn = (event: FocusEvent) => {
+      const items = getItems();
+      const target = event.target as HTMLButtonElement | null;
+      if (target && items.includes(target)) {
+        items.forEach((btn) => {
+          btn.tabIndex = btn === target ? 0 : -1;
+        });
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const items = getItems();
+      if (!items.length) return;
+      const current = items.indexOf(document.activeElement as HTMLButtonElement);
+      if (current < 0) return;
+      const rtl = getComputedStyle(bar).direction === 'rtl';
+      let nextIndex = -1;
+      if (event.key === 'ArrowRight') {
+        nextIndex = (current + (rtl ? -1 : 1) + items.length) % items.length;
+      } else if (event.key === 'ArrowLeft') {
+        nextIndex = (current + (rtl ? 1 : -1) + items.length) % items.length;
+      } else if (event.key === 'Home') {
+        nextIndex = 0;
+      } else if (event.key === 'End') {
+        nextIndex = items.length - 1;
+      }
+      if (nextIndex >= 0) {
+        event.preventDefault();
+        items[nextIndex].focus();
+      }
+    };
+    bar.addEventListener('focusin', handleFocusIn);
+    bar.addEventListener('keydown', handleKeyDown);
+    return () => {
+      bar.removeEventListener('focusin', handleFocusIn);
+      bar.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
 
-    async function render() {
-      setLoading(true);
+  useEffect(() => {
+    setZoomIndex(DEFAULT_ZOOM_INDEX);
+    setRotation(0);
+    setAnnouncement('');
+  }, [resolvedUrl]);
+
+  useEffect(() => {
+    if (!resolvedUrl) {
+      setLoadedSource(null);
       setError('');
-      container.innerHTML = '';
+      return;
+    }
+    let cancelled = false;
+    let createdObjectUrl: string | undefined;
+    const controller = new AbortController();
 
+    async function loadSource() {
+      setFetching(true);
+      setError('');
+      setLoadedSource(null);
       try {
-        setRenderVersion((version) => version + 1);
-        const pdfjs = await import(/* webpackIgnore: true */ pdfjsCdnUrl);
-        pdfjs.GlobalWorkerOptions.workerSrc = pdfjsWorkerUrl;
-        const pdf = await pdfjs.getDocument(url).promise;
-
-        for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
-          if (cancelled) return;
-          const page = await pdf.getPage(pageNumber);
-          const viewport = page.getViewport({ scale });
-
-          const pageWrap = document.createElement('div');
-          pageWrap.style.position = 'relative';
-          pageWrap.style.margin = '0 auto 16px';
-          pageWrap.style.width = `${viewport.width}px`;
-          pageWrap.style.height = `${viewport.height}px`;
-          pageWrap.dataset.page = String(pageNumber);
-
-          const canvas = document.createElement('canvas');
-          canvas.width = viewport.width;
-          canvas.height = viewport.height;
-          canvas.style.width = `${viewport.width}px`;
-          canvas.style.height = `${viewport.height}px`;
-          canvas.style.display = 'block';
-          pageWrap.appendChild(canvas);
-
-          await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-          container.appendChild(pageWrap);
+        const fetched = await fetchAuthenticatedPreview({
+          url: resolvedUrl,
+          origin: window.location.origin,
+          headers: collectClientHeaders(api),
+          mimetype,
+          filename,
+          signal: controller.signal,
+        });
+        if (cancelled) return;
+        if (fetched.kind === 'image') {
+          createdObjectUrl = URL.createObjectURL(fetched.blob);
         }
-      } catch (err: any) {
-        if (!cancelled) setError(err?.message || String(err));
+        setLoadedSource({
+          kind: fetched.kind,
+          bytes: fetched.bytes,
+          objectUrl: createdObjectUrl,
+        });
+      } catch (failure) {
+        if (!cancelled) {
+          setError(failure instanceof Error ? failure.message : String(failure));
+        }
       } finally {
         if (!cancelled) {
-          setRenderVersion((version) => version + 1);
-          setLoading(false);
+          setFetching(false);
         }
       }
     }
 
-    render();
+    loadSource();
     return () => {
       cancelled = true;
-      container.innerHTML = '';
+      controller.abort();
+      if (createdObjectUrl) {
+        URL.revokeObjectURL(createdObjectUrl);
+      }
     };
-  }, [url, pdfjsCdnUrl, pdfjsWorkerUrl, scale]);
+  }, [api, resolvedUrl, mimetype, filename, token, role]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    container.replaceChildren();
+    if (!loadedSource) return;
+
+    const currentSource = loadedSource;
+    let cancelled = false;
+    let task: PdfLoadingTask | undefined;
+
+    async function renderDocument() {
+      setRendering(true);
+      setError('');
+      container.replaceChildren();
+
+      try {
+        if (currentSource.kind === 'image' && currentSource.objectUrl) {
+          const img = await loadImageElement(currentSource.objectUrl);
+          if (cancelled) return;
+          const natWidth = img.naturalWidth || img.width || 1;
+          const natHeight = img.naturalHeight || img.height || 1;
+          const fitRatio = natWidth > MAX_IMAGE_BASE_WIDTH ? MAX_IMAGE_BASE_WIDTH / natWidth : 1;
+          const unrotatedWidth = Math.max(1, Math.round(natWidth * fitRatio * zoom));
+          const unrotatedHeight = Math.max(1, Math.round(natHeight * fitRatio * zoom));
+          const pixelScale = unrotatedWidth / natWidth;
+          const rotatedSize = getRotatedDimensions(unrotatedWidth, unrotatedHeight, rotation);
+
+          const pageWrap = document.createElement('div');
+          Object.assign(pageWrap.style, {
+            position: 'relative',
+            margin: '0 auto 16px',
+            width: `${rotatedSize.width}px`,
+            height: `${rotatedSize.height}px`,
+          });
+          pageWrap.dataset.page = '1';
+          pageWrap.dataset.unrotatedWidth = String(unrotatedWidth);
+          pageWrap.dataset.unrotatedHeight = String(unrotatedHeight);
+          pageWrap.dataset.pixelScale = String(pixelScale);
+
+          const canvas = document.createElement('canvas');
+          canvas.width = rotatedSize.width;
+          canvas.height = rotatedSize.height;
+          canvas.style.display = 'block';
+          const canvasContext = canvas.getContext('2d');
+          if (!canvasContext) throw new Error(t('Canvas context is unavailable'));
+          drawRotatedImage(canvasContext, img, unrotatedWidth, unrotatedHeight, rotation);
+          pageWrap.appendChild(canvas);
+          container.appendChild(pageWrap);
+          return;
+        }
+
+        if (!pdfjsCdnUrl || !pdfjsWorkerUrl) {
+          return;
+        }
+        const effectiveScale = scale * zoom;
+        const pdfjs = (await import(/* webpackIgnore: true */ pdfjsCdnUrl)) as PdfJsModule;
+        if (cancelled) return;
+        pdfjs.GlobalWorkerOptions.workerSrc = pdfjsWorkerUrl;
+        task = pdfjs.getDocument({ data: currentSource.bytes.slice() });
+        const pdf = await task.promise;
+
+        for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+          if (cancelled) return;
+          const page = await pdf.getPage(pageNumber);
+          const unrotatedViewport = page.getViewport({ scale: effectiveScale });
+          const baseRotate = typeof page.rotate === 'number' ? page.rotate : 0;
+          const viewport = page.getViewport({
+            scale: effectiveScale,
+            rotation: (baseRotate + rotation) % 360,
+          });
+
+          const pageWrap = document.createElement('div');
+          Object.assign(pageWrap.style, {
+            position: 'relative',
+            margin: '0 auto 16px',
+            width: `${viewport.width}px`,
+            height: `${viewport.height}px`,
+          });
+          pageWrap.dataset.page = String(pageNumber);
+          pageWrap.dataset.unrotatedWidth = String(unrotatedViewport.width);
+          pageWrap.dataset.unrotatedHeight = String(unrotatedViewport.height);
+          pageWrap.dataset.pixelScale = String(effectiveScale);
+
+          const canvas = document.createElement('canvas');
+          canvas.width = viewport.width;
+          canvas.height = viewport.height;
+          canvas.style.display = 'block';
+          const canvasContext = canvas.getContext('2d');
+          if (!canvasContext) throw new Error(t('Canvas context is unavailable'));
+          pageWrap.appendChild(canvas);
+
+          await page.render({ canvasContext, viewport }).promise;
+          if (cancelled) return;
+          container.appendChild(pageWrap);
+        }
+      } catch (failure) {
+        if (!cancelled) {
+          setError(failure instanceof Error ? failure.message : String(failure));
+        }
+      } finally {
+        if (!cancelled) {
+          setRenderVersion((version) => version + 1);
+          setRendering(false);
+        }
+      }
+    }
+
+    renderDocument();
+    return () => {
+      cancelled = true;
+      task?.destroy().catch(() => {});
+      container.replaceChildren();
+    };
+  }, [loadedSource, pdfjsCdnUrl, pdfjsWorkerUrl, scale, zoom, rotation, t]);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
     container.querySelectorAll('.ocr-verify-overlay').forEach((node) => node.remove());
-    if (!selected) return;
+    const resolveId = (entry: NormalizedOcrItem) => String(entry.path || entry.id || entry.key);
+    const activeId = selected ? resolveId(selected) : '';
+    const allItems = items?.length ? items : selected ? [selected] : [];
+    if (!allItems.length) return;
 
-    const pageWrap = container.querySelector<HTMLDivElement>(`[data-page="${selectedPage}"]`);
-    if (!pageWrap) return;
-    const width = pageWrap.clientWidth;
-    const height = pageWrap.clientHeight;
-    const points = selected.points || (selected.rect ? rectToPoints(selected.rect, width, height, scale) : undefined);
-    const pointCss = pointsToCss(points, width, height, scale);
-    if (!pointCss) return;
+    const pages = Array.from(container.querySelectorAll<HTMLDivElement>('[data-page]'));
+    for (const pageWrap of pages) {
+      const pageNum = Number(pageWrap.dataset.page) || 1;
+      const pageItems = allItems.filter((entry) => (entry.page || 1) === pageNum);
+      if (!pageItems.length) continue;
 
-    const overlay = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    overlay.setAttribute('class', 'ocr-verify-overlay');
-    overlay.setAttribute('width', String(width));
-    overlay.setAttribute('height', String(height));
-    overlay.style.position = 'absolute';
-    overlay.style.inset = '0';
-    overlay.style.pointerEvents = 'none';
+      const unrotatedWidth = Number(pageWrap.dataset.unrotatedWidth) || pageWrap.clientWidth;
+      const unrotatedHeight = Number(pageWrap.dataset.unrotatedHeight) || pageWrap.clientHeight;
+      const pixelScale = Number(pageWrap.dataset.pixelScale) || scale * zoom;
 
-    const polygon = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-    polygon.setAttribute('points', pointCss);
-    polygon.setAttribute('fill', 'rgba(255, 193, 7, 0.22)');
-    polygon.setAttribute('stroke', '#faad14');
-    polygon.setAttribute('stroke-width', '2');
-    overlay.appendChild(polygon);
-    pageWrap.appendChild(overlay);
-    pageWrap.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [selected, selectedPage, scale, renderVersion]);
+      const ordered = [...pageItems].sort((a, b) => {
+        const aSelected = resolveId(a) === activeId ? 1 : 0;
+        const bSelected = resolveId(b) === activeId ? 1 : 0;
+        return aSelected - bSelected;
+      });
 
-  if (!url) return <Alert type="warning" message={t('PDF attachment is missing')} />;
+      const overlay = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      overlay.setAttribute('class', 'ocr-verify-overlay');
+      overlay.setAttribute('width', String(pageWrap.clientWidth));
+      overlay.setAttribute('height', String(pageWrap.clientHeight));
+      overlay.style.position = 'absolute';
+      overlay.style.inset = '0';
+      overlay.style.pointerEvents = 'none';
+
+      let count = 0;
+      for (const entry of ordered) {
+        const pointCss = getOverlayPoints(entry, unrotatedWidth, unrotatedHeight, pixelScale, rotation);
+        if (!pointCss) continue;
+        const entryId = resolveId(entry);
+        const isActive = entryId === activeId;
+        const isLowConf = entry.confidence != null && entry.confidence < 0.8;
+
+        const polygon = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+        polygon.setAttribute('points', pointCss);
+        polygon.dataset.ocrItemId = entryId;
+        if (isActive) {
+          polygon.setAttribute('fill', 'rgba(255, 193, 7, 0.25)');
+          polygon.setAttribute('stroke', '#faad14');
+          polygon.setAttribute('stroke-width', '2.4');
+        } else if (isLowConf) {
+          polygon.setAttribute('fill', 'rgba(250, 140, 22, 0.10)');
+          polygon.setAttribute('stroke', 'rgba(250, 140, 22, 0.72)');
+          polygon.setAttribute('stroke-width', '1.5');
+          polygon.setAttribute('stroke-dasharray', '4 2');
+        } else {
+          polygon.setAttribute('fill', 'rgba(22, 119, 255, 0.06)');
+          polygon.setAttribute('stroke', 'rgba(22, 119, 255, 0.42)');
+          polygon.setAttribute('stroke-width', '1.2');
+        }
+        if (onSelectItem) {
+          polygon.style.pointerEvents = 'auto';
+          polygon.style.cursor = 'pointer';
+          polygon.addEventListener('click', () => onSelectItem(entryId));
+        }
+        overlay.appendChild(polygon);
+        count += 1;
+      }
+      if (count > 0) {
+        pageWrap.appendChild(overlay);
+      }
+    }
+
+    if (selected) {
+      const targetPage = container.querySelector<HTMLDivElement>(`[data-page="${selectedPage}"]`);
+      targetPage?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    }
+  }, [items, selected, selectedPage, onSelectItem, scale, zoom, rotation, renderVersion]);
+
+  if (!resolvedUrl) {
+    return <Alert type="warning" message={t('Attachment is missing')} />;
+  }
+
+  const handleZoomOut = () => {
+    if (atMinZoom) return;
+    const nextIdx = zoomIndex - 1;
+    setZoomIndex(nextIdx);
+    setAnnouncement(t('Zoom {{percent}}%', { percent: Math.round(ZOOM_STEPS[nextIdx] * 100) }));
+  };
+
+  const handleZoomIn = () => {
+    if (atMaxZoom) return;
+    const nextIdx = zoomIndex + 1;
+    setZoomIndex(nextIdx);
+    setAnnouncement(t('Zoom {{percent}}%', { percent: Math.round(ZOOM_STEPS[nextIdx] * 100) }));
+  };
+
+  const handleResetView = () => {
+    setZoomIndex(DEFAULT_ZOOM_INDEX);
+    setRotation(0);
+    setAnnouncement(t('View reset'));
+  };
+
+  const handleRotateLeft = () => {
+    const next = normalizeRotation(rotation - 90);
+    setRotation(next);
+    setAnnouncement(t('Rotated {{degrees}}°', { degrees: next }));
+  };
+
+  const handleRotateRight = () => {
+    const next = normalizeRotation(rotation + 90);
+    setRotation(next);
+    setAnnouncement(t('Rotated {{degrees}}°', { degrees: next }));
+  };
+
+  const loading = fetching || rendering;
 
   return (
-    <div style={{ position: 'relative', height: '70vh', overflow: 'auto', background: '#f5f5f5', padding: 16 }}>
-      {loading && <Spin style={{ position: 'absolute', top: 16, right: 16, zIndex: 1 }} />}
-      {error && (
-        <Alert type="error" message={t('PDF.js render failed')} description={error} style={{ marginBottom: 12 }} />
-      )}
-      <div ref={containerRef} />
+    <div style={{ display: 'flex', flexDirection: 'column', height: '70vh', border: '1px solid #f0f0f0' }}>
+      <style>{TOOLBAR_STYLES}</style>
+      <div
+        ref={toolbarRef}
+        role="toolbar"
+        aria-label={t('Preview controls')}
+        aria-controls={viewportId}
+        className="ocr-verify-preview-toolbar"
+        {...({ focusgroup: 'toolbar wrap' } as React.HTMLAttributes<HTMLDivElement>)}
+      >
+        <div role="group" aria-label={t('Zoom')} className="ocr-verify-preview-group">
+          <button
+            type="button"
+            className="ocr-verify-preview-btn"
+            aria-label={t('Zoom out')}
+            title={t('Zoom out')}
+            aria-disabled={atMinZoom ? 'true' : undefined}
+            onClick={handleZoomOut}
+          >
+            <ZoomOutOutlined aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="ocr-verify-preview-btn"
+            aria-label={t('Reset view')}
+            title={t('Reset view')}
+            onClick={handleResetView}
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            className="ocr-verify-preview-btn"
+            aria-label={t('Zoom in')}
+            title={t('Zoom in')}
+            aria-disabled={atMaxZoom ? 'true' : undefined}
+            onClick={handleZoomIn}
+          >
+            <ZoomInOutlined aria-hidden="true" />
+          </button>
+        </div>
+        <span role="separator" aria-orientation="vertical" className="ocr-verify-preview-sep" />
+        <div role="group" aria-label={t('Rotate')} className="ocr-verify-preview-group">
+          <button
+            type="button"
+            className="ocr-verify-preview-btn"
+            aria-label={t('Rotate left')}
+            title={t('Rotate left')}
+            onClick={handleRotateLeft}
+          >
+            <RotateLeftOutlined aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="ocr-verify-preview-btn"
+            aria-label={t('Rotate right')}
+            title={t('Rotate right')}
+            onClick={handleRotateRight}
+          >
+            <RotateRightOutlined aria-hidden="true" />
+          </button>
+        </div>
+        {rotation !== 0 && (
+          <span aria-hidden="true" style={{ fontSize: 12, color: '#666', marginInlineStart: 4 }}>
+            {rotation}°
+          </span>
+        )}
+      </div>
+      <p role="status" aria-live="polite" style={SR_ONLY_STYLE}>
+        {announcement}
+      </p>
+      <div
+        id={viewportId}
+        style={{ position: 'relative', flex: 1, overflow: 'auto', background: '#f5f5f5', padding: 16 }}
+      >
+        {loading && <Spin style={{ position: 'absolute', top: 16, right: 16, zIndex: 1 }} />}
+        {error && (
+          <Alert type="error" message={t('Preview render failed')} description={error} style={{ marginBottom: 12 }} />
+        )}
+        <div ref={containerRef} />
+      </div>
     </div>
   );
 };

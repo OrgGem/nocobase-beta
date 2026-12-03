@@ -1,7 +1,18 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Plugin } from '@nocobase/server';
+import type Workflow from '@nocobase/plugin-workflow';
+import { existsSync } from 'fs';
 import { resolve } from 'path';
 import { COLLECTION, NAMESPACE } from '../shared/constants';
-import { accept, getPayload, reject, saveDraft, testCallback } from './resources/verify';
+import { accept, getPayload, listQueue, reject, replayCallback, saveDraft, testCallback } from './resources/verify';
 import {
   ensureDefaultMapping,
   ensureSettings,
@@ -42,6 +53,8 @@ export class PluginOcrVerifyBlockServer extends Plugin {
         saveDraft,
         accept,
         reject,
+        replayCallback,
+        listQueue,
       },
     });
 
@@ -62,6 +75,12 @@ export class PluginOcrVerifyBlockServer extends Plugin {
         `${COLLECTION.settings}:testCallback`,
         `${COLLECTION.mappingProfiles}:*`,
         `${COLLECTION.categories}:*`,
+        'attachmentOcrResults:list',
+        'attachmentOcrResults:get',
+        'attachmentOcrResults:view',
+        'attachments:list',
+        'attachments:get',
+        'attachments:view',
       ],
     });
 
@@ -76,6 +95,18 @@ export class PluginOcrVerifyBlockServer extends Plugin {
       ],
     });
 
+    const workflow = this.app.pm.get('workflow') as Workflow | undefined;
+    if (workflow && this.app.pm.get('workflow-manual')) {
+      type WorkflowModule = typeof import('./workflow');
+      const specifier = existsSync(resolve(__dirname, 'workflow.js')) ? './workflow.js' : './workflow';
+      const rawModule = (await import(specifier)) as WorkflowModule & { default?: WorkflowModule };
+      const workflowModule = rawModule.registerReview ? rawModule : rawModule.default;
+      if (workflowModule) {
+        workflowModule.registerReview(workflow);
+        this.app.resourcer.define({ name: 'ocrReviewTasks', actions: { detail: workflowModule.taskDetail } });
+        this.app.acl.allow('ocrReviewTasks', 'detail', 'loggedIn');
+      }
+    }
     await this.registerSkillHubDefinition();
   }
 

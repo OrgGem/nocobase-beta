@@ -75,3 +75,9 @@ Requests can pass `categoryId` or `categoryName` to use the selected verify cate
 - Add current-selection queue mode for table/list selections.
 - Add callback replay in the history tab.
 - Add e2e coverage for PDF rendering and overlay scaling.
+
+## Client v2 workflow review
+
+The **OCR verification** workflow node assigns a PDF and its extracted JSON to one reviewer in **My manual tasks**. Saving a draft keeps the job pending. Accepting makes the corrected JSON available to the next node. Rejecting ends the execution.
+
+[Configuration, sequence diagram and review screen sample (Tiếng Việt)](docs/workflow-review.vi.md)

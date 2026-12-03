@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { NormalizedOcrItem, OcrMappingProfile, OcrPoint, OcrRect } from '../../shared/types';
 
 type Ref = { value: any; path: Array<string | number> };
@@ -75,29 +84,50 @@ function toPoints(value: any): OcrPoint[] | undefined {
 }
 
 export function normalizeOcrJson(data: any, profile: OcrMappingProfile): NormalizedOcrItem[] {
-  return getManyByPath(data, profile.itemsPath).map(({ value }) => ({
-    id: String(getByPath(value, profile.idPath) ?? getByPath(value, profile.keyPath) ?? ''),
-    key: String(getByPath(value, profile.keyPath) ?? ''),
-    value: getByPath(value, profile.valuePath),
-    page: Number(getByPath(value, profile.pagePath)) || undefined,
-    rect: toRect(getByPath(value, profile.rectPath)),
-    points: toPoints(getByPath(value, profile.pointsPath)),
-    confidence: Number(getByPath(value, profile.confidencePath)) || undefined,
-    status: getByPath(value, profile.statusPath),
-  }));
+  return getManyByPath(data, profile.itemsPath)
+    .filter(({ value }) => value !== null && typeof value === 'object' && !Array.isArray(value))
+    .map(({ value, path }) => ({
+      path: JSON.stringify(path),
+      id: String((profile.idPath && getByPath(value, profile.idPath)) ?? getByPath(value, profile.keyPath) ?? ''),
+      key: String(getByPath(value, profile.keyPath) ?? ''),
+      value: getByPath(value, profile.valuePath),
+      page: Number(profile.pagePath ? getByPath(value, profile.pagePath) : undefined) || undefined,
+      rect: toRect(profile.rectPath ? getByPath(value, profile.rectPath) : undefined),
+      points: toPoints(profile.pointsPath ? getByPath(value, profile.pointsPath) : undefined),
+      confidence:
+        profile.confidencePath && getByPath(value, profile.confidencePath) != null
+          ? Number(getByPath(value, profile.confidencePath))
+          : undefined,
+      status: profile.statusPath ? getByPath(value, profile.statusPath) : undefined,
+    }));
 }
+
+export class OcrItemMatchError extends Error {}
 
 export function applyOcrItemChanges(data: any, profile: OcrMappingProfile, changes: Array<Partial<NormalizedOcrItem>>) {
   const refs = getManyByPath(data, profile.itemsPath);
   const changed: Array<Partial<NormalizedOcrItem>> = [];
 
+  const byPath = new Map<string, Ref>();
+  const byId = new Map<string, Ref | undefined>();
+  const byKey = new Map<string, Ref | undefined>();
+  for (const ref of refs) {
+    if (!ref.value || typeof ref.value !== 'object' || Array.isArray(ref.value)) continue;
+    byPath.set(JSON.stringify(ref.path), ref);
+    const key = getByPath(ref.value, profile.keyPath);
+    const id = profile.idPath ? getByPath(ref.value, profile.idPath) : undefined;
+    if (key != null) byKey.set(String(key), byKey.has(String(key)) ? undefined : ref);
+    const normalizedId = id ?? key;
+    if (normalizedId != null) byId.set(String(normalizedId), byId.has(String(normalizedId)) ? undefined : ref);
+  }
   for (const patch of changes || []) {
-    const ref = refs.find(({ value }) => {
-      const id = String(getByPath(value, profile.idPath) ?? '');
-      const key = String(getByPath(value, profile.keyPath) ?? '');
-      return (!!patch.id && id === String(patch.id)) || (!!patch.key && key === String(patch.key));
-    });
-    if (!ref) continue;
+    const ref =
+      patch.path != null
+        ? byPath.get(patch.path)
+        : patch.id != null
+          ? byId.get(String(patch.id))
+          : byKey.get(String(patch.key));
+    if (!ref) throw new OcrItemMatchError('Ambiguous or missing OCR item');
     if ('value' in patch) setByPath(ref.value, profile.valuePath, patch.value);
     if ('status' in patch && profile.statusPath) setByPath(ref.value, profile.statusPath, patch.status);
     changed.push(patch);

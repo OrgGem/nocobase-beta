@@ -3,10 +3,11 @@
   "displayName": "OCR Verify Block",
   "displayName.vi-VN": "OCR Verify Block",
   "description": "Verify OCR JSON data against PDF attachments with PDF.js, editable OCR fields, accept/reject actions, history, callback, API, and future Skill Hub integration.",
-  "version": "0.1.11",
+  "version": "0.3.0",
   "main": "dist/server/index.js",
   "files": [
     "dist",
+    "docs",
     "src",
     "client.js",
     "client.d.ts",
@@ -27,7 +28,9 @@
     "@nocobase/server": "2.x",
     "plugin-file-preview-auth": "*",
     "@nocobase/client-v2": "2.x",
-    "@nocobase/flow-engine": "2.x"
+    "@nocobase/flow-engine": "2.x",
+    "@nocobase/plugin-workflow": "2.x",
+    "@nocobase/plugin-workflow-manual": "2.x"
   },
   "keywords": [
     "Blocks",
@@ -36,5 +39,13 @@
     "verify",
     "pdfjs"
   ],
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "peerDependenciesMeta": {
+    "@nocobase/plugin-workflow": {
+      "optional": true
+    },
+    "@nocobase/plugin-workflow-manual": {
+      "optional": true
+    }
+  }
 }

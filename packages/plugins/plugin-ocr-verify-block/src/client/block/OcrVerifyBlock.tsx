@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Empty, Input, List, Space, Splitter, Tag, message, Typography, Spin } from 'antd';
 import { CheckOutlined, CloseOutlined, SaveOutlined, SyncOutlined } from '@ant-design/icons';
@@ -40,7 +49,7 @@ export const OcrVerifyBlock = (props: Props) => {
   const collectionName = props.collection || collection?.name || record?.__collectionName;
   const recordId = props.recordId || record?.id;
   const selected = useMemo(
-    () => items.find((item) => String(item.id || item.key) === selectedId) || items[0] || null,
+    () => items.find((item) => String(item.path || item.id || item.key) === selectedId) || items[0] || null,
     [items, selectedId],
   );
 
@@ -81,7 +90,7 @@ export const OcrVerifyBlock = (props: Props) => {
       setItems(data?.items || []);
       setOcrStatus(data?.ocrStatus || 'no-ocr');
       setOcrError(data?.ocrError || null);
-      setSelectedId((data?.items?.[0]?.id || data?.items?.[0]?.key || '') as string);
+      setSelectedId((data?.items?.[0]?.path || data?.items?.[0]?.id || data?.items?.[0]?.key || '') as string);
     } catch (err: any) {
       message.error(err?.message || t('Failed to load OCR verify payload'));
     } finally {
@@ -148,7 +157,11 @@ export const OcrVerifyBlock = (props: Props) => {
 
   const updateItem = (target: NormalizedOcrItem, value: string) => {
     setItems((prev) =>
-      prev.map((item) => (String(item.id || item.key) === String(target.id || target.key) ? { ...item, value } : item)),
+      prev.map((item) =>
+        String(item.path || item.id || item.key) === String(target.path || target.id || target.key)
+          ? { ...item, value }
+          : item,
+      ),
     );
   };
 
@@ -286,8 +299,8 @@ export const OcrVerifyBlock = (props: Props) => {
               dataSource={items}
               locale={{ emptyText: <Empty description={t('No OCR items')} /> }}
               renderItem={(item) => {
-                const id = String(item.id || item.key);
-                const active = id === String(selected?.id || selected?.key);
+                const id = String(item.path || item.id || item.key);
+                const active = id === String(selected?.path || selected?.id || selected?.key);
                 return (
                   <List.Item
                     style={{
@@ -319,7 +332,12 @@ export const OcrVerifyBlock = (props: Props) => {
         <Splitter.Panel>
           <PdfJsViewer
             url={payload?.pdfUrl}
+            attachmentId={payload?.attachmentId}
+            filename={payload?.filename}
+            mimetype={payload?.mimetype}
+            items={items}
             selected={selected}
+            onSelectItem={(id) => setSelectedId(id)}
             pdfjsCdnUrl={settings.pdfjsCdnUrl}
             pdfjsWorkerUrl={settings.pdfjsWorkerUrl}
           />

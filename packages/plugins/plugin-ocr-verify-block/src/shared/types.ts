@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 export type VerifyAction = 'saveDraft' | 'accept' | 'reject';
 
 export interface OcrPoint {
@@ -14,9 +23,10 @@ export interface OcrRect {
 }
 
 export interface NormalizedOcrItem {
+  path?: string;
   id?: string;
   key: string;
-  value: any;
+  value: unknown;
   page?: number;
   rect?: OcrRect;
   points?: OcrPoint[];
@@ -36,6 +46,8 @@ export interface OcrMappingProfile {
   statusPath?: string;
 }
 
+export type OcrColumnMapping = Record<string, string>;
+
 export interface VerifyPayloadInput {
   dataSource?: string;
   collection: string;
@@ -47,12 +59,31 @@ export interface VerifyPayloadInput {
   categoryName?: string;
   mappingProfileId?: string | number;
   mappingProfileName?: string;
+  columnMappings?: OcrColumnMapping;
 }
 
 export interface VerifyActionInput extends VerifyPayloadInput {
   action?: VerifyAction;
-  data?: any;
+  data?: unknown;
   items?: Array<Partial<NormalizedOcrItem>>;
   status?: string;
+  reason?: string;
   callbackUrl?: string;
+}
+
+export interface VerifyQueueInput {
+  dataSource?: string;
+  collection: string;
+  statusField?: string;
+  currentRecordId?: string | number;
+  categoryId?: string | number;
+  categoryName?: string;
+}
+
+export interface VerifyQueueResult {
+  ids: Array<string | number>;
+  total: number;
+  currentIndex: number;
+  prevRecordId: string | number | null;
+  nextRecordId: string | number | null;
 }

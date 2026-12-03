@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { useApp } from '@nocobase/client-v2';
 import { useRequest } from 'ahooks';
 import { Alert, App, Button, Checkbox, Drawer, Form, Input, InputNumber, Popconfirm, Space, Table, Tag } from 'antd';
@@ -11,6 +20,7 @@ import {
   type CategoryValues,
 } from '../categories';
 import { useT } from '../locale';
+import { ColumnMappingsInput } from './OcrBlockConfigFields';
 
 export default function CategoriesManager() {
   const api = useApp().apiClient;
@@ -139,6 +149,13 @@ export default function CategoriesManager() {
               {name === 'description' ? <Input.TextArea rows={3} /> : <Input />}
             </Form.Item>
           ))}
+          <Form.Item
+            name="columnMappings"
+            label={t('Column write-back mappings')}
+            extra={t('Automatically copy verified OCR field values into target collection columns on Accept.')}
+          >
+            <ColumnMappingsInput />
+          </Form.Item>
           <Form.Item name="callbackTimeoutMs" label={t('Callback timeout (ms)')}>
             <InputNumber min={1000} style={{ width: '100%' }} />
           </Form.Item>

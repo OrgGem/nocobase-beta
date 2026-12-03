@@ -1,6 +1,15 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { APIClient } from '@nocobase/client-v2';
-import type { VerifyAction, VerifyPayloadInput } from '../shared/types';
-import type { OcrBlockProps, OcrItem, OcrPayload, OcrSettings, OcrStatus } from './types';
+import type { VerifyAction, VerifyPayloadInput, VerifyQueueInput } from '../shared/types';
+import type { OcrBlockProps, OcrHistoryRow, OcrItem, OcrPayload, OcrQueueState, OcrSettings, OcrStatus } from './types';
 
 export type OcrRecordContext = {
   record?: Record<string, unknown>;
@@ -38,10 +47,12 @@ export function resolveVerificationInput(props: OcrBlockProps, context: OcrRecor
     categoryName: props.categoryName,
     mappingProfileId: props.mappingProfileId,
     mappingProfileName: props.mappingProfileName || 'default',
+    columnMappings: props.columnMappings,
   };
 }
 
 type Response<T> = { data: { data: T } };
+type ListResponse<T> = { data: { data: T[]; meta?: { count?: number } } };
 type OcrApi = Pick<APIClient, 'request'>;
 
 export async function loadVerification(api: OcrApi, input: VerifyPayloadInput) {
@@ -58,11 +69,63 @@ export async function submitVerification(
   input: VerifyPayloadInput,
   data: unknown,
   items: OcrItem[],
+  options?: { reason?: string },
 ) {
-  const response = await api.request<unknown, Response<{ data?: unknown; items?: OcrItem[] }>>({
+  const response = await api.request<
+    unknown,
+    Response<{
+      status?: string;
+      reason?: string;
+      data?: unknown;
+      items?: OcrItem[];
+      mappedColumns?: Record<string, unknown>;
+    }>
+  >({
     url: `ocrVerify:${action}`,
     method: 'post',
-    data: { ...input, data, items },
+    data: { ...input, data, items, ...(options?.reason !== undefined ? { reason: options.reason } : {}) },
+  });
+  return response.data.data;
+}
+
+export async function loadVerifyQueue(api: OcrApi, input: VerifyQueueInput): Promise<OcrQueueState> {
+  const response = await api.request<unknown, Response<OcrQueueState>>({
+    url: 'ocrVerify:listQueue',
+    method: 'post',
+    data: input,
+  });
+  return response.data.data;
+}
+
+export async function loadVerifyHistories(
+  api: OcrApi,
+  collectionName: string,
+  recordId: string | number,
+): Promise<OcrHistoryRow[]> {
+  const response = await api.request<unknown, ListResponse<OcrHistoryRow>>({
+    url: 'ocrVerifyHistories:list',
+    method: 'get',
+    params: {
+      pageSize: 50,
+      sort: ['-createdAt', '-id'],
+      appends: ['createdBy'],
+      filter: {
+        collectionName,
+        recordId: String(recordId),
+      },
+    },
+  });
+  return response.data?.data || [];
+}
+
+export async function replayVerifyCallback(api: OcrApi, historyId: string | number) {
+  const response = await api.request<
+    unknown,
+    Response<{ ok: boolean; callback: { callbackStatus?: string; callbackResponse?: string }; history: OcrHistoryRow }>
+  >({
+    url: 'ocrVerify:replayCallback',
+    method: 'post',
+    data: { historyId },
   });
   return response.data.data;
 }

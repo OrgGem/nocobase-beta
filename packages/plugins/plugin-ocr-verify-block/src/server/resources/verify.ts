@@ -1,13 +1,25 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Context, Next } from '@nocobase/actions';
 import { COLLECTION } from '../../shared/constants';
 import {
   NormalizedOcrItem,
+  OcrColumnMapping,
   OcrMappingProfile,
   VerifyAction,
   VerifyActionInput,
   VerifyPayloadInput,
+  VerifyQueueInput,
+  VerifyQueueResult,
 } from '../../shared/types';
-import { applyOcrItemChanges, normalizeOcrJson } from '../services/json-mapping';
+import { applyOcrItemChanges, normalizeOcrJson, OcrItemMatchError } from '../services/json-mapping';
 import { ensureDefaultMapping, ensureSettings } from './settings';
 
 type OcrVerifyCategory = OcrMappingProfile & {
@@ -19,8 +31,57 @@ type OcrVerifyCategory = OcrMappingProfile & {
   callbackTimeoutMs?: number;
   acceptStatus?: string;
   rejectStatus?: string;
+  columnMappings?: OcrColumnMapping;
   enabled?: boolean;
 };
+
+const RELATION_FIELD_TYPES = new Set(['belongsTo', 'hasOne', 'hasMany', 'belongsToMany', 'belongsToArray']);
+const NUMERIC_FIELD_TYPES = new Set(['integer', 'bigInt', 'float', 'double', 'decimal']);
+
+function sanitizeColumnMappings(raw: unknown): OcrColumnMapping {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const result: OcrColumnMapping = {};
+  for (const [key, target] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = key.trim();
+    const cleanTarget = typeof target === 'string' ? target.trim() : '';
+    if (cleanKey && cleanTarget) {
+      result[cleanKey] = cleanTarget;
+    }
+  }
+  return result;
+}
+
+function coerceColumnValue(rawValue: unknown, fieldType?: string): unknown {
+  if (rawValue === undefined) return undefined;
+  if (rawValue === null) return null;
+  if (fieldType && NUMERIC_FIELD_TYPES.has(fieldType)) {
+    if (typeof rawValue === 'number') {
+      return Number.isFinite(rawValue) ? rawValue : undefined;
+    }
+    if (typeof rawValue === 'string') {
+      const cleaned = rawValue.replace(/,/g, '').trim();
+      if (!cleaned) return null;
+      const parsed = Number(cleaned);
+      return Number.isFinite(parsed) ? parsed : undefined;
+    }
+    return undefined;
+  }
+  if (fieldType === 'boolean') {
+    if (typeof rawValue === 'boolean') return rawValue;
+    if (typeof rawValue === 'string') {
+      const lower = rawValue.trim().toLowerCase();
+      if (lower === 'true' || lower === '1' || lower === 'yes') return true;
+      if (lower === 'false' || lower === '0' || lower === 'no') return false;
+    }
+    return undefined;
+  }
+  if (typeof rawValue === 'object') {
+    return JSON.stringify(rawValue);
+  }
+  return String(rawValue);
+}
 
 type CategoryMapping = OcrMappingProfile & {
   id?: string | number;
@@ -36,16 +97,70 @@ function modelToJson(model: any) {
   return model?.toJSON ? model.toJSON() : model;
 }
 
-function getAttachmentUrl(value: any): string | null {
-  const first = Array.isArray(value) ? value[0] : value;
-  if (!first) return null;
-  if (typeof first === 'string') return first;
-  const url = first.url || first.preview || first.thumbnail || first.path;
-  if (url) return url;
-  if (first.id != null) {
-    return `/api/filePreviewAuth:download?id=${encodeURIComponent(String(first.id))}&collection=attachments`;
+function getFirstString(...candidates: unknown[]): string {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
+    }
   }
-  return null;
+  return '';
+}
+
+function buildPreviewAuthDownloadUrl(attachmentId: string | number, collection = 'attachments'): string {
+  const params = new URLSearchParams({
+    id: String(attachmentId),
+    collection,
+    mode: 'inline',
+  });
+  return `/api/filePreviewAuth:download?${params.toString()}`;
+}
+
+function resolveAttachmentPreview(
+  value: unknown,
+  fieldTarget?: string,
+): {
+  pdfUrl: string | null;
+  attachmentId: string | number | null;
+  filename?: string;
+  mimetype?: string;
+  fileCollection: string;
+} {
+  const fileCollection = fieldTarget === 'aiFiles' ? 'aiFiles' : 'attachments';
+  const isFileRelation = fieldTarget === 'attachments' || fieldTarget === 'aiFiles';
+  const first = Array.isArray(value) ? value[0] : value;
+  if (!first) {
+    return { pdfUrl: null, attachmentId: null, fileCollection };
+  }
+  if (typeof first === 'string') {
+    return { pdfUrl: first, attachmentId: null, fileCollection };
+  }
+  if (typeof first !== 'object') {
+    return { pdfUrl: null, attachmentId: null, fileCollection };
+  }
+
+  const record = first as Record<string, unknown>;
+  const attachmentId = normalizeAttachmentId(record.attachmentId ?? record.id ?? record.uid);
+  const rawUrl = getFirstString(record.url, record.preview, record.thumbnail, record.path);
+  const filename = getFirstString(record.filename, record.name, record.title) || undefined;
+  const mimetype = getFirstString(record.mimetype, record.type) || undefined;
+
+  if (attachmentId != null && (isFileRelation || !rawUrl || !/^https?:\/\//i.test(rawUrl))) {
+    return {
+      pdfUrl: buildPreviewAuthDownloadUrl(attachmentId, fileCollection),
+      attachmentId,
+      filename,
+      mimetype,
+      fileCollection,
+    };
+  }
+
+  return {
+    pdfUrl: rawUrl || (attachmentId != null ? buildPreviewAuthDownloadUrl(attachmentId, fileCollection) : null),
+    attachmentId,
+    filename,
+    mimetype,
+    fileCollection,
+  };
 }
 
 function normalizeAttachmentId(value: unknown): string | number | null {
@@ -284,13 +399,28 @@ export async function getPayload(ctx: Context, next: Next) {
   const acl = await getAclParams(ctx, input.collection, 'get');
   assertFieldAcl(ctx, acl, [input.pdfField, input.jsonField, input.statusField].filter(Boolean), 'get');
 
+  const collection = assertCollectionFields(ctx, input);
+  const pdfFieldDef = collection.getField(input.pdfField);
+  const fieldTarget = typeof pdfFieldDef?.options?.target === 'string' ? pdfFieldDef.options.target : undefined;
+
   const { json } = await getRecord(ctx, input, acl);
+  const baseSettings = modelToJson(await ensureSettings(ctx.db));
   const category = await getCategory(ctx, input);
+  const effectiveSettings = applyCategorySettings(baseSettings, category);
   const mapping = category ? categoryToMapping(category) : await getMapping(ctx, input);
 
-  const pdfAttachment = json[input.pdfField];
-  const firstPdf = Array.isArray(pdfAttachment) ? pdfAttachment[0] : pdfAttachment;
-  const attachmentId = normalizeAttachmentId(firstPdf?.attachmentId ?? firstPdf?.id ?? firstPdf?.uid);
+  const resolvedPreview = resolveAttachmentPreview(json[input.pdfField], fieldTarget);
+  const { attachmentId, fileCollection } = resolvedPreview;
+  let { filename, mimetype } = resolvedPreview;
+
+  if (attachmentId != null && (!filename || !mimetype)) {
+    const fileRepo = ctx.db.getRepository(fileCollection);
+    const fileRecord = fileRepo ? await fileRepo.findOne({ filterByTk: attachmentId }) : null;
+    if (fileRecord) {
+      filename = filename || getFirstString(fileRecord.get('filename'), fileRecord.get('title')) || undefined;
+      mimetype = mimetype || getFirstString(fileRecord.get('mimetype')) || undefined;
+    }
+  }
 
   let ocrStatus = 'no-ocr';
   let ocrError = null;
@@ -314,6 +444,24 @@ export async function getPayload(ctx: Context, next: Next) {
   }
   const items = normalizeOcrJson(ocrJson, mapping);
 
+  const currentStatus = input.statusField ? json[input.statusField] : undefined;
+  const acceptStatus = effectiveSettings.acceptStatus || 'accepted';
+  const rejectStatus = effectiveSettings.rejectStatus || 'rejected';
+  let latestReason: string | undefined;
+  const historyRepo = ctx.db.getRepository(COLLECTION.histories);
+  if (historyRepo) {
+    const latestHistory = await historyRepo.findOne({
+      filter: { collectionName: input.collection, recordId: String(input.recordId) },
+      sort: ['-createdAt', '-id'],
+    });
+    if (latestHistory && latestHistory.get('action') === 'reject') {
+      const storedReason = latestHistory.get('reason');
+      if (typeof storedReason === 'string' && storedReason.trim()) {
+        latestReason = storedReason.trim();
+      }
+    }
+  }
+
   ctx.body = {
     dataSource: input.dataSource || 'main',
     collection: input.collection,
@@ -321,9 +469,14 @@ export async function getPayload(ctx: Context, next: Next) {
     pdfField: input.pdfField,
     jsonField: input.jsonField,
     statusField: input.statusField,
-    status: input.statusField ? json[input.statusField] : undefined,
-    pdfUrl: getAttachmentUrl(json[input.pdfField]),
+    status: currentStatus,
+    acceptStatus,
+    rejectStatus,
+    latestReason,
+    pdfUrl: resolvedPreview.pdfUrl,
     attachmentId,
+    filename,
+    mimetype,
     ocrStatus,
     ocrError,
     data: ocrJson,
@@ -348,16 +501,60 @@ async function runAction(ctx: Context, action: VerifyAction) {
   assertFieldAcl(ctx, readAcl, [input.pdfField, input.jsonField, input.statusField].filter(Boolean), 'get');
   assertFieldAcl(ctx, updateAcl, [input.jsonField, input.statusField].filter(Boolean), 'update');
 
+  const collection = ctx.db.getCollection(input.collection);
+  const primaryKey = collection?.model?.primaryKeyAttribute || 'id';
+
   const { record, json } = await getRecord(ctx, input, updateAcl);
   const beforeJson = cloneJson(json[input.jsonField]);
   const afterJson = cloneJson(input.data ?? beforeJson ?? {});
-  const changedItems = input.items?.length ? applyOcrItemChanges(afterJson, mapping, input.items) : [];
+  let changedItems: ReturnType<typeof applyOcrItemChanges> = [];
+  if (input.items?.length) {
+    try {
+      changedItems = applyOcrItemChanges(afterJson, mapping, input.items);
+    } catch (error) {
+      if (error instanceof OcrItemMatchError) ctx.throw(400, ctx.t(error.message, { ns: 'plugin-ocr-verify-block' }));
+      throw error;
+    }
+  }
 
-  const values: Record<string, any> = { [input.jsonField]: afterJson };
+  const finalItems = normalizeOcrJson(afterJson, mapping) as NormalizedOcrItem[];
+  const values: Record<string, unknown> = { [input.jsonField]: afterJson };
   let status = input.status;
   if (action === 'accept') status = input.status || settings.acceptStatus || 'accepted';
   if (action === 'reject') status = input.status || settings.rejectStatus || 'rejected';
   if (status && input.statusField) values[input.statusField] = status;
+
+  const reason = action === 'reject' && typeof input.reason === 'string' ? input.reason.trim() : undefined;
+
+  const mergedColumnMappings: OcrColumnMapping = {
+    ...sanitizeColumnMappings(category?.columnMappings),
+    ...sanitizeColumnMappings(input.columnMappings),
+  };
+  const mappedColumns: Record<string, unknown> = {};
+  if (action === 'accept' && collection && Object.keys(mergedColumnMappings).length > 0) {
+    for (const [ocrKeyOrId, targetCol] of Object.entries(mergedColumnMappings)) {
+      assertSafeFieldName(ctx, targetCol, 'columnMappings target');
+      if (targetCol === primaryKey) {
+        ctx.throw(400, `Cannot map OCR field into primary key: ${targetCol}`);
+      }
+      const fieldDef = collection.getField(targetCol);
+      if (!fieldDef) {
+        ctx.throw(400, `Mapped target field does not exist in collection ${input.collection}: ${targetCol}`);
+      }
+      if (RELATION_FIELD_TYPES.has(fieldDef.type)) {
+        ctx.throw(400, `Mapped target field must be a scalar column, not relation: ${targetCol}`);
+      }
+      assertFieldAcl(ctx, updateAcl, [targetCol], 'update');
+
+      const matchedItem = finalItems.find((item) => item.id === ocrKeyOrId || item.key === ocrKeyOrId);
+      if (!matchedItem) continue;
+      const coerced = coerceColumnValue(matchedItem.value, fieldDef.type);
+      if (coerced !== undefined) {
+        values[targetCol] = coerced;
+        mappedColumns[targetCol] = coerced;
+      }
+    }
+  }
 
   await record.update(values, {
     fields: Object.keys(values),
@@ -372,10 +569,12 @@ async function runAction(ctx: Context, action: VerifyAction) {
     categoryId: input.categoryId,
     categoryName: input.categoryName,
     status,
+    reason,
     jsonField: input.jsonField,
     pdfField: input.pdfField,
     data: afterJson,
     changedItems,
+    mappedColumns: Object.keys(mappedColumns).length > 0 ? mappedColumns : undefined,
   };
   const callback =
     action === 'saveDraft'
@@ -394,9 +593,11 @@ async function runAction(ctx: Context, action: VerifyAction) {
       statusField: input.statusField,
       action,
       status,
+      reason,
       beforeJson,
       afterJson,
       changedItems,
+      mappedColumns: Object.keys(mappedColumns).length > 0 ? mappedColumns : undefined,
       ...callback,
     },
   });
@@ -405,12 +606,164 @@ async function runAction(ctx: Context, action: VerifyAction) {
     ok: true,
     action,
     status,
+    reason,
     data: afterJson,
-    items: normalizeOcrJson(afterJson, mapping) as NormalizedOcrItem[],
+    items: finalItems,
+    mappedColumns,
     history: modelToJson(history),
     callback,
     category: maskCategory(category),
   };
+}
+
+export async function replayCallback(ctx: Context, next: Next) {
+  const values = getValues(ctx);
+  const historyId = values.historyId ?? values.filterByTk;
+  if (!historyId) {
+    ctx.throw(400, 'historyId is required');
+  }
+
+  const historyRepo = ctx.db.getRepository(COLLECTION.histories);
+  const historyRecord = await historyRepo.findOne({ filterByTk: historyId });
+  if (!historyRecord) {
+    ctx.throw(404, 'OCR verify history not found');
+  }
+
+  const historyJson = modelToJson(historyRecord);
+  const collectionName = String(historyJson.collectionName || '');
+  const recordId = String(historyJson.recordId || '');
+  if (!collectionName || !recordId || !ctx.db.getCollection(collectionName)) {
+    ctx.throw(400, 'Invalid collection on history record');
+  }
+
+  const readAcl = await getAclParams(ctx, collectionName, 'get');
+  const accessible = await ctx.db.getRepository(collectionName).findOne({
+    filterByTk: recordId,
+    filter: aclFilter(readAcl),
+    context: ctx,
+  });
+  if (!accessible) {
+    ctx.throw(403, 'No permission to replay callback for this record');
+  }
+
+  const baseSettings = modelToJson(await ensureSettings(ctx.db));
+  let category: OcrVerifyCategory | null = null;
+  if (historyJson.categoryId || historyJson.categoryName) {
+    const catRepo = ctx.db.getRepository(COLLECTION.categories);
+    const catRow = historyJson.categoryId
+      ? await catRepo.findOne({ filterByTk: historyJson.categoryId })
+      : await catRepo.findOne({ filter: { name: historyJson.categoryName } });
+    if (catRow) {
+      category = modelToJson(catRow) as OcrVerifyCategory;
+    }
+  }
+  const settings = applyCategorySettings(baseSettings, category);
+  if (!settings.callbackUrl) {
+    ctx.throw(400, 'Callback URL is not configured');
+  }
+
+  const callbackPayload = {
+    event: `ocr.verify.${historyJson.action}`,
+    replayed: true,
+    dataSource: historyJson.dataSource || 'main',
+    collection: collectionName,
+    recordId,
+    categoryId: historyJson.categoryId,
+    categoryName: historyJson.categoryName,
+    status: historyJson.status,
+    reason: historyJson.reason,
+    jsonField: historyJson.jsonField,
+    pdfField: historyJson.pdfField,
+    data: historyJson.afterJson,
+    changedItems: historyJson.changedItems,
+    mappedColumns: historyJson.mappedColumns,
+  };
+
+  const callback = await invokeCallback(ctx, settings, callbackPayload);
+  await historyRecord.update(callback);
+
+  ctx.body = {
+    ok: callback.callbackStatus !== 'error',
+    callback,
+    history: modelToJson(historyRecord),
+  };
+  await next();
+}
+
+export async function listQueue(ctx: Context, next: Next) {
+  const input = getValues(ctx) as VerifyQueueInput;
+  if (input.dataSource && input.dataSource !== 'main') {
+    ctx.throw(400, 'Only the main data source is supported');
+  }
+  if (!input.collection) {
+    ctx.throw(400, 'collection is required');
+  }
+  const collection = ctx.db.getCollection(input.collection);
+  if (!collection) {
+    ctx.throw(400, `Unknown collection: ${input.collection}`);
+  }
+  if (input.statusField) {
+    assertSafeFieldName(ctx, input.statusField, 'statusField');
+    if (!collection.getField(input.statusField)) {
+      ctx.throw(400, `statusField does not exist in collection ${input.collection}: ${input.statusField}`);
+    }
+  }
+
+  const readAcl = await getAclParams(ctx, input.collection, 'get');
+  if (input.statusField) {
+    assertFieldAcl(ctx, readAcl, [input.statusField], 'get');
+  }
+
+  const baseSettings = modelToJson(await ensureSettings(ctx.db));
+  const category = await getCategory(ctx, {
+    collection: input.collection,
+    recordId: input.currentRecordId ?? 0,
+    pdfField: '',
+    jsonField: '',
+    categoryId: input.categoryId,
+    categoryName: input.categoryName,
+  });
+  const settings = applyCategorySettings(baseSettings, category);
+  const settledStatuses = new Set(
+    [settings.acceptStatus || 'accepted', settings.rejectStatus || 'rejected'].map((s) => String(s)),
+  );
+
+  const pk = collection.model?.primaryKeyAttribute || 'id';
+  const rows = await ctx.db.getRepository(input.collection).find({
+    filter: aclFilter(readAcl),
+    fields: input.statusField ? [pk, input.statusField] : [pk],
+    sort: [pk],
+    limit: 200,
+    context: ctx,
+  });
+
+  const currentStr = input.currentRecordId == null ? '' : String(input.currentRecordId);
+  const queueIds: Array<string | number> = [];
+  for (const row of rows) {
+    const rawJson = modelToJson(row) as Record<string, unknown>;
+    const rowId = rawJson[pk];
+    if (typeof rowId !== 'string' && typeof rowId !== 'number') continue;
+    if (!input.statusField) {
+      queueIds.push(rowId);
+      continue;
+    }
+    const rowStatus = rawJson[input.statusField];
+    const isSettled = rowStatus != null && settledStatuses.has(String(rowStatus));
+    if (!isSettled || String(rowId) === currentStr) {
+      queueIds.push(rowId);
+    }
+  }
+
+  const currentIndex = currentStr ? queueIds.findIndex((id) => String(id) === currentStr) : -1;
+  const result: VerifyQueueResult = {
+    ids: queueIds,
+    total: queueIds.length,
+    currentIndex,
+    prevRecordId: currentIndex > 0 ? queueIds[currentIndex - 1] : null,
+    nextRecordId: currentIndex >= 0 && currentIndex < queueIds.length - 1 ? queueIds[currentIndex + 1] : null,
+  };
+  ctx.body = result;
+  await next();
 }
 
 export async function saveDraft(ctx: Context, next: Next) {
