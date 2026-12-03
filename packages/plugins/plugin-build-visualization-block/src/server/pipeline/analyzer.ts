@@ -1,4 +1,13 @@
 /**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
  * AI Analyzer pipeline stage for `plugin-build-visualization-block`.
  *
  * This module is built incrementally:
@@ -120,7 +129,7 @@ export type AnalyzerMessage = SystemMessage | HumanMessage;
  */
 export interface LLMProvider {
   chatModel: {
-    invoke(messages: AnalyzerMessage[]): Promise<{ content: unknown }>;
+    invoke(messages: AnalyzerMessage[], options?: { signal?: AbortSignal }): Promise<{ content: unknown }>;
   };
 }
 
@@ -148,7 +157,7 @@ export interface BuildAnalyzerMessagesParams {
  * provider. Throws when the AI plugin is not installed/available.
  */
 export async function getLLMProvider(app: Application, llmService: string, model: string): Promise<LLMProvider> {
-  const aiPlugin = app.pm.get('ai') as AIPluginLike | undefined;
+  const aiPlugin = app.pm.get('ai') as unknown as AIPluginLike | undefined;
   if (!aiPlugin) {
     throw new Error('Plugin AI is not available');
   }
@@ -252,15 +261,31 @@ Return ONLY the BlockSpec JSON object.`),
  * JSON object via {@link extractJsonObject}; parsing/validation/fallback are
  * handled by task 4.3.
  */
-export async function invokeLLM(provider: LLMProvider, messages: AnalyzerMessage[]): Promise<string> {
+export async function invokeLLM(
+  provider: LLMProvider,
+  messages: AnalyzerMessage[],
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  let rejectAbort: (reason: unknown) => void;
+  const canceled = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject;
+  });
+  const onAbort = () => rejectAbort(signal.reason);
+  signal?.addEventListener('abort', onAbort, { once: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => reject(new Error(`LLM invocation timed out after ${LLM_TIMEOUT_MS}ms`)), LLM_TIMEOUT_MS);
   });
   try {
-    const response = await Promise.race([provider.chatModel.invoke(messages), timeout]);
+    const response = await Promise.race([
+      signal ? provider.chatModel.invoke(messages, { signal }) : provider.chatModel.invoke(messages),
+      timeout,
+      canceled,
+    ]);
     return extractJsonObject(toPlainText(response.content));
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     if (timer) {
       clearTimeout(timer);
     }
@@ -294,6 +319,7 @@ export interface AnalyzeResult {
  * Inputs to {@link analyze}.
  */
 export interface AnalyzeParams {
+  signal?: AbortSignal;
   /** The user's natural-language requirement. */
   requirement: string;
   /** The introspected schema for the selected collections. */
@@ -353,14 +379,15 @@ export async function analyze(app: Application, params: AnalyzeParams): Promise<
   try {
     const provider = await getLLMProvider(app, llmService, model);
     const messages = buildAnalyzerMessages({ requirement, summary });
-    raw = await invokeLLM(provider, messages);
+    raw = await invokeLLM(provider, messages, params.signal);
   } catch (err) {
+    params.signal?.throwIfAborted();
     const error = err instanceof Error ? err.message : String(err);
     return { spec: buildFallbackSpec(summary), usedFallback: true, error };
   }
 
   const parsed = parseBlockSpec(raw);
-  if (parsed.ok) {
+  if (parsed.ok === true) {
     return { spec: parsed.spec, usedFallback: false };
   }
 

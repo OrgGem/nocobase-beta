@@ -1,16 +1,19 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { InstallOptions, Plugin } from '@nocobase/server';
 import { resolve } from 'path';
 import type { ZodTypeAny } from 'zod';
 import { COLLECTION_NAME, SETTINGS_COLLECTION_NAME } from '../shared/constants';
-import {
-  build,
-  getResult,
-  recoverInterruptedBuilds,
-  registerBuildQueue,
-  retry,
-  startBuildQueueProcessor,
-  unregisterBuildQueue,
-} from './actions/build';
+import { build, retry, getResult } from './actions/build';
+import { WorkflowService } from './workflow';
+import { RUNS_COLLECTION } from '../shared/workflow';
 import aiVisualizationBuildSettings from './resource/settings';
 import { buildVisualizationBlockTool } from './tools';
 
@@ -56,13 +59,14 @@ interface AIToolsManagerLike {
  * - `beforeLoad`: import the collection definitions so the database/model layer
  *   is available before resources are registered.
  * - `load`: register resource actions, ACL snippets, AI tools, and lifecycle
- *   handlers for the asynchronous build queue.
- * - `afterStart` / `beforeStop`: start and stop the runtime queue processor.
+ *   handlers for native workflow instructions.
+ * - `afterStart` / `beforeStop`: start and stop workflow recovery and pending instruction work.
  * - `install` / `upgrade`: reconcile schema idempotently for fresh installs and
  *   upgrades.
  */
 export class PluginBuildVisualizationBlockServer extends Plugin {
-  private readonly schemaCollections = [COLLECTION_NAME, SETTINGS_COLLECTION_NAME];
+  workflowService!: WorkflowService;
+  private readonly schemaCollections = [COLLECTION_NAME, SETTINGS_COLLECTION_NAME, RUNS_COLLECTION];
 
   afterAdd() {}
 
@@ -106,24 +110,11 @@ export class PluginBuildVisualizationBlockServer extends Plugin {
       actions: [`${SETTINGS_COLLECTION_NAME}:get`, `${SETTINGS_COLLECTION_NAME}:update`],
     });
 
-    registerBuildQueue(this.app);
-
-    // Start runtime queue services only after the app has started, then resume
-    // builds that were interrupted before their worker finished.
-    this.app.on('afterStart', async () => {
-      startBuildQueueProcessor(this.app);
-      try {
-        await recoverInterruptedBuilds(this.app);
-      } catch (err) {
-        this.app.logger.warn('[plugin-build-visualization-block] Failed to recover interrupted builds', err);
-      }
-    });
-    this.app.on('beforeStop', () => {
-      unregisterBuildQueue(this.app);
-    });
-    this.app.on('beforeDestroy', () => {
-      unregisterBuildQueue(this.app);
-    });
+    this.workflowService = new WorkflowService(this.app);
+    this.workflowService.load();
+    this.app.on('afterStart', () => this.workflowService.start());
+    this.app.on('beforeStop', () => this.workflowService.stop());
+    this.app.on('beforeDestroy', () => this.workflowService.stop());
 
     this.registerAITools();
   }
@@ -203,7 +194,7 @@ export class PluginBuildVisualizationBlockServer extends Plugin {
       await queryInterface.addColumn(
         tableName,
         columnName,
-        columnDefinition as Parameters<typeof queryInterface.addColumn>[2],
+        columnDefinition as unknown as Parameters<typeof queryInterface.addColumn>[2],
       );
       columns[columnName] = columnDefinition;
       this.app.logger.info(
@@ -236,19 +227,19 @@ export class PluginBuildVisualizationBlockServer extends Plugin {
   async afterEnable() {}
 
   async beforeDisable() {
-    unregisterBuildQueue(this.app);
+    await this.workflowService?.stop();
   }
 
   async afterDisable() {
-    unregisterBuildQueue(this.app);
+    await this.workflowService?.stop();
   }
 
   async beforeUnload() {
-    unregisterBuildQueue(this.app);
+    await this.workflowService?.stop();
   }
 
   async remove() {
-    unregisterBuildQueue(this.app);
+    await this.workflowService?.stop();
   }
 }
 

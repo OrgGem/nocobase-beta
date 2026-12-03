@@ -1,15 +1,28 @@
-import { randomUUID } from 'crypto';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { getApp } from '@nocobase/plugin-workflow-test';
+import { Instruction, JOB_STATUS, type WorkflowModel } from '@nocobase/plugin-workflow';
+import { vi } from 'vitest';
+import { requestBuild } from '../workflow-domain';
+import { WORKFLOW_KEY, RUNS_COLLECTION } from '../../shared/workflow';
 
 import type { Context, Next } from '@nocobase/actions';
-import { createMockServer, MockServer } from '@nocobase/test';
+import type { MockServer } from '@nocobase/test';
 
 import { COLLECTION_NAME } from '../../shared/constants';
-import { build, processQueuedBuild, unregisterBuildQueue } from '../actions/build';
+import { build } from '../actions/build';
 import PluginBuildVisualizationBlockServer from '../plugin';
 import { buildVisualizationBlockTool } from '../tools';
 
 /**
- * Integration tests for the build action + worker pipeline (task 7.5).
+ * Integration tests for the build action and native workflow pipeline.
  *
  * Coverage:
  * - Req 10.1 — the `build` action creates a `queued` record and returns
@@ -103,59 +116,35 @@ function makeCtx(opts: {
 }
 
 describe('plugin-build-visualization-block build action + pipeline', () => {
-  let app: MockServer | undefined;
-  let bootError: unknown;
-
+  let app: MockServer;
+  let plugin: PluginBuildVisualizationBlockServer;
+  let workflow: WorkflowModel;
   beforeAll(async () => {
-    try {
-      app = await createMockServer({
-        plugins: ['nocobase', PluginBuildVisualizationBlockServer],
-      });
-      // A small, deterministic collection the introspector/generator run over.
-      app.db.collection({
-        name: TEST_COLLECTION,
-        fields: [
-          { type: 'bigInt', name: 'id', primaryKey: true, autoIncrement: true },
-          { type: 'string', name: 'title' },
-          { type: 'string', name: 'status' },
-        ],
-      });
-      await app.db.sync();
-
-      // `createMockServer` runs a single all-jobs node, so the plugin's build
-      // queue treats it as a worker and a background poller would claim queued
-      // records the moment they are created. Stop that poller so the
-      // queued-state assertions are deterministic; the pipeline test drives a
-      // record through `processQueuedBuild` explicitly instead.
-      unregisterBuildQueue(app);
-    } catch (error) {
-      // The mock-server harness needs a reachable test database. If it cannot
-      // boot here, record the reason and let each test skip with a clear
-      // message rather than reporting a false failure.
-      bootError = error;
-      // eslint-disable-next-line no-console
-      console.warn(
-        `[plugin-build-visualization-block] Skipping build-action tests; mock server could not start: ${String(error)}`,
-      );
-    }
+    app = await getApp({ plugins: [], skipSupervisor: true });
+    await app.pm.add(PluginBuildVisualizationBlockServer, { name: 'plugin-build-visualization-block', enabled: true });
+    plugin = app.pm.get('plugin-build-visualization-block');
+    await plugin.beforeLoad();
+    app.db.collection({
+      name: TEST_COLLECTION,
+      fields: [
+        { type: 'string', name: 'title' },
+        { type: 'string', name: 'status' },
+      ],
+    });
+    await app.db.sync();
+    await plugin.load();
+    await plugin.workflowService.start();
+    workflow = (await app.db.getRepository('workflows').findOne({ filter: { key: WORKFLOW_KEY } })) as WorkflowModel;
+    plugin.workflowService.workflow.triggers.get('collection').off(workflow);
   });
-
   afterAll(async () => {
+    await plugin?.workflowService.stop();
     await app?.destroy();
   });
-
-  /** Returns the booted app or skips the calling test with a clear reason. */
-  const requireApp = (): MockServer | undefined => {
-    if (!app) {
-      // eslint-disable-next-line no-console
-      console.warn(`[plugin-build-visualization-block] Test skipped — mock server unavailable: ${String(bootError)}`);
-    }
-    return app;
-  };
+  const requireApp = () => app;
 
   it('creates a queued record and returns immediately (Req 10.1)', async () => {
     const server = requireApp();
-    if (!server) return;
 
     const { ctx, thrown, getBody } = makeCtx({
       values: {
@@ -172,12 +161,7 @@ describe('plugin-build-visualization-block build action + pipeline', () => {
       userId: 1,
     });
 
-    // `beforeAll` unregistered the build queue (to stop the background poller
-    // from claiming queued records mid-assertion), which also unsubscribed the
-    // in-process event-queue channel. On this single all-jobs (worker) node the
-    // `build` action's `enqueueBuild` would otherwise try to publish to that
-    // now-unsubscribed channel and throw. Stub `publish` to a no-op so enqueue
-    // succeeds without kicking off processing — the record must stay `queued`.
+    // Hold dispatch while verifying the immediate action response.
     const eventQueue = server.eventQueue as unknown as {
       publish: (...args: unknown[]) => Promise<void>;
     };
@@ -261,7 +245,6 @@ describe('plugin-build-visualization-block build action + pipeline', () => {
 
   it('AI tool invoke creates a queued build record using saved defaults', async () => {
     const server = requireApp();
-    if (!server) return;
 
     const settingsRepo = server.db.getRepository('aiVisualizationBuildSettings');
     const existingSettings = await settingsRepo.findOne();
@@ -314,75 +297,50 @@ describe('plugin-build-visualization-block build action + pipeline', () => {
   });
 
   describe('worker pipeline with a stubbed AI provider (Req 5.5 / 5.6 / 12.1)', () => {
-    /**
-     * Create a queued record, stub `app.pm.get('ai')` with the given chat-model
-     * invocation, drive the single record through the worker pipeline, and
-     * return the final persisted record. Returns `null` (skip) when driving the
-     * worker is not feasible in this environment.
-     */
-    const driveBuild = async (server: MockServer, invoke: ChatModelStub['invoke']): Promise<BuildRecordView | null> => {
-      const repo = server.db.getRepository(COLLECTION_NAME);
-      const runId = randomUUID();
-      const created = await repo.create({
-        values: {
+    const driveBuild = async (
+      server: MockServer,
+      invoke: ChatModelStub['invoke'],
+      expectedJobs = 3,
+    ): Promise<BuildRecordView> => {
+      const originalGet = server.pm.get.bind(server.pm);
+      const pm = vi.spyOn(server.pm, 'get').mockImplementation((name) => {
+        if (name === 'ai')
+          return { aiManager: { getLLMService: async () => ({ provider: { chatModel: { invoke } } }) } };
+        return originalGet(name);
+      });
+      const trigger = plugin.workflowService.workflow.triggers.get('collection');
+      trigger.on(workflow);
+      try {
+        const record = await requestBuild(plugin.workflowService, {
           requirement: 'Pipeline run',
           collections: [TEST_COLLECTION],
           primaryCollection: TEST_COLLECTION,
           dataSource: 'main',
           llmService: 'openai',
-          model: 'gpt-4o-mini',
-          status: 'building',
-          buildPhase: 'queued',
-          buildRunId: runId,
-          buildQueuedAt: new Date(),
-        },
-      });
-      const buildId = String((created as unknown as { id: number | string }).id);
-
-      const aiStub: AiPluginStub = {
-        aiManager: {
-          getLLMService: async () => ({ provider: { chatModel: { invoke } } }),
-        },
-      };
-
-      const pm = server.pm as unknown as { get: (name: unknown) => unknown };
-      const originalGet = pm.get;
-      const previousRole = process.env.APP_ROLE;
-      pm.get = (name: unknown) => (name === 'ai' ? aiStub : originalGet.call(server.pm, name));
-      process.env.APP_ROLE = 'worker';
-
-      try {
-        await processQueuedBuild(server, {
-          buildId,
-          runId,
-          userId: null,
-          queuedAt: new Date().toISOString(),
+          model: 'test-model',
         });
-      } catch (error) {
-        // The worker drive itself is not feasible here (e.g. lock manager or
-        // model surface unavailable) — skip rather than fail.
-        // eslint-disable-next-line no-console
-        console.warn(
-          `[plugin-build-visualization-block] Skipping pipeline assertion — worker drive not feasible: ${String(
-            error,
-          )}`,
+        await vi.waitFor(
+          async () => {
+            await record.reload();
+            expect(record.buildPhase).toBe('completed');
+            const run = await server.db.getRepository(RUNS_COLLECTION).findOne({ filterByTk: record.buildRunId });
+            const execution = await server.db.getRepository('executions').findOne({ filterByTk: run.executionId });
+            expect(execution.status).toBe(1);
+            const jobs = await server.db.getRepository('jobs').find({ filter: { executionId: execution.id } });
+            expect(jobs).toHaveLength(expectedJobs);
+            expect(jobs.every((job) => job.status === 1)).toBe(true);
+          },
+          { timeout: 15_000 },
         );
-        return null;
+        return record as unknown as BuildRecordView;
       } finally {
-        pm.get = originalGet;
-        if (previousRole === undefined) {
-          delete process.env.APP_ROLE;
-        } else {
-          process.env.APP_ROLE = previousRole;
-        }
+        pm.mockRestore();
+        trigger.off(workflow);
       }
-
-      return (await repo.findOne({ filterByTk: buildId })) as unknown as BuildRecordView;
     };
 
     it('valid BlockSpec referencing a real field → completed without fallback (Req 12.1)', async () => {
       const server = requireApp();
-      if (!server) return;
 
       const validSpec = {
         version: 1,
@@ -393,7 +351,6 @@ describe('plugin-build-visualization-block build action + pipeline', () => {
         table: { fields: ['title'] },
       };
       const record = await driveBuild(server, async () => ({ content: JSON.stringify(validSpec) }));
-      if (!record) return;
 
       expect(record.status).toBe('completed');
       expect(record.buildPhase).toBe('completed');
@@ -401,14 +358,63 @@ describe('plugin-build-visualization-block build action + pipeline', () => {
       expect(record.blockSchema).toBeTruthy();
     });
 
+    it('preserves an administrator-added node and carries the analyzed spec across it', async () => {
+      const service = plugin.workflowService;
+      class Passthrough extends Instruction {
+        run() {
+          return { status: JOB_STATUS.RESOLVED, result: 'administrative step' };
+        }
+      }
+      service.workflow.registerInstruction('test-administrative-step', new Passthrough(service.workflow));
+      await workflow.update({ enabled: false });
+      const nodes = await workflow.getNodes();
+      const analyzeNode = nodes.find((node) => node.type === 'visualization-analyze');
+      const validateNode = nodes.find((node) => node.type === 'visualization-validate');
+      const extra = await workflow.createNode({
+        type: 'test-administrative-step',
+        key: 'test-administrative-step',
+        config: {},
+        upstreamId: analyzeNode.id,
+        downstreamId: validateNode.id,
+      });
+      await analyzeNode.update({ downstreamId: extra.id });
+      await validateNode.update({ upstreamId: extra.id });
+      workflow = (await app.db.getRepository('workflows').findOne({ filterByTk: workflow.id })) as WorkflowModel;
+      await workflow.update({ enabled: true });
+      service.workflow.triggers.get('collection').off(workflow);
+      try {
+        const record = await driveBuild(
+          app,
+          async () => ({
+            content: JSON.stringify({
+              version: 1,
+              blockType: 'table',
+              title: 'Posts',
+              primaryCollection: TEST_COLLECTION,
+              dataSource: 'main',
+              table: { fields: ['title'] },
+            }),
+          }),
+          4,
+        );
+        expect(record.status).toBe('completed');
+      } finally {
+        await workflow.update({ enabled: false });
+        await analyzeNode.update({ downstreamId: validateNode.id });
+        await validateNode.update({ upstreamId: analyzeNode.id });
+        await extra.destroy();
+        workflow = (await app.db.getRepository('workflows').findOne({ filterByTk: workflow.id })) as WorkflowModel;
+        await workflow.update({ enabled: true });
+        service.workflow.triggers.get('collection').off(workflow);
+      }
+    });
+
     it('garbage provider output → completed via analyzer fallback (Req 5.5)', async () => {
       const server = requireApp();
-      if (!server) return;
 
       const record = await driveBuild(server, async () => ({
         content: 'I am not JSON at all, just prose from a confused model.',
       }));
-      if (!record) return;
 
       expect(record.status).toBe('completed');
       expect(record.buildPhase).toBe('completed');
@@ -418,12 +424,10 @@ describe('plugin-build-visualization-block build action + pipeline', () => {
 
     it('provider invocation throws → completed via fallback (Req 5.6)', async () => {
       const server = requireApp();
-      if (!server) return;
 
       const record = await driveBuild(server, async () => {
         throw new Error('LLM transport failure');
       });
-      if (!record) return;
 
       // Graceful degradation: a transport failure never leaves the build broken
       // — it completes using the grounded fallback spec. The analyzer records

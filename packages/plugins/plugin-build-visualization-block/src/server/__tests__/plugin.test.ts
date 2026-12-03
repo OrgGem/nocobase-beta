@@ -1,4 +1,14 @@
-import { createMockServer, MockServer } from '@nocobase/test';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { getApp } from '@nocobase/plugin-workflow-test';
+import type { MockServer } from '@nocobase/test';
 import { COLLECTION_NAME, SETTINGS_COLLECTION_NAME } from '../../shared/constants';
 import PluginBuildVisualizationBlockServer from '../plugin';
 
@@ -14,42 +24,22 @@ import PluginBuildVisualizationBlockServer from '../plugin';
  * this file on its own with `yarn test <path> --run`.
  */
 describe('plugin-build-visualization-block schema bootstrap', () => {
-  let app: MockServer | undefined;
-  let bootError: unknown;
-
+  let app: MockServer;
   beforeAll(async () => {
-    try {
-      app = await createMockServer({
-        plugins: ['nocobase', PluginBuildVisualizationBlockServer],
-      });
-    } catch (error) {
-      // The mock-server harness needs a reachable test database. If it cannot
-      // boot in this environment, record the reason and let each test skip with
-      // a clear message rather than reporting a false failure.
-      bootError = error;
-      // eslint-disable-next-line no-console
-      console.warn(
-        `[plugin-build-visualization-block] Skipping bootstrap tests; mock server could not start: ${String(error)}`,
-      );
-    }
+    app = await getApp({ plugins: [], skipSupervisor: true });
+    await app.pm.add(PluginBuildVisualizationBlockServer, { name: 'plugin-build-visualization-block', enabled: true });
+    const plugin = app.pm.get(PluginBuildVisualizationBlockServer);
+    await plugin.beforeLoad();
+    await app.db.sync();
+    await plugin.load();
   });
-
   afterAll(async () => {
     await app?.destroy();
   });
-
-  /** Returns the booted app or skips the calling test with a clear reason. */
-  const requireApp = (): MockServer | undefined => {
-    if (!app) {
-      // eslint-disable-next-line no-console
-      console.warn(`[plugin-build-visualization-block] Test skipped — mock server unavailable: ${String(bootError)}`);
-    }
-    return app;
-  };
+  const requireApp = () => app;
 
   it('registers the aiVisualizationBuilds collection', () => {
     const server = requireApp();
-    if (!server) return;
 
     const collection = server.db.getCollection(COLLECTION_NAME);
     expect(collection).toBeTruthy();
@@ -57,7 +47,6 @@ describe('plugin-build-visualization-block schema bootstrap', () => {
 
   it('registers the singleton settings collection', () => {
     const server = requireApp();
-    if (!server) return;
 
     const collection = server.db.getCollection(SETTINGS_COLLECTION_NAME);
     expect(collection).toBeTruthy();
@@ -79,7 +68,6 @@ describe('plugin-build-visualization-block schema bootstrap', () => {
 
   it('defines the key Build_Record fields', () => {
     const server = requireApp();
-    if (!server) return;
 
     const collection = server.db.getCollection(COLLECTION_NAME);
     expect(collection).toBeTruthy();
@@ -105,7 +93,6 @@ describe('plugin-build-visualization-block schema bootstrap', () => {
 
   it('can create and read back a build record', async () => {
     const server = requireApp();
-    if (!server) return;
 
     const repo = server.db.getRepository(COLLECTION_NAME);
     expect(repo).toBeTruthy();
@@ -139,7 +126,6 @@ describe('plugin-build-visualization-block schema bootstrap', () => {
 
   it('applies sensible defaults for status / buildPhase / usedFallback', async () => {
     const server = requireApp();
-    if (!server) return;
 
     const repo = server.db.getRepository(COLLECTION_NAME);
     const created = await repo.create({
@@ -156,7 +142,6 @@ describe('plugin-build-visualization-block schema bootstrap', () => {
 
   it('runs the schema bootstrap idempotently across repeated upgrades', async () => {
     const server = requireApp();
-    if (!server) return;
 
     const plugin = server.pm.get(PluginBuildVisualizationBlockServer);
     expect(plugin).toBeTruthy();

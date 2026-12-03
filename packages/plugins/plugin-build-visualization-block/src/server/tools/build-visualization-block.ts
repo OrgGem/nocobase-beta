@@ -1,9 +1,17 @@
-import { randomUUID } from 'crypto';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { z } from 'zod';
 
 import type { Application } from '@nocobase/server';
 import { COLLECTION_NAME, MAX_COLLECTIONS, MIN_COLLECTIONS, SETTINGS_COLLECTION_NAME } from '../../shared/constants';
-import { enqueueBuild } from '../actions/build';
+import { requestBuild, getWorkflowService } from '../workflow-domain';
 
 /**
  * The zod input schema for the `build_visualization_block` AI tool. The shape
@@ -125,34 +133,16 @@ export default {
           return { status: 'error', content: 'AI service and model are required.' };
         }
 
-        const repo = db.getRepository(COLLECTION_NAME);
-        const createdById = ctx.auth?.user?.id;
-        const runId = randomUUID();
-
-        const record = await repo.create({
-          values: {
-            requirement,
-            collections,
-            dataSource,
-            primaryCollection: collections[0],
-            llmService,
-            model,
-            status: 'building',
-            buildPhase: 'queued',
-            buildRunId: runId,
-            buildQueuedAt: new Date(),
-            ...(createdById !== undefined ? { createdById } : {}),
-          },
+        const record = await requestBuild(getWorkflowService(ctx.app), {
+          requirement,
+          collections,
+          dataSource,
+          primaryCollection: collections[0],
+          llmService,
+          model,
+          createdById: ctx.auth?.user?.id ?? null,
         });
-
         const id = record.get('id');
-        const buildId = String(id);
-        await enqueueBuild(ctx.app, {
-          buildId,
-          runId,
-          userId: createdById ?? null,
-          queuedAt: new Date().toISOString(),
-        });
 
         return {
           status: 'success',

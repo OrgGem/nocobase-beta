@@ -1,3 +1,13 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { registerWorkflow } from './workflow';
 import { Plugin } from '@nocobase/client';
 
 import { BuildVisualizationBlockInitializer } from './BuildVisualizationBlockInitializer';
@@ -57,6 +67,7 @@ export class PluginBuildVisualizationBlockClient extends Plugin {
   }
 
   async load() {
+    registerWorkflow(this.app);
     this.app.addComponents({ BuildVisualizationBlockInitializer });
 
     this.app.pluginSettingsManager.add('plugin-build-visualization-block', {
