@@ -1,0 +1,68 @@
+{
+  "name": "plugin-migration-manager",
+  "displayName": "Migration Manager",
+  "displayName.zh-CN": "迁移管理器",
+  "displayName.vi-VN": "Quản lý Di chuyển Cấu hình",
+  "displayName.id-ID": "Migration Manager",
+  "description": "Migrate collections, workflows, routes, FlowModels (v2), and UI schemas across NocoBase instances via Local, External Storage, Git Manager, and NocoBase Workflows.",
+  "description.zh-CN": "通过本地文件、外部存储、Git 管理器与 NocoBase 工作流在实例之间迁移数据表、工作流、路由、FlowModel (v2) 与 UI Schema。",
+  "description.vi-VN": "Di chuyển cấu trúc bảng, workflow, menu route, FlowModel (v2) và UI Schema giữa các môi trường NocoBase qua file cục bộ, External Storage, Git Manager và NocoBase Workflow.",
+  "description.id-ID": "Migrate collections, workflows, routes, FlowModels (v2), and UI schemas across NocoBase instances.",
+  "version": "2.1.1",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "dist/server/index.js",
+  "keywords": [
+    "System management",
+    "nocobase",
+    "plugin",
+    "migration",
+    "export",
+    "import",
+    "workflow",
+    "git"
+  ],
+  "files": [
+    "dist",
+    "src",
+    "!src/**/__tests__/**",
+    "client.js",
+    "client.d.ts",
+    "client-v2.js",
+    "client-v2.d.ts",
+    "server.js",
+    "server.d.ts"
+  ],
+  "nocobase": {
+    "supportedVersions": [
+      "2.x"
+    ],
+    "editionLevel": 0
+  },
+  "peerDependencies": {
+    "@ant-design/icons": "^5.0.0",
+    "@nocobase/acl": "2.x",
+    "@nocobase/actions": "2.x",
+    "@nocobase/client": "2.x",
+    "@nocobase/client-v2": "2.x",
+    "@nocobase/database": "2.x",
+    "@nocobase/flow-engine": "2.x",
+    "@nocobase/plugin-workflow": "2.x",
+    "@nocobase/plugin-workflow-manual": "2.x",
+    "@nocobase/server": "2.x",
+    "@nocobase/utils": "2.x",
+    "ahooks": "*",
+    "antd": "5.x",
+    "react": "^18.x"
+  },
+  "peerDependenciesMeta": {
+    "@nocobase/plugin-workflow": {
+      "optional": true
+    },
+    "@nocobase/plugin-workflow-manual": {
+      "optional": true
+    }
+  }
+}
