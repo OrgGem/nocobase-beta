@@ -43,6 +43,7 @@ type BindingRecord = {
   timeout?: number;
   routingEnabled?: boolean;
   routingRole?: 'specialist' | 'worker' | null;
+  toolExecutionMode?: 'direct' | 'code';
   routingPrompt?: string | null;
   llmService?: string | null;
   model?: string | null;
@@ -87,6 +88,7 @@ export const AgentBindingsTab: React.FC = () => {
   const { employeeMap } = useAIEmployees();
   const [form] = Form.useForm<BindingForm>();
   const routingEnabled = Form.useWatch('routingEnabled', form);
+  const routingRole = Form.useWatch('routingRole', form);
   const llmService = Form.useWatch('llmService', form);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editing, setEditing] = useState<BindingRecord | null>(null);
@@ -185,6 +187,8 @@ export const AgentBindingsTab: React.FC = () => {
       harnessTag: values.harnessTag || 'default',
       enabled: values.enabled !== false,
       routingEnabled: values.routingEnabled === true,
+      toolExecutionMode:
+        values.routingEnabled && values.routingRole === 'worker' ? values.toolExecutionMode || 'direct' : 'direct',
       ...(values.routingEnabled
         ? {
             routingRole: values.routingRole,
@@ -382,6 +386,19 @@ export const AgentBindingsTab: React.FC = () => {
                   options={[
                     { value: 'specialist', label: t('Specialist') },
                     { value: 'worker', label: t('Worker') },
+                  ]}
+                />
+              </Form.Item>
+              <Form.Item
+                label={t('Tool execution mode')}
+                name="toolExecutionMode"
+                initialValue="direct"
+                extra={t('Code Mode is available only for read-only workers.')}
+              >
+                <Select
+                  options={[
+                    { value: 'direct', label: t('Direct tool calls') },
+                    { value: 'code', label: t('Code Mode — read data'), disabled: routingRole !== 'worker' },
                   ]}
                 />
               </Form.Item>

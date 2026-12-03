@@ -129,7 +129,7 @@ export async function guardHierarchyEnrollment(ctx: Context, next: Next) {
   const options = asRecord(read(conversation, 'options'));
   const configuredTools = new Set([...names(settings.tools), ...names(options.tools)]);
   const profiles = new HarnessProfileService(ctx.db);
-  const workerTools = new Set<string>();
+  const workerTools = new Set<string>(['orchestrator_code']);
   const autoApprove = await sessionAutoApprovalEnabled(ctx, sessionId);
   for (const root of roots as Model[]) {
     const specialist = String(read(root, 'subAgentUsername') || '');
@@ -141,7 +141,8 @@ export async function guardHierarchyEnrollment(ctx: Context, next: Next) {
       const profile = await profiles.getPublishedByTag(tag);
       if (!profile) return ctx.throw(403, ctx.t('The delegation policy profile is unavailable.'));
       for (const name of profile.settings.tools.allow) workerTools.add(name);
-      if (autoApprove) for (const name of profile.settings.tools.ask) workerTools.add(name);
+      if (autoApprove || read(binding, 'toolExecutionMode') === 'code')
+        for (const name of profile.settings.tools.ask) workerTools.add(name);
     }
   }
   const generalTools = await getAIToolsManager(ctx.app).listTools({ scope: 'GENERAL', ctx, sessionId });

@@ -10,7 +10,14 @@
 import type { Context } from '@nocobase/actions';
 import { read } from '../utils/record-utils';
 
-const routingFields = ['routingEnabled', 'routingRole', 'routingPrompt', 'llmService', 'model'] as const;
+const routingFields = [
+  'routingEnabled',
+  'routingRole',
+  'routingPrompt',
+  'toolExecutionMode',
+  'llmService',
+  'model',
+] as const;
 const identityFields = ['leaderUsername', 'subAgentUsername', 'enabled', 'harnessTag'] as const;
 const bindingFields = [...identityFields, ...routingFields] as const;
 
@@ -39,6 +46,12 @@ function scalarBindingId(value: unknown) {
 
 /** Validate an opted-in binding after partial update values are merged with the stored record. */
 export function routingBindingError(binding: RoutingBinding): string | null {
+  if (binding.toolExecutionMode != null && !['direct', 'code'].includes(String(binding.toolExecutionMode))) {
+    return 'Choose a valid tool execution mode.';
+  }
+  if (binding.toolExecutionMode === 'code' && (binding.routingRole !== 'worker' || binding.routingEnabled !== true)) {
+    return 'Code Mode requires an enabled worker routing binding.';
+  }
   if (binding.routingEnabled !== true) return null;
   if (!nonBlank(binding.leaderUsername) || !nonBlank(binding.subAgentUsername)) {
     return 'Routing requires a parent and a target employee.';

@@ -4,7 +4,7 @@
   "displayName.zh-CN": "代理协调器",
   "displayName.vi-VN": "Điều phối Agent",
   "description": "Native AI Employee sub-agent monitoring, policy, and memory context layer for NocoBase plugin-ai.",
-  "version": "1.3.5",
+  "version": "1.5.4",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [
@@ -23,7 +23,8 @@
     "server.d.ts",
     "client-v2.js",
     "client-v2.d.ts",
-    "docs/skill-hub-workflow-sandbox.md"
+    "docs/skill-hub-workflow-sandbox.md",
+    "docs/code-mode-operations.vi.md"
   ],
   "nocobase": {
     "supportedVersions": [
@@ -37,7 +38,8 @@
     "adm-zip": "^0.5.10",
     "ajv": "^6.12.6",
     "langchain": "1.2.39",
-    "zod": "^3.23.0"
+    "zod": "^3.23.0",
+    "@langchain/core": "1.1.49"
   },
   "peerDependencies": {
     "@nocobase/client": "2.x",
@@ -50,7 +52,7 @@
     "plugin-git-manager": "^1.2.24",
     "@nocobase/plugin-workflow": "2.x",
     "@nocobase/plugin-workflow-manual": "2.x",
-    "plugin-ai-sandbox": "^0.2.0"
+    "plugin-ai-sandbox": "^0.5.0"
   },
   "peerDependenciesMeta": {
     "plugin-git-manager": {

@@ -1,10 +1,19 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useState, useEffect, useCallback } from 'react';
 import { Card, Table, Tag, Button, Typography, Space, Tooltip, Popconfirm, message } from 'antd';
 import { ReloadOutlined, DeleteOutlined } from '@ant-design/icons';
 import { useApiClient as useAPIClient } from '../../hooks/useApiRequest';
 import { useT } from '../locale';
 import { parseJsonText } from '../utils/jsonFields';
-import { FileLinkList } from './FileLinkList';
+import { FileLinkList, type FileLinkItem } from './FileLinkList';
 
 const STATUS_COLORS: Record<string, string> = {
   pending: 'default',
@@ -98,15 +107,9 @@ export const ExecutionHistory: React.FC = () => {
       dataIndex: 'outputFiles',
       key: 'files',
       width: 250,
-      render: (files: any[], record: any) => {
-        const parsed = parseJsonText<any[]>(files, []);
-        if (!Array.isArray(parsed) || !parsed.length) return '-';
-        const formattedFiles = parsed.map((f) => ({
-          name: f.name,
-          url: `/api/skillHub:download?execId=${record.id}&filename=${encodeURIComponent(f.name)}`,
-        }));
-        return <FileLinkList files={formattedFiles} />;
-      },
+      render: (files: unknown, record: { id: string | number }) => (
+        <FileLinkList execId={record.id} files={parseJsonText<FileLinkItem[]>(files, [])} />
+      ),
     },
     {
       title: t('Triggered By'),

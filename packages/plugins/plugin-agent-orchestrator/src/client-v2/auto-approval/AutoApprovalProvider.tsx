@@ -6,6 +6,7 @@ import { Switch, message } from 'antd';
 import { useApp } from '@nocobase/client-v2';
 import { observer, useFlowContext } from '@nocobase/flow-engine';
 import { getGlobalChatBoxRuntime, type AIManager, type ChatBoxRuntime } from '@nocobase/plugin-ai/client-v2';
+import { registerCodeModeWorkContext, useCodeModePreflight } from '../code-mode/CodeModeConsent';
 import { useT } from '../skill-hub/locale';
 import {
   AutoApprovalBridge,
@@ -40,6 +41,7 @@ function getMenuStore(app: object) {
 }
 
 export function registerAutoApprovalWorkContext(manager?: Pick<AIManager, 'getWorkContext' | 'registerWorkContext'>) {
+  registerCodeModeWorkContext(manager);
   if (manager && !manager.getWorkContext('agent-auto-approval')) {
     manager.registerWorkContext('agent-auto-approval', { menu: { Component: AutoApprovalMenu } });
   }
@@ -131,6 +133,10 @@ export function AutoApprovalProvider({ children }: React.PropsWithChildren) {
   const app = useApp();
   const [mounts, setMounts] = useState<Mount[]>([]);
   const requests = useMemo(() => new AutoApprovalRequests(), []);
+  const codeRuntimes = useRef<ChatBoxRuntime[]>([]);
+  codeRuntimes.current = [...new Set([getGlobalChatBoxRuntime(), ...mounts.map(({ runtime }) => runtime)])];
+  const getCodeRuntimes = useCallback(() => codeRuntimes.current, []);
+  const codeConsent = useCodeModePreflight(getCodeRuntimes);
   useAutoApprovalInterceptor(requests);
 
   useEffect(() => {
@@ -221,6 +227,7 @@ export function AutoApprovalProvider({ children }: React.PropsWithChildren) {
   return (
     <AutoApprovalRequestsContext.Provider value={requests}>
       {children}
+      {codeConsent}
       {mounts.map(({ key, runtime, defaultSystemMessage }) => (
         <AutoApprovalToggle key={key} runtime={runtime} defaultSystemMessage={defaultSystemMessage} />
       ))}

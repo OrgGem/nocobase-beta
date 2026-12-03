@@ -1,0 +1,18 @@
+{
+  "checkedAt": "2026-12-03T19:33:41.507Z",
+  "passed": true,
+  "allCompletedSamples": 12,
+  "primaryCompleted": 5,
+  "primaryAttempted": 7,
+  "unattemptedIndices": [25, 26, 27, 28, 29],
+  "primaryExactModelResponseMatches": 32,
+  "primaryReaderCalls": 15,
+  "primaryCodeCallsWithPermissionTrace": 6,
+  "argumentsAndReturnedDataMatch": true,
+  "phaseTotalsMatch": true,
+  "allModelsMatch": true,
+  "stablePrimaryDeployment": true,
+  "secretFieldsInExport": 0,
+  "cleanupVerified": true,
+  "readerKeyRevokedBothNodes": true
+}

@@ -64,6 +64,12 @@ function createContext(
 }
 
 describe('routing binding validation', () => {
+  it('permits Code Mode only on an enabled worker binding', () => {
+    expect(routingBindingError({ ...validBinding, routingRole: 'worker', toolExecutionMode: 'code' })).toBeNull();
+    expect(routingBindingError({ ...validBinding, toolExecutionMode: 'code' })).not.toBeNull();
+    expect(routingBindingError({ ...validBinding, routingEnabled: false, toolExecutionMode: 'code' })).not.toBeNull();
+    expect(routingBindingError({ ...validBinding, toolExecutionMode: 'arbitrary' })).not.toBeNull();
+  });
   it('requires a distinct parent, a supported target role, and a complete optional model pair', () => {
     expect(routingBindingError({ ...validBinding, subAgentUsername: 'orchestrator' })).toContain(
       'cannot delegate to itself',

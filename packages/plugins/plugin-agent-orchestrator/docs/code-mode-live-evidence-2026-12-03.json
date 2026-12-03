@@ -1,0 +1,307 @@
+{
+  "date": "2026-12-03",
+  "timezone": "Asia/Bangkok",
+  "plugins": {
+    "orchestrator": "1.4.0",
+    "sandbox": "0.4.0"
+  },
+  "runner": "nocobase-ai-sandbox-runner:0.4.0",
+  "runtimeImage": "nocobase-ai-sandbox-runtime:0.4.0",
+  "runtimeImageId": "sha256:033d64b48dfdc1e19c25f4182f1b74258686839d51b1f9a077f85aeb40eaa53b",
+  "runnerTests": {
+    "passed": 17,
+    "failed": 0,
+    "skipped": 0
+  },
+  "provider": "Deterministic OpenAI-compatible test server; real NocoBase HTTP, PostgreSQL, ACL, Docker sandbox and Chrome UI",
+  "nodes": [
+    {
+      "name": "nocobase-portal-app1-1",
+      "image": "nocobase/nocobase:2.2.52-full-no-nginx",
+      "health": "healthy",
+      "oomKilled": false,
+      "startedAt": "2026-12-02T19:15:06.177694492Z",
+      "appInfo": {
+        "database": {
+          "dialect": "postgres"
+        },
+        "version": "2.2.52",
+        "lang": "en-US",
+        "name": "main",
+        "theme": "default"
+      },
+      "readiness": {
+        "status": 503,
+        "data": {
+          "status": "not-ready",
+          "maintaining": "Loading data sources...",
+          "failed": [],
+          "timestamp": "2026-12-02T19:29:08.867Z"
+        }
+      }
+    },
+    {
+      "name": "nocobase-portal-app2-1",
+      "image": "nocobase/nocobase:2.2.52-full-no-nginx",
+      "health": "healthy",
+      "oomKilled": false,
+      "startedAt": "2026-12-02T19:15:47.256103841Z",
+      "appInfo": {
+        "database": {
+          "dialect": "postgres"
+        },
+        "version": "2.2.52",
+        "lang": "en-US",
+        "name": "main",
+        "theme": "default"
+      },
+      "readiness": {
+        "status": 503,
+        "data": {
+          "status": "not-ready",
+          "maintaining": "Loading data sources...",
+          "failed": [],
+          "timestamp": "2026-12-02T19:29:09.728Z"
+        }
+      }
+    }
+  ],
+  "api": {
+    "sessionId": "d5c3391d-d6d6-4f87-8a5e-a4f61c9d89a3",
+    "results": [
+      {
+        "case": "Allow-reused-and-row-field-ACL",
+        "node": "docker:nocobase-portal-app1-1",
+        "executionId": "1d01a67c-b9a7-40fd-a36e-3d3233638a8a",
+        "generation": "25f184cd-49cf-48d0-b73b-92870b5b49f4",
+        "result": {
+          "total": 60,
+          "rows": 3,
+          "hasSecret": false
+        }
+      },
+      {
+        "case": "Allow-reused-and-row-field-ACL",
+        "node": "docker:nocobase-portal-app2-1",
+        "executionId": "3f641fac-8223-446d-bda4-3d477e436a96",
+        "generation": "25f184cd-49cf-48d0-b73b-92870b5b49f4",
+        "result": {
+          "total": 60,
+          "rows": 3,
+          "hasSecret": false
+        }
+      },
+      {
+        "case": "per-call-collection-ACL",
+        "executionId": "5dbec1b1-a91b-4dd0-8837-0a39baeaa02d",
+        "statuses": ["success", "error"]
+      },
+      {
+        "case": "per-call-schema",
+        "passed": true
+      },
+      {
+        "case": "forged-write-denied",
+        "http": 200,
+        "executionId": "f3866172-2723-48fb-8f8b-2edd6cab4249"
+      },
+      {
+        "case": "revoke-app2-stops-app1-and-next-turn",
+        "executionId": "3d258b1f-5d48-4f28-9683-f68ab7e1e537",
+        "nextStatus": 409
+      },
+      {
+        "case": "generic-audit-CRUD-denied",
+        "resource": "agentCodeModeGrants",
+        "status": 403
+      },
+      {
+        "case": "generic-audit-CRUD-denied",
+        "resource": "agentCodeModeExecutions",
+        "status": 403
+      },
+      {
+        "case": "generic-audit-CRUD-denied",
+        "resource": "agentCodeModeCalls",
+        "status": 403
+      },
+      {
+        "case": "trace-parent-and-inner-spans",
+        "spans": 21,
+        "wrapper": 91
+      }
+    ]
+  },
+  "ui": {
+    "sessionId": "3e2865ab-3236-449a-b5e7-a1a2a1d7bb3f",
+    "verified": [
+      "cancel-before-send",
+      "allow-once",
+      "repeat-without-dialog",
+      "auto-accept-off",
+      "revoke-prompts-again",
+      "trace-shown-in-ui",
+      "client-v2-bundles-http200"
+    ],
+    "trace": {
+      "items": [
+        {
+          "createdAt": "2026-12-02T19:21:33.162Z",
+          "updatedAt": "2026-12-02T19:21:35.763Z",
+          "startedAt": "2026-12-02T19:21:33.161Z",
+          "deadlineAt": "2026-12-02T19:22:03.161Z",
+          "endedAt": "2026-12-02T19:21:35.759Z",
+          "id": "4376b72a-38a6-4837-9c4b-9dc1df4a6de5",
+          "ownerId": 1,
+          "rootSessionId": "3e2865ab-3236-449a-b5e7-a1a2a1d7bb3f",
+          "sessionId": "b4894ba5-3eb6-4561-8e98-8206ce5ef5d1",
+          "toolCallId": "call_90216ce003124ebdbdad9de1cdf14a58",
+          "path": ["cm_live_root_20261203", "cm_live_specialist_20261203", "cm_live_worker_20261203"],
+          "digest": "2e894a461d854e685a58264bff23bcc779197e33d3512b0174af7e1640c7180c",
+          "generation": "57e0adf9-e90c-402a-8089-b51dffb2362a",
+          "codeDigest": "aff604e25a1e25409eaa93af6a8d5230919c67bf6d2db3569f82290a0c12694f",
+          "status": "success",
+          "durationMs": 2598,
+          "calls": [
+            {
+              "createdAt": "2026-12-02T19:21:33.698Z",
+              "updatedAt": "2026-12-02T19:21:34.859Z",
+              "startedAt": "2026-12-02T19:21:33.696Z",
+              "endedAt": "2026-12-02T19:21:34.855Z",
+              "id": "c0c0f24b-415f-4b3b-8928-c9d2f247f296",
+              "executionId": "4376b72a-38a6-4837-9c4b-9dc1df4a6de5",
+              "guestCallId": "call_1",
+              "toolName": "dataSourceQuery",
+              "status": "success",
+              "argsDigest": "19496b5ebcbe8be22d954ea4f85626ce3eff101a1e83d72dc2d581ac259f55e8",
+              "authority": "3b680975100eccd5fd2ff10b5754e491cdd842636a64741d362cd343acae5636",
+              "permission": "ASK",
+              "approvalSource": "code-mode-grant",
+              "generation": "57e0adf9-e90c-402a-8089-b51dffb2362a",
+              "durationMs": 1160,
+              "resultBytes": 761,
+              "resultDigest": "69ace59339b14142bcba8169a15ab739b3504607ac0c99803ad28a0f8433494c",
+              "errorCode": null
+            },
+            {
+              "createdAt": "2026-12-02T19:21:33.700Z",
+              "updatedAt": "2026-12-02T19:21:34.897Z",
+              "startedAt": "2026-12-02T19:21:33.697Z",
+              "endedAt": "2026-12-02T19:21:34.891Z",
+              "id": "08bbec9a-ebe3-4f15-9d90-1dacb129ed74",
+              "executionId": "4376b72a-38a6-4837-9c4b-9dc1df4a6de5",
+              "guestCallId": "call_2",
+              "toolName": "dataSourceQuery",
+              "status": "success",
+              "argsDigest": "f24fbd894ee20b998d0c30eee0f3e489fb0aa5e8f3693e779778445d24347a99",
+              "authority": "3b680975100eccd5fd2ff10b5754e491cdd842636a64741d362cd343acae5636",
+              "permission": "ASK",
+              "approvalSource": "code-mode-grant",
+              "generation": "57e0adf9-e90c-402a-8089-b51dffb2362a",
+              "durationMs": 1194,
+              "resultBytes": 675,
+              "resultDigest": "65dfb667c79155d20ee5c4d980a151e59cb98efcde5cf3d35fe376021e930a2d",
+              "errorCode": null
+            }
+          ],
+          "resultBytes": 1436,
+          "resultDigest": "615d68ba8835660fea6a21c8e83aa10c2c708fde2cca790ecf59cb7b65fca6cd",
+          "logDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "errorCode": null
+        },
+        {
+          "createdAt": "2026-12-02T19:20:53.431Z",
+          "updatedAt": "2026-12-02T19:20:55.665Z",
+          "startedAt": "2026-12-02T19:20:53.429Z",
+          "deadlineAt": "2026-12-02T19:21:23.429Z",
+          "endedAt": "2026-12-02T19:20:55.661Z",
+          "id": "4eb6435c-d124-4fc7-9574-44f804f7b9b4",
+          "ownerId": 1,
+          "rootSessionId": "3e2865ab-3236-449a-b5e7-a1a2a1d7bb3f",
+          "sessionId": "0106519e-9741-4f10-8069-58dc1b83e55f",
+          "toolCallId": "call_e8bb17fb86ed40d98214d8395ee6fb90",
+          "path": ["cm_live_root_20261203", "cm_live_specialist_20261203", "cm_live_worker_20261203"],
+          "digest": "2e894a461d854e685a58264bff23bcc779197e33d3512b0174af7e1640c7180c",
+          "generation": "57e0adf9-e90c-402a-8089-b51dffb2362a",
+          "codeDigest": "aff604e25a1e25409eaa93af6a8d5230919c67bf6d2db3569f82290a0c12694f",
+          "status": "success",
+          "durationMs": 2232,
+          "calls": [
+            {
+              "createdAt": "2026-12-02T19:20:53.983Z",
+              "updatedAt": "2026-12-02T19:20:54.959Z",
+              "startedAt": "2026-12-02T19:20:53.981Z",
+              "endedAt": "2026-12-02T19:20:54.954Z",
+              "id": "be993de6-6418-47d0-84b6-34f8b06b2fb6",
+              "executionId": "4eb6435c-d124-4fc7-9574-44f804f7b9b4",
+              "guestCallId": "call_1",
+              "toolName": "dataSourceQuery",
+              "status": "success",
+              "argsDigest": "19496b5ebcbe8be22d954ea4f85626ce3eff101a1e83d72dc2d581ac259f55e8",
+              "authority": "3b680975100eccd5fd2ff10b5754e491cdd842636a64741d362cd343acae5636",
+              "permission": "ASK",
+              "approvalSource": "code-mode-grant",
+              "generation": "57e0adf9-e90c-402a-8089-b51dffb2362a",
+              "durationMs": 973,
+              "resultBytes": 761,
+              "resultDigest": "69ace59339b14142bcba8169a15ab739b3504607ac0c99803ad28a0f8433494c",
+              "errorCode": null
+            },
+            {
+              "createdAt": "2026-12-02T19:20:53.984Z",
+              "updatedAt": "2026-12-02T19:20:54.937Z",
+              "startedAt": "2026-12-02T19:20:53.982Z",
+              "endedAt": "2026-12-02T19:20:54.926Z",
+              "id": "8e7bbc50-4faf-4e69-884e-bd0ea38e53ec",
+              "executionId": "4eb6435c-d124-4fc7-9574-44f804f7b9b4",
+              "guestCallId": "call_2",
+              "toolName": "dataSourceQuery",
+              "status": "success",
+              "argsDigest": "f24fbd894ee20b998d0c30eee0f3e489fb0aa5e8f3693e779778445d24347a99",
+              "authority": "3b680975100eccd5fd2ff10b5754e491cdd842636a64741d362cd343acae5636",
+              "permission": "ASK",
+              "approvalSource": "code-mode-grant",
+              "generation": "57e0adf9-e90c-402a-8089-b51dffb2362a",
+              "durationMs": 944,
+              "resultBytes": 675,
+              "resultDigest": "65dfb667c79155d20ee5c4d980a151e59cb98efcde5cf3d35fe376021e930a2d",
+              "errorCode": null
+            }
+          ],
+          "resultBytes": 1436,
+          "resultDigest": "615d68ba8835660fea6a21c8e83aa10c2c708fde2cca790ecf59cb7b65fca6cd",
+          "logDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "errorCode": null
+        }
+      ],
+      "limit": 100
+    },
+    "revoked": true
+  },
+  "cleanup": {
+    "passed": true,
+    "grantsRevoked": 3,
+    "disabledEmployees": 3,
+    "disabledBindings": [2, 3],
+    "retainedProfiles": [4, 5],
+    "deleted": [
+      "temporary-api-key-62",
+      "temporary-role-and-membership",
+      "cm_live_rows_20261203",
+      "cm_live_denied_20261203",
+      "temporary-data-scope-and-action",
+      "cm_live_service_20261203"
+    ],
+    "keyStatus": [
+      {
+        "node": "app1",
+        "status": 401
+      },
+      {
+        "node": "app2",
+        "status": 401
+      }
+    ],
+    "auditPreserved": true
+  }
+}

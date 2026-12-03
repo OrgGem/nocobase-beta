@@ -19,6 +19,9 @@ import { hasHierarchyRequest, hierarchyRequestSignal } from './HierarchyRequestC
 import { sessionAutoApprovalEnabled, skillRequiresUserInput } from './SessionAutoApproval';
 import { getAIToolsManager } from '../utils/ai-manager';
 import { asRecord, read } from '../utils/record-utils';
+import { CodeModeService, type CodeBudget } from './CodeModeService';
+import { CODE_TOOL, codeReaders, codeCatalog, fingerprint, type CodeSelection } from './CodeModeReaders';
+import { codeError } from './CodeModeErrors';
 
 export const HIERARCHY_LIST_TOOL = 'orchestrator_list_agents';
 export const HIERARCHY_DISPATCH_TOOL = 'orchestrator_delegate_task';
@@ -35,6 +38,7 @@ type EvidenceRef = {
   parentSessionId: string;
   profileTag: string;
   profileVersionId: number;
+  codePath?: string[];
   model: { llmService: string; model: string };
 };
 type CompletedResult = {
@@ -65,11 +69,18 @@ type HierarchyScope = {
   recordedChildren: Set<string>;
   remainingDepth: number | null;
   parentScope?: HierarchyScope;
+  codeMode?: {
+    path: string[];
+    digest: string;
+    budget: CodeBudget;
+    checks: Array<() => Promise<void>>;
+  };
   bindingSnapshot?: {
     timeout: number;
     maxDepth: number;
     profileVersionId: number;
     model: { llmService: string; model: string };
+    toolExecutionMode?: string;
   };
 };
 
@@ -134,6 +145,9 @@ function bindingLimits(binding: Model) {
 }
 
 class RestrictedAIEmployee extends AIEmployee {
+  codeInstructions?: string;
+  firstTool?: string;
+  retryRead?: () => boolean;
   allowedToolNames = new Set<string>();
   autoApprovedToolNames = new Set<string>();
   recursionLimit = 200;
@@ -151,6 +165,8 @@ class RestrictedAIEmployee extends AIEmployee {
     const tools = options.tools?.filter((item: unknown) => this.allowedToolNames.has(toolName(item)));
     const signal = this.signal;
     const guardTool = this.guardTool;
+    let firstModelCall = true;
+    let correctedMissingTool = false;
     const guard = createMiddleware({
       name: 'HierarchyLiveAuthorization',
       wrapToolCall: async (request, handler) => {
@@ -162,10 +178,30 @@ class RestrictedAIEmployee extends AIEmployee {
       },
       wrapModelCall: async (request, handler) => {
         if (!signal) throw new Error('The hierarchy model guard is unavailable.');
-        return withAbort(signal, () => handler(request));
+        const requiredTool = firstModelCall || this.retryRead?.() ? this.firstTool : undefined;
+        firstModelCall = false;
+        if (!requiredTool) return withAbort(signal, () => handler(request));
+        const choice = { ...request, toolChoice: { type: 'function' as const, function: { name: requiredTool } } };
+        const response = await withAbort(signal, () => handler(choice));
+        if (response.tool_calls?.length || correctedMissingTool) return response;
+        // Some providers return prose even when a specific tool was requested. No tool has executed for this response.
+        correctedMissingTool = true;
+        return withAbort(signal, () =>
+          handler({
+            ...choice,
+            systemMessage: request.systemMessage.concat(
+              `Use the ${requiredTool} tool now for the requested read. A text answer alone supplies no read evidence. Stay within the authorized scope.`,
+            ),
+          }),
+        );
       },
     });
-    return super.createAgent({ ...options, tools, middleware: [...(options.middleware ?? []), guard] });
+    return super.createAgent({
+      ...options,
+      tools,
+      middleware: [...(options.middleware ?? []), guard],
+      systemPrompt: [options.systemPrompt, this.codeInstructions].filter(Boolean).join('\n\n'),
+    });
   }
 
   async agentInvoke(...args: Parameters<AIEmployee['agentInvoke']>) {
@@ -175,7 +211,128 @@ class RestrictedAIEmployee extends AIEmployee {
 }
 
 export class HierarchicalAgentRuntime {
-  constructor(private readonly plugin: Plugin) {}
+  readonly codeMode: CodeModeService;
+  constructor(private readonly plugin: Plugin) {
+    this.codeMode = new CodeModeService(plugin, (ctx, path) => this.codeSelection(ctx, path));
+  }
+
+  async codeSelection(ctx: Context, path: string[]): Promise<CodeSelection> {
+    let scope = await this.createRootScope(ctx);
+    if (
+      !Array.isArray(path) ||
+      path.length !== 3 ||
+      path[0] !== scope.username ||
+      path.some((name) => typeof name !== 'string')
+    ) {
+      throw new Error('Invalid Code Mode scope.');
+    }
+    const policy: unknown[] = [];
+    for (const username of path.slice(1)) {
+      const target = await this.resolveTarget(ctx, scope, username);
+      policy.push({
+        username,
+        bindingId: read(target.binding, 'id'),
+        profileId: target.profile.id,
+        limits: target.bindingLimits,
+        model: target.model,
+        mode: read(target.binding, 'toolExecutionMode') ?? 'direct',
+      });
+      if (target.role === 'worker') {
+        if (read(target.binding, 'toolExecutionMode') !== 'code')
+          throw new Error('Code Mode is unavailable for this worker.');
+        const readers = await codeReaders(ctx, target.employee, target.harness);
+        if (!readers.length) throw new Error('Code Mode has no eligible readers.');
+        const snapshot = {
+          path,
+          policy,
+          readers: readers.map(({ name, fingerprint: contract, permission }) => ({ name, contract, permission })),
+        };
+        return { path, readers, snapshot, digest: fingerprint(snapshot) };
+      }
+      scope = {
+        ...scope,
+        username,
+        role: target.role,
+        ancestors: [...scope.ancestors, username],
+        harness: target.harness,
+        parentScope: scope,
+        remainingDepth: target.bindingLimits.maxDepth - 1,
+      };
+    }
+    throw new Error('Invalid Code Mode scope.');
+  }
+
+  async codePreview(ctx: Context) {
+    const owner = await this.codeMode.owned(ctx);
+    const conversation = await ctx.db
+      .getRepository('aiConversations')
+      .findOne({ filter: { sessionId: owner.rootSessionId, userId: owner.ownerId } });
+    const enabled = await ctx.db.getRepository('orchestratorConfig').findOne({
+      filter: {
+        leaderUsername: read(conversation, 'aiEmployeeUsername'),
+        enabled: true,
+        routingEnabled: true,
+        routingRole: 'specialist',
+      },
+    });
+    if (!enabled) return [];
+    const scope = await this.createRootScope(ctx);
+    const items: Array<{
+      path: string[];
+      digest: string;
+      enabled: boolean;
+      tools: Array<{ name: string; permission: string }>;
+    }> = [];
+    for (const parent of await this.bindings(ctx, scope)) {
+      const specialist = String(read(parent, 'subAgentUsername'));
+      const workers = await ctx.db.getRepository('orchestratorConfig').find({
+        filter: {
+          leaderUsername: specialist,
+          routingRole: 'worker',
+          routingEnabled: true,
+          enabled: true,
+          toolExecutionMode: 'code',
+        },
+        limit: 51,
+      });
+      for (const worker of workers) {
+        if (items.length >= 50) throw new Error('Too many Code Mode bindings.');
+        try {
+          const selection = await this.codeSelection(ctx, [
+            scope.username,
+            specialist,
+            String(read(worker, 'subAgentUsername')),
+          ]);
+          items.push({
+            path: selection.path,
+            digest: selection.digest,
+            enabled: !!(await this.codeMode.status(ctx, selection)),
+            tools: selection.readers.map(({ name, permission }) => ({ name, permission })),
+          });
+        } catch {
+          // Inaccessible, disabled or incompatible workers must not disclose their tools in a consent preview.
+        }
+      }
+    }
+    return items;
+  }
+
+  async executeCode(ctx: Context, code: string, toolCallId: string) {
+    const scope = await this.getScope(ctx, toolCallId, CODE_TOOL);
+    if (scope.role !== 'worker' || !scope.codeMode || !scope.signal)
+      throw new Error('Code Mode requires a managed worker.');
+    return this.codeMode.execute(ctx, scope.rootContext, {
+      path: scope.codeMode.path,
+      sessionId: scope.sessionId,
+      toolCallId,
+      code,
+      budget: scope.codeMode.budget,
+      signal: scope.signal,
+      parentSpanId: scope.spanId,
+      authorize: () => this.authorizeTool(ctx, scope, CODE_TOOL, toolCallId),
+      onDeliveryCheck: (check) => scope.codeMode?.checks.push(check),
+    });
+  }
 
   private get ai(): PluginAIServer {
     const ai = this.plugin.app.pm.get('ai') as PluginAIServer | undefined;
@@ -311,6 +468,7 @@ export class HierarchicalAgentRuntime {
       const snapshot = current.bindingSnapshot;
       if (
         target.profile.id !== snapshot.profileVersionId ||
+        (read(target.binding, 'toolExecutionMode') ?? 'direct') !== (snapshot.toolExecutionMode ?? 'direct') ||
         !isDeepStrictEqual(target.model, snapshot.model) ||
         !isDeepStrictEqual(target.bindingLimits, { timeout: snapshot.timeout, maxDepth: snapshot.maxDepth })
       )
@@ -318,6 +476,11 @@ export class HierarchicalAgentRuntime {
       current = current.parentScope;
     }
     const employee = await this.accessibleEmployee(ctx, scope.username);
+    if (scope.codeMode) {
+      if (name !== CODE_TOOL || scope.role !== 'worker') throw new Error('The requested tool is no longer permitted.');
+      await this.codeMode.require(scope.rootContext, scope.codeMode.path, scope.codeMode.digest);
+      return;
+    }
     const settings = asRecord(read(employee, 'skillSettings'));
     const originalTools = Array.isArray(settings.tools) ? settings.tools : [];
     if (!scope.harness) throw new Error('The delegation policy is unavailable.');
@@ -579,6 +742,38 @@ export class HierarchicalAgentRuntime {
         (await sessionAutoApprovalEnabled(ctx, rootSessionId)) ||
         approvedToolCalls.has(toolCallKey(ref.sessionId, ref.messageId, ref.toolCallId, ref.toolName));
       const allowed = await this.allowedTools(workerCtx, ref.sessionId, 'worker', originalTools, harness, autoApprove);
+      if (ref.codePath && ref.toolName === CODE_TOOL) {
+        const rootCtx = Object.create(ctx) as Context;
+        rootCtx.action = Object.assign(Object.create(ctx.action), { params: { values: { sessionId: rootSessionId } } });
+        const { selection, grant } = await this.codeMode.require(rootCtx, ref.codePath);
+        const execution = await ctx.db.getRepository('agentCodeModeExecutions').findOne({
+          filter: {
+            ownerId: userId,
+            rootSessionId,
+            sessionId: ref.sessionId,
+            toolCallId: ref.toolCallId,
+            status: 'success',
+            digest: selection.digest,
+            generation: read(grant, 'generation'),
+          },
+        });
+        if (!execution) throw new Error('The Code Mode evidence is unavailable.');
+        await authorizeDelegatedEmployee(ctx, worker, ref.model);
+        const calls = await ctx.db
+          .getRepository('agentCodeModeCalls')
+          .find({ filter: { executionId: read(execution, 'id'), status: 'success' }, limit: 20 });
+        evidence.push({
+          sessionId: ref.sessionId,
+          toolCallId: ref.toolCallId,
+          executionId: read(execution, 'id'),
+          calls: calls.map((call) => ({
+            callId: read(call, 'id'),
+            toolName: read(call, 'toolName'),
+            resultDigest: read(call, 'resultDigest'),
+          })),
+        });
+        continue;
+      }
       if (!allowed.includes(ref.toolName)) throw new Error('The evidence tool is no longer permitted.');
       await authorizeDelegatedEmployee(ctx, worker, ref.model);
       const message = await ctx.db.getRepository('aiMessages').findOne({
@@ -635,6 +830,7 @@ export class HierarchicalAgentRuntime {
       profileTag,
       provider,
       fallback,
+      binding,
       bindingLimits: limitsForBinding,
     } = await this.resolveTarget(ctx, scope, username);
     if (scope.signal?.aborted) throw new Error('The request was cancelled.');
@@ -642,6 +838,10 @@ export class HierarchicalAgentRuntime {
       throw abortError();
     }
     if (role !== 'specialist' && role !== 'worker') throw new Error('Invalid delegation role.');
+    const codeMode = role === 'worker' && read(binding, 'toolExecutionMode') === 'code';
+    const codeSelection = codeMode
+      ? (await this.codeMode.require(scope.rootContext, [...scope.ancestors, username])).selection
+      : undefined;
     const journal = new HierarchyInvocationJournal(ctx.db);
     const key = {
       ownerId: attribution.userId,
@@ -658,6 +858,7 @@ export class HierarchicalAgentRuntime {
       ancestors: [...scope.ancestors],
       bindingTimeout: limitsForBinding.timeout,
       bindingMaxDepth: limitsForBinding.maxDepth,
+      toolExecutionMode: codeMode ? 'code' : 'direct',
     };
     const stored = await journal.reserve({
       ...key,
@@ -797,15 +998,35 @@ export class HierarchicalAgentRuntime {
           scope.remainingDepth == null ? limitsForBinding.maxDepth - 1 : Math.max(0, scope.remainingDepth - 1),
         ),
         parentScope: scope,
-        bindingSnapshot: { ...limitsForBinding, profileVersionId: profile.id, model },
+        bindingSnapshot: {
+          ...limitsForBinding,
+          profileVersionId: profile.id,
+          model,
+          toolExecutionMode: codeMode ? 'code' : 'direct',
+        },
+        ...(codeSelection
+          ? {
+              codeMode: {
+                path: codeSelection.path,
+                digest: codeSelection.digest,
+                budget: { executions: 0, calls: 0, running: false, readState: 'required' },
+                checks: [],
+              },
+            }
+          : {}),
       };
       scopes.set(child, childScope);
       try {
         const execute = async () => {
+          const workerBindings = role === 'specialist' ? await this.bindings(child, childScope) : [];
+          const codeOnlySpecialist =
+            workerBindings.length > 0 && workerBindings.every((worker) => read(worker, 'toolExecutionMode') === 'code');
           const originalSettings = asRecord(read(employee, 'skillSettings'));
           const originalTools = Array.isArray(originalSettings.tools) ? originalSettings.tools : [];
           const autoApprove = await sessionAutoApprovalEnabled(child, scope.rootSessionId);
-          const tools = await this.allowedTools(child, sessionId, role, originalTools, harness, autoApprove);
+          const tools = codeSelection
+            ? [CODE_TOOL]
+            : await this.allowedTools(child, sessionId, role, originalTools, harness, autoApprove);
           if (
             (role === 'specialist' &&
               (!tools.includes(HIERARCHY_LIST_TOOL) || !tools.includes(HIERARCHY_DISPATCH_TOOL))) ||
@@ -830,7 +1051,15 @@ export class HierarchicalAgentRuntime {
             from: 'main-agent',
           });
           agent.allowedToolNames = new Set(tools);
-          if (autoApprove) agent.autoApprovedToolNames = new Set(tools);
+          if (autoApprove || codeSelection) agent.autoApprovedToolNames = new Set(tools);
+          if (codeSelection) {
+            agent.codeInstructions = codeCatalog(codeSelection);
+            agent.firstTool = CODE_TOOL;
+            agent.retryRead = () => childScope.codeMode?.budget.readState === 'retry';
+          } else if (codeOnlySpecialist) {
+            agent.codeInstructions = 'Delegate the requested read to the managed worker and relay its verified result.';
+            agent.firstTool = HIERARCHY_DISPATCH_TOOL;
+          }
           agent.recursionLimit = harness.limits.recursionLimit ?? 200;
           agent.signal = controller.signal;
           agent.guardTool = async (name, toolCallId) => this.authorizeTool(child, childScope, name, toolCallId);
@@ -885,6 +1114,7 @@ export class HierarchicalAgentRuntime {
             throw new Error('The delegation policy changed while the request was running.');
           }
           if (role === 'worker') {
+            for (const check of childScope.codeMode?.checks ?? []) await check();
             const toolRepo = ctx.db.getRepository('aiToolMessages');
             const filter = { sessionId, status: 'success', invokeStatus: { $in: ['done', 'confirmed'] } };
             const [calls, count] = await Promise.all([
@@ -905,6 +1135,7 @@ export class HierarchicalAgentRuntime {
                 parentSessionId: scope.sessionId,
                 profileTag,
                 profileVersionId: profile.id,
+                ...(codeSelection ? { codePath: codeSelection.path } : {}),
                 model,
               });
             }
@@ -913,6 +1144,21 @@ export class HierarchicalAgentRuntime {
           const evidenceOmitted =
             childScope.evidenceOmitted + Math.max(0, childScope.evidence.length - evidenceRefs.length);
           const evidence = await this.readEvidence(ctx, scope.rootSessionId, evidenceRefs, scope.approvedToolCalls);
+          if (
+            (codeSelection || codeOnlySpecialist) &&
+            !evidence.items.some((item) => {
+              const calls = asRecord(item).calls;
+              return Array.isArray(calls) && calls.length > 0;
+            })
+          ) {
+            const error = new Error(
+              ctx.t('The read delegation completed without verified tool evidence.', {
+                ns: 'plugin-agent-orchestrator',
+              }),
+            );
+            error.name = 'CodeModeEvidenceError';
+            throw error;
+          }
           if (controller.signal.aborted) throw abortError();
           await journal.complete(
             key,
@@ -961,7 +1207,11 @@ export class HierarchicalAgentRuntime {
     } catch (error) {
       await journal.markUncertain(key, token).catch(() => undefined);
       if (invocationSignal?.aborted) await journal.invalidateCompleted(key);
-      await trace.finish(spanId, scope.signal?.aborted ? 'canceled' : 'error', startedAt);
+      await trace.finish(spanId, scope.signal?.aborted ? 'canceled' : 'error', startedAt, {
+        ...(error instanceof Error && error.name === 'CodeModeEvidenceError'
+          ? { error: 'CODE_MODE_READ_EVIDENCE_REQUIRED' }
+          : {}),
+      });
       throw error;
     }
   }
@@ -1015,6 +1265,30 @@ export class HierarchicalAgentRuntime {
 export function createHierarchicalAgentTools(plugin: Plugin) {
   const service = new HierarchicalAgentRuntime(plugin);
   return [
+    {
+      scope: 'CUSTOM' as const,
+      execution: 'backend' as const,
+      defaultPermission: 'ALLOW' as const,
+      introduction: { title: '{{t("Code Mode — read data", { ns: "plugin-agent-orchestrator" })}}' },
+      definition: {
+        name: CODE_TOOL,
+        description:
+          'Execute a JavaScript function body using the read-only tools SDK in the worker instructions. Await calls and explicitly return a compact JSON value. Results are decoded objects, not native tool envelopes.',
+        schema: z.object({ code: z.string().min(1).max(32768) }).strict(),
+      },
+      invoke: async (ctx: Context, input: { code: string }, runtime: { toolCallId: string }) => {
+        try {
+          return await service.executeCode(ctx, input.code, runtime.toolCallId);
+        } catch (error) {
+          const failure = codeError(error);
+          throw new Error(
+            `${failure.code}: ${ctx.t(failure.message, {
+              ns: 'plugin-agent-orchestrator',
+            })}`,
+          );
+        }
+      },
+    },
     {
       scope: 'CUSTOM' as const,
       execution: 'backend' as const,

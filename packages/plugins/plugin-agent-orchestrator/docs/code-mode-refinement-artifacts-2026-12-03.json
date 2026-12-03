@@ -1,0 +1,18 @@
+{
+  "archives": [
+    {
+      "path": "packages/plugins/plugin-agent-orchestrator/plugin-agent-orchestrator-1.5.0.tgz",
+      "sha256": "32bb38d00f6674d246e2d2d666f78254ce7c2b6113a54874eb8cd30d0712cd26",
+      "bytes": 1880167
+    },
+    {
+      "path": "packages/plugins/plugin-ai-sandbox/plugin-ai-sandbox-0.5.0.tgz",
+      "sha256": "c28e00c57e95fa9c65580e56d92e128039d008bfcc3b237b3986a55e06aa5f7e",
+      "bytes": 1246372
+    }
+  ],
+  "runtimeImage": "nocobase-ai-sandbox-runtime:0.5.0",
+  "runtimeImageId": "sha256:a408119d46a5a6c3cc6608d806a5dfc1496fa29a009df739c5ef954a4d62ebf6",
+  "runnerImage": "nocobase-ai-sandbox-runner:0.5.0",
+  "runnerImageId": "sha256:42c766e3da67f64c626ad353457b3575ece028a8f94ea8ef924d99e985390ca0"
+}

@@ -1,0 +1,55 @@
+{
+  "checkedAt": "2026-12-03T19:32:33.784Z",
+  "nodes": [
+    {
+      "node": "app1",
+      "startedAt": "2026-12-03T19:18:33.67656124Z",
+      "health": "healthy",
+      "endpoints": [
+        {
+          "endpoint": "clusterManagerHealth:readiness",
+          "status": 200
+        },
+        {
+          "endpoint": "clusterManagerHealth:liveness",
+          "status": 200
+        },
+        {
+          "endpoint": "app:getInfo",
+          "status": 200
+        }
+      ]
+    },
+    {
+      "node": "app2",
+      "startedAt": "2026-12-03T19:19:20.211212435Z",
+      "health": "healthy",
+      "endpoints": [
+        {
+          "endpoint": "clusterManagerHealth:readiness",
+          "status": 200
+        },
+        {
+          "endpoint": "clusterManagerHealth:liveness",
+          "status": 200
+        },
+        {
+          "endpoint": "app:getInfo",
+          "status": 200
+        }
+      ]
+    }
+  ],
+  "sandbox": [
+    {
+      "name": "/nocobase-ai-sandbox-runner-1",
+      "image": "nocobase-ai-sandbox-runner:0.5.0",
+      "health": "healthy"
+    },
+    {
+      "name": "/nocobase-ai-sandbox-engine-1",
+      "image": "docker:28.5.2-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac",
+      "health": "healthy"
+    }
+  ]
+}

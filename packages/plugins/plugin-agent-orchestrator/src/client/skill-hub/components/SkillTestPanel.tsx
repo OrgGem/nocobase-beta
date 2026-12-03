@@ -9,8 +9,7 @@
 
 import React, { useState } from 'react';
 import { Modal, Input, Button, Alert, Typography, Space, Spin } from 'antd';
-import { Upload } from '@nocobase/client';
-const ReadPrettyUpload = Upload.ReadPretty || (() => null);
+import { FileLinkList } from '../../../client-v2/skill-hub/components/FileLinkList';
 import { useApp } from '@nocobase/client-v2';
 import { useT } from '../locale';
 import { parseJsonText } from '../utils/jsonFields';
@@ -128,18 +127,7 @@ export const SkillTestPanel: React.FC<SkillTestPanelProps> = ({ skill, onClose }
               <div>
                 <Typography.Text strong>{t('Output Files')}:</Typography.Text>
                 <div style={{ marginTop: 8 }}>
-                  <ReadPrettyUpload
-                    value={result.files.map((f: any, i: number) => ({
-                      id: `test-${f.name}-${i}`,
-                      title: f.name,
-                      filename: f.name,
-                      extname: f.name.includes('.') ? `.${f.name.split('.').pop()}` : '',
-                      url: f.downloadUrl,
-                      status: 'done',
-                    }))}
-                    multiple={true}
-                    showFileName={true}
-                  />
+                  <FileLinkList execId={result.execId} files={result.files} />
                 </div>
               </div>
             )}

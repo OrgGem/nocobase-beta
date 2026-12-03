@@ -127,12 +127,7 @@ export const SkillTestPanel: React.FC<SkillTestPanelProps> = ({ skill, onClose }
               <div>
                 <Typography.Text strong>{t('Output Files')}:</Typography.Text>
                 <div style={{ marginTop: 8 }}>
-                  <FileLinkList
-                    files={result.files.map((f: any) => ({
-                      name: f.name,
-                      url: f.downloadUrl,
-                    }))}
-                  />
+                  <FileLinkList execId={result.execId} files={result.files} />
                 </div>
               </div>
             )}

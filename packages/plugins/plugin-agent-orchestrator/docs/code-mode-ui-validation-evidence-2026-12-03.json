@@ -1,0 +1,1573 @@
+{
+  "date": "2026-12-03",
+  "installed": [
+    {
+      "node": "app1",
+      "plugins": [
+        {
+          "name": "plugin-agent-orchestrator",
+          "version": "1.5.0"
+        },
+        {
+          "name": "plugin-ai-sandbox",
+          "version": "0.5.0"
+        }
+      ]
+    },
+    {
+      "node": "app2",
+      "plugins": [
+        {
+          "name": "plugin-agent-orchestrator",
+          "version": "1.5.0"
+        },
+        {
+          "name": "plugin-ai-sandbox",
+          "version": "0.5.0"
+        }
+      ]
+    }
+  ],
+  "cancel": {
+    "at": "2026-12-03T15:03:39.451Z",
+    "sessions": ["6b55d197-9576-4743-8ce9-97a13241d061"],
+    "traces": [
+      {
+        "sessionId": "6b55d197-9576-4743-8ce9-97a13241d061",
+        "status": 200,
+        "trace": {
+          "items": [],
+          "limit": 100
+        }
+      }
+    ]
+  },
+  "uiAndApi": {
+    "verifiedAt": "2026-12-03T15:16:44.552Z",
+    "sessionId": "6b55d197-9576-4743-8ce9-97a13241d061",
+    "execution": {
+      "createdAt": "2026-12-03T15:10:13.561Z",
+      "updatedAt": "2026-12-03T15:10:15.852Z",
+      "startedAt": "2026-12-03T15:10:13.561Z",
+      "deadlineAt": "2026-12-03T15:10:43.560Z",
+      "endedAt": "2026-12-03T15:10:15.848Z",
+      "id": "31b17158-775d-41ad-b089-4f047c4734b2",
+      "ownerId": 1,
+      "rootSessionId": "6b55d197-9576-4743-8ce9-97a13241d061",
+      "sessionId": "079149e8-bb3a-4cb7-8cb6-b525ecc944a9",
+      "toolCallId": "call_1b94542d49e447e095bc6210",
+      "path": ["cm_ui_root_20261203", "cm_ui_specialist_20261203", "cm_ui_worker_20261203"],
+      "digest": "8e4c8aa087785f162361d697df3703f37e212c9621d0c4eb6f6c9db1f4e2edf8",
+      "generation": "7e1d19ba-b00f-40ce-85d8-3c8a0a06130f",
+      "codeDigest": "06d9e5e569c470d3fe4fb2805feafda19720c6c134802aec6ab93f86c6a4eb96",
+      "status": "success",
+      "durationMs": 2288,
+      "calls": [
+        {
+          "createdAt": "2026-12-03T15:10:14.225Z",
+          "updatedAt": "2026-12-03T15:10:15.140Z",
+          "startedAt": "2026-12-03T15:10:14.223Z",
+          "endedAt": "2026-12-03T15:10:15.133Z",
+          "id": "62daa853-a62f-46e3-8471-53b76b276274",
+          "executionId": "31b17158-775d-41ad-b089-4f047c4734b2",
+          "guestCallId": "call_1",
+          "toolName": "dataSourceQuery",
+          "status": "success",
+          "argsDigest": "3e42dda2338215dd25223a17f9e65015e13b53d053ee537f654c0fa966bcaa08",
+          "authority": "c28b7b09094461a0cceb32dae0ac7d63805167d8c008591517b31f9cde15fc75",
+          "permission": "ASK",
+          "approvalSource": "code-mode-grant",
+          "generation": "7e1d19ba-b00f-40ce-85d8-3c8a0a06130f",
+          "durationMs": 910,
+          "resultBytes": 147,
+          "resultDigest": "7bbb155d72ad5f97d99fff53e5203569f6277c51a4eaacfeec6f0747b2301afc",
+          "errorCode": null
+        },
+        {
+          "createdAt": "2026-12-03T15:10:14.227Z",
+          "updatedAt": "2026-12-03T15:10:15.116Z",
+          "startedAt": "2026-12-03T15:10:14.224Z",
+          "endedAt": "2026-12-03T15:10:15.103Z",
+          "id": "6a971421-a002-464f-98c8-b805b6dc7463",
+          "executionId": "31b17158-775d-41ad-b089-4f047c4734b2",
+          "guestCallId": "call_2",
+          "toolName": "dataSourceQuery",
+          "status": "success",
+          "argsDigest": "d684761b88ac99e1baeb035052836535ccb304a0d3c109ed731c7ed178caada4",
+          "authority": "c28b7b09094461a0cceb32dae0ac7d63805167d8c008591517b31f9cde15fc75",
+          "permission": "ASK",
+          "approvalSource": "code-mode-grant",
+          "generation": "7e1d19ba-b00f-40ce-85d8-3c8a0a06130f",
+          "durationMs": 879,
+          "resultBytes": 148,
+          "resultDigest": "4c52cbaf332bbafa64479704b742445c7910b61b8e0aa158ab96170170e1c167",
+          "errorCode": null
+        }
+      ],
+      "resultBytes": 295,
+      "resultDigest": "1fa01248f2ec5d0ef0c84174f78e87e730d9af232317e19e1b4781b566f00d58",
+      "logDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "errorCode": null
+    },
+    "spans": [
+      {
+        "createdAt": "2026-12-03T15:04:29.160Z",
+        "updatedAt": "2026-12-03T15:06:15.511Z",
+        "nativeActivityAt": null,
+        "usageOccurredAt": null,
+        "startedAt": "2026-12-03T15:04:29.160Z",
+        "endedAt": "2026-12-03T15:06:15.508Z",
+        "id": 268,
+        "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+        "agentLoopRunId": null,
+        "agentLoopStepId": null,
+        "patternId": null,
+        "role": null,
+        "harnessProfileTag": null,
+        "harnessProfileVersion": null,
+        "policyDecision": {},
+        "approvalId": null,
+        "parentSpanId": null,
+        "depth": 1,
+        "source": "hierarchy",
+        "nativeIdentity": null,
+        "usageIdentity": null,
+        "usageSessionId": "504cb6c7-9b37-41c8-a2cf-ded2dc13e9cc",
+        "usageMessageId": null,
+        "model": null,
+        "provider": null,
+        "llmService": null,
+        "usageSource": null,
+        "usageOrigin": null,
+        "pricingStatus": null,
+        "priceSource": null,
+        "priceCurrency": null,
+        "priceVersion": null,
+        "priceInputPer1k": null,
+        "priceOutputPer1k": null,
+        "priceCachedInputPer1k": null,
+        "parentSessionId": "6b55d197-9576-4743-8ce9-97a13241d061",
+        "subSessionId": "831fd796-76cc-46a4-9de3-e36f6964f9c6",
+        "toolCallId": "call_4388f08ff45440cdb360c236",
+        "type": "sub_agent",
+        "status": "success",
+        "leaderUsername": "cm_ui_root_20261203",
+        "employeeUsername": "cm_ui_specialist_20261203",
+        "toolName": "orchestrator_delegate_task",
+        "title": null,
+        "input": {},
+        "output": null,
+        "error": null,
+        "durationMs": 106349,
+        "inputTokens": null,
+        "outputTokens": null,
+        "totalTokens": null,
+        "cost": null,
+        "cachedTokens": null,
+        "reasoningTokens": null,
+        "orchestratorLogId": null,
+        "skillExecutionId": null,
+        "metadata": {
+          "model": {
+            "llmService": "v_71x2jh8qm46",
+            "model": "codex-minipod"
+          },
+          "provider": "openai-completions",
+          "fallback": false,
+          "profileTag": "cm_ui_specialist_policy_20261203",
+          "profileVersion": 1
+        },
+        "userId": 1,
+        "departmentId": null,
+        "departmentAttribution": null
+      },
+      {
+        "createdAt": "2026-12-03T15:07:48.425Z",
+        "updatedAt": "2026-12-03T15:10:23.467Z",
+        "nativeActivityAt": null,
+        "usageOccurredAt": null,
+        "startedAt": "2026-12-03T15:07:48.425Z",
+        "endedAt": "2026-12-03T15:10:23.465Z",
+        "id": 272,
+        "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+        "agentLoopRunId": null,
+        "agentLoopStepId": null,
+        "patternId": null,
+        "role": null,
+        "harnessProfileTag": null,
+        "harnessProfileVersion": null,
+        "policyDecision": {},
+        "approvalId": null,
+        "parentSpanId": null,
+        "depth": 1,
+        "source": "hierarchy",
+        "nativeIdentity": null,
+        "usageIdentity": null,
+        "usageSessionId": "ea94c734-4b9a-4b69-8154-a1e0fad9df80",
+        "usageMessageId": null,
+        "model": null,
+        "provider": null,
+        "llmService": null,
+        "usageSource": null,
+        "usageOrigin": null,
+        "pricingStatus": null,
+        "priceSource": null,
+        "priceCurrency": null,
+        "priceVersion": null,
+        "priceInputPer1k": null,
+        "priceOutputPer1k": null,
+        "priceCachedInputPer1k": null,
+        "parentSessionId": "6b55d197-9576-4743-8ce9-97a13241d061",
+        "subSessionId": "435cdd34-194a-4657-837a-1fca4e2732bf",
+        "toolCallId": "call_8da9281470d546a080efb8d5",
+        "type": "sub_agent",
+        "status": "success",
+        "leaderUsername": "cm_ui_root_20261203",
+        "employeeUsername": "cm_ui_specialist_20261203",
+        "toolName": "orchestrator_delegate_task",
+        "title": null,
+        "input": {},
+        "output": null,
+        "error": null,
+        "durationMs": 155040,
+        "inputTokens": null,
+        "outputTokens": null,
+        "totalTokens": null,
+        "cost": null,
+        "cachedTokens": null,
+        "reasoningTokens": null,
+        "orchestratorLogId": null,
+        "skillExecutionId": null,
+        "metadata": {
+          "model": {
+            "llmService": "v_71x2jh8qm46",
+            "model": "codex-minipod"
+          },
+          "provider": "openai-completions",
+          "fallback": false,
+          "profileTag": "cm_ui_specialist_policy_20261203",
+          "profileVersion": 1
+        },
+        "userId": 1,
+        "departmentId": null,
+        "departmentAttribution": null
+      },
+      {
+        "createdAt": "2026-12-03T15:08:03.669Z",
+        "updatedAt": "2026-12-03T15:10:19.655Z",
+        "nativeActivityAt": null,
+        "usageOccurredAt": null,
+        "startedAt": "2026-12-03T15:08:03.669Z",
+        "endedAt": "2026-12-03T15:10:19.651Z",
+        "id": 274,
+        "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+        "agentLoopRunId": null,
+        "agentLoopStepId": null,
+        "patternId": null,
+        "role": null,
+        "harnessProfileTag": null,
+        "harnessProfileVersion": null,
+        "policyDecision": {},
+        "approvalId": null,
+        "parentSpanId": "272",
+        "depth": 2,
+        "source": "hierarchy",
+        "nativeIdentity": null,
+        "usageIdentity": null,
+        "usageSessionId": "bb182786-59da-46ad-af82-693d783ca1ee",
+        "usageMessageId": null,
+        "model": null,
+        "provider": null,
+        "llmService": null,
+        "usageSource": null,
+        "usageOrigin": null,
+        "pricingStatus": null,
+        "priceSource": null,
+        "priceCurrency": null,
+        "priceVersion": null,
+        "priceInputPer1k": null,
+        "priceOutputPer1k": null,
+        "priceCachedInputPer1k": null,
+        "parentSessionId": "435cdd34-194a-4657-837a-1fca4e2732bf",
+        "subSessionId": "079149e8-bb3a-4cb7-8cb6-b525ecc944a9",
+        "toolCallId": "call_3ec4712a90d849499c5c3fff",
+        "type": "sub_agent",
+        "status": "success",
+        "leaderUsername": "cm_ui_specialist_20261203",
+        "employeeUsername": "cm_ui_worker_20261203",
+        "toolName": "orchestrator_delegate_task",
+        "title": null,
+        "input": {},
+        "output": null,
+        "error": null,
+        "durationMs": 135982,
+        "inputTokens": null,
+        "outputTokens": null,
+        "totalTokens": null,
+        "cost": null,
+        "cachedTokens": null,
+        "reasoningTokens": null,
+        "orchestratorLogId": null,
+        "skillExecutionId": null,
+        "metadata": {
+          "model": {
+            "llmService": "v_71x2jh8qm46",
+            "model": "codex-minipod"
+          },
+          "provider": "openai-completions",
+          "fallback": false,
+          "profileTag": "cm_ui_worker_policy_20261203",
+          "profileVersion": 1
+        },
+        "userId": 1,
+        "departmentId": null,
+        "departmentAttribution": null
+      },
+      {
+        "createdAt": "2026-12-03T15:10:13.566Z",
+        "updatedAt": "2026-12-03T15:10:15.993Z",
+        "nativeActivityAt": null,
+        "usageOccurredAt": null,
+        "startedAt": "2026-12-03T15:10:13.566Z",
+        "endedAt": "2026-12-03T15:10:15.991Z",
+        "id": 276,
+        "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+        "agentLoopRunId": null,
+        "agentLoopStepId": null,
+        "patternId": null,
+        "role": null,
+        "harnessProfileTag": null,
+        "harnessProfileVersion": null,
+        "policyDecision": {},
+        "approvalId": null,
+        "parentSpanId": "274",
+        "depth": 0,
+        "source": "code-mode",
+        "nativeIdentity": null,
+        "usageIdentity": null,
+        "usageSessionId": "f9b6143c-4349-412e-8599-7beae83ccfb4",
+        "usageMessageId": null,
+        "model": null,
+        "provider": null,
+        "llmService": null,
+        "usageSource": null,
+        "usageOrigin": null,
+        "pricingStatus": null,
+        "priceSource": null,
+        "priceCurrency": null,
+        "priceVersion": null,
+        "priceInputPer1k": null,
+        "priceOutputPer1k": null,
+        "priceCachedInputPer1k": null,
+        "parentSessionId": "bc5923be-b3a3-4405-9dc8-9e4fd472e2d7",
+        "subSessionId": "079149e8-bb3a-4cb7-8cb6-b525ecc944a9",
+        "toolCallId": "call_1b94542d49e447e095bc6210",
+        "type": "tool",
+        "status": "success",
+        "leaderUsername": null,
+        "employeeUsername": null,
+        "toolName": "orchestrator_code",
+        "title": null,
+        "input": {},
+        "output": null,
+        "error": null,
+        "durationMs": 2431,
+        "inputTokens": null,
+        "outputTokens": null,
+        "totalTokens": null,
+        "cost": null,
+        "cachedTokens": null,
+        "reasoningTokens": null,
+        "orchestratorLogId": null,
+        "skillExecutionId": null,
+        "metadata": {
+          "executionId": "31b17158-775d-41ad-b089-4f047c4734b2",
+          "digest": "8e4c8aa087785f162361d697df3703f37e212c9621d0c4eb6f6c9db1f4e2edf8",
+          "generation": "7e1d19ba-b00f-40ce-85d8-3c8a0a06130f",
+          "calls": 2,
+          "resultBytes": 295,
+          "callSummary": {
+            "total": 2,
+            "succeeded": 2,
+            "failed": 0,
+            "failures": []
+          },
+          "timings": {
+            "firstCallMs": 663,
+            "runnerRoundTripMs": 1791,
+            "containerCreateMs": 104.64750299998559,
+            "containerRunMs": 1635.1510799999814,
+            "containerCleanupMs": 38.87776100006886
+          }
+        },
+        "userId": 1,
+        "departmentId": null,
+        "departmentAttribution": null
+      },
+      {
+        "createdAt": "2026-12-03T15:10:14.231Z",
+        "updatedAt": "2026-12-03T15:10:15.371Z",
+        "nativeActivityAt": null,
+        "usageOccurredAt": null,
+        "startedAt": "2026-12-03T15:10:14.231Z",
+        "endedAt": "2026-12-03T15:10:15.365Z",
+        "id": 277,
+        "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+        "agentLoopRunId": null,
+        "agentLoopStepId": null,
+        "patternId": null,
+        "role": null,
+        "harnessProfileTag": null,
+        "harnessProfileVersion": null,
+        "policyDecision": {},
+        "approvalId": null,
+        "parentSpanId": "276",
+        "depth": 0,
+        "source": "code-mode",
+        "nativeIdentity": null,
+        "usageIdentity": null,
+        "usageSessionId": "dfcd96fa-6d14-454b-a34e-475ef448b1cb",
+        "usageMessageId": null,
+        "model": null,
+        "provider": null,
+        "llmService": null,
+        "usageSource": null,
+        "usageOrigin": null,
+        "pricingStatus": null,
+        "priceSource": null,
+        "priceCurrency": null,
+        "priceVersion": null,
+        "priceInputPer1k": null,
+        "priceOutputPer1k": null,
+        "priceCachedInputPer1k": null,
+        "parentSessionId": "746c33d9-31a9-4e43-a7d4-9cc53223be4c",
+        "subSessionId": "079149e8-bb3a-4cb7-8cb6-b525ecc944a9",
+        "toolCallId": null,
+        "type": "tool",
+        "status": "success",
+        "leaderUsername": null,
+        "employeeUsername": null,
+        "toolName": "dataSourceQuery",
+        "title": null,
+        "input": {},
+        "output": null,
+        "error": null,
+        "durationMs": 1142,
+        "inputTokens": null,
+        "outputTokens": null,
+        "totalTokens": null,
+        "cost": null,
+        "cachedTokens": null,
+        "reasoningTokens": null,
+        "orchestratorLogId": null,
+        "skillExecutionId": null,
+        "metadata": {
+          "executionId": "31b17158-775d-41ad-b089-4f047c4734b2",
+          "callId": "62daa853-a62f-46e3-8471-53b76b276274",
+          "generation": "7e1d19ba-b00f-40ce-85d8-3c8a0a06130f",
+          "permission": "ASK",
+          "approvalSource": "code-mode-grant",
+          "resultBytes": 147,
+          "resultDigest": "7bbb155d72ad5f97d99fff53e5203569f6277c51a4eaacfeec6f0747b2301afc"
+        },
+        "userId": 1,
+        "departmentId": null,
+        "departmentAttribution": null
+      },
+      {
+        "createdAt": "2026-12-03T15:10:14.233Z",
+        "updatedAt": "2026-12-03T15:10:15.370Z",
+        "nativeActivityAt": null,
+        "usageOccurredAt": null,
+        "startedAt": "2026-12-03T15:10:14.233Z",
+        "endedAt": "2026-12-03T15:10:15.366Z",
+        "id": 278,
+        "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+        "agentLoopRunId": null,
+        "agentLoopStepId": null,
+        "patternId": null,
+        "role": null,
+        "harnessProfileTag": null,
+        "harnessProfileVersion": null,
+        "policyDecision": {},
+        "approvalId": null,
+        "parentSpanId": "276",
+        "depth": 0,
+        "source": "code-mode",
+        "nativeIdentity": null,
+        "usageIdentity": null,
+        "usageSessionId": "0fdfa2c3-0add-410b-8a4c-74d6eca055fc",
+        "usageMessageId": null,
+        "model": null,
+        "provider": null,
+        "llmService": null,
+        "usageSource": null,
+        "usageOrigin": null,
+        "pricingStatus": null,
+        "priceSource": null,
+        "priceCurrency": null,
+        "priceVersion": null,
+        "priceInputPer1k": null,
+        "priceOutputPer1k": null,
+        "priceCachedInputPer1k": null,
+        "parentSessionId": "63d32026-83c3-471f-bd23-d736da6304d6",
+        "subSessionId": "079149e8-bb3a-4cb7-8cb6-b525ecc944a9",
+        "toolCallId": null,
+        "type": "tool",
+        "status": "success",
+        "leaderUsername": null,
+        "employeeUsername": null,
+        "toolName": "dataSourceQuery",
+        "title": null,
+        "input": {},
+        "output": null,
+        "error": null,
+        "durationMs": 1142,
+        "inputTokens": null,
+        "outputTokens": null,
+        "totalTokens": null,
+        "cost": null,
+        "cachedTokens": null,
+        "reasoningTokens": null,
+        "orchestratorLogId": null,
+        "skillExecutionId": null,
+        "metadata": {
+          "executionId": "31b17158-775d-41ad-b089-4f047c4734b2",
+          "callId": "6a971421-a002-464f-98c8-b805b6dc7463",
+          "generation": "7e1d19ba-b00f-40ce-85d8-3c8a0a06130f",
+          "permission": "ASK",
+          "approvalSource": "code-mode-grant",
+          "resultBytes": 148,
+          "resultDigest": "4c52cbaf332bbafa64479704b742445c7910b61b8e0aa158ab96170170e1c167"
+        },
+        "userId": 1,
+        "departmentId": null,
+        "departmentAttribution": null
+      },
+      {
+        "createdAt": "2026-12-03T15:13:31.811Z",
+        "updatedAt": "2026-12-03T15:15:19.389Z",
+        "nativeActivityAt": null,
+        "usageOccurredAt": null,
+        "startedAt": "2026-12-03T15:13:31.811Z",
+        "endedAt": "2026-12-03T15:15:19.385Z",
+        "id": 283,
+        "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+        "agentLoopRunId": null,
+        "agentLoopStepId": null,
+        "patternId": null,
+        "role": null,
+        "harnessProfileTag": null,
+        "harnessProfileVersion": null,
+        "policyDecision": {},
+        "approvalId": null,
+        "parentSpanId": null,
+        "depth": 1,
+        "source": "hierarchy",
+        "nativeIdentity": null,
+        "usageIdentity": null,
+        "usageSessionId": "48ad3619-fe4e-42df-bdb0-8d94d59dd3ea",
+        "usageMessageId": null,
+        "model": null,
+        "provider": null,
+        "llmService": null,
+        "usageSource": null,
+        "usageOrigin": null,
+        "pricingStatus": null,
+        "priceSource": null,
+        "priceCurrency": null,
+        "priceVersion": null,
+        "priceInputPer1k": null,
+        "priceOutputPer1k": null,
+        "priceCachedInputPer1k": null,
+        "parentSessionId": "6b55d197-9576-4743-8ce9-97a13241d061",
+        "subSessionId": "77f407ac-5581-42bb-9adf-cdbd55536860",
+        "toolCallId": "call_c943a82fb24849e28167146b",
+        "type": "sub_agent",
+        "status": "success",
+        "leaderUsername": "cm_ui_root_20261203",
+        "employeeUsername": "cm_ui_specialist_20261203",
+        "toolName": "orchestrator_delegate_task",
+        "title": null,
+        "input": {},
+        "output": null,
+        "error": null,
+        "durationMs": 107574,
+        "inputTokens": null,
+        "outputTokens": null,
+        "totalTokens": null,
+        "cost": null,
+        "cachedTokens": null,
+        "reasoningTokens": null,
+        "orchestratorLogId": null,
+        "skillExecutionId": null,
+        "metadata": {
+          "model": {
+            "llmService": "v_71x2jh8qm46",
+            "model": "codex-minipod"
+          },
+          "provider": "openai-completions",
+          "fallback": false,
+          "profileTag": "cm_ui_specialist_policy_20261203",
+          "profileVersion": 1
+        },
+        "userId": 1,
+        "departmentId": null,
+        "departmentAttribution": null
+      }
+    ],
+    "messages": [
+      {
+        "role": "cm_ui_root_20261203",
+        "at": "2026-12-03T15:15:30.546Z",
+        "content": "I can’t provide a computed result: the specialist returned a promise to delegate, with no worker read or result in its evidence."
+      },
+      {
+        "role": "cm_ui_root_20261203",
+        "at": "2026-12-03T15:13:31.570Z",
+        "content": "I’ll run the requested delegation chain for a fresh read and return only its computed summary.",
+        "tools": [
+          {
+            "name": "orchestrator_delegate_task",
+            "status": "success",
+            "content": {
+              "role": "specialist",
+              "model": {
+                "model": "codex-minipod",
+                "llmService": "v_71x2jh8qm46"
+              },
+              "answer": "I’ll route the request through the specified delegation chain and return only the computed summary.",
+              "evidence": {
+                "items": [],
+                "omitted": 0
+              },
+              "username": "cm_ui_specialist_20261203",
+              "sessionId": "77f407ac-5581-42bb-9adf-cdbd55536860"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "at": "2026-12-03T15:13:08.013Z",
+        "content": "Run a NEW read, do not reuse old data: root call orchestrator_delegate_task(cm_ui_specialist_20261203); specialist call orchestrator_delegate_task(cm_ui_worker_20261203); worker call orchestrator_code. Read main.cm_ui_rows_20261203, two concurrent pages offsets 0 and 3, limit 3, fields id,amount, sort id. Compute from page.rows and return ONLY {total: numeric sum, rowCount: numeric count}; NEVER return the rows array. All agents relay that computed JSON. No writes or other collections."
+      },
+      {
+        "role": "cm_ui_root_20261203",
+        "at": "2026-12-03T15:10:30.418Z",
+        "content": "{\"total\":210,\"rows\":[{\"id\":1,\"amount\":10},{\"id\":2,\"amount\":20},{\"id\":3,\"amount\":30},{\"id\":4,\"amount\":40},{\"id\":5,\"amount\":50},{\"id\":6,\"amount\":60}]}"
+      },
+      {
+        "role": "cm_ui_root_20261203",
+        "at": "2026-12-03T15:07:48.131Z",
+        "content": "I’ll forward the latest task exactly as requested to the designated specialist, then relay the delegation result.",
+        "tools": [
+          {
+            "name": "orchestrator_delegate_task",
+            "status": "success",
+            "content": {
+              "role": "specialist",
+              "model": {
+                "model": "codex-minipod",
+                "llmService": "v_71x2jh8qm46"
+              },
+              "answer": "{\"total\":210,\"rows\":[{\"id\":1,\"amount\":10},{\"id\":2,\"amount\":20},{\"id\":3,\"amount\":30},{\"id\":4,\"amount\":40},{\"id\":5,\"amount\":50},{\"id\":6,\"amount\":60}]}",
+              "evidence": {
+                "items": [
+                  {
+                    "calls": [
+                      {
+                        "callId": "62daa853-a62f-46e3-8471-53b76b276274",
+                        "toolName": "dataSourceQuery",
+                        "resultDigest": "7bbb155d72ad5f97d99fff53e5203569f6277c51a4eaacfeec6f0747b2301afc"
+                      },
+                      {
+                        "callId": "6a971421-a002-464f-98c8-b805b6dc7463",
+                        "toolName": "dataSourceQuery",
+                        "resultDigest": "4c52cbaf332bbafa64479704b742445c7910b61b8e0aa158ab96170170e1c167"
+                      }
+                    ],
+                    "sessionId": "079149e8-bb3a-4cb7-8cb6-b525ecc944a9",
+                    "toolCallId": "call_1b94542d49e447e095bc6210",
+                    "executionId": "31b17158-775d-41ad-b089-4f047c4734b2"
+                  }
+                ],
+                "omitted": 0
+              },
+              "username": "cm_ui_specialist_20261203",
+              "sessionId": "435cdd34-194a-4657-837a-1fca4e2732bf"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "at": "2026-12-03T15:07:25.495Z",
+        "content": "Actually execute the task, do not just promise delegation. Root must call orchestrator_delegate_task for cm_ui_specialist_20261203; specialist must call orchestrator_delegate_task for cm_ui_worker_20261203. Worker must call orchestrator_code and read two independent pages concurrently using Promise.all from main.cm_ui_rows_20261203: offsets 0 and 3, limit 3, fields id and amount, sort id, no filter/appends. Use SDK v2 decoded page.rows. Sum actual returned amounts inside sandbox and return {total,rows}. Do not hardcode the answer or access other collections. Worker, specialist and root must return the actual compact JSON result as final text."
+      },
+      {
+        "role": "cm_ui_root_20261203",
+        "at": "2026-12-03T15:06:23.801Z",
+        "content": "I’ll pass the request through the required specialist delegation and relay the returned result."
+      },
+      {
+        "role": "cm_ui_root_20261203",
+        "at": "2026-12-03T15:04:29.031Z",
+        "content": "I’ll pass the request to the designated specialist as instructed and relay the result.",
+        "tools": [
+          {
+            "name": "orchestrator_delegate_task",
+            "status": "success",
+            "content": {
+              "role": "specialist",
+              "model": {
+                "model": "codex-minipod",
+                "llmService": "v_71x2jh8qm46"
+              },
+              "answer": "I’ll pass the request through the required specialist delegation and relay the returned result.",
+              "evidence": {
+                "items": [],
+                "omitted": 0
+              },
+              "username": "cm_ui_specialist_20261203",
+              "sessionId": "831fd796-76cc-46a4-9de3-e36f6964f9c6"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "at": "2026-12-03T15:04:01.743Z",
+        "content": "Execute the previous synthetic read now: delegate to specialist then worker; Code Mode, cm_ui_rows_20261203 on main, fields id,amount, offset 0 and 3 with limit 3, sort id. Use Promise.all and page.rows. Return only actual {total,rows}."
+      }
+    ],
+    "answer": {
+      "total": 210,
+      "rows": [
+        {
+          "id": 1,
+          "amount": 10
+        },
+        {
+          "id": 2,
+          "amount": 20
+        },
+        {
+          "id": 3,
+          "amount": 30
+        },
+        {
+          "id": 4,
+          "amount": 40
+        },
+        {
+          "id": 5,
+          "amount": 50
+        },
+        {
+          "id": 6,
+          "amount": 60
+        }
+      ]
+    },
+    "revokeNodes": [
+      {
+        "node": "app1",
+        "enabled": false,
+        "sendStatus": 409
+      },
+      {
+        "node": "app2",
+        "enabled": false,
+        "sendStatus": 409
+      }
+    ],
+    "checks": {
+      "cancelCreatedNoExecution": true,
+      "uiAllowOnce": true,
+      "uiFollowupDidNotAskAgain": true,
+      "uiFollowupAcrossReloadDidNotAskAgain": true,
+      "uiRevokeRequiredConsentAgain": true,
+      "uiTraceShowsWrapperAndTwoCalls": true,
+      "uiRecoveredPersistedAnswerAfterReload": true,
+      "secondUiExecution": false
+    },
+    "limitations": [
+      "UI stream TypeError: network error at 2026-12-03T15:10:08.643Z; persisted answer recovered after reload.",
+      "Two specialist invocations returned a promise to delegate without worker execution.",
+      "Cancel leaves a transient thinking placeholder and canceled notification.",
+      "UI ran as admin; restricted ACL checked separately and by earlier real-LLM deployment tests.",
+      "Successful UI prompt used ambiguous rows key; result contained six permitted synthetic rows rather than numeric row count."
+    ]
+  },
+  "acl": {
+    "at": "2026-12-03T15:13:20.662Z",
+    "nodes": [
+      {
+        "node": "app1",
+        "allowedRows": [
+          {
+            "id": 1,
+            "amount": 10
+          },
+          {
+            "id": 2,
+            "amount": 20
+          },
+          {
+            "id": 3,
+            "amount": 30
+          }
+        ],
+        "deniedStatus": 403,
+        "adminStatus": 200
+      },
+      {
+        "node": "app2",
+        "allowedRows": [
+          {
+            "id": 1,
+            "amount": 10
+          },
+          {
+            "id": 2,
+            "amount": 20
+          },
+          {
+            "id": 3,
+            "amount": 30
+          }
+        ],
+        "deniedStatus": 403,
+        "adminStatus": 200
+      }
+    ],
+    "passed": true
+  },
+  "traceDetail": {
+    "status": 200,
+    "body": {
+      "data": {
+        "data": {
+          "id": 272,
+          "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+          "parentSpanId": null,
+          "type": "sub_agent",
+          "leaderUsername": "cm_ui_root_20261203",
+          "subAgentUsername": "cm_ui_specialist_20261203",
+          "employeeUsername": "cm_ui_specialist_20261203",
+          "toolName": "orchestrator_delegate_task",
+          "task": "",
+          "context": "",
+          "result": null,
+          "status": "success",
+          "depth": 0,
+          "durationMs": 155040,
+          "error": null,
+          "userId": 1,
+          "createdAt": "2026-12-03T15:07:48.425Z",
+          "traceCount": 0,
+          "messageCount": 0,
+          "hasUnifiedTrace": true,
+          "input": {},
+          "output": null,
+          "metadata": {
+            "model": {
+              "llmService": "v_71x2jh8qm46",
+              "model": "codex-minipod"
+            },
+            "provider": "openai-completions",
+            "fallback": false,
+            "profileTag": "cm_ui_specialist_policy_20261203",
+            "profileVersion": 1
+          },
+          "trace": [
+            {
+              "type": "sub_agent",
+              "at": "2026-12-03T15:04:29.160Z",
+              "title": "cm_ui_root_20261203 -> cm_ui_specialist_20261203",
+              "toolName": "orchestrator_delegate_task",
+              "status": "success",
+              "content": "",
+              "spanId": 268,
+              "parentSpanId": null,
+              "skillExecutionId": null
+            },
+            {
+              "type": "sub_agent",
+              "at": "2026-12-03T15:07:48.425Z",
+              "title": "cm_ui_root_20261203 -> cm_ui_specialist_20261203",
+              "toolName": "orchestrator_delegate_task",
+              "status": "success",
+              "content": "",
+              "spanId": 272,
+              "parentSpanId": null,
+              "skillExecutionId": null
+            },
+            {
+              "type": "sub_agent",
+              "at": "2026-12-03T15:08:03.669Z",
+              "title": "cm_ui_specialist_20261203 -> cm_ui_worker_20261203",
+              "toolName": "orchestrator_delegate_task",
+              "status": "success",
+              "content": "",
+              "spanId": 274,
+              "parentSpanId": "272",
+              "skillExecutionId": null
+            },
+            {
+              "type": "tool",
+              "at": "2026-12-03T15:10:13.566Z",
+              "title": "orchestrator_code",
+              "toolName": "orchestrator_code",
+              "args": {},
+              "status": "success",
+              "content": "",
+              "spanId": 276,
+              "parentSpanId": "274",
+              "skillExecutionId": null
+            },
+            {
+              "type": "tool",
+              "at": "2026-12-03T15:10:14.231Z",
+              "title": "dataSourceQuery",
+              "toolName": "dataSourceQuery",
+              "args": {},
+              "status": "success",
+              "content": "",
+              "spanId": 277,
+              "parentSpanId": "276",
+              "skillExecutionId": null
+            },
+            {
+              "type": "tool",
+              "at": "2026-12-03T15:10:14.233Z",
+              "title": "dataSourceQuery",
+              "toolName": "dataSourceQuery",
+              "args": {},
+              "status": "success",
+              "content": "",
+              "spanId": 278,
+              "parentSpanId": "276",
+              "skillExecutionId": null
+            }
+          ],
+          "messages": [],
+          "children": [
+            {
+              "createdAt": "2026-12-03T15:04:29.160Z",
+              "updatedAt": "2026-12-03T15:06:15.511Z",
+              "nativeActivityAt": null,
+              "usageOccurredAt": null,
+              "startedAt": "2026-12-03T15:04:29.160Z",
+              "endedAt": "2026-12-03T15:06:15.508Z",
+              "id": 268,
+              "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+              "agentLoopRunId": null,
+              "agentLoopStepId": null,
+              "patternId": null,
+              "role": null,
+              "harnessProfileTag": null,
+              "harnessProfileVersion": null,
+              "policyDecision": {},
+              "approvalId": null,
+              "parentSpanId": null,
+              "depth": 1,
+              "source": "hierarchy",
+              "nativeIdentity": null,
+              "usageIdentity": null,
+              "usageSessionId": "504cb6c7-9b37-41c8-a2cf-ded2dc13e9cc",
+              "usageMessageId": null,
+              "model": null,
+              "provider": null,
+              "llmService": null,
+              "usageSource": null,
+              "usageOrigin": null,
+              "pricingStatus": null,
+              "priceSource": null,
+              "priceCurrency": null,
+              "priceVersion": null,
+              "priceInputPer1k": null,
+              "priceOutputPer1k": null,
+              "priceCachedInputPer1k": null,
+              "parentSessionId": "6b55d197-9576-4743-8ce9-97a13241d061",
+              "subSessionId": "831fd796-76cc-46a4-9de3-e36f6964f9c6",
+              "toolCallId": "call_4388f08ff45440cdb360c236",
+              "type": "sub_agent",
+              "status": "success",
+              "leaderUsername": "cm_ui_root_20261203",
+              "employeeUsername": "cm_ui_specialist_20261203",
+              "toolName": "orchestrator_delegate_task",
+              "title": null,
+              "input": {},
+              "output": null,
+              "error": null,
+              "durationMs": 106349,
+              "inputTokens": null,
+              "outputTokens": null,
+              "totalTokens": null,
+              "cost": null,
+              "cachedTokens": null,
+              "reasoningTokens": null,
+              "orchestratorLogId": null,
+              "skillExecutionId": null,
+              "metadata": {
+                "model": {
+                  "llmService": "v_71x2jh8qm46",
+                  "model": "codex-minipod"
+                },
+                "provider": "openai-completions",
+                "fallback": false,
+                "profileTag": "cm_ui_specialist_policy_20261203",
+                "profileVersion": 1
+              },
+              "userId": 1,
+              "departmentId": null,
+              "departmentAttribution": null,
+              "children": []
+            },
+            {
+              "createdAt": "2026-12-03T15:07:48.425Z",
+              "updatedAt": "2026-12-03T15:10:23.467Z",
+              "nativeActivityAt": null,
+              "usageOccurredAt": null,
+              "startedAt": "2026-12-03T15:07:48.425Z",
+              "endedAt": "2026-12-03T15:10:23.465Z",
+              "id": 272,
+              "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+              "agentLoopRunId": null,
+              "agentLoopStepId": null,
+              "patternId": null,
+              "role": null,
+              "harnessProfileTag": null,
+              "harnessProfileVersion": null,
+              "policyDecision": {},
+              "approvalId": null,
+              "parentSpanId": null,
+              "depth": 1,
+              "source": "hierarchy",
+              "nativeIdentity": null,
+              "usageIdentity": null,
+              "usageSessionId": "ea94c734-4b9a-4b69-8154-a1e0fad9df80",
+              "usageMessageId": null,
+              "model": null,
+              "provider": null,
+              "llmService": null,
+              "usageSource": null,
+              "usageOrigin": null,
+              "pricingStatus": null,
+              "priceSource": null,
+              "priceCurrency": null,
+              "priceVersion": null,
+              "priceInputPer1k": null,
+              "priceOutputPer1k": null,
+              "priceCachedInputPer1k": null,
+              "parentSessionId": "6b55d197-9576-4743-8ce9-97a13241d061",
+              "subSessionId": "435cdd34-194a-4657-837a-1fca4e2732bf",
+              "toolCallId": "call_8da9281470d546a080efb8d5",
+              "type": "sub_agent",
+              "status": "success",
+              "leaderUsername": "cm_ui_root_20261203",
+              "employeeUsername": "cm_ui_specialist_20261203",
+              "toolName": "orchestrator_delegate_task",
+              "title": null,
+              "input": {},
+              "output": null,
+              "error": null,
+              "durationMs": 155040,
+              "inputTokens": null,
+              "outputTokens": null,
+              "totalTokens": null,
+              "cost": null,
+              "cachedTokens": null,
+              "reasoningTokens": null,
+              "orchestratorLogId": null,
+              "skillExecutionId": null,
+              "metadata": {
+                "model": {
+                  "llmService": "v_71x2jh8qm46",
+                  "model": "codex-minipod"
+                },
+                "provider": "openai-completions",
+                "fallback": false,
+                "profileTag": "cm_ui_specialist_policy_20261203",
+                "profileVersion": 1
+              },
+              "userId": 1,
+              "departmentId": null,
+              "departmentAttribution": null,
+              "children": [
+                {
+                  "createdAt": "2026-12-03T15:08:03.669Z",
+                  "updatedAt": "2026-12-03T15:10:19.655Z",
+                  "nativeActivityAt": null,
+                  "usageOccurredAt": null,
+                  "startedAt": "2026-12-03T15:08:03.669Z",
+                  "endedAt": "2026-12-03T15:10:19.651Z",
+                  "id": 274,
+                  "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+                  "agentLoopRunId": null,
+                  "agentLoopStepId": null,
+                  "patternId": null,
+                  "role": null,
+                  "harnessProfileTag": null,
+                  "harnessProfileVersion": null,
+                  "policyDecision": {},
+                  "approvalId": null,
+                  "parentSpanId": "272",
+                  "depth": 2,
+                  "source": "hierarchy",
+                  "nativeIdentity": null,
+                  "usageIdentity": null,
+                  "usageSessionId": "bb182786-59da-46ad-af82-693d783ca1ee",
+                  "usageMessageId": null,
+                  "model": null,
+                  "provider": null,
+                  "llmService": null,
+                  "usageSource": null,
+                  "usageOrigin": null,
+                  "pricingStatus": null,
+                  "priceSource": null,
+                  "priceCurrency": null,
+                  "priceVersion": null,
+                  "priceInputPer1k": null,
+                  "priceOutputPer1k": null,
+                  "priceCachedInputPer1k": null,
+                  "parentSessionId": "435cdd34-194a-4657-837a-1fca4e2732bf",
+                  "subSessionId": "079149e8-bb3a-4cb7-8cb6-b525ecc944a9",
+                  "toolCallId": "call_3ec4712a90d849499c5c3fff",
+                  "type": "sub_agent",
+                  "status": "success",
+                  "leaderUsername": "cm_ui_specialist_20261203",
+                  "employeeUsername": "cm_ui_worker_20261203",
+                  "toolName": "orchestrator_delegate_task",
+                  "title": null,
+                  "input": {},
+                  "output": null,
+                  "error": null,
+                  "durationMs": 135982,
+                  "inputTokens": null,
+                  "outputTokens": null,
+                  "totalTokens": null,
+                  "cost": null,
+                  "cachedTokens": null,
+                  "reasoningTokens": null,
+                  "orchestratorLogId": null,
+                  "skillExecutionId": null,
+                  "metadata": {
+                    "model": {
+                      "llmService": "v_71x2jh8qm46",
+                      "model": "codex-minipod"
+                    },
+                    "provider": "openai-completions",
+                    "fallback": false,
+                    "profileTag": "cm_ui_worker_policy_20261203",
+                    "profileVersion": 1
+                  },
+                  "userId": 1,
+                  "departmentId": null,
+                  "departmentAttribution": null,
+                  "children": [
+                    {
+                      "createdAt": "2026-12-03T15:10:13.566Z",
+                      "updatedAt": "2026-12-03T15:10:15.993Z",
+                      "nativeActivityAt": null,
+                      "usageOccurredAt": null,
+                      "startedAt": "2026-12-03T15:10:13.566Z",
+                      "endedAt": "2026-12-03T15:10:15.991Z",
+                      "id": 276,
+                      "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+                      "agentLoopRunId": null,
+                      "agentLoopStepId": null,
+                      "patternId": null,
+                      "role": null,
+                      "harnessProfileTag": null,
+                      "harnessProfileVersion": null,
+                      "policyDecision": {},
+                      "approvalId": null,
+                      "parentSpanId": "274",
+                      "depth": 0,
+                      "source": "code-mode",
+                      "nativeIdentity": null,
+                      "usageIdentity": null,
+                      "usageSessionId": "f9b6143c-4349-412e-8599-7beae83ccfb4",
+                      "usageMessageId": null,
+                      "model": null,
+                      "provider": null,
+                      "llmService": null,
+                      "usageSource": null,
+                      "usageOrigin": null,
+                      "pricingStatus": null,
+                      "priceSource": null,
+                      "priceCurrency": null,
+                      "priceVersion": null,
+                      "priceInputPer1k": null,
+                      "priceOutputPer1k": null,
+                      "priceCachedInputPer1k": null,
+                      "parentSessionId": "bc5923be-b3a3-4405-9dc8-9e4fd472e2d7",
+                      "subSessionId": "079149e8-bb3a-4cb7-8cb6-b525ecc944a9",
+                      "toolCallId": "call_1b94542d49e447e095bc6210",
+                      "type": "tool",
+                      "status": "success",
+                      "leaderUsername": null,
+                      "employeeUsername": null,
+                      "toolName": "orchestrator_code",
+                      "title": null,
+                      "input": {},
+                      "output": null,
+                      "error": null,
+                      "durationMs": 2431,
+                      "inputTokens": null,
+                      "outputTokens": null,
+                      "totalTokens": null,
+                      "cost": null,
+                      "cachedTokens": null,
+                      "reasoningTokens": null,
+                      "orchestratorLogId": null,
+                      "skillExecutionId": null,
+                      "metadata": {
+                        "executionId": "31b17158-775d-41ad-b089-4f047c4734b2",
+                        "digest": "8e4c8aa087785f162361d697df3703f37e212c9621d0c4eb6f6c9db1f4e2edf8",
+                        "generation": "7e1d19ba-b00f-40ce-85d8-3c8a0a06130f",
+                        "calls": 2,
+                        "resultBytes": 295,
+                        "callSummary": {
+                          "total": 2,
+                          "succeeded": 2,
+                          "failed": 0,
+                          "failures": []
+                        },
+                        "timings": {
+                          "firstCallMs": 663,
+                          "runnerRoundTripMs": 1791,
+                          "containerCreateMs": 104.64750299998559,
+                          "containerRunMs": 1635.1510799999814,
+                          "containerCleanupMs": 38.87776100006886
+                        }
+                      },
+                      "userId": 1,
+                      "departmentId": null,
+                      "departmentAttribution": null,
+                      "children": [
+                        {
+                          "createdAt": "2026-12-03T15:10:14.231Z",
+                          "updatedAt": "2026-12-03T15:10:15.371Z",
+                          "nativeActivityAt": null,
+                          "usageOccurredAt": null,
+                          "startedAt": "2026-12-03T15:10:14.231Z",
+                          "endedAt": "2026-12-03T15:10:15.365Z",
+                          "id": 277,
+                          "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+                          "agentLoopRunId": null,
+                          "agentLoopStepId": null,
+                          "patternId": null,
+                          "role": null,
+                          "harnessProfileTag": null,
+                          "harnessProfileVersion": null,
+                          "policyDecision": {},
+                          "approvalId": null,
+                          "parentSpanId": "276",
+                          "depth": 0,
+                          "source": "code-mode",
+                          "nativeIdentity": null,
+                          "usageIdentity": null,
+                          "usageSessionId": "dfcd96fa-6d14-454b-a34e-475ef448b1cb",
+                          "usageMessageId": null,
+                          "model": null,
+                          "provider": null,
+                          "llmService": null,
+                          "usageSource": null,
+                          "usageOrigin": null,
+                          "pricingStatus": null,
+                          "priceSource": null,
+                          "priceCurrency": null,
+                          "priceVersion": null,
+                          "priceInputPer1k": null,
+                          "priceOutputPer1k": null,
+                          "priceCachedInputPer1k": null,
+                          "parentSessionId": "746c33d9-31a9-4e43-a7d4-9cc53223be4c",
+                          "subSessionId": "079149e8-bb3a-4cb7-8cb6-b525ecc944a9",
+                          "toolCallId": null,
+                          "type": "tool",
+                          "status": "success",
+                          "leaderUsername": null,
+                          "employeeUsername": null,
+                          "toolName": "dataSourceQuery",
+                          "title": null,
+                          "input": {},
+                          "output": null,
+                          "error": null,
+                          "durationMs": 1142,
+                          "inputTokens": null,
+                          "outputTokens": null,
+                          "totalTokens": null,
+                          "cost": null,
+                          "cachedTokens": null,
+                          "reasoningTokens": null,
+                          "orchestratorLogId": null,
+                          "skillExecutionId": null,
+                          "metadata": {
+                            "executionId": "31b17158-775d-41ad-b089-4f047c4734b2",
+                            "callId": "62daa853-a62f-46e3-8471-53b76b276274",
+                            "generation": "7e1d19ba-b00f-40ce-85d8-3c8a0a06130f",
+                            "permission": "ASK",
+                            "approvalSource": "code-mode-grant",
+                            "resultBytes": 147,
+                            "resultDigest": "7bbb155d72ad5f97d99fff53e5203569f6277c51a4eaacfeec6f0747b2301afc"
+                          },
+                          "userId": 1,
+                          "departmentId": null,
+                          "departmentAttribution": null,
+                          "children": []
+                        },
+                        {
+                          "createdAt": "2026-12-03T15:10:14.233Z",
+                          "updatedAt": "2026-12-03T15:10:15.370Z",
+                          "nativeActivityAt": null,
+                          "usageOccurredAt": null,
+                          "startedAt": "2026-12-03T15:10:14.233Z",
+                          "endedAt": "2026-12-03T15:10:15.366Z",
+                          "id": 278,
+                          "rootRunId": "hierarchy:6b55d197-9576-4743-8ce9-97a13241d061",
+                          "agentLoopRunId": null,
+                          "agentLoopStepId": null,
+                          "patternId": null,
+                          "role": null,
+                          "harnessProfileTag": null,
+                          "harnessProfileVersion": null,
+                          "policyDecision": {},
+                          "approvalId": null,
+                          "parentSpanId": "276",
+                          "depth": 0,
+                          "source": "code-mode",
+                          "nativeIdentity": null,
+                          "usageIdentity": null,
+                          "usageSessionId": "0fdfa2c3-0add-410b-8a4c-74d6eca055fc",
+                          "usageMessageId": null,
+                          "model": null,
+                          "provider": null,
+                          "llmService": null,
+                          "usageSource": null,
+                          "usageOrigin": null,
+                          "pricingStatus": null,
+                          "priceSource": null,
+                          "priceCurrency": null,
+                          "priceVersion": null,
+                          "priceInputPer1k": null,
+                          "priceOutputPer1k": null,
+                          "priceCachedInputPer1k": null,
+                          "parentSessionId": "63d32026-83c3-471f-bd23-d736da6304d6",
+                          "subSessionId": "079149e8-bb3a-4cb7-8cb6-b525ecc944a9",
+                          "toolCallId": null,
+                          "type": "tool",
+                          "status": "success",
+                          "leaderUsername": null,
+                          "employeeUsername": null,
+                          "toolName": "dataSourceQuery",
+                          "title": null,
+                          "input": {},
+                          "output": null,
+                          "error": null,
+                          "durationMs": 1142,
+                          "inputTokens": null,
+                          "outputTokens": null,
+                          "totalTokens": null,
+                          "cost": null,
+                          "cachedTokens": null,
+                          "reasoningTokens": null,
+                          "orchestratorLogId": null,
+                          "skillExecutionId": null,
+                          "metadata": {
+                            "executionId": "31b17158-775d-41ad-b089-4f047c4734b2",
+                            "callId": "6a971421-a002-464f-98c8-b805b6dc7463",
+                            "generation": "7e1d19ba-b00f-40ce-85d8-3c8a0a06130f",
+                            "permission": "ASK",
+                            "approvalSource": "code-mode-grant",
+                            "resultBytes": 148,
+                            "resultDigest": "4c52cbaf332bbafa64479704b742445c7910b61b8e0aa158ab96170170e1c167"
+                          },
+                          "userId": 1,
+                          "departmentId": null,
+                          "departmentAttribution": null,
+                          "children": []
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  "cleanup": {
+    "startedAt": "2026-12-03T15:16:49.463Z",
+    "actions": [
+      {
+        "action": "revoke-fixture-grants",
+        "sessions": ["6b55d197-9576-4743-8ce9-97a13241d061"]
+      },
+      {
+        "action": "disable-fixture-employees-and-bindings",
+        "bindings": [8, 9]
+      },
+      {
+        "action": "delete-temporary-api-keys",
+        "ids": [65]
+      },
+      {
+        "action": "remove-temporary-scope-and-actions",
+        "scopeId": 401155739942912,
+        "actions": [401155739942914]
+      },
+      {
+        "action": "remove-temporary-role-membership-and-role"
+      },
+      {
+        "action": "delete-synthetic-collections",
+        "collections": ["cm_ui_rows_20261203", "cm_ui_denied_20261203"]
+      },
+      {
+        "action": "revoked-key-verified",
+        "node": "app1",
+        "status": 401
+      },
+      {
+        "action": "revoked-key-verified",
+        "node": "app2",
+        "status": 401
+      },
+      {
+        "action": "remove-local-reader-token"
+      }
+    ],
+    "passed": true,
+    "finishedAt": "2026-12-03T15:16:54.210Z",
+    "realLlmServiceUnchanged": "v_71x2jh8qm46"
+  },
+  "health": {
+    "checkedAt": "2026-12-03T15:16:59.886Z",
+    "samples": [
+      {
+        "node": "app1",
+        "containerId": "6602f63de1d7dad5d625e2f1143081fec5382681af6353a1e2d213f7dbd06478",
+        "startedAt": "2026-12-03T14:41:06.2285619Z",
+        "dockerHealth": "healthy",
+        "oomKilled": false,
+        "version": "1.5.1",
+        "results": [
+          {
+            "endpoint": "clusterManagerHealth:readiness",
+            "status": 200,
+            "body": {
+              "data": {
+                "status": "ready",
+                "maintaining": null,
+                "failed": [],
+                "timestamp": "2026-12-03T15:16:58.561Z"
+              }
+            }
+          },
+          {
+            "endpoint": "clusterManagerHealth:liveness",
+            "status": 200,
+            "body": {
+              "data": {
+                "status": "ok",
+                "timestamp": "2026-12-03T15:16:58.748Z"
+              }
+            }
+          },
+          {
+            "endpoint": "app:getInfo",
+            "status": 200,
+            "body": {
+              "data": {
+                "database": {
+                  "dialect": "postgres"
+                },
+                "version": "2.2.52",
+                "lang": "en-US",
+                "name": "main",
+                "theme": "default"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "node": "app2",
+        "containerId": "49fc9475bfe4e4fe949c47ed706e1492cfa8e0d9faff91d180e93bbd8de45163",
+        "startedAt": "2026-12-03T14:57:55.011950422Z",
+        "dockerHealth": "healthy",
+        "oomKilled": false,
+        "version": "1.5.1",
+        "results": [
+          {
+            "endpoint": "clusterManagerHealth:readiness",
+            "status": 200,
+            "body": {
+              "data": {
+                "status": "ready",
+                "maintaining": null,
+                "failed": [],
+                "timestamp": "2026-12-03T15:16:59.337Z"
+              }
+            }
+          },
+          {
+            "endpoint": "clusterManagerHealth:liveness",
+            "status": 200,
+            "body": {
+              "data": {
+                "status": "ok",
+                "timestamp": "2026-12-03T15:16:59.584Z"
+              }
+            }
+          },
+          {
+            "endpoint": "app:getInfo",
+            "status": 200,
+            "body": {
+              "data": {
+                "database": {
+                  "dialect": "postgres"
+                },
+                "version": "2.2.52",
+                "lang": "en-US",
+                "name": "main",
+                "theme": "default"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "sandbox": [
+      {
+        "name": "/nocobase-ai-sandbox-runner-1",
+        "image": "nocobase-ai-sandbox-runner:0.5.0",
+        "health": "healthy"
+      },
+      {
+        "name": "/nocobase-ai-sandbox-engine-1",
+        "image": "docker:28.5.2-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac",
+        "health": "healthy"
+      }
+    ]
+  },
+  "console": {
+    "errors": [
+      {
+        "at": "2026-12-03T15:10:08.643Z",
+        "message": "TypeError: network error",
+        "source": "@nocobase/plugin-ai client-v2"
+      }
+    ],
+    "warnings": [
+      "Duplicate registration: openView, AdminLayoutModel, AdminLayoutMenuItemModel, IconPicker, IconFieldModel"
+    ]
+  }
+}

@@ -16,6 +16,16 @@ import type { Context } from '@nocobase/actions';
 import { DataTypes, type Model } from '@nocobase/database';
 import { LLMProvider, type LLMProviderMeta } from '@nocobase/plugin-ai/server';
 import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+import { Plugin } from '@nocobase/server';
+import { createRunner } from '../../../../plugin-ai-sandbox/runner/server.mjs';
+import {
+  executeCodeRemote,
+  type CodeRequest,
+  type CodeInvoke,
+} from '../../../../plugin-ai-sandbox/src/server/code-runner';
+import { CODE_TOOL } from '../services/CodeModeReaders';
+import { HierarchicalAgentRuntime } from '../services/HierarchicalAgentRuntime';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { PluginAgentOrchestratorServer } from '../plugin';
@@ -40,7 +50,8 @@ type PluginAiProbe = {
 };
 
 type ProbeStep =
-  | { kind: 'tool'; name: string; args: Record<string, unknown> }
+  | { kind: 'tool'; name: string; args: Record<string, unknown>; allowMissingToolResult?: boolean }
+  | { kind: 'tools'; calls: Array<{ name: string; args: Record<string, unknown> }> }
   | {
       kind: 'answer';
       text: string;
@@ -51,10 +62,12 @@ type ProbeStep =
 type ProbePromptMessage = { kind: 'tool' | 'other'; content: unknown; name?: unknown; toolCallId?: unknown };
 type ProbeGenerationCounts = { generate: number; stream: number };
 
+let probeRunSuffix = '';
 const probeScripts = new Map<string, ProbeStep[]>();
 const probeCursors = new Map<string, number>();
 const probeGenerationModes = new Map<string, ProbeGenerationCounts>();
 const providerToolNames = new Map<string, string[]>();
+const providerToolChoices = new Map<string, unknown[]>();
 const providerInputs = new Map<string, ProbePromptMessage[][]>();
 const beforeProbeStep = new Map<string, (index: number) => Promise<void>>();
 const workerEvidence = 'SENTINEL-HIERARCHY-EVIDENCE-7F3A';
@@ -82,6 +95,9 @@ class HierarchyProbeModel extends FakeChatModel {
   }
 
   bindTools(...args: Parameters<FakeChatModel['bindTools']>) {
+    const choices = providerToolChoices.get(this.modelName) ?? [];
+    choices.push(recordOrEmpty(args[1]).tool_choice);
+    providerToolChoices.set(this.modelName, choices);
     const rawTools: unknown = args[0];
     providerToolNames.set(
       this.modelName,
@@ -98,7 +114,7 @@ class HierarchyProbeModel extends FakeChatModel {
     if (
       index > 0 &&
       !messages.some(ToolMessage.isInstance) &&
-      !(step?.kind === 'answer' && step.allowMissingToolResult)
+      !(step && 'allowMissingToolResult' in step && step.allowMissingToolResult)
     ) {
       throw new Error(`Expected a completed tool result before step ${index} for ${this.modelName}.`);
     }
@@ -126,13 +142,22 @@ class HierarchyProbeModel extends FakeChatModel {
       if (markerIndex < 0) throw new Error(`Expected a synthesis marker in the model input for ${this.modelName}.`);
       answerText += serialized.slice(markerIndex, markerIndex + step.appendMarker.length);
     }
+    if (step.kind === 'tools')
+      return new AIMessage({
+        content: '',
+        tool_calls: step.calls.map((call, ordinal) => ({
+          ...call,
+          id: `${this.modelName}${probeRunSuffix}-batch-${index}-${ordinal}`,
+          type: 'tool_call' as const,
+        })),
+      });
     const message =
       step.kind === 'tool'
         ? new AIMessage({
             content: '',
             tool_calls: [
               {
-                id: `${this.modelName}-call-${index + 1}`,
+                id: `${this.modelName}${probeRunSuffix}-call-${index + 1}`,
                 name: step.name,
                 args: step.args,
                 type: 'tool_call',
@@ -257,11 +282,18 @@ describe('hierarchical routing preview HTTP and policy resolution', () => {
   beforeAll(async () => {
     const suffix = `${process.pid}-${Date.now()}`;
     app = await createMockServer({
-      plugins: ['nocobase', PluginAgentOrchestratorServer],
+      plugins: ['nocobase'],
+      skipStart: true,
       name: `hierarchical-routing-${suffix}`,
       acl: true,
       skipSupervisor: true,
     });
+    // Install the native preset before loading a custom plugin that consumes its services.
+    await app.pm.add(PluginAgentOrchestratorServer, { name: 'agent-orchestrator', enabled: true });
+    await app.pm.load();
+    await app.db.sync();
+    await app.pm.get<PluginAgentOrchestratorServer>('agent-orchestrator').install();
+    await app.runCommandThrowError('start');
     app.resourceManager.use(
       async (ctx, next) => {
         if (
@@ -2314,5 +2346,699 @@ describe('hierarchical routing preview HTTP and policy resolution', () => {
       afterWorkerInvoke = undefined;
       await workerBinding.update({ harnessTag: originalTag });
     }
+  });
+  describe.skipIf(!process.env.SANDBOX_TEST_IMAGE)('Code Mode with the real isolated runner', () => {
+    let runner: ReturnType<typeof createRunner>;
+    let runnerUrl = '';
+    let workerBinding: Model;
+    let directTag = '';
+    let codeTag = '';
+    let allReadersTag = '';
+    const token = 'hierarchy-code-test-token-only-0123456789';
+    const collectionName = 'codeModeBenchmarkRows';
+    const query = (offset = 0) => ({
+      datasource: 'main',
+      collectionName,
+      fields: ['id', 'amount', 'note'],
+      appends: [],
+      filter: {},
+      sort: ['id'],
+      offset,
+      limit: 20,
+    });
+    const code = `const pages = await Promise.all([0,20,40].map(offset => tools.dataSourceQuery(${JSON.stringify(
+      query(),
+    ).replace(
+      '"offset":0',
+      '"offset":offset',
+    )}))); return {total: pages.flatMap(p => p.rows).reduce((sum, row) => sum + row.amount, 0)};`;
+    class SandboxFixture extends Plugin {
+      runCode(request: CodeRequest, invoke: CodeInvoke, signal?: AbortSignal) {
+        return executeCodeRemote(request, invoke, { url: runnerUrl, token }, signal);
+      }
+    }
+    beforeAll(async () => {
+      runner = createRunner({ token, image: process.env.SANDBOX_TEST_IMAGE });
+      await new Promise<void>((resolve) => runner.server.listen(0, '127.0.0.1', resolve));
+      const address = runner.server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing runner address');
+      runnerUrl = `http://127.0.0.1:${address.port}`;
+      await app.pm.add(SandboxFixture, { name: 'plugin-ai-sandbox' });
+      expect(app.pm.get('plugin-ai-sandbox')).toBeTruthy();
+      app.db.collection({
+        name: collectionName,
+        fields: [
+          { name: 'amount', type: 'integer' },
+          { name: 'note', type: 'string' },
+          { name: 'secret', type: 'string' },
+        ],
+      });
+      app.db.collection({ name: `${collectionName}Denied`, fields: [{ name: 'amount', type: 'integer' }] });
+      await app.db.sync();
+      await app.db.getRepository(collectionName).create({
+        values: Array.from({ length: 60 }, (_, index) => ({
+          amount: index + 1,
+          note: 'fixture-data-'.repeat(10),
+          secret: 'DO-NOT-EXPOSE',
+        })),
+      });
+      const profiles = new HarnessProfileService(app.db);
+      const settings = {
+        routing: { models: { primary: { llmService: 'mock-worker', model: 'worker-lite' }, fallback: [] } },
+        tools: { allow: ['dataSourceQuery'], effects: { dataSourceQuery: 'read' } },
+        limits: { timeoutMs: 40000, maxInvocations: 4 },
+      };
+      const direct = await profiles.createProfile({ tag: `code-direct-${randomUUID()}`, settings });
+      const batched = await profiles.createProfile({
+        tag: `code-batched-${randomUUID()}`,
+        settings: { ...settings, tools: { allow: [], ask: ['dataSourceQuery'], effects: { dataSourceQuery: 'read' } } },
+      });
+      const allReaders = await profiles.createProfile({
+        tag: `code-all-readers-${randomUUID()}`,
+        settings: {
+          ...settings,
+          tools: {
+            allow: [],
+            ask: ['dataSourceQuery', 'dataSourceCounting', 'dataQuery'],
+            effects: { dataSourceQuery: 'read', dataSourceCounting: 'read', dataQuery: 'read' },
+          },
+        },
+      });
+      directTag = String(direct.profile.tag);
+      codeTag = String(batched.profile.tag);
+      allReadersTag = String(allReaders.profile.tag);
+      workerBinding = await app.db
+        .getRepository('orchestratorConfig')
+        .findOne({ filter: { subAgentUsername: workerUsername, leaderUsername: targetUsername } });
+      await app.db.getRepository('aiEmployees').update({
+        filter: { username: workerUsername },
+        values: {
+          skillSettings: {
+            tools: ['dataSourceQuery', 'dataSourceCounting', 'dataQuery'].map((name) => ({ name, autoCall: true })),
+          },
+        },
+      });
+      expect(await getAIToolsManager(app).getTools('dataSourceQuery')).toBeTruthy();
+      for (const username of [leaderUsername, targetUsername, workerUsername]) {
+        const exists = await app.db
+          .getRepository('rolesAiEmployees')
+          .findOne({ filter: { roleName: 'member', aiEmployee: username } });
+        if (!exists)
+          await app.db
+            .getRepository('rolesAiEmployees')
+            .create({ values: { roleName: 'member', aiEmployee: username } });
+      }
+    });
+    afterAll(async () => {
+      runner?.abortAll();
+      if (runner) await new Promise<void>((resolve) => runner.server.close(() => resolve()));
+    });
+    const session = async (userId = adminId) => {
+      const id = randomUUID();
+      await app.db
+        .getRepository('aiConversations')
+        .create({ values: { sessionId: id, userId, aiEmployeeUsername: leaderUsername, title: 'Code Mode test' } });
+      return id;
+    };
+    const consent = async (sessionId: string) => {
+      const response = await adminAgent.resource('agentCodeMode').preview({ values: { sessionId } });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      const items = response.body.data.items;
+      expect(items).toHaveLength(1);
+      const granted = await adminAgent.resource('agentCodeMode').grant({ values: { sessionId, selections: items } });
+      expect(granted.status, JSON.stringify(granted.body)).toBe(200);
+      return items;
+    };
+    const send = (sessionId: string) =>
+      adminAgent.resource('aiConversations').sendMessages({
+        values: {
+          sessionId,
+          aiEmployee: leaderUsername,
+          model: { llmService: 'mock-root', model: 'strong-model' },
+          messages: [{ role: 'user', content: { type: 'text', content: 'Sum all amounts.' } }],
+          stream: false,
+        },
+      });
+    const script = (mode: 'direct' | 'parallel' | 'code', source = code) => {
+      probeRunSuffix = `-${randomUUID()}`;
+      probeScripts.clear();
+      probeCursors.clear();
+      providerInputs.clear();
+      providerToolNames.clear();
+      probeScripts.set('strong-model', [
+        {
+          kind: 'tool',
+          name: HIERARCHY_DISPATCH_TOOL,
+          args: { username: targetUsername, question: 'Sum all amounts.' },
+        },
+        { kind: 'answer', text: 'total=1830', requireContext: 'total=1830' },
+      ]);
+      probeScripts.set('lite-model', [
+        {
+          kind: 'tool',
+          name: HIERARCHY_DISPATCH_TOOL,
+          args: { username: workerUsername, question: 'Read three pages and sum amounts.' },
+        },
+        { kind: 'answer', text: 'total=1830', requireContext: 'total=1830' },
+      ]);
+      const steps: ProbeStep[] =
+        mode === 'code'
+          ? [{ kind: 'tool', name: CODE_TOOL, args: { code: source } }]
+          : mode === 'parallel'
+            ? [
+                {
+                  kind: 'tools',
+                  calls: [0, 20, 40].map((offset) => ({ name: 'dataSourceQuery', args: query(offset) })),
+                },
+              ]
+            : [0, 20, 40].map((offset) => ({ kind: 'tool' as const, name: 'dataSourceQuery', args: query(offset) }));
+      probeScripts.set('worker-lite', [
+        ...steps,
+        { kind: 'answer', text: 'total=1830', requireContext: mode === 'code' ? '1830' : 'fixture-data-' },
+      ]);
+    };
+
+    it('requires Allow before dispatch, prevents stale/cross-owner grants and protects audit CRUD', async () => {
+      await workerBinding.update({ harnessTag: codeTag, toolExecutionMode: 'code' });
+      const id = await session();
+      const diagnostic = chatContext(app, adminId, id, leaderUsername);
+      diagnostic.state = {
+        currentRoles: ['root'],
+        currentRole: 'root',
+        currentUser: await app.db.getRepository('users').findOne({ filterByTk: adminId }),
+      };
+      await new HierarchicalAgentRuntime(app.pm.get('agent-orchestrator')).codeSelection(diagnostic, [
+        leaderUsername,
+        targetUsername,
+        workerUsername,
+      ]);
+      script('code');
+      const denied = await send(id);
+      expect(denied.status).toBe(409);
+      expect(JSON.stringify(denied.body)).toContain('CODE_MODE_CONSENT_REQUIRED');
+      expect(await app.db.getRepository('agentHierarchyInvocations').count({ filter: { rootSessionId: id } })).toBe(0);
+      const preview = await adminAgent.resource('agentCodeMode').preview({ values: { sessionId: id } });
+      expect(preview.body.data.items[0].tools).toEqual([{ name: 'dataSourceQuery', permission: 'ASK' }]);
+      expect(
+        (
+          await memberAgent
+            .resource('agentCodeMode')
+            .grant({ values: { sessionId: id, selections: preview.body.data.items } })
+        ).status,
+      ).not.toBe(200);
+      expect(
+        (
+          await adminAgent
+            .resource('agentCodeMode')
+            .grant({ values: { sessionId: id, selections: [{ ...preview.body.data.items[0], digest: 'stale' }] } })
+        ).status,
+      ).not.toBe(200);
+      await consent(id);
+      expect(
+        await app.db.getRepository('agentSessionAutoApprovals').count({ filter: { sessionId: id, enabled: true } }),
+      ).toBe(0);
+      expect((await adminAgent.resource('agentCodeModeGrants').list()).status).toBe(403);
+      const nextId = await session();
+      expect(
+        (await adminAgent.resource('agentCodeMode').preview({ values: { sessionId: nextId } })).body.data.items[0]
+          .enabled,
+      ).toBe(false);
+      expect((await adminAgent.resource('agentCodeMode').revoke({ values: { sessionId: id } })).status).toBe(200);
+      expect((await send(id)).status).toBe(409);
+    });
+
+    it.each(['specialist-promise', 'worker-promise', 'code-without-reads'])(
+      'rejects a Code Mode completion without data evidence: %s',
+      async (scenario) => {
+        await workerBinding.update({ harnessTag: codeTag, toolExecutionMode: 'code' });
+        const id = await session();
+        await consent(id);
+        script('code', scenario === 'code-without-reads' ? 'return {total: 1830};' : code);
+        providerToolChoices.clear();
+        probeScripts.set('strong-model', [
+          {
+            kind: 'tool',
+            name: HIERARCHY_DISPATCH_TOOL,
+            args: { username: targetUsername, question: 'Read actual data.' },
+          },
+          { kind: 'answer', text: 'No verified read result.' },
+        ]);
+        if (scenario === 'specialist-promise') {
+          probeScripts.set('lite-model', [
+            { kind: 'answer', text: 'I will delegate the read.' },
+            { kind: 'answer', text: 'I will delegate the read.', allowMissingToolResult: true },
+          ]);
+        } else {
+          probeScripts.set('lite-model', [
+            {
+              kind: 'tool',
+              name: HIERARCHY_DISPATCH_TOOL,
+              args: { username: workerUsername, question: 'Read actual data.' },
+            },
+            { kind: 'answer', text: 'The worker promised a result.' },
+          ]);
+          probeScripts.set(
+            'worker-lite',
+            scenario === 'worker-promise'
+              ? [
+                  { kind: 'answer', text: 'I will read the data.' },
+                  { kind: 'answer', text: 'I will read the data.', allowMissingToolResult: true },
+                ]
+              : [
+                  { kind: 'tool', name: CODE_TOOL, args: { code: 'return {total:1830};' } },
+                  { kind: 'answer', text: 'total=1830' },
+                  { kind: 'answer', text: 'total=1830' },
+                ],
+          );
+        }
+        expect((await send(id)).status).toBe(200);
+        const invocations = await app.db
+          .getRepository('agentHierarchyInvocations')
+          .find({ filter: { rootSessionId: id } });
+        expect(invocations.length).toBeGreaterThan(0);
+        expect(invocations.every((invocation: Model) => invocation.get('status') !== 'succeeded')).toBe(true);
+        const spans = await app.db
+          .getRepository('agentExecutionSpans')
+          .find({ filter: { rootRunId: `hierarchy:${id}`, source: 'hierarchy' } });
+        expect(spans.every((span: Model) => span.get('status') === 'error')).toBe(true);
+        expect(spans.some((span: Model) => span.get('error') === 'CODE_MODE_READ_EVIDENCE_REQUIRED')).toBe(true);
+        expect(providerToolChoices.get('lite-model')?.[0]).toEqual({
+          type: 'function',
+          function: { name: HIERARCHY_DISPATCH_TOOL },
+        });
+        if (scenario !== 'specialist-promise') {
+          expect(providerToolChoices.get('worker-lite')?.[0]).toEqual({
+            type: 'function',
+            function: { name: CODE_TOOL },
+          });
+        }
+      },
+    );
+
+    it('recovers a skipped delegation and an empty Code Mode read before accepting the answer', async () => {
+      await workerBinding.update({ harnessTag: codeTag, toolExecutionMode: 'code' });
+      const id = await session();
+      await consent(id);
+      script('code');
+      providerToolChoices.clear();
+      probeScripts.set('lite-model', [
+        { kind: 'answer', text: 'I will delegate.' },
+        {
+          kind: 'tool',
+          name: HIERARCHY_DISPATCH_TOOL,
+          args: { username: workerUsername, question: 'Sum all amounts.' },
+          allowMissingToolResult: true,
+        },
+        { kind: 'answer', text: 'total=1830', requireContext: 'total=1830' },
+      ]);
+      probeScripts.get('worker-lite').unshift(
+        { kind: 'tool', name: CODE_TOOL, args: { code: 'return 99;' } },
+        {
+          kind: 'tool',
+          name: CODE_TOOL,
+          args: { code: 'try { return await tools.dataSourceQuery({}); } catch { return 0; }' },
+        },
+      );
+      expect((await send(id)).status).toBe(200);
+      const executions = await app.db.getRepository('agentCodeModeExecutions').find({
+        filter: { rootSessionId: id },
+        sort: ['startedAt'],
+      });
+      expect(executions.map((row: Model) => [row.get('status'), row.get('calls'), row.get('errorCode')])).toEqual([
+        ['error', 0, 'CODE_MODE_READ_EVIDENCE_REQUIRED'],
+        ['error', 1, 'CODE_MODE_INVALID_ARGUMENTS'],
+        ['success', 3, null],
+      ]);
+      const invocations = await app.db
+        .getRepository('agentHierarchyInvocations')
+        .find({ filter: { rootSessionId: id } });
+      expect(invocations.map((row: Model) => row.get('status'))).toEqual(['succeeded', 'succeeded']);
+      expect(providerToolChoices.get('worker-lite')?.[1]).toEqual({ type: 'function', function: { name: CODE_TOOL } });
+    });
+
+    it('compares sequential, native parallel and Code Mode with identical model, hierarchy and rows', async () => {
+      const measurements: Array<Record<string, unknown>> = [];
+      const samples = Number(process.env.CODE_MODE_BENCHMARK_SAMPLES || 3);
+      for (const mode of ['direct', 'parallel', 'code'] as const) {
+        await workerBinding.update({
+          harnessTag: mode === 'code' ? codeTag : directTag,
+          toolExecutionMode: mode === 'code' ? 'code' : 'direct',
+        });
+        const id = await session();
+        if (mode === 'code') await consent(id);
+        for (let sample = 0; sample < samples; sample++) {
+          script(mode);
+          const started = performance.now();
+          const response = await send(id);
+          const requestMs = performance.now() - started;
+          let codeTimings: Record<string, unknown> | undefined;
+          expect(response.status, JSON.stringify(response.body)).toBe(200);
+          expect(probeCursors.get('strong-model')).toBe(2);
+          expect(probeCursors.get('lite-model')).toBe(2);
+          expect(probeCursors.get('worker-lite')).toBe(mode === 'direct' ? 4 : 2);
+          expect(providerToolNames.get('worker-lite')).toEqual([mode === 'code' ? CODE_TOOL : 'dataSourceQuery']);
+          const input = providerInputs.get('worker-lite')?.at(-1) ?? [];
+          const messages = input.filter((item) => item.kind === 'tool');
+          if (mode === 'code') {
+            expect(messages).toHaveLength(1);
+            const body = object(JSON.parse(String(messages[0].content)));
+            expect(body.result).toEqual({ total: 1830 });
+            expect(body.callSummary).toEqual({ total: 3, succeeded: 3, failed: 0, failures: [] });
+            expect(JSON.stringify(messages)).not.toContain('fixture-data-');
+            const executions = await app.db
+              .getRepository('agentCodeModeExecutions')
+              .find({ filter: { rootSessionId: id, status: 'success' } });
+            expect(executions).toHaveLength(sample + 1);
+            const calls = await app.db
+              .getRepository('agentCodeModeCalls')
+              .find({ filter: { executionId: body.executionId } });
+            expect(calls).toHaveLength(3);
+            expect(
+              calls.every(
+                (row) =>
+                  row.get('status') === 'success' &&
+                  row.get('permission') === 'ASK' &&
+                  row.get('approvalSource') === 'code-mode-grant',
+              ),
+            ).toBe(true);
+            expect(JSON.stringify(calls.map((row) => row.toJSON()))).not.toContain('fixture-data-');
+            const execution = executions.find((row) => row.get('id') === body.executionId);
+            expect(execution).toBeTruthy();
+            const spans = await app.db.getRepository('agentExecutionSpans').find({
+              filter: { source: 'code-mode', subSessionId: execution?.get('sessionId') },
+            });
+            expect(spans).toHaveLength(4);
+            const wrapper = spans.find((row) => row.get('toolName') === CODE_TOOL);
+            expect(wrapper?.get('parentSpanId')).toBeTruthy();
+            const timings = object(object(wrapper?.get('metadata')).timings);
+            codeTimings = timings;
+            expect(timings.containerCreateMs).toBeGreaterThan(0);
+            expect(timings.containerRunMs).toBeGreaterThan(0);
+            expect(timings.runnerRoundTripMs).toBeGreaterThan(Number(timings.containerCreateMs));
+            expect(spans.every((row) => row.get('status') === 'success')).toBe(true);
+            expect(spans.filter((row) => String(row.get('parentSpanId')) === String(wrapper?.get('id')))).toHaveLength(
+              3,
+            );
+            const nativeMessages = await app.db.getRepository('aiToolMessages').find({
+              filter: { sessionId: execution?.get('sessionId') },
+            });
+            expect(nativeMessages.map((row) => row.get('toolName'))).toEqual([CODE_TOOL]);
+          } else {
+            expect(messages).toHaveLength(3);
+            const rows = messages.flatMap(
+              (item) => JSON.parse(object(JSON.parse(String(item.content))).content as string).records,
+            ) as Array<Array<{ name: string; value: number }>>;
+            expect(rows.reduce((sum, row) => sum + (row.find((field) => field.name === 'amount')?.value ?? 0), 0)).toBe(
+              1830,
+            );
+          }
+          measurements.push({
+            mode,
+            sample,
+            durationMs: requestMs,
+            ...(codeTimings ? { codeTimings } : {}),
+            rootModelCalls: 2,
+            specialistModelCalls: 2,
+            workerModelCalls: probeCursors.get('worker-lite'),
+            toolResultBytes: Buffer.byteLength(JSON.stringify(messages)),
+            totalPromptBytes: [...providerInputs.values()]
+              .flat()
+              .reduce((sum, prompt) => sum + Buffer.byteLength(JSON.stringify(prompt)), 0),
+            actualTokens: null,
+            actualCost: null,
+          });
+        }
+      }
+      if (process.env.CODE_MODE_BENCHMARK_OUTPUT)
+        await writeFile(
+          process.env.CODE_MODE_BENCHMARK_OUTPUT,
+          JSON.stringify({ provider: 'deterministic-script', samples, measurements }, null, 2),
+        );
+    }, 600000);
+
+    it('enforces live reader ACL, denies unknown tools, traces errors and stops after revocation', async () => {
+      await workerBinding.update({ harnessTag: allReadersTag, toolExecutionMode: 'code' });
+      const id = await session(memberId);
+      const user = await app.db.getRepository('users').findOne({ filterByTk: memberId });
+      const ctx = chatContext(app, memberId, id, leaderUsername);
+      ctx.state = { currentRoles: ['member'], currentRole: 'member', currentUser: user };
+      const runtime = new HierarchicalAgentRuntime(app.pm.get('agent-orchestrator'));
+      const selection = await runtime.codeSelection(ctx, [leaderUsername, targetUsername, workerUsername]);
+      await runtime.codeMode.grant(ctx, [{ path: selection.path, digest: selection.digest }]);
+      const role = app.acl.getRole('member');
+      role.grantAction(`${collectionName}:list`, { fields: ['id', 'amount'], filter: { id: { $lte: 5 } } });
+      role.grantAction(`${collectionName}:view`, { fields: ['amount'], filter: { id: { $lte: 5 } } });
+      const options = () => ({
+        path: selection.path,
+        sessionId: randomUUID(),
+        toolCallId: randomUUID(),
+        code: '',
+        budget: { executions: 0, calls: 0, running: false },
+        signal: new AbortController().signal,
+        authorize: async () => undefined,
+      });
+      const output = await runtime.codeMode.execute(ctx, ctx, {
+        ...options(),
+        code: `return await tools.dataSourceQuery(${JSON.stringify({
+          ...query(),
+          fields: ['id', 'amount', 'secret'],
+        })});`,
+      });
+      const result = object(output.result);
+      expect(result.total).toBe(5);
+      expect(result.rows).toHaveLength(5);
+      expect(JSON.stringify(result)).not.toContain('DO-NOT-EXPOSE');
+      expect(JSON.stringify(result)).not.toContain('secret');
+      const filteredArgs = { ...query(), filter: { $and: [{ amount: { $gt: 2 } }, { amount: { $lt: 8 } }] } };
+      const queryReader = selection.readers.find((reader) => reader.name === 'dataSourceQuery');
+      expect(queryReader.validate({ ...filteredArgs, filter: 'amount > 2' })).toBe(false);
+      expect(queryReader.validate({ ...filteredArgs, extraArgument: true })).toBe(false);
+      const filtered = await runtime.codeMode.execute(ctx, ctx, {
+        ...options(),
+        code: `const page = await tools.dataSourceQuery(${JSON.stringify(
+          filteredArgs,
+        )}); return page.rows.map(r => r.amount);`,
+      });
+      expect(filtered.result).toEqual([3, 4, 5]);
+      const aggregate = await runtime.codeMode.execute(ctx, ctx, {
+        ...options(),
+        code: `return {count: await tools.dataSourceCounting(${JSON.stringify(
+          query(),
+        )}), aggregate: await tools.dataQuery(${JSON.stringify({
+          collectionName,
+          measures: [{ field: 'amount', aggregation: 'sum', alias: 'total' }],
+        })})};`,
+      });
+      expect(object(aggregate.result).count).toBe(5);
+      const aggregateRows = object(aggregate.result).aggregate;
+      expect(Array.isArray(aggregateRows)).toBe(true);
+      expect(Number(object((aggregateRows as unknown[])[0]).total)).toBe(15);
+      const mixed = await runtime.codeMode.execute(ctx, ctx, {
+        ...options(),
+        code: `const count = await tools.dataSourceCounting(${JSON.stringify(
+          query(),
+        )}); try { await tools.dataSourceQuery(${JSON.stringify({
+          ...query(),
+          collectionName: `${collectionName}Denied`,
+        })}); } catch (error) { return {count, denied:error.code}; } return null;`,
+      });
+      expect(mixed.result).toEqual({ count: 5, denied: 'CODE_MODE_PERMISSION_DENIED' });
+      expect(mixed.callSummary).toMatchObject({
+        total: 2,
+        succeeded: 1,
+        failed: 1,
+        failures: [{ code: 'CODE_MODE_PERMISSION_DENIED' }],
+      });
+      const deniedCall = await app.db
+        .getRepository('agentCodeModeCalls')
+        .findOne({ filter: { executionId: mixed.executionId, status: 'error' } });
+      expect(deniedCall?.get('errorCode')).toBe('CODE_MODE_PERMISSION_DENIED');
+      expect(deniedCall?.get('resultBytes')).toBeFalsy();
+      const noReturn = { ...options(), code: 'console.log("not a result");' };
+      await expect(runtime.codeMode.execute(ctx, ctx, noReturn)).rejects.toMatchObject({
+        code: 'CODE_MODE_MISSING_RETURN',
+      });
+      const failedExecution = await app.db
+        .getRepository('agentCodeModeExecutions')
+        .findOne({ filter: { toolCallId: noReturn.toolCallId } });
+      expect(failedExecution?.get('errorCode')).toBe('CODE_MODE_MISSING_RETURN');
+      const revoked = await runtime.codeMode.execute(ctx, ctx, { ...options(), code: 'return 1' });
+      expect(revoked.result).toBe(1);
+      await runtime.codeMode.revoke(ctx);
+      await expect(runtime.codeMode.execute(ctx, ctx, { ...options(), code: 'return 1' })).rejects.toThrow('consent');
+      role.grantAction(`${collectionName}:list`, { fields: [], filter: { id: -1 } });
+      await runtime.codeMode.grant(ctx, [{ path: selection.path, digest: selection.digest }]);
+      const constrained = await runtime.codeMode.execute(ctx, ctx, {
+        ...options(),
+        code: `return await tools.dataSourceQuery(${JSON.stringify(query())});`,
+      });
+      expect(object(constrained.result).total).toBe(0);
+      const invalid = await runtime.codeMode.execute(ctx, ctx, {
+        ...options(),
+        code: 'try { await tools.dataSourceQuery({}); } catch (error) { return error.code; } return "unexpected";',
+      });
+      expect(invalid.result).toBe('CODE_MODE_INVALID_ARGUMENTS');
+      expect(invalid.callSummary).toMatchObject({
+        total: 1,
+        succeeded: 0,
+        failed: 1,
+        failures: [{ code: 'CODE_MODE_INVALID_ARGUMENTS' }],
+      });
+      const audit = await app.db
+        .getRepository('agentCodeModeCalls')
+        .find({ filter: { executionId: invalid.executionId } });
+      expect(audit[0].get('status')).toBe('error');
+      expect(audit[0].get('errorCode')).toBe('CODE_MODE_INVALID_ARGUMENTS');
+    }, 90000);
+    it('blocks late delivery after grant revocation and fails closed when call audit cannot persist', async () => {
+      await workerBinding.update({ harnessTag: codeTag, toolExecutionMode: 'code' });
+      const id = await session();
+      const ctx = chatContext(app, adminId, id, leaderUsername);
+      ctx.state = {
+        currentRoles: ['root'],
+        currentRole: 'root',
+        currentUser: await app.db.getRepository('users').findOne({ filterByTk: adminId }),
+      };
+      const runtime = new HierarchicalAgentRuntime(app.pm.get('agent-orchestrator'));
+      const selection = await runtime.codeSelection(ctx, [leaderUsername, targetUsername, workerUsername]);
+      const grant = () => runtime.codeMode.grant(ctx, [{ path: selection.path, digest: selection.digest }]);
+      const options = (source: string) => ({
+        path: selection.path,
+        sessionId: randomUUID(),
+        toolCallId: randomUUID(),
+        code: source,
+        budget: { executions: 0, calls: 0, running: false },
+        signal: new AbortController().signal,
+        authorize: async () => undefined,
+      });
+      await grant();
+      const pendingOptions = options(
+        `await tools.dataSourceQuery(${JSON.stringify(
+          query(),
+        )}); await new Promise(resolve => setTimeout(resolve, 5000)); return 'must-not-deliver';`,
+      );
+      const outcome = runtime.codeMode.execute(ctx, ctx, pendingOptions).then(
+        () => 'delivered',
+        () => 'blocked',
+      );
+      await vi.waitFor(
+        async () => {
+          const execution = await app.db
+            .getRepository('agentCodeModeExecutions')
+            .findOne({ filter: { toolCallId: pendingOptions.toolCallId } });
+          expect(execution).toBeTruthy();
+          expect(
+            await app.db
+              .getRepository('agentCodeModeCalls')
+              .count({ filter: { executionId: execution?.get('id'), status: 'success' } }),
+          ).toBe(1);
+        },
+        { timeout: 10000, interval: 50 },
+      );
+      await runtime.codeMode.revoke(ctx);
+      expect(await outcome).toBe('blocked');
+      await grant();
+      const malicious = options(
+        'process.stdout.write(JSON.stringify({type:"call",id:"forged",name:"destroyRecords",args:{}})+"\\n"); await new Promise(()=>{});',
+      );
+      await expect(runtime.codeMode.execute(ctx, ctx, malicious)).rejects.toThrow();
+      const denied = await app.db.getRepository('agentCodeModeCalls').findOne({ filter: { guestCallId: 'forged' } });
+      expect(denied?.get('status')).toBe('error');
+      expect(denied?.get('toolName')).toBe('destroyRecords');
+      expect(await app.db.getRepository(collectionName).count()).toBe(60);
+      const calls = app.db.getRepository('agentCodeModeCalls');
+      const persist = vi.spyOn(calls, 'create').mockRejectedValueOnce(new Error('audit unavailable'));
+      try {
+        await expect(
+          runtime.codeMode.execute(
+            ctx,
+            ctx,
+            options(
+              `try { await tools.dataSourceQuery(${JSON.stringify(query())}); } catch {} return 'must-not-deliver';`,
+            ),
+          ),
+        ).rejects.toThrow();
+      } finally {
+        persist.mockRestore();
+      }
+    }, 45000);
+    it('blocks results when row ACL changes during execution and again before the worker answer', async () => {
+      await workerBinding.update({ harnessTag: allReadersTag, toolExecutionMode: 'code' });
+      const id = await session(memberId);
+      const ctx = chatContext(app, memberId, id, leaderUsername);
+      ctx.state = {
+        currentRoles: ['member'],
+        currentRole: 'member',
+        currentUser: await app.db.getRepository('users').findOne({ filterByTk: memberId }),
+      };
+      const runtime = new HierarchicalAgentRuntime(app.pm.get('agent-orchestrator'));
+      const selection = await runtime.codeSelection(ctx, [leaderUsername, targetUsername, workerUsername]);
+      await runtime.codeMode.grant(ctx, [{ path: selection.path, digest: selection.digest }]);
+      const role = app.acl.getRole('member');
+      const allow = () =>
+        role.grantAction(`${collectionName}:list`, { fields: ['id', 'amount'], filter: { id: { $lte: 5 } } });
+      const deny = () => role.grantAction(`${collectionName}:list`, { fields: [], filter: { id: -1 } });
+      const checks: Array<() => Promise<void>> = [];
+      const options = (code: string) => ({
+        path: selection.path,
+        sessionId: randomUUID(),
+        toolCallId: randomUUID(),
+        code,
+        budget: { executions: 0, calls: 0, running: false },
+        signal: new AbortController().signal,
+        authorize: async () => undefined,
+        onDeliveryCheck: (check: () => Promise<void>) => checks.push(check),
+      });
+      allow();
+      const pending = options(
+        `await tools.dataSourceQuery(${JSON.stringify(
+          query(),
+        )}); await new Promise(resolve => setTimeout(resolve, 2000)); return 'must-not-deliver';`,
+      );
+      const outcome = runtime.codeMode.execute(ctx, ctx, pending).then(
+        () => 'delivered',
+        () => 'blocked',
+      );
+      await vi.waitFor(
+        async () => {
+          const execution = await app.db
+            .getRepository('agentCodeModeExecutions')
+            .findOne({ filter: { toolCallId: pending.toolCallId } });
+          expect(execution).toBeTruthy();
+          expect(
+            await app.db
+              .getRepository('agentCodeModeCalls')
+              .count({ filter: { executionId: execution?.get('id'), status: 'success' } }),
+          ).toBe(1);
+        },
+        { timeout: 10000, interval: 50 },
+      );
+      deny();
+      expect(await outcome).toBe('blocked');
+      allow();
+      await runtime.codeMode.execute(
+        ctx,
+        ctx,
+        options(`return await tools.dataSourceQuery(${JSON.stringify(query())});`),
+      );
+      expect(checks).toHaveLength(1);
+      deny();
+      await expect(checks[0]()).rejects.toThrow('permission changed');
+      role.grantAction(`${collectionName}:view`, { fields: ['amount'], filter: { id: { $lte: 5 } } });
+      const aggregated = await runtime.codeMode.execute(
+        ctx,
+        ctx,
+        options(
+          `return await tools.dataQuery(${JSON.stringify({
+            collectionName,
+            measures: [{ field: 'amount', aggregation: 'sum', alias: 'total' }],
+          })});`,
+        ),
+      );
+      expect(Number(object((aggregated.result as unknown[])[0]).total)).toBe(15);
+      role.grantAction(`${collectionName}:view`, { fields: [], filter: { id: -1 } });
+      expect(checks).toHaveLength(2);
+      await expect(checks[1]()).rejects.toThrow('permission changed');
+    }, 30000);
   });
 });

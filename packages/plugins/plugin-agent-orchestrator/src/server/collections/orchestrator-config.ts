@@ -99,6 +99,11 @@ export default defineCollection({
       comment: 'Role of the target employee in hierarchical routing: specialist or worker.',
     },
     {
+      name: 'toolExecutionMode',
+      type: 'string',
+      defaultValue: 'direct',
+    },
+    {
       name: 'routingPrompt',
       type: 'text',
       comment: 'Description of when the target employee should be selected.',

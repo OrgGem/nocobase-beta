@@ -1,0 +1,170 @@
+[
+  {
+    "file": "run-04-interrupted.json",
+    "index": 4,
+    "node": "app1",
+    "mode": "parallel",
+    "sessionId": "5e21f9d5-62fb-437e-a99a-2d0fd1aac601",
+    "startedAt": "2026-12-03T18:21:40.242Z",
+    "observedAt": "2026-12-03T18:25:50.072Z",
+    "reason": "External deployment restarted app1 at 2026-12-03T18:22:53Z; both nodes subsequently recreated around 18:24:33-40Z. No client completion duration available.",
+    "before": [
+      {
+        "node": "app1",
+        "startedAt": "2026-12-03T17:30:41.442657663Z",
+        "healthy": "healthy",
+        "version": "1.5.2",
+        "hash": "82b863dcc08b748a85cd40283ec039ebd1e0a290615e0c93a640038645286b03"
+      },
+      {
+        "node": "app2",
+        "startedAt": "2026-12-03T17:31:34.094978385Z",
+        "healthy": "healthy",
+        "version": "1.5.2",
+        "hash": "82b863dcc08b748a85cd40283ec039ebd1e0a290615e0c93a640038645286b03"
+      }
+    ]
+  },
+  {
+    "file": "run-05-interrupted.json",
+    "index": 5,
+    "node": "app2",
+    "mode": "code",
+    "sessionId": "a01993eb-607a-43ca-9393-7189477c0fe4",
+    "startedAt": "2026-12-03T18:28:59.362Z",
+    "observedAt": "2026-12-03T18:34:30.030Z",
+    "reason": "External rolling deployment upgraded orchestrator from 1.5.2 to 1.5.3 and restarted app1/app2 at 18:30:09/18:31:07 UTC.",
+    "before": [
+      {
+        "node": "app1",
+        "startedAt": "2026-12-03T18:24:40.168269987Z",
+        "healthy": "healthy",
+        "version": "1.5.2",
+        "hash": "82b863dcc08b748a85cd40283ec039ebd1e0a290615e0c93a640038645286b03"
+      },
+      {
+        "node": "app2",
+        "startedAt": "2026-12-03T18:26:23.994629506Z",
+        "healthy": "healthy",
+        "version": "1.5.2",
+        "hash": "82b863dcc08b748a85cd40283ec039ebd1e0a290615e0c93a640038645286b03"
+      }
+    ]
+  },
+  {
+    "file": "run-08-interrupted.json",
+    "index": 8,
+    "node": "app1",
+    "mode": "parallel",
+    "sessionId": "38a50280-c416-411b-aa6f-1d5a35d218d4",
+    "startedAt": "2026-12-03T18:40:19.421Z",
+    "observedAt": "2026-12-03T18:42:47.242Z",
+    "reason": "External rolling restart at 18:40:37/18:41:38 UTC interrupted the primary comparison.",
+    "before": [
+      {
+        "node": "app1",
+        "startedAt": "2026-12-03T18:32:00.548368794Z",
+        "healthy": "healthy",
+        "containerId": "47cc26b8ac3889d0961b88f00e878cdb2e81914d71e0cbbf0212fd931bbb2f03",
+        "image": "sha256:0c718be60a2468a98c0d59cdc3b5849d65fe5a084a7c2e43663170ebc18aa0b4",
+        "version": "1.5.3",
+        "hash": "82b863dcc08b748a85cd40283ec039ebd1e0a290615e0c93a640038645286b03",
+        "serverTreeHash": "ae1f1f0ffca7ccc1ba6582f7c72386abf0f1a0898c9f641ab6e34d71aa3f19cd",
+        "coreVersion": "2.2.52"
+      },
+      {
+        "node": "app2",
+        "startedAt": "2026-12-03T18:32:52.34252082Z",
+        "healthy": "healthy",
+        "containerId": "098adea6fefa9efbe4630a3e91883b6b7d99090d78d44188bfd4be370eb857c4",
+        "image": "sha256:0c718be60a2468a98c0d59cdc3b5849d65fe5a084a7c2e43663170ebc18aa0b4",
+        "version": "1.5.3",
+        "hash": "82b863dcc08b748a85cd40283ec039ebd1e0a290615e0c93a640038645286b03",
+        "serverTreeHash": "ae1f1f0ffca7ccc1ba6582f7c72386abf0f1a0898c9f641ab6e34d71aa3f19cd",
+        "coreVersion": "2.2.52"
+      }
+    ]
+  },
+  {
+    "file": "run-08-rejected.json",
+    "index": 8,
+    "node": "app1",
+    "mode": "parallel",
+    "sessionId": "41be0fbf-0d8a-4a61-a598-4106cd6db50d",
+    "startedAt": "2026-12-03T18:47:23.212Z",
+    "endedAt": "2026-12-03T18:47:23.622Z",
+    "reason": "Core concurrency limit: There are conversations in progress. Please try again later. No model call recorded.",
+    "before": [
+      {
+        "node": "app1",
+        "startedAt": "2026-12-03T18:40:37.062567735Z",
+        "healthy": "healthy",
+        "containerId": "3e2fe22b832e237f4639aa967ebff2e26330dcc552c9639efe978c7948e49eb7",
+        "image": "sha256:0c718be60a2468a98c0d59cdc3b5849d65fe5a084a7c2e43663170ebc18aa0b4",
+        "version": "1.5.3",
+        "hash": "82b863dcc08b748a85cd40283ec039ebd1e0a290615e0c93a640038645286b03",
+        "serverTreeHash": "ae1f1f0ffca7ccc1ba6582f7c72386abf0f1a0898c9f641ab6e34d71aa3f19cd",
+        "coreVersion": "2.2.52"
+      },
+      {
+        "node": "app2",
+        "startedAt": "2026-12-03T18:41:38.043588563Z",
+        "healthy": "healthy",
+        "containerId": "61bac1b3fe80bc328af8bc5489e7fa42760b3ef75c1877d2970d2702eb7aae22",
+        "image": "sha256:0c718be60a2468a98c0d59cdc3b5849d65fe5a084a7c2e43663170ebc18aa0b4",
+        "version": "1.5.3",
+        "hash": "82b863dcc08b748a85cd40283ec039ebd1e0a290615e0c93a640038645286b03",
+        "serverTreeHash": "ae1f1f0ffca7ccc1ba6582f7c72386abf0f1a0898c9f641ab6e34d71aa3f19cd",
+        "coreVersion": "2.2.52"
+      }
+    ]
+  },
+  {
+    "file": "run-23-interrupted.json",
+    "index": 23,
+    "node": "app2",
+    "mode": "code",
+    "sessionId": "6d29d4c2-9eb6-40af-a081-8733850d6cd3",
+    "startedAt": "2026-12-03T19:17:07.569Z",
+    "observedAt": "2026-12-03T19:20:04.709Z",
+    "reason": "External rolling restart killed docker exec transport during sample",
+    "before": [
+      {
+        "node": "app1",
+        "startedAt": "2026-12-03T18:53:36.046282945Z",
+        "healthy": "healthy",
+        "containerId": "3e2fe22b832e237f4639aa967ebff2e26330dcc552c9639efe978c7948e49eb7",
+        "image": "sha256:0c718be60a2468a98c0d59cdc3b5849d65fe5a084a7c2e43663170ebc18aa0b4",
+        "version": "1.5.4",
+        "hash": "82b863dcc08b748a85cd40283ec039ebd1e0a290615e0c93a640038645286b03",
+        "serverTreeHash": "8cb06de016026bfd0f5333a5ff6d264409704bc78342957401aa45c2e6fb6d16",
+        "coreVersion": "2.2.52"
+      },
+      {
+        "node": "app2",
+        "startedAt": "2026-12-03T18:54:29.858375521Z",
+        "healthy": "healthy",
+        "containerId": "61bac1b3fe80bc328af8bc5489e7fa42760b3ef75c1877d2970d2702eb7aae22",
+        "image": "sha256:0c718be60a2468a98c0d59cdc3b5849d65fe5a084a7c2e43663170ebc18aa0b4",
+        "version": "1.5.4",
+        "hash": "82b863dcc08b748a85cd40283ec039ebd1e0a290615e0c93a640038645286b03",
+        "serverTreeHash": "8cb06de016026bfd0f5333a5ff6d264409704bc78342957401aa45c2e6fb6d16",
+        "coreVersion": "2.2.52"
+      }
+    ],
+    "afterRestart": [
+      {
+        "name": "/nocobase-portal-app1-1",
+        "startedAt": "2026-12-03T19:18:33.67656124Z",
+        "health": "healthy",
+        "oomKilled": false
+      },
+      {
+        "name": "/nocobase-portal-app2-1",
+        "startedAt": "2026-12-03T19:19:20.211212435Z",
+        "health": "starting",
+        "oomKilled": false
+      }
+    ]
+  }
+]

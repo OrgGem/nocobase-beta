@@ -9,9 +9,8 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { Card, Table, Tag, Button, Typography, Space, Tooltip, Popconfirm, message } from 'antd';
-import { ReloadOutlined, DownloadOutlined, DeleteOutlined } from '@ant-design/icons';
-import { Upload } from '@nocobase/client';
-const ReadPrettyUpload = Upload.ReadPretty || (() => null);
+import { ReloadOutlined, DeleteOutlined } from '@ant-design/icons';
+import { FileLinkList, type FileLinkItem } from '../../../client-v2/skill-hub/components/FileLinkList';
 import { useApp } from '@nocobase/client-v2';
 import { useT } from '../locale';
 import { parseJsonText } from '../utils/jsonFields';
@@ -108,19 +107,9 @@ export const ExecutionHistory: React.FC = () => {
       dataIndex: 'outputFiles',
       key: 'files',
       width: 250,
-      render: (files: any[], record: any) => {
-        files = parseJsonText(files, []);
-        if (!Array.isArray(files) || !files.length) return '-';
-        const formattedFiles = files.map((f, i) => ({
-          id: `${record.id}-${f.name}-${i}`,
-          title: f.name,
-          filename: f.name,
-          extname: f.name.includes('.') ? `.${f.name.split('.').pop()}` : '',
-          url: `/api/skillHub:download?execId=${record.id}&filename=${encodeURIComponent(f.name)}`,
-          status: 'done',
-        }));
-        return <ReadPrettyUpload value={formattedFiles} multiple={true} showFileName={true} />;
-      },
+      render: (files: unknown, record: { id: string | number }) => (
+        <FileLinkList execId={record.id} files={parseJsonText<FileLinkItem[]>(files, [])} />
+      ),
     },
     {
       title: t('Triggered By'),

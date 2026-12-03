@@ -15,6 +15,7 @@ import { registerAgentKnowledgeInsightsResource } from './resources/agent-knowle
 import { registerAgentGovernanceResource } from './resources/agent-governance';
 import { registerAgentUsageResource } from './resources/agent-usage';
 import { registerHierarchicalRoutingResource } from './resources/hierarchical-routing';
+import { registerAgentCodeModeResource } from './resources/agent-code-mode';
 import { registerAgentAutoApprovalResource } from './resources/agent-auto-approval';
 import { guardAutoApprovalDecision } from './services/SessionAutoApproval';
 import SkillHubSubFeature from './skill-hub/plugin';
@@ -283,6 +284,7 @@ export class PluginAgentOrchestratorServer extends Plugin {
     this.app.acl.allow('agentLoopApprovals', ['list', 'get', 'decide'], 'loggedIn');
     this.app.acl.allow('agentLoopArtifactsView', ['list', 'get'], 'loggedIn');
     this.app.acl.allow('agentLoopEventsStream', ['stream'], 'loggedIn');
+    this.app.acl.allow('agentCodeMode', ['preview', 'grant', 'revoke', 'trace'], 'loggedIn');
     this.app.acl.allow('agentAutoApproval', ['get', 'set', 'eligible'], 'loggedIn');
 
     this.installGovernanceHooks();
@@ -293,6 +295,9 @@ export class PluginAgentOrchestratorServer extends Plugin {
           [
             'agentHierarchyInvocations',
             'agentSessionAutoApprovals',
+            'agentCodeModeGrants',
+            'agentCodeModeExecutions',
+            'agentCodeModeCalls',
             'agentAutoApprovalCheckpoints',
             'agentRoutingGraphLocks',
           ].includes(ctx.action?.resourceName ?? '')
@@ -500,6 +505,7 @@ export class PluginAgentOrchestratorServer extends Plugin {
     registerAgentGovernanceResource(this);
     registerHierarchicalRoutingResource(this);
     registerAgentAutoApprovalResource(this);
+    registerAgentCodeModeResource(this);
     registerAgentUsageResource(this);
 
     // --- Native plugin-ai Monitor Resource ---
