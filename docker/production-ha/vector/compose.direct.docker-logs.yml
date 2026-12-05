@@ -1,0 +1,8 @@
+# Optional override when container stdout/stderr collection via docker_logs is required
+# instead of read-only NocoBase file logs. Mounts docker.sock ONLY on Vector (never on NocoBase).
+services:
+  vector:
+    volumes:
+      - ./vector.direct.docker.yaml:/etc/vector/vector.yaml:ro
+      - vector-buffer:/var/lib/vector
+      - /var/run/docker.sock:/var/run/docker.sock:ro

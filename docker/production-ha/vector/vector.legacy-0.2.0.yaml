@@ -1,0 +1,62 @@
+data_dir: /var/lib/vector
+
+secret:
+  local:
+    type: directory
+    path: /run/secrets
+    remove_trailing_whitespace: true
+
+api:
+  enabled: true
+  address: 0.0.0.0:8686
+
+sources:
+  docker:
+    type: docker_logs
+    docker_host: http://docker-reader:2375
+    # The read-only proxy enforces the source project's label on lists and event streams.
+  internal_metrics:
+    type: internal_metrics
+    scrape_interval_secs: 10
+
+transforms:
+  log_envelope:
+    type: remap
+    inputs: [docker]
+    source: |
+      # Preserve Docker's timestamp at full precision for retry/replay deduplication.
+      .event_id = sha2(encode_json([.container_id, .timestamp, .stream, .message]))
+      # A bounded message keeps a single oversized log from poisoning an HTTP batch.
+      .message = truncate(string!(.message), limit: 32768)
+
+sinks:
+  log_database:
+    type: http
+    inputs: [log_envelope]
+    uri: http://controller:8790/ingest
+    method: post
+    auth:
+      strategy: bearer
+      token: SECRET[local.vector_ingest]
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    compression: none
+    batch:
+      max_events: 100
+      max_bytes: 262144
+      timeout_secs: 1
+    buffer:
+      type: disk
+      max_size: 536870912
+      when_full: block
+    healthcheck:
+      enabled: false
+    request:
+      concurrency: 2
+      timeout_secs: 30
+  prometheus:
+    type: prometheus_exporter
+    inputs: [internal_metrics]
+    address: 0.0.0.0:9598

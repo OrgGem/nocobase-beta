@@ -1,0 +1,5 @@
+# No Docker container environment variables are required on NocoBase nodes in 0.3.1+.
+# Vector endpoints and secrets are managed directly inside NocoBase via Variables and secrets
+# (`VECTOR_API_URL`, `VECTOR_METRICS_URL`, `VECTOR_INGEST_TOKEN`, `VECTOR_RETENTION_DAYS`)
+# or through Settings -> Vector Manager -> Configuration.
+services: {}

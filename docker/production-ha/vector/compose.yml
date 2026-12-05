@@ -1,0 +1,50 @@
+name: nocobase-vector
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: '3'
+
+services:
+  vector:
+    image: ${VECTOR_IMAGE:-timberio/vector:0.63.0-debian}
+    container_name: ${VECTOR_CONTAINER:-nocobase-vector}
+    restart: unless-stopped
+    command: [--config, /etc/vector/vector.yaml]
+    environment:
+      VECTOR_LOG: ${VECTOR_LOG:-info}
+    secrets: [vector_ingest]
+    volumes:
+      - ./vector.direct.yaml:/etc/vector/vector.yaml:ro
+      - vector-buffer:/var/lib/vector
+      - nocobase-storage:/var/log/nocobase:ro
+    networks:
+      nocobase:
+        aliases: [vector]
+    healthcheck:
+      test: [CMD, vector, --version]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    logging: *logging
+
+volumes:
+  vector-buffer:
+  nocobase-storage:
+    external: true
+    name: ${NOCOBASE_STORAGE_VOLUME:-nocobase-portal_app_storage}
+
+networks:
+  nocobase:
+    external: true
+    name: ${NOCOBASE_NETWORK:-nocobase-portal_default}
+
+secrets:
+  vector_ingest:
+    file: ./.secrets/ingest-token

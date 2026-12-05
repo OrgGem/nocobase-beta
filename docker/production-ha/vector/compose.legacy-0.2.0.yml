@@ -1,0 +1,138 @@
+name: nocobase-vector
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: '3'
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vector
+      POSTGRES_USER: vector
+      POSTGRES_PASSWORD: ${VECTOR_DB_PASSWORD:?Set VECTOR_DB_PASSWORD}
+    volumes:
+      - logs-db:/var/lib/postgresql/data
+    networks:
+      telemetry:
+        aliases: [vector-log-db]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U vector -d vector']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    mem_limit: 512m
+    logging: *logging
+
+  controller:
+    build: ./controller
+    image: nocobase-vector-controller:0.2.0
+    restart: unless-stopped
+    environment:
+      PGHOST: vector-log-db
+      PGDATABASE: vector
+      PGUSER: vector
+      PGPASSWORD: ${VECTOR_DB_PASSWORD:?Set VECTOR_DB_PASSWORD}
+      VECTOR_CONTAINER: ${VECTOR_CONTAINER:-nocobase-vector}
+      VECTOR_PROJECT: nocobase-vector
+      VECTOR_SOURCE_PROJECT: ${VECTOR_SOURCE_PROJECT:-nocobase-portal}
+      VECTOR_RETENTION_DAYS: ${VECTOR_RETENTION_DAYS:-7}
+      VECTOR_INGEST_TOKEN: ${VECTOR_INGEST_TOKEN:?Set VECTOR_INGEST_TOKEN}
+      VECTOR_MANAGER_TOKEN: ${VECTOR_MANAGER_TOKEN:?Set VECTOR_MANAGER_TOKEN}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - type: volume
+        source: vector-config
+        target: /etc/vector
+        volume:
+          nocopy: true
+      - ./vector.yaml:/defaults/vector.yaml:ro
+    ports:
+      - '127.0.0.1:${VECTOR_MANAGER_PORT:-18790}:8790'
+    networks:
+      telemetry:
+      nocobase:
+        aliases: [vector-controller]
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, node, healthcheck.mjs]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    logging: *logging
+
+  docker-reader:
+    image: nocobase-vector-controller:0.2.0
+    build: ./controller
+    command: [node, docker-reader.mjs]
+    restart: unless-stopped
+    environment:
+      VECTOR_SOURCE_PROJECT: ${VECTOR_SOURCE_PROJECT:-nocobase-portal}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [telemetry]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    healthcheck:
+      test: [CMD, node, -e, 'fetch("http://127.0.0.1:2375/_ping").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    logging: *logging
+
+  vector:
+    image: ${VECTOR_IMAGE:-timberio/vector:0.63.0-debian}
+    container_name: ${VECTOR_CONTAINER:-nocobase-vector}
+    restart: unless-stopped
+    command: [--config, /etc/vector/vector.yaml]
+    environment:
+      VECTOR_LOG: ${VECTOR_LOG:-info}
+    secrets: [vector_ingest]
+    volumes:
+      - type: volume
+        source: vector-config
+        target: /etc/vector
+        read_only: true
+        volume:
+          nocopy: true
+      - vector-buffer:/var/lib/vector
+    networks: [telemetry]
+    depends_on:
+      controller:
+        condition: service_healthy
+      docker-reader:
+        condition: service_healthy
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    logging: *logging
+
+volumes:
+  logs-db:
+  vector-buffer:
+  vector-config:
+
+networks:
+  telemetry:
+    internal: true
+  nocobase:
+    external: true
+    name: ${NOCOBASE_NETWORK:-nocobase-portal_default}
+
+secrets:
+  vector_ingest:
+    file: ./.secrets/ingest-token

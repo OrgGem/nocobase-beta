@@ -18,9 +18,7 @@ import viVN from '../locale/vi-VN.json';
 function SettingsPage() {
   return <Dashboard api={useAPIClient()} />;
 }
-function ControlPage() {
-  return <Dashboard api={useAPIClient()} initialTab="runtime" />;
-}
+
 function ConfigurationPage() {
   return <Configuration api={useAPIClient()} />;
 }
@@ -41,17 +39,18 @@ export default class PluginVectorManagerClient extends Plugin {
       aclSnippet: 'pm.plugin-vector-manager.view',
       sort: 0,
     });
-    this.app.pluginSettingsManager.add('vector-manager.control', {
-      title: '{{t("Control Vector", { ns: "plugin-vector-manager" })}}',
-      Component: ControlPage,
-      aclSnippet: 'pm.plugin-vector-manager.control',
-      sort: 1,
-    });
     this.app.pluginSettingsManager.add('vector-manager.configuration', {
       title: '{{t("Configuration", { ns: "plugin-vector-manager" })}}',
       Component: ConfigurationPage,
       aclSnippet: 'pm.plugin-vector-manager.configure',
-      sort: 2,
+      sort: 1,
+    });
+    // Preserve bookmarked 0.2.0 control path in v1 AdminSettingsLayout without exposing a tab or ACL row.
+    this.app.pluginSettingsManager.add('vector-manager.control', {
+      title: '{{t("View logs", { ns: "plugin-vector-manager" })}}',
+      link: '/admin/settings/vector-manager/logs',
+      hidden: true,
+      skipAclConfigure: true,
     });
   }
 }

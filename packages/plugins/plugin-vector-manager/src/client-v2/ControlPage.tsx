@@ -7,10 +7,14 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import React from 'react';
+import React, { useEffect } from 'react';
 import { useApp } from '@nocobase/client-v2';
 import { Dashboard } from '../shared/Dashboard';
 
 export default function ControlPage() {
-  return <Dashboard api={useApp().apiClient} initialTab="runtime" />;
+  const app = useApp();
+  useEffect(() => {
+    app?.router?.navigate?.('/admin/settings/vector-manager', { replace: true });
+  }, [app]);
+  return <Dashboard api={app.apiClient} />;
 }

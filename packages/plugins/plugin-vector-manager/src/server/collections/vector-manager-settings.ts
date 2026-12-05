@@ -15,8 +15,15 @@ export default defineCollection({
   autoGenId: false,
   fields: [
     { type: 'string', name: 'id', primaryKey: true },
+    // Legacy 0.2.0 controller fields retained untouched for rollback safety during cutover.
     { type: 'text', name: 'url' },
     { type: 'text', name: 'encryptedToken', hidden: true },
+    // Direct Vector 0.3.0 endpoints and machine ingest credential.
+    { type: 'text', name: 'apiUrl' },
+    { type: 'text', name: 'metricsUrl' },
+    { type: 'text', name: 'encryptedIngestToken', hidden: true },
+    { type: 'integer', name: 'retentionDays' },
+    { type: 'date', name: 'retentionRunAt' },
     { type: 'integer', name: 'revision', defaultValue: 0 },
     { type: 'string', name: 'updatedBy' },
   ],

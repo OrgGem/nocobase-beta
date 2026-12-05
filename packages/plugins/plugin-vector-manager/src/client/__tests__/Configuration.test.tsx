@@ -15,25 +15,67 @@ import { Configuration } from '../../shared/Configuration';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
-function fixture(configUnavailable = false) {
+function fixture(saveFails = false) {
   const request = vi.fn(async ({ url }: { url: string; data?: Record<string, unknown> }) => {
-    if (url === 'vectorManager:connection')
+    if (url === 'vectorManager:connection') {
       return {
         data: {
           data: {
-            url: 'http://controller:8790',
-            hasToken: true,
+            configured: true,
+            apiUrl: 'http://vector:8686/health',
+            metricsUrl: 'http://vector:9598/metrics',
+            hasIngestToken: true,
+            ingestSource: 'nocobase-env',
+            ingestEndpoint: '/api/vectorManager:ingestLogs',
             revision: 3,
-            allowedOrigins: ['http://controller:8790'],
+            source: 'nocobase-env',
+            envVariables: ['VECTOR_API_URL', 'VECTOR_METRICS_URL', 'VECTOR_INGEST_TOKEN', 'VECTOR_RETENTION_DAYS'],
           },
         },
       };
-    if (url === 'vectorManager:config') {
-      if (configUnavailable) throw new Error('Controller unavailable');
-      return { data: { data: { yaml: 'initial yaml', hash: 'base', history: [], recoveryRequired: false } } };
     }
-    if (url === 'vectorManager:applyConfig') throw new Error('Uncertain result');
-    return { data: { data: { valid: true, connected: true, vectorHealthy: true } } };
+    if (url === 'vectorManager:config') {
+      return {
+        data: {
+          data: {
+            yaml: 'initial yaml',
+            hash: 'base-hash',
+            revision: 2,
+            status: 'saved',
+            updatedAt: '2026-12-04T00:00:00Z',
+            updatedBy: '1',
+            history: [
+              {
+                request_id: '00000000-0000-4000-8000-000000000010',
+                revision: 1,
+                actor: '1',
+                operation: 'config.apply',
+                hash: 'legacy-hash',
+                status: 'applied',
+                created_at: '2026-12-01T00:00:00Z',
+              },
+            ],
+          },
+        },
+      };
+    }
+    if (url === 'vectorManager:saveConfig' && saveFails) {
+      throw new Error('Revision conflict');
+    }
+    if (url === 'vectorManager:exportConfig') {
+      return {
+        data: {
+          data: {
+            filename: 'vector-r2.yaml',
+            yaml: 'initial yaml',
+            hash: 'base-hash',
+            revision: 2,
+            status: 'saved',
+          },
+        },
+      };
+    }
+    return { data: { data: { valid: true, connected: true, vectorHealthy: true, metricsAvailable: true } } };
   });
   render(
     <App>
@@ -43,54 +85,90 @@ function fixture(configUnavailable = false) {
   return request;
 }
 
-describe('Configuration editor', () => {
-  it('requires validation and confirmation; edits invalidate validation and failed apply preserves the draft', async () => {
-    const request = fixture();
+describe('Configuration editor (direct Vector & offline YAML versioning)', () => {
+  it('distinguishes Saved status from running Vector, validates syntax before saving, exports YAML, and preserves draft on conflict', async () => {
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const request = fixture(true);
     const editor = await screen.findByLabelText('Vector YAML', { selector: 'textarea' });
     await waitFor(() => expect((editor as HTMLTextAreaElement).value).toBe('initial yaml'));
-    const apply = screen.getByRole('button', { name: 'Apply configuration' });
-    expect(apply.hasAttribute('disabled')).toBe(true);
+    await screen.findByText('Saved YAML does not auto-reload Vector');
+    await screen.findByText('saved');
+    await screen.findByText('applied');
+
+    const saveBtn = screen.getByRole('button', { name: 'Save version' });
+    expect(saveBtn.hasAttribute('disabled')).toBe(true);
+
     fireEvent.change(editor, { target: { value: 'edited yaml' } });
     fireEvent.click(screen.getByRole('button', { name: 'Validate YAML' }));
-    await waitFor(() => expect(apply.hasAttribute('disabled')).toBe(false));
-    expect(request.mock.calls.some(([options]) => options.url === 'vectorManager:applyConfig')).toBe(false);
+    await waitFor(() => expect(saveBtn.hasAttribute('disabled')).toBe(false));
+
     fireEvent.change(editor, { target: { value: 'edited again' } });
-    expect(apply.hasAttribute('disabled')).toBe(true);
+    expect(saveBtn.hasAttribute('disabled')).toBe(true);
+
     fireEvent.click(screen.getByRole('button', { name: 'Validate YAML' }));
-    await waitFor(() => expect(apply.hasAttribute('disabled')).toBe(false));
-    fireEvent.click(apply);
-    expect(request.mock.calls.some(([options]) => options.url === 'vectorManager:applyConfig')).toBe(false);
+    await waitFor(() => expect(saveBtn.hasAttribute('disabled')).toBe(false));
+
+    fireEvent.click(saveBtn);
     fireEvent.click(await screen.findByRole('button', { name: 'OK' }));
     await waitFor(() =>
       expect(request).toHaveBeenCalledWith({
-        url: 'vectorManager:applyConfig',
+        url: 'vectorManager:saveConfig',
         method: 'post',
         data: {
           yaml: 'edited again',
-          revision: undefined,
-          baseHash: 'base',
+          expectedRevision: 2,
           requestId: expect.stringMatching(/^[a-f\d-]{36}$/i),
         },
       }),
     );
-    await screen.findByText('Result uncertain or revision conflict; reload and inspect history before retrying');
+    await screen.findByText('Save failed or revision conflict; reload before saving again');
     expect((editor as HTMLTextAreaElement).value).toBe('edited again');
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Export YAML' })[0]);
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith({
+        url: 'vectorManager:exportConfig',
+        method: 'get',
+        params: undefined,
+      }),
+    );
+    clickSpy.mockRestore();
   });
-  it('allows repairing the connection when the controller is unavailable and keeps saved tokens hidden', async () => {
-    const request = fixture(true);
-    const url = await screen.findByLabelText('Controller URL');
-    await waitFor(() => expect((url as HTMLInputElement).value).toBe('http://controller:8790'));
-    const token = screen.getByLabelText('Management token', { selector: 'input' });
-    expect((token as HTMLInputElement).value).toBe('');
-    fireEvent.change(token, { target: { value: 'replacement-token' } });
+
+  it('tests direct Vector endpoints while keeping saved ingest tokens hidden and restores historical revisions as new versions', async () => {
+    const request = fixture(false);
+    const apiUrl = await screen.findByLabelText('Vector API URL');
+    const metricsUrl = await screen.findByLabelText('Vector Metrics URL');
+    await waitFor(() => expect((apiUrl as HTMLInputElement).value).toBe('http://vector:8686/health'));
+    expect((metricsUrl as HTMLInputElement).value).toBe('http://vector:9598/metrics');
+
+    const ingestInput = screen.getByLabelText('Ingest token', { selector: 'input' });
+    expect((ingestInput as HTMLInputElement).value).toBe('');
+
     fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
     await waitFor(() =>
       expect(request).toHaveBeenCalledWith({
         url: 'vectorManager:testConnection',
         method: 'post',
-        data: { url: 'http://controller:8790', password: 'replacement-token', revision: 3 },
+        data: {
+          apiUrl: 'http://vector:8686/health',
+          metricsUrl: 'http://vector:9598/metrics',
+        },
       }),
     );
-    expect(screen.getByRole('button', { name: 'Validate YAML' }).hasAttribute('disabled')).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Restore revision' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'OK' }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith({
+        url: 'vectorManager:restoreConfig',
+        method: 'post',
+        data: {
+          targetRequestId: '00000000-0000-4000-8000-000000000010',
+          expectedRevision: 2,
+          requestId: expect.stringMatching(/^[a-f\d-]{36}$/i),
+        },
+      }),
+    );
   });
 });

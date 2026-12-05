@@ -8,8 +8,24 @@
  */
 
 import type { Context } from '@nocobase/actions';
+import type Database from '@nocobase/database';
 import { ConnectionService } from './connection';
-import { ControllerError } from './controller';
+import { isPlainObject, validateYamlSyntax, VectorManagerError } from './domain';
+import {
+  exportConfigVersion,
+  getConfigurationState,
+  importHistoryBatch,
+  reconcileHistory,
+  restoreConfigVersion,
+  saveConfigVersion,
+} from './store';
+
+export const PRIVATE_COLLECTIONS = new Set([
+  'vectorManagerSettings',
+  'vectorManagerLogs',
+  'vectorManagerConfigs',
+  'vectorManagerAudits',
+]);
 
 export const CONFIG_ACTIONS = [
   'connection',
@@ -17,21 +33,27 @@ export const CONFIG_ACTIONS = [
   'saveConnection',
   'config',
   'validateConfig',
-  'applyConfig',
-  'rollbackConfig',
+  'saveConfig',
+  'restoreConfig',
+  'exportConfig',
+  'importHistory',
+  'reconcileHistory',
 ].map((name) => `vectorManager:${name}`);
 
-// Runs before ACL so denied requests cannot leave pasted YAML or credentials in response action logs either.
+// Runs before ACL so denied requests cannot bypass resource boundaries or leave credentials/YAML in action logs.
 export async function protectConfigurationInputs(ctx: Context, next: () => Promise<void>) {
-  if (ctx.action?.resourceName?.split('.')[0] === 'vectorManagerSettings') ctx.throw(403);
+  const rootResource = ctx.action?.resourceName?.split('.')[0] ?? '';
+  if (PRIVATE_COLLECTIONS.has(rootResource)) {
+    ctx.throw(403);
+  }
   if (
     ctx.action?.resourceName === 'vectorManager' &&
     CONFIG_ACTIONS.includes(`vectorManager:${ctx.action.actionName}`)
   ) {
-    const values = ctx.action.params.values;
-    if (values && typeof values === 'object' && !Array.isArray(values)) {
+    const values = ctx.action.params?.values;
+    if (isPlainObject(values)) {
       ctx.state.vectorManagerValues = { ...values };
-      for (const key of ['password', 'yaml']) {
+      for (const key of ['password', 'ingestToken', 'yaml']) {
         if (key in values) values[key] = '[REDACTED]';
       }
     }
@@ -39,17 +61,26 @@ export async function protectConfigurationInputs(ctx: Context, next: () => Promi
   await next();
 }
 
-export function createConfigurationHandlers(connection: ConnectionService, t: (key: string) => string) {
-  function action(method: string, run: (values: Record<string, unknown>, actor: string) => Promise<unknown>) {
+export function createConfigurationHandlers(
+  connection: ConnectionService,
+  db: Database,
+  t: (key: string) => string,
+  apiPrefix = '/api',
+) {
+  function action(
+    method: 'GET' | 'POST',
+    run: (values: Record<string, unknown>, actor: string, ctx: Context) => Promise<unknown>,
+  ) {
     return async (ctx: Context, next: () => Promise<void>) => {
       if (ctx.method !== method) ctx.throw(405, t('Method not allowed'));
       const actor = ctx.state.currentUser?.id;
       if (!actor) ctx.throw(401, t('Authentication required'));
-      const values: Record<string, unknown> = ctx.state.vectorManagerValues || ctx.action.params.values || {};
+      const rawValues: unknown = ctx.state.vectorManagerValues ?? ctx.action.params?.values ?? {};
+      const values = isPlainObject(rawValues) ? rawValues : {};
       try {
-        ctx.body = await run(values, String(actor));
+        ctx.body = await run(values, String(actor), ctx);
       } catch (error) {
-        if (error instanceof ControllerError) ctx.throw(error.status, t(error.message));
+        if (error instanceof VectorManagerError) ctx.throw(error.status, t(error.message));
         throw error;
       } finally {
         delete ctx.state.vectorManagerValues;
@@ -57,31 +88,19 @@ export function createConfigurationHandlers(connection: ConnectionService, t: (k
       await next();
     };
   }
+
   return {
-    connection: action('GET', () => connection.describe()),
+    connection: action('GET', () => connection.describe(apiPrefix)),
     testConnection: action('POST', (values) => connection.test(values)),
-    saveConnection: action('POST', (values, actor) => connection.save(values, actor)),
-    config: action('GET', async () => (await connection.client()).request('/config')),
-    validateConfig: action('POST', async (values) =>
-      (await connection.client()).request('/config/validate', '', {
-        yaml: values.yaml,
-      }),
+    saveConnection: action('POST', (values, actor) => connection.save(values, actor, apiPrefix)),
+    config: action('GET', () => getConfigurationState(db)),
+    validateConfig: action('POST', async (values) => validateYamlSyntax(values.yaml)),
+    saveConfig: action('POST', (values, actor) => saveConfigVersion(db, values, actor)),
+    restoreConfig: action('POST', (values, actor) => restoreConfigVersion(db, values, actor)),
+    exportConfig: action('GET', (_values, _actor, ctx) =>
+      exportConfigVersion(db, isPlainObject(ctx.action.params) ? ctx.action.params : {}),
     ),
-    applyConfig: action('POST', async (values, actor) =>
-      (await connection.client()).request('/config/apply', '', {
-        yaml: values.yaml,
-        baseHash: values.baseHash,
-        requestId: values.requestId,
-        actor,
-      }),
-    ),
-    rollbackConfig: action('POST', async (values, actor) =>
-      (await connection.client()).request('/config/rollback', '', {
-        revision: values.revision,
-        baseHash: values.baseHash,
-        requestId: values.requestId,
-        actor,
-      }),
-    ),
+    importHistory: action('POST', (values, actor) => importHistoryBatch(db, values, actor)),
+    reconcileHistory: action('POST', (values) => reconcileHistory(db, values)),
   };
 }

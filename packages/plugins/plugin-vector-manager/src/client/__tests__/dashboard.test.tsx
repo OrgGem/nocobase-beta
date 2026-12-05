@@ -15,93 +15,135 @@ import { Dashboard } from '../../shared/Dashboard';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
-describe('Vector dashboard', () => {
-  it('renders fetched logs, shows details and disables control for a viewer', async () => {
+describe('Vector dashboard (direct monitoring)', () => {
+  it('renders logs, cursor pagination, log details, partial metrics warning, and omits container lifecycle controls', async () => {
     const api = {
       request: vi.fn(async ({ url, params }: { url: string; params?: Record<string, unknown> }) => {
-        const data = url.endsWith('overview')
-          ? {
-              vectorHealthy: true,
-              metricsAvailable: true,
-              metrics: [],
-              canControl: false,
-              summary: { total: 1, errors: 0 },
-              databaseBytes: '1024',
-              retentionDays: 7,
-            }
-          : url.endsWith('logs')
-            ? {
-                data: [
-                  {
-                    id: '1',
-                    timestamp: '2026-12-03T00:00:00Z',
-                    level: 'info',
-                    service: 'app1',
-                    message: 'sample safe log',
-                  },
-                ],
-                meta: { nextCursor: params?.cursor ? null : '1' },
-              }
-            : { data: [], meta: {} };
-        return { data: url.endsWith('overview') ? { data } : data };
+        if (url === 'vectorManager:overview') {
+          return {
+            data: {
+              data: {
+                configured: true,
+                reachable: true,
+                vectorHealthy: true,
+                metricsAvailable: false,
+                metrics: [],
+                summary: { total: 1, errors: 0, latest: '2026-12-04T00:00:00Z' },
+                logBytes: '1048576',
+                retentionDays: 7,
+              },
+            },
+          };
+        }
+        if (url === 'vectorManager:logs') {
+          return {
+            data: {
+              data: [
+                {
+                  id: '10',
+                  timestamp: '2026-12-04T00:00:00Z',
+                  received_at: '2026-12-04T00:00:01Z',
+                  container: 'app1',
+                  level: 'info',
+                  service: 'app1',
+                  stream: 'stdout',
+                  message: 'sample safe log',
+                  metadata: {},
+                },
+              ],
+              meta: { nextCursor: params?.cursor ? null : '10' },
+            },
+          };
+        }
+        return { data: { data: [], meta: {} } };
       }),
     };
+
     render(
       <App>
         <Dashboard api={api} />
       </App>,
     );
+
     await screen.findByText('sample safe log');
+    await screen.findByText('Metrics endpoint unavailable');
+
     fireEvent.click(screen.getByRole('button', { name: 'Older' }));
     await waitFor(() =>
       expect(api.request).toHaveBeenCalledWith({
         url: 'vectorManager:logs',
         method: 'get',
-        params: { cursor: '1', limit: 50 },
+        params: { cursor: '10', limit: 50 },
       }),
     );
+
     fireEvent.click(screen.getByRole('button', { name: 'View' }));
     await screen.findByText('Log details');
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+
     fireEvent.click(screen.getByRole('tab', { name: 'Runtime' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'restart' }).hasAttribute('disabled')).toBe(true));
-    expect(api.request).toHaveBeenCalledTimes(6);
+    await screen.findByText('Reachable');
+    expect(screen.queryByRole('button', { name: 'restart' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'stop' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'start' })).toBeNull();
   });
 
-  it('submits the confirmed operation as the HTTP body expected by NocoBase', async () => {
+  it('shows setup prompt on unconfigured legacy upgrade and unreachable alert when Vector is offline while keeping logs visible', async () => {
+    let configured = false;
     const api = {
       request: vi.fn(async ({ url }: { url: string }) => {
-        if (url.endsWith('overview')) {
+        if (url === 'vectorManager:overview') {
           return {
             data: {
               data: {
-                canControl: true,
+                configured,
+                reachable: false,
+                vectorHealthy: false,
+                metricsAvailable: false,
                 metrics: [],
-                summary: { total: 0, errors: 0 },
-                databaseBytes: '1024',
+                summary: { total: 5, errors: 1, latest: '2026-12-04T00:00:00Z' },
+                logBytes: '2048',
+                retentionDays: 7,
               },
             },
           };
         }
-        if (url.endsWith('control')) return { data: { data: { status: 'succeeded' } } };
+        if (url === 'vectorManager:logs') {
+          return {
+            data: {
+              data: [
+                {
+                  id: '5',
+                  timestamp: '2026-12-04T00:00:00Z',
+                  received_at: '2026-12-04T00:00:00Z',
+                  container: 'app1',
+                  service: 'app1',
+                  level: 'error',
+                  stream: 'stderr',
+                  message: 'historical error while offline',
+                  metadata: {},
+                },
+              ],
+              meta: { nextCursor: null },
+            },
+          };
+        }
         return { data: { data: [], meta: {} } };
       }),
     };
+
     render(
       <App>
         <Dashboard api={api} />
       </App>,
     );
-    fireEvent.click(screen.getByRole('tab', { name: 'Runtime' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'restart' }).hasAttribute('disabled')).toBe(false));
-    fireEvent.click(screen.getByRole('button', { name: 'restart' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
-    await waitFor(() =>
-      expect(api.request).toHaveBeenCalledWith({
-        url: 'vectorManager:control',
-        method: 'post',
-        data: { operation: 'restart', requestId: expect.stringMatching(/^[a-f\d-]{36}$/i) },
-      }),
-    );
+
+    await screen.findByText('Vector connection is not configured');
+    await screen.findByText('historical error while offline');
+
+    configured = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await screen.findByText('Vector is unreachable');
+    await screen.findByText('historical error while offline');
   });
 });

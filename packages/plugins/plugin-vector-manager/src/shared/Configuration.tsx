@@ -10,34 +10,28 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Alert, App, Button, Card, Form, Input, Popconfirm, Space, Table, Tag, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
-import { Api, unwrap } from './types';
+import { Api, ConfigRevisionRow, ConfigurationState, ConnectionState, unwrap } from './types';
 
-interface Connection {
-  url: string;
-  revision: number;
-  source: string;
-  hasToken: boolean;
-  allowedOrigins: string[];
-}
-interface Revision {
-  request_id: string;
-  actor: string;
-  operation: string;
-  status: string;
-  created_at: string;
-}
-interface ConfigurationState {
-  yaml: string;
-  hash: string;
-  history: Revision[];
-  recoveryRequired: boolean;
+function triggerDownload(filename: string, content: string) {
+  if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return;
+  }
+  const blob = new Blob([content], { type: 'application/x-yaml;charset=utf-8' });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(objectUrl);
 }
 
 export function Configuration({ api }: { api: Api }) {
   const { t } = useTranslation('plugin-vector-manager');
   const { message } = App.useApp();
-  const [form] = Form.useForm<{ url: string; password?: string }>();
-  const [connection, setConnection] = useState<Connection>();
+  const [form] = Form.useForm<{ apiUrl: string; metricsUrl: string; ingestToken?: string }>();
+  const [connection, setConnection] = useState<ConnectionState>();
   const [config, setConfig] = useState<ConfigurationState>();
   const [yaml, setYaml] = useState('');
   const [validated, setValidated] = useState<string>();
@@ -50,6 +44,7 @@ export function Configuration({ api }: { api: Api }) {
     setYaml(value.yaml);
     setValidated(undefined);
   }, [api]);
+
   const load = useCallback(async () => {
     setBusy(true);
     const results = await Promise.allSettled([
@@ -57,19 +52,24 @@ export function Configuration({ api }: { api: Api }) {
       loadConfig(),
     ]);
     if (results[0].status === 'fulfilled') {
-      const value = unwrap<Connection>(results[0].value);
+      const value = unwrap<ConnectionState>(results[0].value);
       setConnection(value);
-      form.setFieldsValue({ url: value.url, password: '' });
+      form.setFieldsValue({
+        apiUrl: value.apiUrl,
+        metricsUrl: value.metricsUrl,
+        ingestToken: '',
+      });
     }
     setError(results.some((result) => result.status === 'rejected'));
     setBusy(false);
   }, [api, form, loadConfig]);
+
   useEffect(() => {
     load();
   }, [load]);
 
   async function connect(save: boolean) {
-    let values: { url: string; password?: string };
+    let values: { apiUrl: string; metricsUrl: string; ingestToken?: string };
     try {
       values = await form.validateFields();
     } catch {
@@ -80,26 +80,27 @@ export function Configuration({ api }: { api: Api }) {
       const response = await api.request({
         url: `vectorManager:${save ? 'saveConnection' : 'testConnection'}`,
         method: 'post',
-        data: { ...values, revision: connection?.revision ?? 0 },
+        data: save
+          ? { ...values, revision: connection?.revision ?? 0, requestId: crypto.randomUUID() }
+          : { apiUrl: values.apiUrl, metricsUrl: values.metricsUrl },
       });
       if (save) {
-        setConnection(unwrap<Connection>(response));
-        form.setFieldValue('password', '');
-        setConfig(undefined);
-        setYaml('');
+        const saved = unwrap<ConnectionState & { vectorHealthy?: boolean }>(response);
+        setConnection(saved);
+        form.setFieldValue('ingestToken', '');
         message.success(t('Connection saved'));
-        try {
-          await loadConfig();
-          setError(false);
-        } catch {
-          setError(true);
-        }
       } else {
-        const result = unwrap<{ vectorHealthy: boolean }>(response);
-        message.success(t(result.vectorHealthy ? 'Connection verified' : 'Controller connected; Vector is unhealthy'));
+        const result = unwrap<{ vectorHealthy: boolean; metricsAvailable: boolean }>(response);
+        if (result.vectorHealthy && result.metricsAvailable) {
+          message.success(t('Connection verified'));
+        } else if (result.vectorHealthy) {
+          message.warning(t('Health verified; metrics endpoint unavailable'));
+        } else {
+          message.warning(t('Endpoint reached; Vector health reported unhealthy'));
+        }
       }
     } catch {
-      message.error(t('Connection failed; check allowed origin, token and revision'));
+      message.error(t('Connection failed; check URLs, NocoBase variables, ingest token and revision'));
     } finally {
       setBusy(false);
     }
@@ -111,43 +112,65 @@ export function Configuration({ api }: { api: Api }) {
     try {
       await api.request({ url: 'vectorManager:validateConfig', method: 'post', data: { yaml } });
       setValidated(yaml);
-      message.success(t('Configuration validated'));
+      message.success(t('YAML syntax validated'));
     } catch {
-      message.error(t('Validation failed; check YAML, protected fields and Vector status'));
+      message.error(t('Validation failed; check YAML syntax and remove literal secrets'));
     } finally {
       setBusy(false);
     }
   }
 
-  async function apply(revision?: string) {
+  async function saveOrRestore(targetRequestId?: string) {
     if (!config) return;
     setBusy(true);
     try {
-      const result = unwrap<{ status: string }>(
-        await api.request({
-          url: `vectorManager:${revision ? 'rollbackConfig' : 'applyConfig'}`,
-          method: 'post',
-          data: { yaml: revision ? undefined : yaml, revision, baseHash: config.hash, requestId: crypto.randomUUID() },
-        }),
-      );
-      if (result.status === 'applied') message.success(t('Configuration applied'));
-      else
-        message.error(
-          t(
-            result.status === 'rolled_back'
-              ? 'Apply failed; previous configuration restored'
-              : 'Recovery required; inspect Vector before retrying',
-          ),
-        );
+      await api.request({
+        url: `vectorManager:${targetRequestId ? 'restoreConfig' : 'saveConfig'}`,
+        method: 'post',
+        data: targetRequestId
+          ? {
+              targetRequestId,
+              expectedRevision: config.revision,
+              requestId: crypto.randomUUID(),
+            }
+          : {
+              yaml,
+              expectedRevision: config.revision,
+              requestId: crypto.randomUUID(),
+            },
+      });
+      message.success(t(targetRequestId ? 'Revision restored as new saved version' : 'YAML version saved'));
       await loadConfig();
       setError(false);
     } catch {
-      // Preserve the draft and base hash. A timeout does not prove the controller failed to apply it.
-      message.error(t('Result uncertain or revision conflict; reload and inspect history before retrying'));
+      message.error(t('Save failed or revision conflict; reload before saving again'));
     } finally {
       setBusy(false);
     }
   }
+
+  async function exportYaml(requestId?: string) {
+    setBusy(true);
+    try {
+      const exported = unwrap<{ filename: string; yaml: string }>(
+        await api.request({
+          url: 'vectorManager:exportConfig',
+          method: 'get',
+          params: requestId ? { requestId } : undefined,
+        }),
+      );
+      triggerDownload(exported.filename, exported.yaml);
+      message.success(t('Configuration exported'));
+    } catch {
+      message.error(t('Unable to export YAML version'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const statusTag = (status: string) => (
+    <Tag color={status === 'saved' ? 'blue' : status === 'draft' ? 'default' : 'gold'}>{t(status)}</Tag>
+  );
 
   return (
     <Space direction="vertical" size="middle" style={{ padding: 24, width: '100%' }}>
@@ -157,38 +180,59 @@ export function Configuration({ api }: { api: Api }) {
           type="warning"
           showIcon
           message={t('Unable to load configuration')}
-          description={t('Connection can be repaired even when Vector is unavailable')}
+          description={t('Check permissions or reload configuration state')}
         />
       )}
-      <Card title={t('Controller connection')}>
+
+      <Card title={t('Vector connection')}>
         <Form form={form} layout="vertical" disabled={busy}>
           <Form.Item
-            name="url"
-            label={t('Controller URL')}
-            rules={[{ required: true, message: t('Controller URL is required') }]}
+            name="apiUrl"
+            label={t('Vector API URL')}
+            rules={[{ required: true, message: t('Vector API URL is required') }]}
           >
-            <Input placeholder="http://vector-controller:8790" autoComplete="off" />
+            <Input placeholder="http://vector:8686/health" autoComplete="off" />
           </Form.Item>
           <Form.Item
-            name="password"
-            label={t('Management token')}
+            name="metricsUrl"
+            label={t('Vector Metrics URL')}
+            rules={[{ required: true, message: t('Vector Metrics URL is required') }]}
+          >
+            <Input placeholder="http://vector:9598/metrics" autoComplete="off" />
+          </Form.Item>
+          <Form.Item
+            name="ingestToken"
+            label={t('Ingest token')}
             extra={t(
-              connection?.hasToken
-                ? 'Leave blank to keep the saved token for the same origin'
-                : 'Enter a token of at least 32 characters',
+              connection?.hasIngestToken
+                ? 'Leave blank to keep the current ingest token'
+                : 'Enter an ingest token of at least 32 characters',
             )}
           >
             <Input.Password autoComplete="new-password" />
           </Form.Item>
           <Typography.Paragraph type="secondary">
-            {t('Allowed origins')}: {connection?.allowedOrigins.join(', ') || '—'}
+            {t('Ingest endpoint')}: <code>{connection?.ingestEndpoint || '/api/vectorManager:ingestLogs'}</code>
           </Typography.Paragraph>
-          <Typography.Paragraph type="secondary">{t('Connection scope help')}</Typography.Paragraph>
+          <Typography.Paragraph type="secondary">
+            {t('NocoBase variables ($env)')}:{' '}
+            <code>
+              {(
+                connection?.envVariables || [
+                  'VECTOR_API_URL',
+                  'VECTOR_METRICS_URL',
+                  'VECTOR_INGEST_TOKEN',
+                  'VECTOR_RETENTION_DAYS',
+                ]
+              ).join(', ')}
+            </code>
+          </Typography.Paragraph>
+          <Typography.Paragraph type="secondary">{t('Direct connection help')}</Typography.Paragraph>
           <Space wrap>
             <Button disabled={busy || !connection} onClick={() => connect(false)}>
               {t('Test connection')}
             </Button>
-            <Popconfirm title={t('Save connection and reload YAML?')} onConfirm={() => connect(true)}>
+            <Popconfirm title={t('Save Vector connection settings?')} onConfirm={() => connect(true)}>
               <Button type="primary" disabled={busy || !connection}>
                 {t('Save connection')}
               </Button>
@@ -196,17 +240,25 @@ export function Configuration({ api }: { api: Api }) {
           </Space>
         </Form>
       </Card>
-      <Card title={t('Vector YAML')}>
+
+      <Card
+        title={
+          <Space>
+            <span>{t('Vector YAML')}</span>
+            {config && statusTag(config.status)}
+            {config && config.revision > 0 && (
+              <Typography.Text type="secondary">{`r${config.revision}`}</Typography.Text>
+            )}
+          </Space>
+        }
+      >
         <Space direction="vertical" style={{ width: '100%' }}>
-          <Alert type="info" showIcon message={t('Editable YAML scope')} description={t('YAML scope help')} />
-          {config?.recoveryRequired && (
-            <Alert
-              type="error"
-              showIcon
-              message={t('Recovery required; inspect Vector before retrying')}
-              description={t('Recovery help')}
-            />
-          )}
+          <Alert
+            type="info"
+            showIcon
+            message={t('Saved YAML does not auto-reload Vector')}
+            description={t('YAML offline workflow help')}
+          />
           <label htmlFor="vector-manager-yaml">{t('Vector YAML')}</label>
           <Input.TextArea
             id="vector-manager-yaml"
@@ -222,44 +274,54 @@ export function Configuration({ api }: { api: Api }) {
             style={{ fontFamily: 'monospace' }}
           />
           <Space wrap>
-            <Popconfirm title={t('Reload and discard unsaved changes?')} onConfirm={load}>
-              <Button disabled={busy}>{t('Reload configuration')}</Button>
+            <Popconfirm title={t('Reload and discard unsaved changes?')} onConfirm={loadConfig}>
+              <Button disabled={busy || !config}>{t('Reload configuration')}</Button>
             </Popconfirm>
             <Button onClick={validate} disabled={busy || !config}>
               {t('Validate YAML')}
             </Button>
-            <Popconfirm title={t('Apply configuration and restart Vector?')} onConfirm={() => apply()}>
+            <Popconfirm title={t('Save new YAML version?')} onConfirm={() => saveOrRestore()}>
               <Button type="primary" disabled={busy || !config || validated !== yaml}>
-                {t('Apply configuration')}
+                {t('Save version')}
               </Button>
             </Popconfirm>
+            <Button onClick={() => exportYaml()} disabled={busy || !config}>
+              {t('Export YAML')}
+            </Button>
           </Space>
-          <Typography.Text type="secondary">{t('Validation help')}</Typography.Text>
+          <Typography.Text type="secondary">{t('Syntax validation help')}</Typography.Text>
         </Space>
       </Card>
+
       <Card title={t('Configuration history')}>
-        <Table<Revision>
+        <Table<ConfigRevisionRow>
           rowKey="request_id"
           dataSource={config?.history || []}
           loading={busy}
-          scroll={{ x: 800 }}
+          scroll={{ x: 860 }}
           pagination={{ pageSize: 10 }}
           columns={[
+            { title: t('Revision'), dataIndex: 'revision', width: 90, render: (val: number) => `r${val}` },
             { title: t('Time'), dataIndex: 'created_at', render: (value: string) => new Date(value).toLocaleString() },
             { title: t('Actor'), dataIndex: 'actor' },
             { title: t('Operation'), dataIndex: 'operation', render: (value: string) => t(value) },
-            { title: t('Status'), dataIndex: 'status', render: (value: string) => <Tag>{t(value)}</Tag> },
+            { title: t('Status'), dataIndex: 'status', render: (value: string) => statusTag(value) },
             {
               title: t('Actions'),
               render: (_, row) => (
-                <Popconfirm
-                  title={t('Restore this revision and restart Vector?')}
-                  onConfirm={() => apply(row.request_id)}
-                >
-                  <Button disabled={busy || !['applied', 'recovered'].includes(row.status)}>
-                    {t('Restore revision')}
+                <Space>
+                  <Button size="small" disabled={busy} onClick={() => exportYaml(row.request_id)}>
+                    {t('Export YAML')}
                   </Button>
-                </Popconfirm>
+                  <Popconfirm
+                    title={t('Create a new saved version from this revision?')}
+                    onConfirm={() => saveOrRestore(row.request_id)}
+                  >
+                    <Button size="small" disabled={busy}>
+                      {t('Restore revision')}
+                    </Button>
+                  </Popconfirm>
+                </Space>
               ),
             },
           ]}

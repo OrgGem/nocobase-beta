@@ -1,0 +1,4 @@
+.env
+.secrets/
+controller/node_modules/
+evidence.local.json

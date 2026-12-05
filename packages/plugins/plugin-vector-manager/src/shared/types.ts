@@ -38,15 +38,47 @@ export interface AuditRow {
 }
 
 export interface Overview {
-  container: { name: string; status: string; image: string; restartCount: number; startedAt: string } | null;
+  configured: boolean;
+  reachable: boolean;
   vectorHealthy: boolean;
   metricsAvailable: boolean;
   metrics: { name: string; component: string; value: number }[];
   summary: { total: number; errors: number; latest: string | null };
-  databaseBytes: string;
+  logBytes: string;
   retentionDays: number;
-  sourceProject: string;
-  canControl: boolean;
+}
+
+export interface ConnectionState {
+  configured: boolean;
+  apiUrl: string;
+  metricsUrl: string;
+  hasIngestToken: boolean;
+  ingestSource: 'nocobase-env' | 'database' | 'none';
+  ingestEndpoint: string;
+  revision: number;
+  source: string;
+  envVariables: string[];
+  legacyRollbackPreserved?: boolean;
+}
+
+export interface ConfigRevisionRow {
+  request_id: string;
+  revision: number;
+  actor: string;
+  operation: string;
+  hash: string;
+  status: string;
+  created_at: string;
+}
+
+export interface ConfigurationState {
+  yaml: string;
+  hash: string;
+  revision: number;
+  status: string;
+  updatedAt: string | null;
+  updatedBy: string | null;
+  history: ConfigRevisionRow[];
 }
 
 export function unwrap<T>(response: { data: unknown }): T {
@@ -58,5 +90,5 @@ export function unwrap<T>(response: { data: unknown }): T {
 export function unwrapList<T>(response: { data: unknown }): { rows: T[]; nextCursor: string | null } {
   // NocoBase wraps a handler's { rows, ...metadata } as { data: rows, meta: metadata }.
   const body = response.data as { data: T[]; meta?: { nextCursor?: string | null } };
-  return { rows: body.data, nextCursor: body.meta?.nextCursor ?? null };
+  return { rows: body.data || [], nextCursor: body.meta?.nextCursor ?? null };
 }

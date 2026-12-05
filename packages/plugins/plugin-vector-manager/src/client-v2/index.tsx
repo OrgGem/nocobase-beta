@@ -32,17 +32,15 @@ export default class PluginVectorManagerClientV2 extends Plugin<Record<string, n
     });
     this.pluginSettingsManager.addPageTabItem({
       menuKey: 'vector-manager',
-      key: 'control',
-      title: this.t('Control Vector'),
-      aclSnippet: 'pm.plugin-vector-manager.control',
-      componentLoader: () => import('./ControlPage'),
-    });
-    this.pluginSettingsManager.addPageTabItem({
-      menuKey: 'vector-manager',
       key: 'configuration',
       title: this.t('Configuration'),
       aclSnippet: 'pm.plugin-vector-manager.configure',
       componentLoader: () => import('./ConfigurationPage'),
+    });
+    // Preserve bookmarked 0.2.0 control path by routing it back to the overview dashboard.
+    this.router?.add?.('admin.settings.vector-manager.control', {
+      path: 'control',
+      componentLoader: () => import('./ControlPage'),
     });
   }
 }

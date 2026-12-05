@@ -10,7 +10,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
-  App,
   Button,
   Card,
   Col,
@@ -19,7 +18,6 @@ import {
   Drawer,
   Form,
   Input,
-  Popconfirm,
   Row,
   Select,
   Space,
@@ -42,7 +40,6 @@ interface Filters {
 
 export function Dashboard({ api, initialTab = 'logs' }: { api: Api; initialTab?: string }) {
   const { t } = useTranslation('plugin-vector-manager');
-  const { message } = App.useApp();
   const [overview, setOverview] = useState<Overview>();
   const [logs, setLogs] = useState<LogRow[]>([]);
   const [audit, setAudit] = useState<AuditRow[]>([]);
@@ -51,7 +48,6 @@ export function Dashboard({ api, initialTab = 'logs' }: { api: Api; initialTab?:
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [selected, setSelected] = useState<LogRow>();
   const [loading, setLoading] = useState(false);
-  const [controlling, setControlling] = useState(false);
   const [error, setError] = useState(false);
   const [refreshSeconds, setRefreshSeconds] = useState(0);
   const requestNumber = useRef(0);
@@ -103,30 +99,20 @@ export function Dashboard({ api, initialTab = 'logs' }: { api: Api; initialTab?:
     });
   }
 
-  async function control(operation: string) {
-    setControlling(true);
-    try {
-      const result = unwrap<AuditRow>(
-        await api.request({
-          url: 'vectorManager:control',
-          method: 'post',
-          data: { operation, requestId: crypto.randomUUID() },
-        }),
-      );
-      if (result.status === 'succeeded') message.success(t('Operation completed'));
-      else message.warning(t('Check status before retrying'));
-    } catch {
-      message.error(t('Check status before retrying'));
-    } finally {
-      setControlling(false);
-      await reload();
-    }
-  }
-
   const date = (value?: string | null) => (value ? new Date(value).toLocaleString() : '—');
   const severity = (value: string) => (
     <Tag color={['error', 'fatal'].includes(value) ? 'red' : value === 'warn' ? 'orange' : 'default'}>{t(value)}</Tag>
   );
+
+  const healthLabel = !overview
+    ? '—'
+    : !overview.configured
+      ? t('Not configured')
+      : overview.vectorHealthy
+        ? t('Healthy')
+        : overview.reachable
+          ? t('Unhealthy')
+          : t('Unreachable');
 
   return (
     <Space direction="vertical" size="middle" style={{ padding: 24, width: '100%' }}>
@@ -149,18 +135,47 @@ export function Dashboard({ api, initialTab = 'logs' }: { api: Api; initialTab?:
           </Button>
         </Space>
       </Space>
+
       {error && (
         <Alert
           type="error"
           showIcon
           message={t('Unable to load Vector data')}
-          description={t('Check controller configuration and permissions')}
+          description={t('Check Vector connection and permissions')}
         />
       )}
+
+      {!error && overview && !overview.configured && (
+        <Alert
+          type="warning"
+          showIcon
+          message={t('Vector connection is not configured')}
+          description={t('Configure Vector API URL and Metrics URL to monitor live status')}
+        />
+      )}
+
+      {!error && overview && overview.configured && !overview.reachable && (
+        <Alert
+          type="warning"
+          showIcon
+          message={t('Vector is unreachable')}
+          description={t('Cannot contact Vector directly; stored logs remain searchable')}
+        />
+      )}
+
+      {!error && overview && overview.configured && overview.reachable && !overview.metricsAvailable && (
+        <Alert
+          type="info"
+          showIcon
+          message={t('Metrics endpoint unavailable')}
+          description={t('Vector health responded, but Prometheus metrics could not be read')}
+        />
+      )}
+
       <Row gutter={[16, 16]}>
         <Col xs={24} md={6}>
           <Card>
-            <Statistic title={t('Vector health')} value={overview?.vectorHealthy ? t('Healthy') : t('Unavailable')} />
+            <Statistic title={t('Vector health')} value={healthLabel} />
           </Card>
         </Col>
         <Col xs={24} md={6}>
@@ -176,13 +191,14 @@ export function Dashboard({ api, initialTab = 'logs' }: { api: Api; initialTab?:
         <Col xs={24} md={6}>
           <Card>
             <Statistic
-              title={t('Database size (MiB)')}
-              value={overview ? Number(overview.databaseBytes) / 1048576 : '—'}
-              precision={1}
+              title={t('Log storage (MiB)')}
+              value={overview ? Number(overview.logBytes) / 1048576 : '—'}
+              precision={2}
             />
           </Card>
         </Col>
       </Row>
+
       <Tabs
         defaultActiveKey={initialTab}
         items={[
@@ -254,37 +270,31 @@ export function Dashboard({ api, initialTab = 'logs' }: { api: Api; initialTab?:
                   bordered
                   column={2}
                   items={[
-                    { key: 'container', label: t('Container'), children: overview?.container?.name || '—' },
-                    { key: 'state', label: t('Status'), children: t(overview?.container?.status || 'unknown') },
-                    { key: 'image', label: t('Image'), children: overview?.container?.image || '—' },
-                    { key: 'source', label: t('Source project'), children: overview?.sourceProject || '—' },
-                    { key: 'started', label: t('Started at'), children: date(overview?.container?.startedAt) },
-                    { key: 'latest', label: t('Latest log'), children: date(overview?.summary.latest) },
-                    { key: 'retention', label: t('Retention (days)'), children: overview?.retentionDays || '—' },
+                    {
+                      key: 'connection',
+                      label: t('Connection status'),
+                      children: !overview
+                        ? '—'
+                        : !overview.configured
+                          ? t('Not configured')
+                          : overview.reachable
+                            ? t('Reachable')
+                            : t('Unreachable'),
+                    },
+                    {
+                      key: 'health',
+                      label: t('Vector health'),
+                      children: healthLabel,
+                    },
                     {
                       key: 'metrics',
                       label: t('Metrics'),
                       children: overview?.metricsAvailable ? t('Available') : t('Unavailable'),
                     },
+                    { key: 'latest', label: t('Latest log'), children: date(overview?.summary.latest) },
+                    { key: 'retention', label: t('Retention (days)'), children: overview?.retentionDays || '—' },
                   ]}
                 />
-                <Alert type="info" showIcon message={t('Control scope')} description={t('Stopping may lose logs')} />
-                <Space>
-                  {['start', 'stop', 'restart'].map((operation) => (
-                    <Popconfirm
-                      key={operation}
-                      title={t('Confirm operation')}
-                      description={t('Confirm {{operation}} Vector?', { operation: t(operation) })}
-                      onConfirm={() => control(operation)}
-                      okText={t('Confirm')}
-                      cancelText={t('Cancel')}
-                    >
-                      <Button danger={operation === 'stop'} disabled={!overview?.canControl || error || controlling}>
-                        {t(operation)}
-                      </Button>
-                    </Popconfirm>
-                  ))}
-                </Space>
                 <Table<Overview['metrics'][number]>
                   rowKey={(row) => `${row.name}:${row.component}`}
                   dataSource={overview?.metrics || []}
@@ -300,18 +310,19 @@ export function Dashboard({ api, initialTab = 'logs' }: { api: Api; initialTab?:
           },
           {
             key: 'audit',
-            label: t('Control audit'),
+            label: t('Audit history'),
             children: (
               <Table<AuditRow>
                 rowKey="request_id"
                 dataSource={audit}
                 pagination={{ pageSize: 20 }}
-                scroll={{ x: 700 }}
+                scroll={{ x: 760 }}
                 columns={[
                   { title: t('Time'), dataIndex: 'created_at', render: date },
                   { title: t('User ID'), dataIndex: 'actor' },
                   { title: t('Operation'), dataIndex: 'operation', render: (value: string) => t(value) },
                   { title: t('Status'), dataIndex: 'status', render: (value: string) => t(value) },
+                  { title: t('Details'), dataIndex: 'detail', render: (value?: string) => value || '—' },
                   { title: t('Request ID'), dataIndex: 'request_id' },
                 ]}
               />
