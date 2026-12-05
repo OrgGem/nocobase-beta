@@ -113,3 +113,51 @@ describe('OIDC account linking', () => {
     expect(authenticator.addUser).not.toHaveBeenCalled();
   });
 });
+
+describe('OIDCAuth.checkToken header guard', () => {
+  it('initializes ctx.headers when invoked from headerless contexts such as WebSocket auth', async () => {
+    const userRecord = { id: 1, nickname: 'Admin' };
+    const ctx: {
+      headers?: Record<string, string>;
+      state: Record<string, unknown>;
+      cache: { wrap: (_key: string, fn: () => Promise<unknown>) => Promise<unknown> };
+      getBearerToken: () => string;
+      t: (msg: string) => string;
+      throw: (status: number, err: unknown) => never;
+    } = {
+      headers: undefined,
+      state: {},
+      cache: {
+        wrap: (_key, fn) => fn(),
+      },
+      getBearerToken: () => 'mock-jwt-token',
+      t: (msg) => msg,
+      throw: (status, err) => {
+        throw new Error(`HTTP ${status}: ${JSON.stringify(err)}`);
+      },
+    };
+
+    const auth = Object.create(OIDCAuth.prototype) as OIDCAuth;
+    Object.defineProperties(auth, {
+      ctx: { value: ctx },
+      jwt: {
+        value: {
+          decode: vi.fn().mockResolvedValue({ userId: 1, roleName: 'root' }),
+          blacklist: { has: vi.fn().mockResolvedValue(false) },
+        },
+      },
+      userRepository: {
+        value: {
+          findOne: vi.fn().mockResolvedValue(userRecord),
+        },
+      },
+      getCacheKey: {
+        value: (id: number) => `user:${id}`,
+      },
+    });
+
+    const result = await auth.checkToken();
+    expect(result.user).toBe(userRecord);
+    expect(ctx.headers).toEqual({ 'x-role': 'root' });
+  });
+});

@@ -97,6 +97,13 @@ export class OIDCAuth extends BaseAuth {
     super({ ...config, userCollection: config.ctx.db.getCollection('users') });
   }
 
+  async checkToken() {
+    if (!this.ctx.headers) {
+      this.ctx.headers = {};
+    }
+    return super.checkToken();
+  }
+
   getOptions(): OidcOptions {
     return this.options?.oidc || {};
   }
