@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { tExpr as flowTExpr, useFlowEngine } from '@nocobase/flow-engine';
-// @ts-ignore
-import pkg from '../../package.json';
 
-export const NAMESPACE = pkg.name;
+export const NAMESPACE = 'plugin-field-selection-filter';
 
 export function useT() {
   const engine = useFlowEngine();

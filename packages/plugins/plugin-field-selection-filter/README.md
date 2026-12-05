@@ -1,27 +1,20 @@
-# Field selection filter
+# Field Selection Filter (`plugin-field-selection-filter`)
 
-This plugin adds table-column settings for filtering selectable values in v2 table blocks.
+Dynamic selection scope filtering for **Association**, **Enum** (`select`, `multipleSelect`, `radioGroup`, `checkboxGroup`), and **Scalar** (`input`, `integer`, `number`, etc.) fields across **NocoBase UI v2 (`FlowEngine`)** and **UI v1 (`SchemaComponent`)**.
 
-For association fields, **Set field selection filter** opens the v2 data-scope filter dialog and constrains the records available from:
+## Capabilities
 
-- Dropdown and cascade selectors.
-- Table quick edit.
-- Record-picker popup tables.
+1. **Association Data Scope (`Set field selection filter`)**
+   - Constrains selectable records in dropdowns (`RecordSelectFieldModel`), cascade selectors (`CascadeSelectFieldModel`), table quick-edit popovers (`QuickEditFormModel`), and popup record pickers (`RecordPickerFieldModel` / `TableSelectModel`).
+   - Exposes `Current record` variables on table columns and clears stale selections when dependent fields change.
 
-Example:
+2. **Enum Condition Rules & Metadata Scope (`Set enum option filter`)**
+   - Works on `SelectFieldModel`, `RadioGroupFieldModel`, and `CheckboxGroupFieldModel` in **Forms, SubForms, SubTables, and Table Quick Edit** (both v2 and v1).
+   - **Visual Condition Rules**: Define rules such as `division = X -> allow [Center A, Center B]` (supports nested paths like `department.division` or `$root.division`).
+   - **Option Metadata Match**: Backward-compatible `sourceFieldPath` + `optionPath` matching.
 
-- A source table has `division` and `center` fields.
-- `center` belongs to a division.
-- Configure the `center` column with `division.id = current record division.id`.
-
-The filter is stored in the v2 FlowEngine step parameters and propagated to the editable field model used by the table column.
-
-For enum fields (`select`, `multipleSelect`, `radioGroup`, `checkboxGroup`), **Set enum option filter** filters static option lists in table quick edit and editable fields.
-
-Example:
-
-- A source table has enum fields `city` and `district`.
-- Each `district` option includes scope metadata, for example `{ label: 'Ba Dinh', value: 'ba_dinh', city: 'hanoi' }`.
-- Configure the `district` column with source field path `city` and option scope path `city`.
-
-If `city` is an association object, use a source path such as `city.id` and match it with option metadata such as `cityId`.
+3. **Collection Lookup Scope (`Set lookup scope filter`)**
+   - Pulls distinct `{ label, value }` options or allowed target keys dynamically from **any collection** (e.g., `departments` holding `(division, center)` pairs) filtered by fields on the current record/form.
+   - For **Scalar fields** (`string`, `integer`, `number`), renders a searchable dropdown populated from the filtered collection values without altering the underlying column type.
+   - For **Association fields**, filters selectable target records by matching keys from the mapping collection (`departments.center.id` where `departments.division = currentRecord.division`).
+   - Reactively re-evaluates on `formValuesChange` in Forms, SubForms, and SubTables, clearing invalid selections automatically.

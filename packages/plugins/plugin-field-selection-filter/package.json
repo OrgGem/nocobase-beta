@@ -1,23 +1,17 @@
 {
   "name": "plugin-field-selection-filter",
-  "displayName": "Plugin: Field selection filter",
-  "description": "Adds a table column field setting to filter selectable association records with data-scope conditions.",
-  "version": "1.0.5",
+  "displayName": "Field Selection Filter",
+  "displayName.zh-CN": "字段选择范围过滤",
+  "displayName.vi-VN": "Bộ lọc phạm vi lựa chọn trường",
+  "description": "Adds dynamic selection scope filters for association, enum, and scalar fields across forms, sub-forms, sub-tables, quick edit, and record pickers in NocoBase v1 and v2.",
+  "version": "1.1.0",
+  "license": "Apache-2.0",
   "main": "dist/server/index.js",
-  "peerDependencies": {
-    "@nocobase/client": "2.x",
-    "@nocobase/flow-engine": "2.x",
-    "@nocobase/server": "2.x",
-    "@nocobase/test": "2.x",
-    "react": "^18.0.0",
-    "@nocobase/client-v2": "2.x"
-  },
-  "nocobase": {
-    "supportedVersions": [
-      "2.x"
-    ],
-    "editionLevel": 0
-  },
+  "keywords": [
+    "Collection fields",
+    "Data scope",
+    "Cascading select"
+  ],
   "files": [
     "dist",
     "src",
@@ -28,7 +22,17 @@
     "client-v2.d.ts",
     "server.d.ts"
   ],
-  "license": "Apache-2.0"
-,
-  "keywords": ["Collection fields"]
+  "nocobase": {
+    "supportedVersions": [
+      "2.x"
+    ],
+    "editionLevel": 0
+  },
+  "peerDependencies": {
+    "@nocobase/client": "2.x",
+    "@nocobase/client-v2": "2.x",
+    "@nocobase/flow-engine": "2.x",
+    "@nocobase/server": "2.x",
+    "react": "^18.0.0"
+  }
 }
