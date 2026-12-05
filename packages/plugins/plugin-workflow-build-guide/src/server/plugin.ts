@@ -49,11 +49,12 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
   private timer: NodeJS.Timeout | null = null;
   private reconciling = false;
   private reconciliation?: Promise<void>;
+  private provisioning?: Promise<void>;
   private stopping = false;
 
   private domainAvailable() {
     return Boolean(
-      this.app.pm.get('plugin-build-guide-block') &&
+      (this.app.pm.get('plugin-build-guide-block') || this.app.pm.get('build-guide-block')) &&
         ['aiBuildGuideSpaces', 'aiBuildGuideRuns', 'aiBuildGuideRunSteps', 'aiBuildGuideRunArtifacts'].every((name) =>
           this.db.getCollection(name),
         ),
@@ -61,17 +62,83 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
   }
 
   private workflowPlugin() {
-    return this.app.pm.get('workflow') as WorkflowPlugin | undefined;
+    return (this.app.pm.get('workflow') || this.app.pm.get('@nocobase/plugin-workflow')) as WorkflowPlugin | undefined;
   }
 
-  async getActiveRevision(): Promise<WorkflowRevision | null> {
+  private hasLoopInstruction(workflow: WorkflowPlugin) {
+    const loopPlugin = this.app.pm.get('workflow-loop') || this.app.pm.get('@nocobase/plugin-workflow-loop');
+    if (loopPlugin && loopPlugin.enabled === false) return false;
+    return Boolean(workflow.instructions?.get('loop'));
+  }
+
+  private ensureInstructions(workflow: WorkflowPlugin) {
+    if (!workflow.registerInstruction) return;
+    if (!workflow.instructions?.get('guide-build-prepare')) {
+      workflow.registerInstruction('guide-build-prepare', new GuidePrepareInstruction(workflow));
+    }
+    if (!workflow.instructions?.get('guide-build-llm')) {
+      workflow.registerInstruction('guide-build-llm', new GuideLlmInstruction(workflow));
+    }
+    if (!workflow.instructions?.get('guide-build-publish')) {
+      workflow.registerInstruction('guide-build-publish', new GuidePublishInstruction(workflow));
+    }
+  }
+
+  private canProvisionWorkflow(): WorkflowPlugin | null {
     if (!this.domainAvailable()) return null;
+    if (!this.db.getCollection('workflows') || !this.db.getCollection('flow_nodes')) return null;
+    const workflow = this.workflowPlugin();
+    if (!workflow || workflow.enabled === false) return null;
+    if (!this.hasLoopInstruction(workflow) || !workflow.triggers?.get('collection')) return null;
+    return workflow;
+  }
+
+  private async findSafeActiveRevision(): Promise<WorkflowRevision | null> {
     const revisions = await this.db.getRepository('workflows').find({
       filter: { key: WORKFLOW_KEY, enabled: true },
       sort: ['-id'],
     });
     if (revisions.length !== 1 || !(await assertSafeWorkflow(this.app, revisions[0].id))) return null;
     return { id: revisions[0].id, key: revisions[0].key, enabled: true };
+  }
+
+  private async runEnsureWorkflow(workflow: WorkflowPlugin) {
+    try {
+      this.ensureInstructions(workflow);
+      if (await this.findSafeActiveRevision()) return;
+      await setupWorkflow(this.app, workflow);
+    } catch (error) {
+      this.log.warn('Build Guide workflow auto-setup skipped', {
+        errorName: error instanceof Error ? error.name : 'Error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private async ensureWorkflow() {
+    if (this.stopping) return;
+    const workflow = this.canProvisionWorkflow();
+    if (!workflow) return;
+    if (!this.provisioning) {
+      this.provisioning = this.runEnsureWorkflow(workflow).finally(() => {
+        this.provisioning = undefined;
+      });
+    }
+    await this.provisioning;
+  }
+
+  async getActiveRevision(): Promise<WorkflowRevision | null> {
+    if (this.stopping || this.enabled === false || !this.domainAvailable()) return null;
+    if (!this.db.getCollection('workflows') || !this.db.getCollection('flow_nodes')) return null;
+    const active = await this.findSafeActiveRevision();
+    if (active) return active;
+
+    if (!this.canProvisionWorkflow()) return null;
+    const existingCount = await this.db.getRepository('workflows').count({ filter: { key: WORKFLOW_KEY } });
+    if (existingCount > 0) return null;
+
+    await this.ensureWorkflow();
+    return this.findSafeActiveRevision();
   }
 
   async canRetryRun(runId: string): Promise<boolean> {
@@ -586,21 +653,22 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
 
   async load() {
     const workflow = this.workflowPlugin();
-    if (workflow?.registerInstruction) {
-      workflow.registerInstruction('guide-build-prepare', new GuidePrepareInstruction(workflow));
-      workflow.registerInstruction('guide-build-llm', new GuideLlmInstruction(workflow));
-      workflow.registerInstruction('guide-build-publish', new GuidePublishInstruction(workflow));
-    }
+    if (workflow) this.ensureInstructions(workflow);
     this.app.resourceManager.use((ctx, next) => guardManagedWorkflowActions(ctx as Context, next));
     this.app.resourceManager.define({
       name: 'workflowBuildGuide',
       actions: {
         status: async (ctx, next) => {
           requireRoot(ctx as Context);
+          const plugin = this.workflowPlugin();
+          const blockers: string[] = [];
+          if (!this.domainAvailable()) blockers.push('build_guide_unavailable');
+          if (!plugin || plugin.enabled === false) blockers.push('workflow_unavailable');
+          else if (!this.hasLoopInstruction(plugin)) blockers.push('workflow_loop_unavailable');
           ctx.body = {
             workflowKey: WORKFLOW_KEY,
             revision: await this.getActiveRevision(),
-            blockers: this.domainAvailable() ? [] : ['build_guide_unavailable'],
+            blockers,
           };
           await next();
         },
@@ -616,11 +684,16 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
             return;
           }
           const plugin = this.workflowPlugin();
-          if (!plugin) {
+          if (!plugin || plugin.enabled === false) {
             ctx.throw(503, ctx.t('Workflow plugin is unavailable', { ns: 'plugin-workflow-build-guide' }));
             return;
           }
+          if (!this.hasLoopInstruction(plugin)) {
+            ctx.throw(503, ctx.t('Workflow Loop plugin is unavailable', { ns: 'plugin-workflow-build-guide' }));
+            return;
+          }
           try {
+            this.ensureInstructions(plugin);
             ctx.body = await setupWorkflow(this.app, plugin);
           } catch (error) {
             this.log.warn('Build Guide workflow setup failed', {
@@ -636,10 +709,27 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
       name: 'pm.plugin-workflow-build-guide.manage',
       actions: ['workflowBuildGuide:status', 'workflowBuildGuide:setup'],
     });
-    this.app.on('afterStart', this.start);
-    this.app.prependListener('beforeStop', this.stop);
-    this.app.on('beforeDestroy', this.dispose);
+    this.attachLifecycleListeners();
   }
+
+  private attachLifecycleListeners() {
+    if (!this.app.listeners('afterStart').includes(this.start)) {
+      this.app.on('afterStart', this.start);
+    }
+    if (!this.app.listeners('afterEnablePlugin').includes(this.onAfterEnablePlugin)) {
+      this.app.on('afterEnablePlugin', this.onAfterEnablePlugin);
+    }
+    if (!this.app.listeners('beforeStop').includes(this.stop)) {
+      this.app.prependListener('beforeStop', this.stop);
+    }
+    if (!this.app.listeners('beforeDestroy').includes(this.dispose)) {
+      this.app.on('beforeDestroy', this.dispose);
+    }
+  }
+
+  private onAfterEnablePlugin = async () => {
+    await this.ensureWorkflow();
+  };
 
   private tick = () => {
     if (this.stopping || this.reconciliation || !this.workflowPlugin()?.serving()) return;
@@ -651,6 +741,7 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
 
   private start = async () => {
     this.stopping = false;
+    await this.ensureWorkflow();
     await this.tick();
     if (!this.stopping && !this.timer) {
       this.timer = setInterval(this.tick, 30_000);
@@ -662,15 +753,26 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
     this.stopping = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    await this.provisioning;
     await this.reconciliation;
   };
 
   private dispose = async () => {
     this.app.off('afterStart', this.start);
+    this.app.off('afterEnablePlugin', this.onAfterEnablePlugin);
     this.app.off('beforeStop', this.stop);
     this.app.off('beforeDestroy', this.dispose);
     await this.stop();
   };
+
+  async install() {
+    await this.ensureWorkflow();
+  }
+
+  async afterEnable() {
+    this.attachLifecycleListeners();
+    await this.start();
+  }
 
   async beforeDisable() {
     await this.dispose();

@@ -201,14 +201,85 @@ describe('Build Guide managed native Workflow execution', () => {
     }
   });
 
-  it('builds and publishes two chapters through the native loop workflow', async () => {
+  it('auto-provisions the managed workflow on startup, afterEnable, and first Build without manual setup', async () => {
+    const plugin = app.pm.get('plugin-workflow-build-guide') as PluginWorkflowBuildGuideServer;
+    const workflow = app.pm.get('workflow') as WorkflowPlugin;
     const admin = await app.db.getRepository('users').findOne();
     if (!admin) throw new Error('The disposable test database has no root user');
     const agent = await app.agent().loginUsingId(admin.id);
 
-    const setup = await agent.resource('workflowBuildGuide').setup();
-    expect(setup.status).toBe(200);
-    expect(setup.body.data).toMatchObject({ enabled: true, blockers: [] });
+    const startupStatus = await agent.resource('workflowBuildGuide').status();
+    expect(startupStatus.status).toBe(200);
+    expect(startupStatus.body.data).toMatchObject({
+      workflowKey: 'workflow-build-guide-managed',
+      blockers: [],
+      revision: { key: 'workflow-build-guide-managed', enabled: true },
+    });
+    const startupRevision = await plugin.getActiveRevision();
+    if (!startupRevision) throw new Error('Expected startup auto-provisioning to create an active revision');
+
+    const clearManagedWorkflows = async () => {
+      const existing = await app.db.getRepository('workflows').find({
+        filter: { key: 'workflow-build-guide-managed' },
+      });
+      for (const row of existing) {
+        await app.db.getRepository('flow_nodes').destroy({ filter: { workflowId: row.id } });
+        await app.db.getRepository('workflows').destroy({ filterByTk: row.id });
+      }
+    };
+
+    await clearManagedWorkflows();
+    expect(await app.db.getRepository('workflows').count({ filter: { key: 'workflow-build-guide-managed' } })).toBe(0);
+
+    const originalInstructionGet = workflow.instructions.get.bind(workflow.instructions);
+    const loopLookup = vi
+      .spyOn(workflow.instructions, 'get')
+      .mockImplementation((name) => (name === 'loop' ? undefined : originalInstructionGet(name)));
+    try {
+      expect(await plugin.getActiveRevision()).toBeNull();
+      const missingLoopStatus = await agent.resource('workflowBuildGuide').status();
+      expect(missingLoopStatus.status).toBe(200);
+      expect(missingLoopStatus.body.data).toMatchObject({
+        revision: null,
+        blockers: ['workflow_loop_unavailable'],
+      });
+      const setupWithoutLoop = await agent.resource('workflowBuildGuide').setup();
+      expect(setupWithoutLoop.status).toBe(503);
+      expect(await app.db.getRepository('workflows').count({ filter: { key: 'workflow-build-guide-managed' } })).toBe(
+        0,
+      );
+    } finally {
+      loopLookup.mockRestore();
+    }
+
+    const lazyRevision = await plugin.getActiveRevision();
+    if (!lazyRevision)
+      throw new Error('Expected getActiveRevision to lazily provision when no managed workflow exists');
+    expect(lazyRevision).toMatchObject({ key: 'workflow-build-guide-managed', enabled: true });
+    expect(await app.db.getRepository('workflows').count({ filter: { key: 'workflow-build-guide-managed' } })).toBe(1);
+
+    await app.db.getRepository('workflows').update({
+      filterByTk: lazyRevision.id,
+      values: { enabled: false },
+    });
+    expect(await plugin.getActiveRevision()).toBeNull();
+
+    await plugin.afterEnable();
+    const afterEnableRevision = await plugin.getActiveRevision();
+    expect(afterEnableRevision).toMatchObject({ key: 'workflow-build-guide-managed', enabled: true });
+
+    await plugin.afterEnable();
+    const idempotentRevision = await plugin.getActiveRevision();
+    expect(idempotentRevision?.id).toBe(afterEnableRevision?.id);
+
+    await clearManagedWorkflows();
+    expect(await app.db.getRepository('workflows').count({ filter: { key: 'workflow-build-guide-managed' } })).toBe(0);
+  });
+
+  it('builds and publishes two chapters through the native loop workflow', async () => {
+    const admin = await app.db.getRepository('users').findOne();
+    if (!admin) throw new Error('The disposable test database has no root user');
+    const agent = await app.agent().loginUsingId(admin.id);
 
     const space = await app.db.getRepository('aiBuildGuideSpaces').create({
       values: {
