@@ -1,17 +1,26 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React from 'react';
 import { SettingOutlined } from '@ant-design/icons';
 import {
   SchemaInitializerItem,
+  SchemaInitializerItemType,
+  SchemaInitializerSubMenu,
   useSchemaInitializer,
   useSchemaInitializerItem,
-  SchemaInitializerItemType,
 } from '@nocobase/client';
 import { useEnabledEmbedSettingsPluginOptions } from './EmbedSettingsPluginSelect';
+import { tStr } from './locale';
 
 /**
- * Hook for useChildren in subMenu.
- * Returns SchemaInitializerItemType[] - each item uses `useComponentProps`
- * (the proven NocoBase pattern from plugin-block-workbench).
+ * Hook building submenu items for allowed embeddable plugin settings pages.
  */
 export const useEmbedSettingsPlugins = (): SchemaInitializerItemType[] => {
   const { loading, options: pluginOptions } = useEnabledEmbedSettingsPluginOptions();
@@ -21,7 +30,7 @@ export const useEmbedSettingsPlugins = (): SchemaInitializerItemType[] => {
       {
         name: 'loading',
         type: 'item',
-        title: 'Loading...',
+        title: tStr('Loading...'),
         disabled: true,
       },
     ];
@@ -32,7 +41,7 @@ export const useEmbedSettingsPlugins = (): SchemaInitializerItemType[] => {
       {
         name: 'empty',
         type: 'item',
-        title: 'No allowed plugins enabled',
+        title: tStr('No allowed plugins enabled'),
         disabled: true,
       },
     ];
@@ -65,6 +74,24 @@ export const useEmbedSettingsPlugins = (): SchemaInitializerItemType[] => {
       };
     },
   }));
+};
+
+/**
+ * Renders the "Plugin Settings" submenu via SchemaInitializerSubMenu so v1 `useMenuSearch` does not crash on a
+ * `type: 'subMenu'` item whose `children` array is dynamically resolved by a hook.
+ */
+export const EmbedSettingsBlockSubMenu: React.FC = () => {
+  const itemConfig = useSchemaInitializerItem<{ name?: string; title?: string; icon?: string | React.ReactNode }>();
+  const items = useEmbedSettingsPlugins();
+
+  return (
+    <SchemaInitializerSubMenu
+      name={itemConfig?.name || 'embedSettings'}
+      title={itemConfig?.title || tStr('Plugin Settings')}
+      icon={itemConfig?.icon || 'SettingOutlined'}
+      items={items}
+    />
+  );
 };
 
 /**

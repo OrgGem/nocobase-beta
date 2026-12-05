@@ -6,7 +6,7 @@ import { EmbedSettingsBlock } from './EmbedSettingsBlock';
 import { embedSettingsBlockSettings } from './schemaSettings';
 import { EmbedSettingsManager } from './EmbedSettingsManager';
 import { NAMESPACE } from './locale';
-import { useEmbedSettingsPlugins, EmbedSettingsBlockInitializer } from './EmbedSettingsBlockInitializer';
+import { EmbedSettingsBlockInitializer, EmbedSettingsBlockSubMenu } from './EmbedSettingsBlockInitializer';
 import { EmbedSettingsBlockModel } from './models/EmbedSettingsBlockModel';
 import { EmbedSettingsCollectionSelect } from './EmbedSettingsCollectionSelect';
 import { EmbedSettingsPluginSelect } from './EmbedSettingsPluginSelect';
@@ -18,6 +18,7 @@ export class PluginBlockEmbedSettingsClient extends Plugin {
     this.app.addComponents({
       EmbedSettingsBlock,
       EmbedSettingsBlockInitializer,
+      EmbedSettingsBlockSubMenu,
       EmbedSettingsCollectionSelect,
       EmbedSettingsPluginSelect,
       EmbedSettingsTabSelect,
@@ -46,10 +47,10 @@ export class PluginBlockEmbedSettingsClient extends Plugin {
     const title = `{{t("Plugin Settings", { ns: ["${NAMESPACE}", "client"], nsMode: "fallback" })}}`;
 
     const commonSettings = {
+      name: 'embedSettings',
       title,
-      type: 'subMenu',
       icon: 'SettingOutlined',
-      useChildren: useEmbedSettingsPlugins,
+      Component: 'EmbedSettingsBlockSubMenu',
     };
 
     // Register in all block initializers

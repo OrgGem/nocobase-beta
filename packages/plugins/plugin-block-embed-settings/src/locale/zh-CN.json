@@ -25,5 +25,7 @@
   "Embed settings block setting": "嵌入设置区块配置",
   "Unable to render embedded settings": "无法渲染嵌入设置",
   "Open the full settings page to use this feature": "请打开完整设置页面以使用此功能",
-  "Retry": "重试"
+  "Retry": "重试",
+  "Loading...": "加载中...",
+  "No allowed plugins enabled": "暂无启用的允许嵌入插件"
 }
