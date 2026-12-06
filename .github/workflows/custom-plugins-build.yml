@@ -203,6 +203,58 @@ jobs:
           if (!(Test-Path 'node_modules/plugin-file-preview-auth/dist/server/index.js' -PathType Leaf)) {
             throw 'File Preview Auth prerequisite server build is missing'
           }
+      - name: Run sequential plugin verification tests
+        if: steps.release.outputs.build == 'true'
+        shell: pwsh
+        run: |
+          $gatedPlugins = @(
+            'plugin-test-manager',
+            'plugin-workflow-ci',
+            'plugin-workflow-portainer',
+            'plugin-workflow-git-review',
+            'plugin-cluster-manager'
+          )
+          $isGated = $gatedPlugins -contains $env:PLUGIN
+          "TESTS_REQUIRED=$($isGated.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (!$isGated) {
+            "TESTS_PASSED=not_required" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "TESTS_EXECUTED_COUNT=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Plugin $env:PLUGIN is outside mandatory CI gate suite; skipping test gate."
+            exit 0
+          }
+          $pluginSrc = Join-Path $env:GITHUB_WORKSPACE "packages/plugins/$env:PLUGIN/src"
+          $serverFiles = @()
+          $serverDir = Join-Path $pluginSrc 'server'
+          if (Test-Path $serverDir) {
+            $serverFiles = @(Get-ChildItem -Path $serverDir -Recurse -File | Where-Object { $_.Name -match '\.(test|spec)\.tsx?$' } | Sort-Object FullName)
+          }
+          $clientFiles = @()
+          foreach ($lane in @('client', 'client-v2')) {
+            $laneDir = Join-Path $pluginSrc $lane
+            if (Test-Path $laneDir) {
+              $clientFiles += @(Get-ChildItem -Path $laneDir -Recurse -File | Where-Object { $_.Name -match '\.(test|spec)\.tsx?$' } | Sort-Object FullName)
+            }
+          }
+          if (($serverFiles.Count + $clientFiles.Count) -eq 0) {
+            throw "Gated plugin $env:PLUGIN has 0 test files; refusing unverified release."
+          }
+          $executed = 0
+          foreach ($file in $serverFiles) {
+            $rel = [System.IO.Path]::GetRelativePath($env:GITHUB_WORKSPACE, $file.FullName) -replace '\\', '/'
+            Write-Host "Running sequential server test ($($executed + 1)): $rel"
+            yarn test $rel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $executed++
+          }
+          foreach ($file in $clientFiles) {
+            $rel = [System.IO.Path]::GetRelativePath($env:GITHUB_WORKSPACE, $file.FullName) -replace '\\', '/'
+            Write-Host "Running sequential client test ($($executed + 1)): $rel"
+            yarn test $rel --run
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $executed++
+          }
+          "TESTS_PASSED=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TESTS_EXECUTED_COUNT=$executed" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build and pack this plugin
         if: steps.release.outputs.build == 'true'
         shell: pwsh
@@ -248,6 +300,20 @@ jobs:
           }
           $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  $env:PLUGIN-$env:PLUGIN_VERSION.tgz" | Set-Content "$archive.sha256" -Encoding ascii
+          $provenancePath = Join-Path $out "$env:PLUGIN-$env:PLUGIN_VERSION.provenance.json"
+          $provenance = [ordered]@{
+            schemaVersion = 1
+            plugin = $env:PLUGIN
+            version = $env:PLUGIN_VERSION
+            tag = $env:PLUGIN_TAG
+            buildSha = $env:BUILD_SHA
+            testsRequired = ($env:TESTS_REQUIRED -eq 'true')
+            testsPassed = ($env:TESTS_PASSED -eq 'true')
+            testFilesPassed = [int]($env:TESTS_EXECUTED_COUNT ?? 0)
+            releaseTgzSha256 = $digest
+            generatedAt = (Get-Date).ToUniversalTime().ToString('o')
+          }
+          $provenance | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $provenancePath -Encoding utf8NoBOM
       - uses: actions/upload-artifact@v4
         if: steps.release.outputs.build == 'true'
         with:
@@ -338,6 +404,9 @@ jobs:
       BUILD_SHA: ${{ matrix.ref }}
       VERSION_CONFLICT: ${{ matrix.error }}
       DRY_RUN: ${{ inputs.dry_run || false }}
+      ONNXRUNTIME_NODE_INSTALL_CUDA: 'skip'
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
     steps:
       - name: Check npm version
         id: npm
@@ -396,9 +465,94 @@ jobs:
             const archive = await download(filename);
             const checksum = (await download(`${filename}.sha256`)).toString('utf8').trim().split(/\s+/)[0];
             if (crypto.createHash('sha256').update(archive).digest('hex') !== checksum) throw new Error('Archive checksum mismatch');
+            const gatedPlugins = new Set([
+              'plugin-test-manager',
+              'plugin-workflow-ci',
+              'plugin-workflow-portainer',
+              'plugin-workflow-git-review',
+              'plugin-cluster-manager',
+            ]);
+            const isGated = gatedPlugins.has(process.env.PLUGIN);
+            const provenanceName = `${process.env.PLUGIN}-${process.env.PLUGIN_VERSION}.provenance.json`;
+            const provenanceAsset = release.assets.find(item => item.name === provenanceName && item.size > 0);
+            if (provenanceAsset) {
+              const provRaw = (await download(provenanceName)).toString('utf8');
+              const prov = JSON.parse(provRaw);
+              if (prov.plugin !== process.env.PLUGIN || prov.version !== process.env.PLUGIN_VERSION) {
+                throw new Error(`Provenance package/version mismatch in ${provenanceName}`);
+              }
+              if (prov.buildSha !== process.env.BUILD_SHA) {
+                throw new Error(`Provenance buildSha (${prov.buildSha}) does not match BUILD_SHA (${process.env.BUILD_SHA})`);
+              }
+              if (String(prov.releaseTgzSha256 || '').toLowerCase() !== checksum.toLowerCase()) {
+                throw new Error(`Provenance releaseTgzSha256 (${prov.releaseTgzSha256}) does not match archive checksum (${checksum})`);
+              }
+              if (isGated && (prov.testsRequired !== true || prov.testsPassed !== true || !(Number(prov.testFilesPassed) > 0))) {
+                throw new Error(`Gated plugin ${process.env.PLUGIN} provenance indicates tests were not verified`);
+              }
+              core.setOutput('needs_backfill_test', 'false');
+            } else if (isGated) {
+              await core.summary.addRaw(`Historical release ${process.env.PLUGIN_TAG} has no ${provenanceName}; running backfill test verification at ${process.env.BUILD_SHA} before npm publish.\n`).write();
+              core.setOutput('needs_backfill_test', 'true');
+            } else {
+              core.setOutput('needs_backfill_test', 'false');
+            }
+            core.exportVariable('RELEASE_TGZ_SHA256', checksum);
             fs.mkdirSync('npm-artifact', {recursive: true});
             fs.writeFileSync(`npm-artifact/${filename}`, archive);
             core.setOutput('available', 'true');
+      - name: Checkout source for historical backfill test verification
+        if: steps.archive.outputs.available == 'true' && steps.archive.outputs.needs_backfill_test == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: backfill-verify-src
+          persist-credentials: false
+      - name: Setup Node 22 for backfill test verification
+        if: steps.archive.outputs.available == 'true' && steps.archive.outputs.needs_backfill_test == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: yarn
+          cache-dependency-path: backfill-verify-src/yarn.lock
+      - name: Verify tests at BUILD_SHA before historical backfill npm publish
+        if: steps.archive.outputs.available == 'true' && steps.archive.outputs.needs_backfill_test == 'true'
+        shell: pwsh
+        working-directory: backfill-verify-src
+        run: |
+          $yarnVersion = (yarn --version 2>$null | Select-Object -First 1)
+          if ($yarnVersion -ne '1.22.22') {
+            npm install --global yarn@1.22.22
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          yarn install --frozen-lockfile --prefer-offline --network-timeout 600000
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:PLUGIN -eq 'plugin-workflow-git-review') {
+            yarn nocobase build plugin-git-manager --no-dts
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $wsRoot = (Get-Location).Path
+          $pluginSrc = Join-Path $wsRoot "packages/plugins/$env:PLUGIN/src"
+          $serverDir = Join-Path $pluginSrc 'server'
+          if (Test-Path $serverDir) {
+            $serverFiles = @(Get-ChildItem -Path $serverDir -Recurse -File | Where-Object { $_.Name -match '\.(test|spec)\.tsx?$' } | Sort-Object FullName)
+            foreach ($file in $serverFiles) {
+              $rel = [System.IO.Path]::GetRelativePath($wsRoot, $file.FullName) -replace '\\', '/'
+              yarn test $rel
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          foreach ($lane in @('client', 'client-v2')) {
+            $laneDir = Join-Path $pluginSrc $lane
+            if (Test-Path $laneDir) {
+              $clientFiles = @(Get-ChildItem -Path $laneDir -Recurse -File | Where-Object { $_.Name -match '\.(test|spec)\.tsx?$' } | Sort-Object FullName)
+              foreach ($file in $clientFiles) {
+                $rel = [System.IO.Path]::GetRelativePath($wsRoot, $file.FullName) -replace '\\', '/'
+                yarn test $rel --run
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              }
+            }
+          }
       - uses: actions/setup-node@v4
         if: steps.archive.outputs.available == 'true'
         with:
@@ -428,6 +582,19 @@ jobs:
           cd npm-unpacked/package
           # Release archives already contain built dependencies and have completed prepack.
           npm pack --ignore-scripts --pack-destination ../../npm-publication
+          cd ../..
+          repacked_sha256="$(sha256sum "npm-publication/${PLUGIN}-${PLUGIN_VERSION}.tgz" | awk '{print $1}')"
+          echo "NPM_REPACKED_TGZ_SHA256=${repacked_sha256}" >> "$GITHUB_ENV"
+          {
+            echo "### Package Provenance (${PLUGIN}@${PLUGIN_VERSION})"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Source Commit (\`BUILD_SHA\`) | \`${BUILD_SHA}\` |"
+            echo "| GitHub Release \`.tgz\` SHA-256 | \`${RELEASE_TGZ_SHA256:-unknown}\` |"
+            echo "| npm Repacked \`.tgz\` SHA-256 | \`${repacked_sha256}\` |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Publish public version to npm
         if: steps.archive.outputs.available == 'true'
         shell: bash
