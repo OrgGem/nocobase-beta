@@ -1,5 +1,14 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { css, Icon, useAPIClient } from '@nocobase/client';
-import { Authenticator, AuthenticatorsContext } from "@nocobase/plugin-auth";
+import { Authenticator, AuthenticatorsContext } from '@nocobase/plugin-auth';
 import { Button, Space, message } from 'antd';
 import Cookies from 'js-cookie';
 import React, { useCallback, useContext, useEffect, useMemo, useRef } from 'react';
@@ -94,4 +103,3 @@ export const OIDCButton = ({ authenticator }: { authenticator: Authenticator }) 
 };
 
 export default OIDCButton;
-
