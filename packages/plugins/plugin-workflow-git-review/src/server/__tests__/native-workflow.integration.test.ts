@@ -222,6 +222,7 @@ describe('Git review native Workflow execution', () => {
     const fullHead = createLocalRepository(fixtureRoot, 'full-review', fullUrl);
 
     app = await getApp({
+      database: { storage: join(fixtureRoot, 'main.sqlite') },
       plugins: [
         'error-handler',
         'data-source-main',
@@ -233,8 +234,13 @@ describe('Git review native Workflow execution', () => {
       skipSupervisor: true,
     });
     providerTestApp = app;
+    if (app.db.sequelize.getDialect() === 'sqlite') {
+      await app.db.sequelize.query('PRAGMA journal_mode = WAL;');
+      await app.db.sequelize.query('PRAGMA busy_timeout = 30000;');
+    }
     const gitManager = app.pm.get('git-manager') as PluginGitManagerServer;
     gitManager.reviewService.stop();
+    await gitManager.subtreeWorkflowService.stop();
 
     const actor = await app.db.getRepository('users').findOne();
     if (!actor) throw new Error('The disposable test database has no review approver');
