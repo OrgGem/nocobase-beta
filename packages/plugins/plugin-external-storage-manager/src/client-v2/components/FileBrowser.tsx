@@ -774,7 +774,7 @@ export const FileBrowser: React.FC = () => {
                     description={t('Preview not available for this file type')}
                     image={Empty.PRESENTED_IMAGE_SIMPLE}
                   >
-                    <Button type="primary" href={previewFile.downloadUrl} target="_blank" rel="noopener noreferrer">
+                    <Button type="primary" onClick={() => downloadFile(previewFile.path)}>
                       {t('Download')}
                     </Button>
                   </Empty>

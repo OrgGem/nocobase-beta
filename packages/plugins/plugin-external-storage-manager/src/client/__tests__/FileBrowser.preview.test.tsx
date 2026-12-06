@@ -50,6 +50,7 @@ vi.mock('../hooks/useFileBrowser', () => ({ useFileBrowser: () => useBrowserMock
 vi.mock('../../client-v2/hooks/useFileBrowser', () => ({ useFileBrowser: () => useBrowserMock() }));
 import { FileBrowser as LegacyBrowser } from '../components/FileBrowser';
 import { FileBrowser as ModernBrowser } from '../../client-v2/components/FileBrowser';
+import { downloadExtStorageFile } from '../../shared/download';
 
 afterEach(() => {
   cleanup();
@@ -90,12 +91,16 @@ describe.each([
       expect(screen.queryByRole('dialog', { name: 'Registered preview' })).toBeNull();
     },
   );
-  it('keeps a download fallback when no previewer is registered', () => {
+  it('keeps an authenticated download fallback without target="_blank" when no previewer is registered', () => {
     mocks.legacyLookup.mockReturnValue(undefined);
     mocks.lookup.mockReturnValue(undefined);
     render(<Browser />);
     fireEvent.click(screen.getByText('report.docx'));
     expect(screen.getByText('Preview not available for this file type')).toBeTruthy();
+    const downloadButton = screen.getByRole('button', { name: 'Download' });
+    expect(downloadButton.getAttribute('target')).toBeNull();
+    fireEvent.click(downloadButton);
+    expect(mocks.download).toHaveBeenCalledWith('folder/report.docx');
   });
   if (runtime === 'v1') {
     it('resolves previewers registered on the legacy @nocobase/plugin-file-manager registry', () => {
@@ -112,4 +117,69 @@ describe.each([
       expect(screen.getByRole('dialog', { name: 'Legacy registered preview' })).toBeTruthy();
     });
   }
+});
+
+describe('downloadExtStorageFile', () => {
+  it('downloads via authenticated fetch and Blob URL without opening a new browser tab', async () => {
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => 'blob:ext-download-1'),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      headers: new Headers({
+        'content-disposition': 'attachment; filename="fallback.pdf"; filename*=UTF-8\'\'B%C3%A1o%20c%C3%A1o%20S3.pdf',
+      }),
+      blob: async () => new Blob(['%PDF-1.4'], { type: 'application/pdf' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      await downloadExtStorageFile(
+        {
+          appName: 'main',
+          auth: { token: 'jwt-s3-ext', role: 'storage-viewer', authenticator: 'basic', locale: 'vi-VN' },
+          axios: { defaults: { baseURL: '/api' } },
+        },
+        17,
+        'invoices/q1.pdf',
+      );
+
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][0]).toBe(
+        '/api/extStorage:download?directoryId=17&path=invoices%2Fq1.pdf&mode=attachment',
+      );
+      const sentHeaders = fetchMock.mock.calls[0][1].headers as Headers;
+      expect(sentHeaders.get('Authorization')).toBe('Bearer jwt-s3-ext');
+      expect(sentHeaders.get('X-Role')).toBe('storage-viewer');
+      expect(sentHeaders.get('X-Authenticator')).toBe('basic');
+      expect(sentHeaders.get('X-App')).toBe('main');
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', {
+        configurable: true,
+        writable: true,
+        value: originalCreateObjectURL,
+      });
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        configurable: true,
+        writable: true,
+        value: originalRevokeObjectURL,
+      });
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
 });

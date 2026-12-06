@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useApp } from '@nocobase/client-v2';
+import { message } from 'antd';
 import { useState, useCallback, useEffect, useRef } from 'react';
+import {
+  downloadExtStorageFile,
+  resolveExtStorageActionUrl,
+  type ExtStorageApiClientLike,
+} from '../../shared/download';
 
 export interface DirectoryInfo {
   id: number;
@@ -181,15 +187,22 @@ export function useFileBrowser() {
                 path: file.path,
                 mode: 'attachment',
               });
-              const token = (api as any).auth?.token || '';
+              const token = (api as ExtStorageApiClientLike).auth?.token || '';
               if (token) {
                 inlineUrl.set('token', token);
                 attachmentUrl.set('token', token);
               }
               return {
                 ...file,
-                url: `/api/extStorage:download?${inlineUrl.toString()}`,
-                downloadUrl: `/api/extStorage:download?${attachmentUrl.toString()}`,
+                directoryId: dirId,
+                url: resolveExtStorageActionUrl(
+                  api as ExtStorageApiClientLike,
+                  `extStorage:download?${inlineUrl.toString()}`,
+                ),
+                downloadUrl: resolveExtStorageActionUrl(
+                  api as ExtStorageApiClientLike,
+                  `extStorage:download?${attachmentUrl.toString()}`,
+                ),
               };
             }
             return file;
@@ -274,18 +287,16 @@ export function useFileBrowser() {
     [currentDir, currentPath, pageSize, loadFiles],
   );
 
-  // Download a file
+  // Download a file via authenticated fetch + Blob URL so Bearer/Role headers are preserved without opening a new tab.
   const downloadFile = useCallback(
-    (filePath: string) => {
+    async (filePath: string) => {
       if (!currentDir) return;
-      const token = (api as any).auth?.token || '';
-      const params = new URLSearchParams({
-        directoryId: String(currentDir.id),
-        path: filePath,
-        mode: 'attachment',
-        token,
-      });
-      window.open(`/api/extStorage:download?${params.toString()}`, '_blank');
+      try {
+        await downloadExtStorageFile(api as ExtStorageApiClientLike, currentDir.id, filePath);
+      } catch (err: unknown) {
+        const errorMessage = err instanceof Error && err.message ? err.message : 'Download failed';
+        message.error(errorMessage);
+      }
     },
     [currentDir, api],
   );
