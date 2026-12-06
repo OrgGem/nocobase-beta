@@ -635,7 +635,12 @@ export async function getLLMProvider(app: any, llmService: string, model: string
   return serviceData.provider;
 }
 
-export async function buildPlan(provider: any, space: any, documentsText: string): Promise<GuidePlan> {
+export async function buildPlan(
+  provider: any,
+  space: any,
+  documentsText: string,
+  options?: { signal?: AbortSignal },
+): Promise<GuidePlan> {
   const { title, systemPrompt, targetChapterCount, chapterGuidance } = space.get();
   const targetCount = clampChapterCount(targetChapterCount);
   const messages = [];
@@ -671,7 +676,7 @@ ${chapterGuidance || 'Use the source document structure and split the guide into
 Source documents:
 ${documentsText.slice(0, MAX_SOURCE_CHARS)}`),
   );
-  const response = await provider.chatModel.invoke(messages);
+  const response = await provider.chatModel.invoke(messages, options);
   return normalizePlan(toPlainText(response.content), title || 'User guide', targetCount);
 }
 
@@ -681,6 +686,7 @@ export async function buildPageMarkdown(
   plan: GuidePlan,
   chapter: GuidePlanItem,
   documentsText: string,
+  options?: { signal?: AbortSignal },
 ) {
   const { title, systemPrompt } = space.get();
   const messages = [];
@@ -708,8 +714,12 @@ ${JSON.stringify(chapter, null, 2)}
 Source documents:
 ${documentsText.slice(0, MAX_SOURCE_CHARS)}`),
   );
-  const response = await provider.chatModel.invoke(messages);
-  return stripFence(stripThink(toPlainText(response.content)));
+  const response = await provider.chatModel.invoke(messages, options);
+  const markdown = stripFence(stripThink(toPlainText(response.content)));
+  if (!markdown.trim()) {
+    throw new Error('Empty chapter content returned by LLM');
+  }
+  return markdown;
 }
 
 export async function markdownToCleanHtml(markdown: string) {
