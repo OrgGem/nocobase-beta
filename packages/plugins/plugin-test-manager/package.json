@@ -1,0 +1,52 @@
+{
+  "name": "plugin-test-manager",
+  "displayName": "QA & E2E Test Manager",
+  "displayName.zh-CN": "测试与端到端质量中心",
+  "displayName.vi-VN": "Quản lý Kiểm thử & Đối chiếu E2E",
+  "description": "Multi-tenant QA, CI & E2E testing governance hub: External PostgreSQL catalog & run-history storage, ephemeral schema isolation, CTRF/JUnit/Playwright report ingestion, shared NocoBase Workflow execution, multi-layer DB/output diffing, flaky guard, AI triage, and live monitor UI blocks.",
+  "description.zh-CN": "多租户 CI 与端到端测试治理中心：支持将用例目录与测试历史存储在租户外部 PostgreSQL 数据源、临时 Schema 隔离、CTRF/JUnit/Playwright 标准报告解析、主库共享工作流调度、多层差异比对、不稳定用例重试与 AI 诊断监控区块。",
+  "description.vi-VN": "Trung tâm quản trị luồng CI & E2E đa Tenant: lưu trữ catalog & lịch sử test trên External PostgreSQL Data Source của Tenant, dùng chung NocoBase Workflow ở main DB, cô lập Ephemeral Schema, đọc báo cáo CTRF/JUnit/Playwright, đối chiếu Diff API/DB, chống Flaky và bộ UI Block giám sát.",
+  "version": "0.6.0",
+  "license": "Apache-2.0",
+  "main": "dist/server/index.js",
+  "keywords": [
+    "NocoBase",
+    "Testing",
+    "E2E",
+    "Playwright",
+    "Portainer",
+    "PostgreSQL",
+    "QA"
+  ],
+  "files": [
+    "dist",
+    "src",
+    "!src/**/__tests__/**",
+    "client.js",
+    "client-v2.js",
+    "server.js"
+  ],
+  "nocobase": {
+    "supportedVersions": [
+      "2.x"
+    ],
+    "editionLevel": 0
+  },
+  "peerDependencies": {
+    "@ant-design/icons": "^5.0.0",
+    "@formily/react": "2.x",
+    "@nocobase/acl": "2.x",
+    "@nocobase/actions": "2.x",
+    "@nocobase/client": "2.x",
+    "@nocobase/client-v2": "2.x",
+    "@nocobase/data-source-manager": "2.x",
+    "@nocobase/database": "2.x",
+    "@nocobase/flow-engine": "2.x",
+    "@nocobase/plugin-workflow": "2.x",
+    "@nocobase/resourcer": "2.x",
+    "@nocobase/server": "2.x",
+    "antd": "5.x",
+    "react": "^18.x",
+    "sequelize": "6.x"
+  }
+}
