@@ -55,6 +55,21 @@ const MAX_PACKAGE_UPLOAD_BYTES = 100 * 1024 * 1024;
 const MAX_BATCH_UPLOAD_FILES = 50;
 const MAX_BATCH_TOTAL_BYTES = 500 * 1024 * 1024;
 
+export const CLUSTER_HOT_RELOAD_COMPLETED_EVENT = 'cluster-manager:hot-reload-completed';
+
+export function emitClusterHotReloadCompleted(
+  app: Application,
+  payload: { operationId: string; pluginName?: string },
+): void {
+  const emitter = app as unknown as { emit?: (event: string, data: Record<string, unknown>) => void };
+  if (typeof emitter.emit === 'function') {
+    emitter.emit(CLUSTER_HOT_RELOAD_COMPLETED_EVENT, {
+      operationId: payload.operationId,
+      ...(payload.pluginName ? { pluginName: payload.pluginName } : {}),
+    });
+  }
+}
+
 function getPayload(ctx: UploadAwareContext): Record<string, unknown> {
   if (isRecord(ctx.action?.params?.values)) {
     return ctx.action.params.values;
@@ -355,7 +370,20 @@ export const pluginOperationsActions = {
       scope,
     });
 
-    ctx.body = summary;
+    const operationId =
+      typeof (summary as { commandId?: unknown }).commandId === 'string' &&
+      String((summary as { commandId?: unknown }).commandId).trim()
+        ? String((summary as { commandId?: unknown }).commandId).trim()
+        : `hotreload_${randomUUID()}`;
+
+    if (scope === 'cluster' && summary.success === true) {
+      emitClusterHotReloadCompleted(app, {
+        operationId,
+        pluginName: plugin.packageName || plugin.name,
+      });
+    }
+
+    ctx.body = { ...summary, operationId };
     await next();
   },
 
@@ -405,7 +433,19 @@ export const pluginOperationsActions = {
           ? await lockMgr.runExclusive('cluster-manager:plugin-deploy', executeDeploy, 60_000)
           : await executeDeploy();
 
-      ctx.body = result;
+      const reloadCmdId =
+        isRecord(result.reloadSummary) && typeof result.reloadSummary.commandId === 'string'
+          ? result.reloadSummary.commandId.trim()
+          : '';
+      const operationId = reloadCmdId || `pkgdeploy_${randomUUID()}`;
+      if (autoReload && result.success === true) {
+        emitClusterHotReloadCompleted(app, {
+          operationId,
+          pluginName: result.packageName || expectedName,
+        });
+      }
+
+      ctx.body = { ...result, operationId };
       await next();
     },
   },
@@ -469,7 +509,15 @@ export const pluginOperationsActions = {
           ? await lockMgr.runExclusive('cluster-manager:plugin-deploy', executeBatch, 300_000)
           : await executeBatch();
 
-      ctx.body = result;
+      const operationId = `pkgbatch_${randomUUID()}`;
+      if (autoReload && result.deployedCount > 0) {
+        emitClusterHotReloadCompleted(app, {
+          operationId,
+          pluginName: result.executionOrder.join(','),
+        });
+      }
+
+      ctx.body = { ...result, operationId };
       await next();
     },
   },
