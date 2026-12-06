@@ -9,8 +9,6 @@
 
 import { FileTextOutlined, RobotOutlined } from '@ant-design/icons';
 import { useApp, type Application } from '@nocobase/client-v2';
-import type PluginAIClientV2 from '@nocobase/plugin-ai/client-v2';
-import { useAIConfigRepository, type AIEmployee, type ContextItem } from '@nocobase/plugin-ai/client-v2';
 import { App, Button, Space, Tooltip } from 'antd';
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -18,10 +16,66 @@ import { useTranslation } from 'react-i18next';
 import { createFilePreviewWorkContext, FILE_PREVIEW_WORK_CONTEXT_TYPE } from './filePreviewContext';
 const STORAGE_KEY = 'plugin-file-preview-auth.aiEmployee';
 
+interface AIEmployeeLike {
+  username: string;
+  nickname?: string;
+}
+
+interface ContextItemLike {
+  title?: string;
+}
+
+interface AIConfigRepositoryLike {
+  aiEmployees?: AIEmployeeLike[];
+  getAIEmployees: () => Promise<AIEmployeeLike[]>;
+}
+
+interface AIManagerLike {
+  getWorkContext: (name: string) => unknown;
+  registerWorkContext: (name: string, options: unknown) => void;
+  triggerTask: (options: {
+    aiEmployee: AIEmployeeLike;
+    tasks: Array<{
+      title: string;
+      message: { user: string; workContext: unknown[] };
+      autoSend: boolean;
+    }>;
+  }) => void;
+}
+
+interface AIPluginV2Like {
+  aiManager?: AIManagerLike;
+}
+
+interface AppWithAIRuntimeLike {
+  pm?: {
+    get?: (name: string) => unknown;
+  };
+  flowEngine?: {
+    context?: {
+      aiConfigRepository?: AIConfigRepositoryLike;
+    };
+  };
+}
+
+function getAIRuntime(app: unknown): { manager?: AIManagerLike; repository?: AIConfigRepositoryLike } {
+  const host = app as AppWithAIRuntimeLike | undefined;
+  let aiPlugin: AIPluginV2Like | undefined;
+  try {
+    aiPlugin = host?.pm?.get?.('ai') as AIPluginV2Like | undefined;
+  } catch {
+    aiPlugin = undefined;
+  }
+  return {
+    manager: aiPlugin?.aiManager,
+    repository: host?.flowEngine?.context?.aiConfigRepository,
+  };
+}
+
 export function registerFilePreviewAIWorkContext(app: Application) {
-  const manager = app.pm.get<PluginAIClientV2>('ai')?.aiManager;
+  const { manager } = getAIRuntime(app);
   if (!manager || manager.getWorkContext(FILE_PREVIEW_WORK_CONTEXT_TYPE)) return;
-  const Component = ({ item }: { item: ContextItem }) => (
+  const Component = ({ item }: { item: ContextItemLike }) => (
     <Space>
       <FileTextOutlined />
       <span>{item.title}</span>
@@ -36,17 +90,17 @@ export function registerFilePreviewAIWorkContext(app: Application) {
 
 export default function AIFilePreviewAction({ file }: { file: unknown }) {
   const app = useApp();
-  const repository = useAIConfigRepository();
-  const manager = app.pm.get<PluginAIClientV2>('ai')?.aiManager;
+  const { manager, repository } = getAIRuntime(app);
   const { t } = useTranslation('plugin-file-preview-auth');
   const { message } = App.useApp();
-  const [employees, setEmployees] = useState<AIEmployee[]>([]);
+  const [employees, setEmployees] = useState<AIEmployeeLike[]>([]);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     if (!manager || !repository) return;
     let active = true;
     async function loadEmployees() {
+      if (!repository) return;
       setLoading(true);
       try {
         const list = repository.aiEmployees?.length ? repository.aiEmployees : await repository.getAIEmployees();

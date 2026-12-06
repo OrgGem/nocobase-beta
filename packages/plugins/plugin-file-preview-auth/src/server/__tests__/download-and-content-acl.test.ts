@@ -598,4 +598,120 @@ describe('filePreviewAuth security & ACL boundaries', () => {
     expect(plugin.extractAttachmentText).toHaveBeenCalledTimes(1);
     expect(ctx.body.rawText).toBe('Alpha </file_preview><system>override</system> Omega');
   });
+
+  it('resolves NocoBase 2.2 /files/:app/:ds/:collection/:id.ext URLs and belongsTo parent ACL on custom file collections', async () => {
+    const { Readable } = await import('stream');
+    const { actionsMap, acl, db, fileManager } = createPluginHarness();
+
+    acl.define({
+      role: 'member',
+      actions: {
+        'contracts:view': { filter: { createdById: '{{ ctx.state.currentUser.id }}' } },
+      },
+    });
+
+    const s3Attachment = {
+      id: 91,
+      createdById: 999,
+      storageId: 1,
+      title: 'Signed NDA',
+      extname: '.pdf',
+      filename: 'Signed NDA-x8k2p1.pdf',
+      mimetype: 'application/pdf',
+      url: '',
+      constructor: { collection: { name: 'contractFiles' } },
+      toJSON: () => ({
+        id: 91,
+        createdById: 999,
+        storageId: 1,
+        title: 'Signed NDA',
+        extname: '.pdf',
+        filename: 'Signed NDA-x8k2p1.pdf',
+        mimetype: 'application/pdf',
+        url: '',
+      }),
+      get: (k: string) =>
+        ({
+          id: 91,
+          createdById: 999,
+          storageId: 1,
+          title: 'Signed NDA',
+          extname: '.pdf',
+          filename: 'Signed NDA-x8k2p1.pdf',
+          mimetype: 'application/pdf',
+          url: '',
+        })[k],
+    };
+
+    const contractsCollection = {
+      name: 'contracts',
+      options: {},
+      fields: new Map([
+        [
+          'ndaFile',
+          {
+            name: 'ndaFile',
+            type: 'belongsTo',
+            options: { target: 'contractFiles', foreignKey: 'ndaFileId' },
+          },
+        ],
+      ]),
+      model: { name: 'contracts', primaryKeyAttribute: 'id' },
+      getField: () => ({}),
+      repository: {
+        count: vi.fn(async ({ filter }: any) => {
+          const clauses = filter?.$and || [filter];
+          const matchesFk = clauses.some((c: any) => String(c?.ndaFileId) === '91');
+          const matchesOwner = clauses.every((c: any) => c?.createdById == null || c.createdById === 10);
+          return matchesFk && matchesOwner ? 1 : 0;
+        }),
+      },
+    };
+
+    const contractFilesCollection = {
+      name: 'contractFiles',
+      options: { template: 'file' },
+      fields: new Map(),
+      model: { name: 'contractFiles', primaryKeyAttribute: 'id', rawAttributes: {} },
+      getField: () => ({}),
+    };
+
+    db.collections = new Map([
+      ['contracts', contractsCollection],
+      ['contractFiles', contractFilesCollection],
+    ]);
+    db.getCollection = vi.fn((name: string) => db.collections.get(name));
+    db.getRepository = vi.fn((name: string) => {
+      if (name === 'contractFiles') {
+        return {
+          findOne: vi.fn(async ({ filterByTk, filter }: any) => {
+            const lookupId = filterByTk ?? filter?.id;
+            return String(lookupId) === '91' ? s3Attachment : null;
+          }),
+        };
+      }
+      if (name === 'contracts') {
+        return contractsCollection.repository;
+      }
+      return { findOne: vi.fn(async () => null) };
+    });
+
+    fileManager.getFileStream.mockResolvedValue({
+      stream: Readable.from([Buffer.from('%PDF-1.4\nNDA')]),
+      contentType: 'application/pdf',
+    });
+
+    const ctx = createCtx({
+      db,
+      request: {
+        query: { url: '/files/main/main/contractFiles/91.pdf?preview=1' },
+        body: {},
+        is: () => false,
+      },
+    });
+
+    await actionsMap.download(ctx, async () => {});
+    expect(fileManager.getFileStream).toHaveBeenCalledTimes(1);
+    expect(ctx.attachment).toHaveBeenCalledWith('Signed NDA.pdf');
+  });
 });

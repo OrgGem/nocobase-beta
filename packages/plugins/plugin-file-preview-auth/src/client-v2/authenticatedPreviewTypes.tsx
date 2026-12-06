@@ -15,6 +15,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   buildAuthSessionCacheKey,
   buildDocumentRequestHeaders,
+  parseContentDispositionFilename,
   resolveApiActionUrl,
   type DocumentPreviewApiClientLike,
 } from '../shared/documentPreview';
@@ -25,6 +26,8 @@ import {
   getPreviewModalWidth,
   isInternalAuthenticatedDownloadUrl,
   normalizeMimeTypeValue,
+  parseAttachmentStreamUrl,
+  parsePermanentFileUrl,
   parseXlsxSheetsToRows,
   PREVIEW_MODAL_CLASS,
   PREVIEW_MODAL_STYLE,
@@ -54,9 +57,11 @@ const POWERPOINT_EXTENSIONS = new Set(['pptx']);
 let appRef: PreviewHostAppLike | null = null;
 let registered = false;
 const blobCache = createLruBlobCache(20);
+const serverFilenameCache = new Map<string, string>();
 
 export function resetBlobCacheForTest() {
   blobCache.clear();
+  serverFilenameCache.clear();
   appRef = null;
 }
 
@@ -154,18 +159,68 @@ const resolveFileUrl = (file: unknown) => {
   );
 };
 
+const mergeFileCollectionContext = (
+  file: unknown,
+  fileCollection?: { dataSourceKey?: string; collectionName?: string },
+): unknown => {
+  const collectionName = fileCollection?.collectionName?.trim();
+  if (!collectionName) {
+    return file;
+  }
+  if (typeof file === 'string') {
+    return {
+      url: file,
+      collectionName,
+      ...(fileCollection?.dataSourceKey ? { dataSourceKey: fileCollection.dataSourceKey } : {}),
+    };
+  }
+  if (!isRecord(file)) {
+    return file;
+  }
+  const inner = getNestedPreviewRecord(file);
+  if (inner.collectionName || inner.collection) {
+    return file;
+  }
+  if (inner === file) {
+    return {
+      ...file,
+      collectionName,
+      ...(fileCollection?.dataSourceKey && !file.dataSourceKey ? { dataSourceKey: fileCollection.dataSourceKey } : {}),
+    };
+  }
+  return {
+    ...inner,
+    collectionName,
+    ...(fileCollection?.dataSourceKey && !inner.dataSourceKey ? { dataSourceKey: fileCollection.dataSourceKey } : {}),
+  };
+};
+
 const getFileId = (file: unknown) => {
   const record = getRecord(normalizeFileInput(file));
-  return (
-    getNumberishString(record, 'id') || getNumberishString(record, 'uid') || getNumberishString(record, 'filterByTk')
-  );
+  const explicitId =
+    getNumberishString(record, 'id') || getNumberishString(record, 'uid') || getNumberishString(record, 'filterByTk');
+  if (explicitId) {
+    return explicitId;
+  }
+  const url = resolveFileUrl(file);
+  const apiBaseUrl = appRef?.apiClient?.axios?.defaults?.baseURL;
+  return parsePermanentFileUrl(url)?.id || parseAttachmentStreamUrl(url, apiBaseUrl)?.id || '';
 };
 
 const getCollectionName = (file: unknown) => {
   const record = getRecord(normalizeFileInput(file));
-  return (
-    getString(record, 'collectionName') || getString(record, 'collection') || (getFileId(file) ? 'attachments' : '')
-  );
+  const explicitCollection = getString(record, 'collectionName') || getString(record, 'collection');
+  if (explicitCollection) {
+    return explicitCollection;
+  }
+  const url = resolveFileUrl(file);
+  const apiBaseUrl = appRef?.apiClient?.axios?.defaults?.baseURL;
+  const parsedCollection =
+    parsePermanentFileUrl(url)?.collectionName || parseAttachmentStreamUrl(url, apiBaseUrl)?.collectionName;
+  if (parsedCollection) {
+    return parsedCollection;
+  }
+  return getFileId(file) ? 'attachments' : '';
 };
 
 export const getMimeType = (file: unknown) => {
@@ -203,9 +258,11 @@ const getFileExt = (file: unknown) => {
   if (extname) {
     return extname.replace(/^\./, '').toLowerCase();
   }
+  const url = resolveFileUrl(file);
   return (
+    parsePermanentFileUrl(url)?.extname ||
     getExtFromName(getFileDisplayName(file)) ||
-    getExtFromName(resolveFileUrl(file)) ||
+    getExtFromName(url) ||
     getExtFromName(getString(record, 'path'))
   );
 };
@@ -263,17 +320,19 @@ const getStoragePayload = (record: UnknownRecord | null) => {
 
 const buildFilePayload = (file: unknown) => {
   const record = getRecord(normalizeFileInput(file));
-  if (!record) {
+  const resolvedId = getFileId(file);
+  const resolvedUrl = resolveFileUrl(file);
+  if (!record && !resolvedId && !resolvedUrl) {
     return {};
   }
   return {
-    id: record.id,
-    uid: record.uid,
-    url: record.url,
-    preview: record.preview,
-    path: record.path,
-    directoryId: record.directoryId,
-    storageId: record.storageId,
+    id: record?.id ?? (resolvedId || undefined),
+    uid: record?.uid,
+    url: record?.url ?? (typeof file === 'string' ? file : undefined),
+    preview: record?.preview,
+    path: record?.path,
+    directoryId: record?.directoryId,
+    storageId: record?.storageId,
     collectionName: getCollectionName(file),
     filename: getFileDisplayName(file),
     mimetype: getMimeType(file),
@@ -344,11 +403,30 @@ export const getLoadedFileBlob = async (file: unknown, mode: DownloadMode = 'inl
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
+    const dispositionFilename = parseContentDispositionFilename(response.headers?.get?.('content-disposition'));
+    if (dispositionFilename) {
+      serverFilenameCache.set(cacheKey, dispositionFilename);
+    }
     return response.blob();
   });
 };
 
+const hasExplicitFileLabel = (file: unknown) => {
+  if (typeof File !== 'undefined' && file instanceof File && file.name) {
+    return true;
+  }
+  const record = getRecord(normalizeFileInput(file));
+  return Boolean(getString(record, 'filename') || getString(record, 'name') || getString(record, 'title'));
+};
+
 const getDownloadFileName = (file: unknown) => {
+  if (!hasExplicitFileLabel(file)) {
+    const cacheKey = getDependencyKey(file);
+    const serverName = cacheKey ? serverFilenameCache.get(cacheKey) : undefined;
+    if (serverName) {
+      return serverName;
+    }
+  }
   const filename = getFileDisplayName(file);
   const ext = getFileExt(file);
   if (filename && ext && !filename.toLowerCase().endsWith(`.${ext}`)) {
@@ -790,10 +868,11 @@ function AuthDownloadPreviewer({ file }: FilePreviewerProps) {
 
 export const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<FilePreviewerProps>) => {
   return function AuthWrappedPreviewer(props: FilePreviewerProps) {
-    const { open, onOpenChange, onClose, file, index, list, onSwitchIndex } = props;
+    const { open, onOpenChange, onClose, file, fileCollection, index, list, onSwitchIndex } = props;
+    const resolvedFile = React.useMemo(() => mergeFileCollectionContext(file, fileCollection), [file, fileCollection]);
     const [downloading, setDownloading] = useState(false);
     useEffect(() => {
-      if (open) {
+      if (open !== false) {
         ensurePreviewModalStyles();
       }
     }, [open]);
@@ -801,14 +880,14 @@ export const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<FilePr
       async (target?: unknown) => {
         setDownloading(true);
         try {
-          await downloadFileWithAuth(target || file);
+          await downloadFileWithAuth(target ? mergeFileCollectionContext(target, fileCollection) : resolvedFile);
         } catch {
           message.error(t('Failed to download file'));
         } finally {
           setDownloading(false);
         }
       },
-      [file],
+      [fileCollection, resolvedFile],
     );
     const handleClose = useCallback(() => {
       onOpenChange?.(false);
@@ -816,10 +895,10 @@ export const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<FilePr
     }, [onClose, onOpenChange]);
 
     if (typeof open !== 'boolean') {
-      return <Previewer {...props} onDownload={authOnDownload} />;
+      return <Previewer {...props} file={resolvedFile} onDownload={authOnDownload} />;
     }
 
-    const canPreview = isPreviewableFile(file);
+    const canPreview = isPreviewableFile(resolvedFile);
     const hasListNav = Array.isArray(list) && list.length > 1 && typeof index === 'number' && Boolean(onSwitchIndex);
     const canPrev = hasListNav && index > 0;
     const canNext = hasListNav && index < list.length - 1;
@@ -827,7 +906,7 @@ export const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<FilePr
     return (
       <Modal
         open={open}
-        title={getFileDisplayName(file)}
+        title={getFileDisplayName(resolvedFile)}
         onCancel={handleClose}
         className={PREVIEW_MODAL_CLASS}
         wrapClassName={PREVIEW_MODAL_WRAP_CLASS}
@@ -850,8 +929,8 @@ export const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<FilePr
                 />
               </>
             )}
-            <AIFilePreviewAction file={normalizeFileInput(file)} />
-            <Button icon={<DownloadOutlined />} loading={downloading} onClick={() => authOnDownload(file)}>
+            <AIFilePreviewAction file={normalizeFileInput(resolvedFile)} />
+            <Button icon={<DownloadOutlined />} loading={downloading} onClick={() => authOnDownload(resolvedFile)}>
               {t('Download')}
             </Button>
             <Button onClick={handleClose}>{t('Close')}</Button>
@@ -875,7 +954,7 @@ export const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<FilePr
             overflow: 'auto',
           }}
         >
-          <Previewer {...props} onDownload={authOnDownload} />
+          <Previewer {...props} file={resolvedFile} onDownload={authOnDownload} />
         </div>
       </Modal>
     );

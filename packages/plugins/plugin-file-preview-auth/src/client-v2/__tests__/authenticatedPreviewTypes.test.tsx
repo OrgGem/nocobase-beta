@@ -288,4 +288,74 @@ describe('client-v2 authenticatedPreviewTypes', () => {
     expect((await screen.findByTestId('inline-carbone-body')).textContent).toBe(String(carboneBlob.size));
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('parses NocoBase 2.2 /files/... permanent URLs and threads fileCollection into authenticated block previews and downloads', async () => {
+    setPreviewAppForTest({
+      name: 'main',
+      apiClient: {
+        appName: 'main',
+        auth: { token: 'jwt-s3', role: 'admin', authenticator: 'basic' },
+        axios: { defaults: { baseURL: '/api' } },
+      },
+      i18n: { t: (key: string) => key },
+    });
+
+    // 1) Bare permanent URL string (e.g. attachmentURL / url field) extracts collectionName and id automatically
+    const bareUrlDownload = buildAuthenticatedDownloadUrl('/files/main/main/contractFiles/42.pdf?preview=1', 'inline');
+    const parsedBare = new URL(bareUrlDownload, 'http://localhost');
+    expect(parsedBare.pathname).toBe('/api/filePreviewAuth:download');
+    expect(parsedBare.searchParams.get('id')).toBe('42');
+    expect(parsedBare.searchParams.get('collectionName')).toBe('contractFiles');
+
+    // 2) Block Previewer with fileCollection prop forwards custom collectionName to filePreviewAuth:download
+    const pdfBlob = new Blob(['%PDF-1.4\nS3 private block'], { type: 'application/pdf' });
+    const headers = new Headers({
+      'content-type': 'application/pdf',
+      'content-disposition':
+        'attachment; filename="contract.pdf"; filename*=UTF-8\'\'H%E1%BB%A3p%20%C4%91%E1%BB%93ng.pdf',
+    });
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      headers,
+      blob: async () => pdfBlob,
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const ChildViewer = ({ file }: { file: unknown }) => {
+      const [status, setStatus] = React.useState('loading');
+      React.useEffect(() => {
+        getLoadedFileBlob(file)
+          .then(() => setStatus('ready'))
+          .catch(() => setStatus('error'));
+      }, [file]);
+      return <div data-testid="s3-block-viewer">{status}</div>;
+    };
+    const Wrapped = wrapWithAuthModalPreviewer(ChildViewer);
+
+    render(
+      <Wrapped
+        open={true}
+        file={{
+          id: 77,
+          title: 'Hợp đồng S3',
+          extname: '.pdf',
+          mimetype: 'application/pdf',
+          url: '/files/main/main/s3Contracts/77.pdf',
+          preview: '/files/main/main/s3Contracts/77.pdf?preview=1',
+        }}
+        fileCollection={{ dataSourceKey: 'main', collectionName: 's3Contracts' }}
+        index={0}
+        list={[]}
+        onDownload={vi.fn()}
+      />,
+    );
+
+    expect((await screen.findByTestId('s3-block-viewer')).textContent).toBe('ready');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const requestedUrl = new URL(fetchMock.mock.calls[0][0] as string, 'http://localhost');
+    expect(requestedUrl.pathname).toBe('/api/filePreviewAuth:download');
+    expect(requestedUrl.searchParams.get('id')).toBe('77');
+    expect(requestedUrl.searchParams.get('collectionName')).toBe('s3Contracts');
+    expect((fetchMock.mock.calls[0][1].headers as Headers).get('Authorization')).toBe('Bearer jwt-s3');
+  });
 });

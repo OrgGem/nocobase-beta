@@ -284,5 +284,31 @@ describe('file preview OCR client utils', () => {
         },
       });
     });
+
+    it('parses NocoBase 2.2 /files/... permanent URLs for download routing, OCR collection gating, and AI work context', () => {
+      const permanentCustomFile = {
+        url: '/files/main/main/customDocs/58.pdf?preview=1',
+      };
+      const downloadUrl = buildAuthenticatedDownloadUrl(permanentCustomFile, 'inline', {
+        axios: { defaults: { baseURL: '/api' } },
+      });
+      const parsed = new URL(downloadUrl, 'http://localhost');
+      expect(parsed.pathname).toBe('/api/filePreviewAuth:download');
+      expect(parsed.searchParams.get('id')).toBe('58');
+      expect(parsed.searchParams.get('collection')).toBe('customDocs');
+      expect(parsed.searchParams.get('mode')).toBe('inline');
+
+      expect(isOcrCapableCollection(permanentCustomFile)).toBe(false);
+      expect(isOcrCapableCollection({ url: '/files/main/main/attachments/58.pdf' })).toBe(true);
+      expect(getOcrAttachmentId({ url: '/files/main/main/attachments/58.pdf' })).toBe('58');
+      expect(buildFilePreviewWorkContext(permanentCustomFile)).toMatchObject({
+        content: {
+          file: {
+            id: '58',
+            collectionName: 'customDocs',
+          },
+        },
+      });
+    });
   });
 });

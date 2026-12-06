@@ -3,14 +3,65 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { FileTextOutlined, RobotOutlined } from '@ant-design/icons';
 import { Button, Space, Tooltip, message } from 'antd';
-import { useAPIClient, type Application } from '@nocobase/client';
-import { useChatBoxActions, useAIConfigRepository, type AIEmployee } from '@nocobase/plugin-ai';
+import { useApp, useAPIClient, type Application } from '@nocobase/client';
 import { useT } from './locale';
 import { buildFilePreviewWorkContext, FILE_PREVIEW_WORK_CONTEXT_TYPE } from '../shared/previewHelpers';
 
 export { FILE_PREVIEW_WORK_CONTEXT_TYPE };
 
 const AI_EMPLOYEE_STORAGE_KEY = 'plugin-file-preview-auth.aiEmployee';
+
+interface AIEmployeeLike {
+  username: string;
+  nickname?: string;
+}
+
+interface AIConfigRepositoryLike {
+  aiEmployees?: AIEmployeeLike[];
+  getAIEmployees?: () => Promise<AIEmployeeLike[]>;
+}
+
+interface AIManagerLike {
+  getWorkContext?: (name: string) => unknown;
+  registerWorkContext?: (name: string, options: unknown) => void;
+  triggerTask?: (options: {
+    aiEmployee: AIEmployeeLike;
+    tasks: Array<{
+      title: string;
+      message: { user: string; workContext: unknown[] };
+      autoSend: boolean;
+    }>;
+  }) => Promise<void> | void;
+}
+
+interface AIPluginLike {
+  aiManager?: AIManagerLike;
+}
+
+interface AppWithAIRuntimeLike {
+  pm?: {
+    get?: (name: string) => unknown;
+  };
+  flowEngine?: {
+    context?: {
+      aiConfigRepository?: AIConfigRepositoryLike;
+    };
+  };
+}
+
+function getAIRuntime(app: unknown): { manager?: AIManagerLike; repository?: AIConfigRepositoryLike } {
+  const host = app as AppWithAIRuntimeLike | undefined;
+  let aiPlugin: AIPluginLike | undefined;
+  try {
+    aiPlugin = host?.pm?.get?.('ai') as AIPluginLike | undefined;
+  } catch {
+    aiPlugin = undefined;
+  }
+  return {
+    manager: aiPlugin?.aiManager,
+    repository: host?.flowEngine?.context?.aiConfigRepository,
+  };
+}
 
 export function createFilePreviewWorkContext(file: unknown, apiBaseUrl?: string) {
   return buildFilePreviewWorkContext(file, apiBaseUrl);
@@ -52,16 +103,16 @@ class AIFilePreviewActionBoundary extends React.Component<{ children: React.Reac
 
 const AIFilePreviewActionInner: React.FC<{ file: unknown }> = ({ file }) => {
   const t = useT();
+  const app = useApp();
   const apiClient = useAPIClient();
-  const aiConfigRepository = useAIConfigRepository();
-  const { triggerTask } = useChatBoxActions();
-  const [employees, setEmployees] = useState<AIEmployee[]>([]);
+  const { manager, repository: aiConfigRepository } = getAIRuntime(app);
+  const [employees, setEmployees] = useState<AIEmployeeLike[]>([]);
   const [loading, setLoading] = useState(false);
   const [asking, setAsking] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
-    if (!aiConfigRepository?.getAIEmployees) {
+    if (!manager?.triggerTask || !aiConfigRepository?.getAIEmployees) {
       return;
     }
 
@@ -90,7 +141,7 @@ const AIFilePreviewActionInner: React.FC<{ file: unknown }> = ({ file }) => {
     return () => {
       cancelled = true;
     };
-  }, [aiConfigRepository]);
+  }, [aiConfigRepository, manager]);
 
   const orderedEmployees = useMemo(() => {
     const selected = getStoredAIEmployeeUsername();
@@ -105,8 +156,8 @@ const AIFilePreviewActionInner: React.FC<{ file: unknown }> = ({ file }) => {
   }, [employees]);
 
   const openAIChat = useCallback(
-    async (employee: AIEmployee) => {
-      if (!employee || !file) {
+    async (employee: AIEmployeeLike) => {
+      if (!employee || !file || !manager?.triggerTask) {
         return;
       }
 
@@ -116,7 +167,7 @@ const AIFilePreviewActionInner: React.FC<{ file: unknown }> = ({ file }) => {
         const apiBaseUrl = (apiClient as { axios?: { defaults?: { baseURL?: string } } } | undefined)?.axios?.defaults
           ?.baseURL;
         const context = createFilePreviewWorkContext(file, apiBaseUrl);
-        await triggerTask({
+        await manager.triggerTask({
           aiEmployee: employee,
           tasks: [
             {
@@ -135,15 +186,14 @@ const AIFilePreviewActionInner: React.FC<{ file: unknown }> = ({ file }) => {
         setAsking(false);
       }
     },
-    [apiClient, file, t, triggerTask],
+    [apiClient, file, manager, t],
   );
 
-  if (!loading && !orderedEmployees.length) {
+  if (!manager?.triggerTask || (!loading && !orderedEmployees.length)) {
     return null;
   }
 
-  // Single click attaches the file content to the chat box using the preferred
-  // employee (last used, otherwise the first available) without listing employees.
+  // Single click attaches the file content to the chat box using the preferred employee (last used, otherwise the first available) without listing employees.
   return (
     <Tooltip title={t('Ask AI')}>
       <Button
@@ -163,7 +213,7 @@ const AIFilePreviewActionInner: React.FC<{ file: unknown }> = ({ file }) => {
   );
 };
 
-export const AIFilePreviewAction: React.FC<{ file: any }> = ({ file }) => {
+export const AIFilePreviewAction: React.FC<{ file: unknown }> = ({ file }) => {
   return (
     <AIFilePreviewActionBoundary>
       <AIFilePreviewActionInner file={file} />
@@ -172,13 +222,7 @@ export const AIFilePreviewAction: React.FC<{ file: any }> = ({ file }) => {
 };
 
 export function registerFilePreviewAIWorkContext(app: Application) {
-  let aiPlugin: any;
-  try {
-    aiPlugin = app.pm.get('ai') as any;
-  } catch {
-    return;
-  }
-  const aiManager = aiPlugin?.aiManager;
+  const { manager: aiManager } = getAIRuntime(app);
   if (!aiManager?.registerWorkContext) {
     return;
   }
@@ -186,7 +230,7 @@ export function registerFilePreviewAIWorkContext(app: Application) {
   const options = {
     name: FILE_PREVIEW_WORK_CONTEXT_TYPE,
     tag: {
-      Component: ({ item }: { item: any }) => (
+      Component: ({ item }: { item?: { title?: string } }) => (
         <Space>
           <FileTextOutlined />
           <span>{item?.title || ''}</span>
@@ -194,7 +238,7 @@ export function registerFilePreviewAIWorkContext(app: Application) {
       ),
     },
     chatbox: {
-      Component: ({ item }: { item: any }) => (
+      Component: ({ item }: { item?: { title?: string } }) => (
         <Space>
           <FileTextOutlined />
           <span>{item?.title || ''}</span>

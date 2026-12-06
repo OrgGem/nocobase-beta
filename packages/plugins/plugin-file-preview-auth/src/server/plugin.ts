@@ -280,6 +280,7 @@ export class PluginFilePreviewAuthServer extends Plugin {
             }
           }
 
+          const streamUrlParams = getAttachmentStreamParams(url);
           const collection =
             values.collection ||
             values.collectionName ||
@@ -289,9 +290,10 @@ export class PluginFilePreviewAuthServer extends Plugin {
             reqQuery.collectionName ||
             reqBody.collection ||
             reqBody.collectionName ||
-            fileInput.collectionName;
+            fileInput.collectionName ||
+            streamUrlParams.collection;
 
-          if (collection && !this.isAllowedFileCollection(collection)) {
+          if (collection && !this.isAllowedFileCollection(collection, ctx.db || this.db)) {
             ctx.throw(400, `Invalid file collection: ${collection}`);
           }
 
@@ -304,10 +306,10 @@ export class PluginFilePreviewAuthServer extends Plugin {
             ctx.throw(500, 'File manager plugin not found');
           }
 
-          let filterByTk = null;
+          let filterByTk: string | null = streamUrlParams.filterByTk || null;
           try {
             const parsedUrl = new URL(url, 'http://local');
-            filterByTk = parsedUrl.searchParams.get('filterByTk');
+            filterByTk = filterByTk || parsedUrl.searchParams.get('filterByTk');
             if (!storageId) {
               storageId = parsedUrl.searchParams.get('storageId') || parsedUrl.searchParams.get('storage_id');
             }
@@ -418,7 +420,7 @@ export class PluginFilePreviewAuthServer extends Plugin {
             })}`,
           );
 
-          await this.assertCanAccessAttachment(ctx, attachment);
+          await this.assertCanAccessAttachment(ctx, attachment, attachmentCollection);
 
           let attachmentObj: any;
           let storageModel: any;
@@ -434,9 +436,10 @@ export class PluginFilePreviewAuthServer extends Plugin {
               })}`,
             );
             const { stream, contentType } = await fileManager.getFileStream(attachmentObj);
+            ctx.set('Cache-Control', 'private, no-store');
             ctx.set('X-Content-Type-Options', 'nosniff');
             ctx.type = contentType || attachmentObj.mimetype || 'application/octet-stream';
-            ctx.attachment(attachmentObj.filename);
+            ctx.attachment(getSafeDocumentDownloadName(attachmentObj));
             ctx.body = stream;
           } catch (err: any) {
             this.log.error(
@@ -463,7 +466,11 @@ export class PluginFilePreviewAuthServer extends Plugin {
 
           const rawCollection = values.collection ?? params.collection ?? reqQuery.collection ?? reqBody.collection;
           const collection = typeof rawCollection === 'string' ? rawCollection.trim() : '';
-          if (!STREAM_DOCUMENT_COLLECTIONS.has(collection)) {
+          const targetDb = ctx.db || this.db;
+          if (
+            !collection ||
+            (!STREAM_DOCUMENT_COLLECTIONS.has(collection) && !this.isAllowedFileCollection(collection, targetDb))
+          ) {
             ctx.throw(400, `Unsupported document collection: ${collection || 'missing'}`);
           }
 
@@ -473,7 +480,6 @@ export class PluginFilePreviewAuthServer extends Plugin {
             ctx.throw(400, 'Document id is required');
           }
 
-          const targetDb = ctx.db || this.db;
           if (!targetDb?.getCollection?.(collection)) {
             ctx.throw(404, 'Document not found');
           }
@@ -737,25 +743,87 @@ export class PluginFilePreviewAuthServer extends Plugin {
   }
 
   private getParentCollections(fileCollectionName: string) {
-    const parents: Array<{
-      collectionName: string;
-      throughTable: string;
-      otherKey: string;
-      foreignKey?: string;
-    }> = [];
+    type ParentRelationDescriptor =
+      | {
+          kind: 'belongsToMany';
+          collectionName: string;
+          throughTable: string;
+          otherKey: string;
+          foreignKey: string;
+          legacyLowerForeignKey?: string;
+        }
+      | {
+          kind: 'belongsTo';
+          collectionName: string;
+          foreignKey: string;
+        }
+      | {
+          kind: 'hasOneOrMany';
+          collectionName: string;
+          foreignKey: string;
+          sourceKey: string;
+        }
+      | {
+          kind: 'belongsToArray';
+          collectionName: string;
+          foreignKey: string;
+        };
+
+    const parents: ParentRelationDescriptor[] = [];
 
     for (const collection of this.db.collections.values()) {
       if (collection.name === fileCollectionName) continue;
 
+      const modelAssociations = (
+        collection.model as {
+          name?: string;
+          primaryKeyAttribute?: string;
+          associations?: Record<string, { foreignKey?: string; otherKey?: string; sourceKey?: string }>;
+        }
+      )?.associations;
+      const modelName = String(collection.model?.name || collection.name);
+      const camelModelFk = modelName
+        ? `${modelName.slice(0, 1).toLowerCase()}${modelName.slice(1)}Id`
+        : `${collection.name}Id`;
+      const lowerModelFk = `${modelName.toLowerCase()}Id`;
+      const primaryKey = collection.model?.primaryKeyAttribute || 'id';
+
       for (const field of collection.fields.values()) {
-        const options = field.options || {};
-        if (field.type === 'belongsToMany' && options.target === fileCollectionName && options.through) {
+        const options = (field.options || {}) as Record<string, unknown>;
+        if (options.target !== fileCollectionName) continue;
+        const assoc = field.name ? modelAssociations?.[field.name] : undefined;
+
+        if (field.type === 'belongsToMany' && typeof options.through === 'string' && options.through) {
           parents.push({
+            kind: 'belongsToMany',
             collectionName: collection.name,
             throughTable: options.through,
-            otherKey: options.otherKey || 'attachmentId',
-            foreignKey: options.foreignKey || `${collection.model.name.toLowerCase()}Id`,
+            otherKey: (typeof options.otherKey === 'string' && options.otherKey) || assoc?.otherKey || 'attachmentId',
+            foreignKey:
+              (typeof options.foreignKey === 'string' && options.foreignKey) || assoc?.foreignKey || camelModelFk,
+            legacyLowerForeignKey: lowerModelFk,
           });
+        } else if (field.type === 'belongsTo') {
+          const fk =
+            (typeof options.foreignKey === 'string' && options.foreignKey) ||
+            assoc?.foreignKey ||
+            (field.name ? `${field.name}Id` : '');
+          if (fk) {
+            parents.push({ kind: 'belongsTo', collectionName: collection.name, foreignKey: fk });
+          }
+        } else if (field.type === 'hasOne' || field.type === 'hasMany') {
+          const fk =
+            (typeof options.foreignKey === 'string' && options.foreignKey) || assoc?.foreignKey || camelModelFk;
+          const sourceKey =
+            (typeof options.sourceKey === 'string' && options.sourceKey) || assoc?.sourceKey || primaryKey;
+          if (fk) {
+            parents.push({ kind: 'hasOneOrMany', collectionName: collection.name, foreignKey: fk, sourceKey });
+          }
+        } else if (field.type === 'belongsToArray') {
+          const fk = (typeof options.foreignKey === 'string' && options.foreignKey) || field.name || '';
+          if (fk) {
+            parents.push({ kind: 'belongsToArray', collectionName: collection.name, foreignKey: fk });
+          }
         }
       }
     }
@@ -768,52 +836,152 @@ export class PluginFilePreviewAuthServer extends Plugin {
     fileCollectionName: string,
     currentRoles: string[],
     ctx?: any,
+    attachmentRecord?: unknown,
   ): Promise<boolean> {
-    const parents = this.getParentCollections(fileCollectionName);
+    const parents = this.getParentCollections(fileCollectionName) as Array<{
+      kind?: 'belongsToMany' | 'belongsTo' | 'hasOneOrMany' | 'belongsToArray';
+      collectionName: string;
+      throughTable?: string;
+      otherKey?: string;
+      foreignKey?: string;
+      legacyLowerForeignKey?: string;
+      sourceKey?: string;
+    }>;
     let hasAnyParentLink = false;
 
     for (const parent of parents) {
       try {
-        const throughCollection = this.db.getCollection(parent.throughTable);
-        if (!throughCollection || !ctx) {
+        if (!ctx) {
           continue;
         }
-        const links = await throughCollection.repository.find({
-          filter: { [parent.otherKey]: attachmentId },
-        });
-        if (links.length === 0) {
-          continue;
-        }
-        hasAnyParentLink = true;
+        const kind = parent.kind || 'belongsToMany';
 
-        const canView = this.app.acl.can({
-          roles: currentRoles,
-          resource: parent.collectionName,
-          action: 'view',
-        });
-        if (!canView) {
-          continue;
-        }
+        if (kind === 'belongsToMany') {
+          if (!parent.throughTable || !parent.otherKey || !parent.foreignKey) {
+            continue;
+          }
+          const throughCollection = this.db.getCollection(parent.throughTable);
+          if (!throughCollection?.repository) {
+            continue;
+          }
+          const links = await throughCollection.repository.find({
+            filter: { [parent.otherKey]: attachmentId },
+          });
+          if (links.length === 0) {
+            continue;
+          }
+          hasAnyParentLink = true;
 
-        const parentIds = links.map((l) => l.get(parent['foreignKey'])).filter(Boolean);
-        if (parentIds.length > 0) {
+          const canView = this.app.acl.can({
+            roles: currentRoles,
+            resource: parent.collectionName,
+            action: 'view',
+          });
+          if (!canView) {
+            continue;
+          }
+
+          const fkName = parent.foreignKey;
+          const legacyFkName = parent.legacyLowerForeignKey;
+          const parentIds = links
+            .map(
+              (link: { get?: (key: string) => unknown } & Record<string, unknown>) =>
+                link.get?.(fkName) ??
+                link[fkName] ??
+                (legacyFkName ? link.get?.(legacyFkName) ?? link[legacyFkName] : undefined),
+            )
+            .filter((value: unknown) => value !== undefined && value !== null && value !== '');
+          if (parentIds.length > 0) {
+            const parentCollection = this.db.getCollection(parent.collectionName);
+            const pk = parentCollection?.model?.primaryKeyAttribute || 'id';
+            const { mergedParams } = await this.app.acl.resolveActionParams(ctx, {
+              resourceName: parent.collectionName,
+              actionName: 'view',
+              params: {
+                filter: { [pk]: { $in: parentIds } },
+              },
+            });
+            const count = await parentCollection.repository.count({
+              ...mergedParams,
+              context: ctx,
+            });
+            if (count > 0) return true;
+          }
+        } else if (kind === 'belongsTo' && parent.foreignKey) {
           const parentCollection = this.db.getCollection(parent.collectionName);
-          const pk = parentCollection?.model?.primaryKeyAttribute || 'id';
+          if (!parentCollection?.repository) continue;
+
+          const baseFilter = { [parent.foreignKey]: attachmentId };
+          const totalCount = await parentCollection.repository.count({ filter: baseFilter });
+          if (totalCount === 0) continue;
+          hasAnyParentLink = true;
+
+          const canView = this.app.acl.can({
+            roles: currentRoles,
+            resource: parent.collectionName,
+            action: 'view',
+          });
+          if (!canView) continue;
+
           const { mergedParams } = await this.app.acl.resolveActionParams(ctx, {
             resourceName: parent.collectionName,
             actionName: 'view',
-            params: {
-              filter: { [pk]: { $in: parentIds } },
-            },
+            params: { filter: baseFilter },
           });
-          const count = await parentCollection.repository.count({
-            ...mergedParams,
-            context: ctx,
+          const count = await parentCollection.repository.count({ ...mergedParams, context: ctx });
+          if (count > 0) return true;
+        } else if (kind === 'hasOneOrMany' && parent.foreignKey) {
+          const resolvedRecord =
+            attachmentRecord ??
+            (await this.db.getRepository?.(fileCollectionName)?.findOne?.({ filterByTk: attachmentId }));
+          const parentId = getAttachmentValue(resolvedRecord, parent.foreignKey);
+          if (parentId === undefined || parentId === null || parentId === '') continue;
+          hasAnyParentLink = true;
+
+          const canView = this.app.acl.can({
+            roles: currentRoles,
+            resource: parent.collectionName,
+            action: 'view',
           });
+          if (!canView) continue;
+
+          const parentCollection = this.db.getCollection(parent.collectionName);
+          if (!parentCollection?.repository) continue;
+          const sourceKey = parent.sourceKey || parentCollection.model?.primaryKeyAttribute || 'id';
+          const { mergedParams } = await this.app.acl.resolveActionParams(ctx, {
+            resourceName: parent.collectionName,
+            actionName: 'view',
+            params: { filter: { [sourceKey]: parentId } },
+          });
+          const count = await parentCollection.repository.count({ ...mergedParams, context: ctx });
+          if (count > 0) return true;
+        } else if (kind === 'belongsToArray' && parent.foreignKey) {
+          const parentCollection = this.db.getCollection(parent.collectionName);
+          if (!parentCollection?.repository) continue;
+
+          const arrayFilter = { [parent.foreignKey]: { $anyOf: [attachmentId] } };
+          const totalCount = await parentCollection.repository.count({ filter: arrayFilter });
+          if (totalCount === 0) continue;
+          hasAnyParentLink = true;
+
+          const canView = this.app.acl.can({
+            roles: currentRoles,
+            resource: parent.collectionName,
+            action: 'view',
+          });
+          if (!canView) continue;
+
+          const { mergedParams } = await this.app.acl.resolveActionParams(ctx, {
+            resourceName: parent.collectionName,
+            actionName: 'view',
+            params: { filter: arrayFilter },
+          });
+          const count = await parentCollection.repository.count({ ...mergedParams, context: ctx });
           if (count > 0) return true;
         }
-      } catch (error: any) {
-        this.log?.warn?.(`[FilePreviewAuth] Failed to query through table "${parent.throughTable}":`, error.message);
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.log?.warn?.(`[FilePreviewAuth] Failed to query parent collection "${parent.collectionName}":`, msg);
       }
     }
 
@@ -873,7 +1041,13 @@ export class PluginFilePreviewAuthServer extends Plugin {
       attachment.constructor?.collection?.name ||
       getAttachmentValue(attachment, 'collectionName') ||
       'attachments';
-    const hasParentAccess = await this.checkParentCollectionAccess(attachmentId, collectionName, currentRoles, ctx);
+    const hasParentAccess = await this.checkParentCollectionAccess(
+      attachmentId,
+      collectionName,
+      currentRoles,
+      ctx,
+      attachment,
+    );
     if (!hasParentAccess) {
       ctx.throw(403, 'Permission denied: you do not have permission to access this attachment');
     }
@@ -1762,9 +1936,30 @@ function getAttachmentStreamParams(value: any): { filterByTk?: string; collectio
   if (!isInternalStreamUrl(value)) return {};
   try {
     const parsed = new URL(decodePossiblyEncodedUrl(String(value)), 'http://local');
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    const filesIdx = segments.lastIndexOf('files');
+    if (filesIdx >= 0 && segments.length - filesIdx === 5) {
+      const collection = decodeURIComponent(segments[filesIdx + 3]);
+      const fileSegment = decodeURIComponent(segments[filesIdx + 4]);
+      const dotIdx = fileSegment.lastIndexOf('.');
+      const id = dotIdx > 0 ? fileSegment.slice(0, dotIdx) : fileSegment;
+      return {
+        filterByTk: id || undefined,
+        collection: collection || undefined,
+      };
+    }
+
+    const getFileMatch = parsed.pathname.match(/\/([^/]+):getFile\/([^/]+)$/);
+    if (getFileMatch) {
+      return {
+        filterByTk: decodeURIComponent(getFileMatch[2]) || undefined,
+        collection: decodeURIComponent(getFileMatch[1]) || undefined,
+      };
+    }
+
     return {
-      filterByTk: parsed.searchParams.get('filterByTk') || undefined,
-      collection: parsed.searchParams.get('collection') || undefined,
+      filterByTk: parsed.searchParams.get('filterByTk') || parsed.searchParams.get('id') || undefined,
+      collection: parsed.searchParams.get('collection') || parsed.searchParams.get('collectionName') || undefined,
     };
   } catch {
     return {};

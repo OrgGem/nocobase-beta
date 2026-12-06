@@ -2,7 +2,7 @@
 
 import { toPdfBlob } from './previewHelpers';
 
-export type DocumentPreviewRecordCollection = 'aiFiles' | 'attachments';
+export type DocumentPreviewRecordCollection = 'aiFiles' | 'attachments' | (string & {});
 
 export type DocumentPreviewSource =
   | {
@@ -84,7 +84,7 @@ export interface LoadedDocument {
   headerBytes: Uint8Array;
 }
 
-const SUPPORTED_COLLECTIONS = new Set<DocumentPreviewRecordCollection>(['aiFiles', 'attachments']);
+const COLLECTION_IDENTIFIER_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
 
 const TEXT_EXTENSIONS = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'log', 'xml', 'yaml', 'yml']);
 const TEXT_MIME_TYPES = new Set([
@@ -154,7 +154,8 @@ export function buildDocumentRequestUrl(
   source: DocumentPreviewSource,
 ): string {
   if (source.kind === 'record') {
-    if (!SUPPORTED_COLLECTIONS.has(source.collection)) {
+    const collection = String(source.collection ?? '').trim();
+    if (!collection || !COLLECTION_IDENTIFIER_PATTERN.test(collection)) {
       throw new DocumentPreviewError('INVALID_SOURCE', `Unsupported collection: ${String(source.collection)}`);
     }
     const id = String(source.id ?? '').trim();
@@ -162,7 +163,7 @@ export function buildDocumentRequestUrl(
       throw new DocumentPreviewError('INVALID_SOURCE', 'Invalid document record id');
     }
     const params = new URLSearchParams({
-      collection: source.collection,
+      collection,
       id,
     });
     return resolveApiActionUrl(apiClient, `filePreviewAuth:streamDocument?${params.toString()}`);

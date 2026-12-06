@@ -75,6 +75,137 @@ export interface ExtStorageUrlTarget {
   path: string;
 }
 
+export interface PermanentFileUrlTarget {
+  appName: string;
+  dataSourceKey: string;
+  collectionName: string;
+  id: string;
+  extname?: string;
+  preview: boolean;
+  download: boolean;
+}
+
+export interface AttachmentStreamUrlTarget {
+  id: string;
+  collectionName?: string;
+  mode?: string;
+}
+
+const PERMANENT_FILE_IDENTIFIER_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
+
+function decodeUrlIfEncoded(raw: string): string {
+  try {
+    return raw.includes('%2F') || raw.includes('%2f') || raw.includes('%3F') || raw.includes('%3f')
+      ? decodeURIComponent(raw)
+      : raw;
+  } catch {
+    return raw;
+  }
+}
+
+export function parsePermanentFileUrl(url: unknown): PermanentFileUrlTarget | null {
+  if (typeof url !== 'string' || !url.trim()) {
+    return null;
+  }
+  try {
+    const baseOrigin = typeof location !== 'undefined' ? location.origin : 'http://local';
+    const parsed = new URL(decodeUrlIfEncoded(url.trim()), baseOrigin);
+    if (typeof location !== 'undefined' && /^[a-z][a-z\d+.-]*:/i.test(url.trim()) && parsed.origin !== baseOrigin) {
+      const win = typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : undefined;
+      const rawApiBase = typeof win?.__nocobase_api_base_url__ === 'string' ? win.__nocobase_api_base_url__ : '';
+      let trustedApiOrigin = '';
+      if (rawApiBase) {
+        try {
+          trustedApiOrigin = new URL(rawApiBase, baseOrigin).origin;
+        } catch {
+          trustedApiOrigin = '';
+        }
+      }
+      if (!trustedApiOrigin || parsed.origin !== trustedApiOrigin) {
+        return null;
+      }
+    }
+
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    const filesIdx = segments.lastIndexOf('files');
+    if (filesIdx >= 0 && segments.length - filesIdx === 5) {
+      const appName = decodeURIComponent(segments[filesIdx + 1]);
+      const dataSourceKey = decodeURIComponent(segments[filesIdx + 2]);
+      const collectionName = decodeURIComponent(segments[filesIdx + 3]);
+      const fileSegment = decodeURIComponent(segments[filesIdx + 4]);
+      if (
+        !PERMANENT_FILE_IDENTIFIER_PATTERN.test(appName) ||
+        !PERMANENT_FILE_IDENTIFIER_PATTERN.test(dataSourceKey) ||
+        !PERMANENT_FILE_IDENTIFIER_PATTERN.test(collectionName) ||
+        !fileSegment
+      ) {
+        return null;
+      }
+      const dotIdx = fileSegment.lastIndexOf('.');
+      const extname = dotIdx > 0 ? fileSegment.slice(dotIdx + 1).toLowerCase() : undefined;
+      const id = dotIdx > 0 ? fileSegment.slice(0, dotIdx) : fileSegment;
+      if (!id) {
+        return null;
+      }
+      return {
+        appName,
+        dataSourceKey,
+        collectionName,
+        id,
+        extname: extname || undefined,
+        preview: parsed.searchParams.get('preview') === '1',
+        download: parsed.searchParams.get('download') === '1',
+      };
+    }
+
+    const getFileMatch = parsed.pathname.match(/\/([^/]+):getFile\/([^/]+)$/);
+    if (getFileMatch) {
+      const collectionName = decodeURIComponent(getFileMatch[1]);
+      const id = decodeURIComponent(getFileMatch[2]);
+      if (PERMANENT_FILE_IDENTIFIER_PATTERN.test(collectionName) && id) {
+        return {
+          appName: parsed.searchParams.get('__appName') || 'main',
+          dataSourceKey: 'main',
+          collectionName,
+          id,
+          preview: parsed.searchParams.get('preview') === '1',
+          download: parsed.searchParams.get('download') === '1',
+        };
+      }
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseAttachmentStreamUrl(url: unknown, apiBaseUrl?: string): AttachmentStreamUrlTarget | null {
+  if (typeof url !== 'string' || !url.trim()) {
+    return null;
+  }
+  try {
+    const baseOrigin = typeof location !== 'undefined' ? location.origin : 'http://local';
+    const parsed = new URL(decodeUrlIfEncoded(url.trim()), baseOrigin);
+    const apiPrefixes = resolveApiPathPrefixes(apiBaseUrl);
+    const isStreamEndpoint =
+      apiPrefixes.some((prefix) => parsed.pathname === `${prefix}/attachments:stream`) ||
+      /(?:^|\/)api\/attachments:stream$/.test(parsed.pathname);
+    if (!isStreamEndpoint) {
+      return null;
+    }
+    const id = (parsed.searchParams.get('filterByTk') || '').trim();
+    if (!id) {
+      return null;
+    }
+    const collectionName = (parsed.searchParams.get('collection') || '').trim() || undefined;
+    const mode = (parsed.searchParams.get('mode') || '').trim() || undefined;
+    return { id, collectionName, mode };
+  } catch {
+    return null;
+  }
+}
+
 export function parseExtStorageDownloadUrl(url: unknown, apiBaseUrl?: string): ExtStorageUrlTarget | null {
   if (typeof url !== 'string' || !url.trim()) {
     return null;
@@ -143,7 +274,10 @@ export function buildFilePreviewWorkContext(file: unknown, apiBaseUrl?: string):
   const source = file && typeof file === 'object' ? (file as Record<string, unknown>) : {};
   const storage =
     source.storage && typeof source.storage === 'object' ? (source.storage as Record<string, unknown>) : {};
-  const extStorageTarget = parseExtStorageDownloadUrl(source.url ?? source.downloadUrl ?? source.preview, apiBaseUrl);
+  const candidateUrl = source.url ?? source.downloadUrl ?? source.preview;
+  const extStorageTarget = parseExtStorageDownloadUrl(candidateUrl, apiBaseUrl);
+  const permanentTarget = parsePermanentFileUrl(candidateUrl);
+  const streamTarget = parseAttachmentStreamUrl(candidateUrl, apiBaseUrl);
   const combinedTitle = source.title && source.extname ? combineTitleAndExt(source.title, source.extname) : '';
   const title = String(combinedTitle || source.filename || source.name || source.title || 'file');
   const fields = [
@@ -163,8 +297,13 @@ export function buildFilePreviewWorkContext(file: unknown, apiBaseUrl?: string):
   ];
   const directoryId = source.directoryId ?? extStorageTarget?.directoryId;
   const resolvedPath = source.path ?? extStorageTarget?.path;
+  const resolvedId = source.id ?? permanentTarget?.id ?? streamTarget?.id;
+  const resolvedCollection =
+    source.collectionName ?? source.collection ?? permanentTarget?.collectionName ?? streamTarget?.collectionName;
   const normalized: Record<string, unknown> = {
     ...Object.fromEntries(fields.map((key) => [key, source[key]])),
+    ...(resolvedId !== undefined ? { id: resolvedId } : {}),
+    ...(resolvedCollection !== undefined ? { collectionName: resolvedCollection } : {}),
     ...(directoryId !== undefined ? { directoryId } : {}),
     ...(resolvedPath !== undefined ? { path: resolvedPath } : {}),
     filename: source.filename || source.name,
@@ -175,7 +314,7 @@ export function buildFilePreviewWorkContext(file: unknown, apiBaseUrl?: string):
   };
   return {
     type: FILE_PREVIEW_WORK_CONTEXT_TYPE,
-    uid: `file-preview:${String(source.id ?? source.uid ?? source.url ?? resolvedPath ?? title)}`,
+    uid: `file-preview:${String(resolvedId ?? source.uid ?? source.url ?? resolvedPath ?? title)}`,
     title,
     content: { source: 'plugin-file-preview-auth', file: normalized },
   };
@@ -323,7 +462,7 @@ export function ensurePreviewModalStyles(
       box-sizing: border-box;
       overflow-x: clip;
     }
-    .${PREVIEW_MODAL_WRAP_CLASS} .docx-preview-wrapper-wrapper {
+    .docx-preview-wrapper-wrapper {
       align-items: safe center;
       padding: 16px;
       box-sizing: border-box;

@@ -24,6 +24,7 @@ import { DocumentPreviewController } from '../shared/DocumentPreviewModal';
 import {
   buildAuthSessionCacheKey,
   buildDocumentRequestHeaders,
+  parseContentDispositionFilename,
   resolveApiActionUrl,
   type DocumentPreviewApiClientLike,
   type DocumentPreviewHandle,
@@ -36,7 +37,9 @@ import {
   getPreviewModalWidth,
   isInternalAuthenticatedDownloadUrl,
   normalizeMimeTypeValue,
+  parseAttachmentStreamUrl,
   parseExtStorageDownloadUrl,
+  parsePermanentFileUrl,
   parseXlsxSheetsToRows,
   PREVIEW_MODAL_CLASS,
   PREVIEW_MODAL_STYLE,
@@ -178,11 +181,46 @@ export function normalizeOcrAttachmentId(value: unknown): string | number | null
   return null;
 }
 
+function mergeFileCollectionContext(
+  file: unknown,
+  fileCollection?: { dataSourceKey?: string; collectionName?: string },
+): unknown {
+  const collectionName = fileCollection?.collectionName?.trim();
+  if (!collectionName) {
+    return file;
+  }
+  if (typeof file === 'string') {
+    return {
+      url: file,
+      collectionName,
+      ...(fileCollection?.dataSourceKey ? { dataSourceKey: fileCollection.dataSourceKey } : {}),
+    };
+  }
+  if (!isObjectRecord(file) || isBlobInstance(file)) {
+    return file;
+  }
+  if (file.collectionName || file.collection) {
+    return file;
+  }
+  return {
+    ...file,
+    collectionName,
+    ...(fileCollection?.dataSourceKey && !file.dataSourceKey ? { dataSourceKey: fileCollection.dataSourceKey } : {}),
+  };
+}
+
 export function getOcrAttachmentId(file: unknown): string | number | null {
-  const inputRecord = isObjectRecord(file) ? file : {};
+  const inputRecord = isObjectRecord(file) ? file : typeof file === 'string' ? { url: file } : {};
   const responseRecord = isObjectRecord(inputRecord.response) ? inputRecord.response : {};
   const previewRecord = getPreviewFileRecord(file);
   const normalizedPreviewRecord = isObjectRecord(previewRecord) ? previewRecord : {};
+  const candidateUrl =
+    normalizedPreviewRecord.url ??
+    normalizedPreviewRecord.preview ??
+    normalizedPreviewRecord.downloadUrl ??
+    inputRecord.url;
+  const permanentTarget = parsePermanentFileUrl(candidateUrl);
+  const streamTarget = parseAttachmentStreamUrl(candidateUrl);
   const candidates = [
     normalizedPreviewRecord.attachmentId,
     normalizedPreviewRecord.id,
@@ -193,6 +231,8 @@ export function getOcrAttachmentId(file: unknown): string | number | null {
     normalizedPreviewRecord.uid,
     responseRecord.uid,
     inputRecord.uid,
+    permanentTarget?.id,
+    streamTarget?.id,
   ];
 
   for (const candidate of candidates) {
@@ -205,27 +245,31 @@ export function getOcrAttachmentId(file: unknown): string | number | null {
   return null;
 }
 
-// Server-side OCR (runOcr/getOcrStatus) only queries the `attachments` collection,
-// so files from other collections (e.g. aiFiles in the AI chat) must skip OCR to
-// avoid 404s from filePreviewAuth:getOcrStatus.
+// Server-side OCR (runOcr/getOcrStatus) only queries the `attachments` collection, so files from other collections (e.g. aiFiles or custom file collections) must skip OCR to avoid 404s from filePreviewAuth:getOcrStatus.
 export function isOcrCapableCollection(file: unknown, apiBaseUrl?: string): boolean {
-  const inputRecord = isObjectRecord(file) ? file : {};
+  const inputRecord = isObjectRecord(file) ? file : typeof file === 'string' ? { url: file } : {};
   const previewRecord = getPreviewFileRecord(file);
   const normalizedPreviewRecord = isObjectRecord(previewRecord) ? previewRecord : {};
+  const candidateUrl =
+    normalizedPreviewRecord.url ??
+    normalizedPreviewRecord.downloadUrl ??
+    normalizedPreviewRecord.preview ??
+    inputRecord.url;
   if (
     normalizedPreviewRecord.directoryId != null ||
     inputRecord.directoryId != null ||
-    parseExtStorageDownloadUrl(
-      normalizedPreviewRecord.url ??
-        normalizedPreviewRecord.downloadUrl ??
-        normalizedPreviewRecord.preview ??
-        inputRecord.url,
-      apiBaseUrl,
-    )
+    parseExtStorageDownloadUrl(candidateUrl, apiBaseUrl)
   ) {
     return false;
   }
-  const collectionName = normalizedPreviewRecord.collectionName ?? inputRecord.collectionName;
+  const permanentTarget = parsePermanentFileUrl(candidateUrl);
+  const streamTarget = parseAttachmentStreamUrl(candidateUrl, apiBaseUrl);
+  const collectionName =
+    normalizedPreviewRecord.collectionName ??
+    inputRecord.collectionName ??
+    inputRecord.collection ??
+    permanentTarget?.collectionName ??
+    streamTarget?.collectionName;
   return collectionName == null || collectionName === '' || collectionName === 'attachments';
 }
 
@@ -408,27 +452,28 @@ export const getFileDisplayName = (file: unknown): string => {
 };
 
 const loadedBlobCache = createLruBlobCache(20);
+const serverFilenameCache = new Map<string, string>();
 
 function getBlobCacheKey(file: any, downloadUrl: string): string {
   return `${getFileDependencyKey(file) || downloadUrl}`;
 }
 
 function normalizeFileForServer(file: any, apiBaseUrl?: string) {
-  const record = getPreviewFileRecord(file);
-  const extStorageTarget = parseExtStorageDownloadUrl(
-    record?.url ?? record?.downloadUrl ?? record?.preview,
-    apiBaseUrl,
-  );
+  const record = getPreviewFileRecord(typeof file === 'string' ? { url: file } : file);
+  const candidateUrl = record?.url ?? record?.downloadUrl ?? record?.preview;
+  const extStorageTarget = parseExtStorageDownloadUrl(candidateUrl, apiBaseUrl);
+  const permanentTarget = parsePermanentFileUrl(candidateUrl);
+  const streamTarget = parseAttachmentStreamUrl(candidateUrl, apiBaseUrl);
   const mimetype = getNormalizedMimeType(file) || undefined;
   return {
-    id: record?.id,
+    id: record?.id ?? permanentTarget?.id ?? streamTarget?.id,
     uid: record?.uid,
     url: record?.url,
     preview: record?.preview,
     filename: record?.filename || record?.name,
     name: record?.name || record?.filename,
     title: record?.title,
-    extname: record?.extname,
+    extname: record?.extname ?? (permanentTarget?.extname ? `.${permanentTarget.extname}` : undefined),
     mimetype,
     size: record?.size,
     path: record?.path ?? extStorageTarget?.path,
@@ -438,7 +483,8 @@ function normalizeFileForServer(file: any, apiBaseUrl?: string) {
     storageType: record?.storageType || record?.storage?.type,
     storageName: record?.storageName || record?.storage?.name,
     storage: record?.storage,
-    collectionName: record?.collectionName,
+    collectionName:
+      record?.collectionName ?? record?.collection ?? permanentTarget?.collectionName ?? streamTarget?.collectionName,
     lastModified: record?.lastModified,
   };
 }
@@ -513,9 +559,9 @@ export function buildAuthenticatedDownloadUrl(
   mode: 'inline' | 'attachment' = 'inline',
   apiClient?: DocumentPreviewApiClientLike,
 ): string {
-  const normalized = normalizeFileForServer(typeof file === 'string' ? { url: file } : file || {});
-  const sourceUrl = resolveFileUrl(file);
   const apiBaseUrl = apiClient?.axios?.defaults?.baseURL;
+  const normalized = normalizeFileForServer(typeof file === 'string' ? { url: file } : file || {}, apiBaseUrl);
+  const sourceUrl = resolveFileUrl(file);
   if (sourceUrl && (/^(blob|data):/i.test(sourceUrl) || isInternalAuthenticatedDownloadUrl(sourceUrl, apiBaseUrl))) {
     return sourceUrl;
   }
@@ -528,6 +574,7 @@ export function buildAuthenticatedDownloadUrl(
   if (id != null) {
     const collection = normalized.collectionName || 'attachments';
     const params = new URLSearchParams();
+    params.set('mode', mode);
     params.set('id', String(id));
     params.set('collection', collection);
     if (sourceUrl) {
@@ -563,7 +610,7 @@ function normalizeAuthContext(input: AuthContextInput): {
 
 // ─── fetchFileAsBlob: fetch with full NocoBase auth & role headers ──
 
-async function fetchFileAsBlob(url: string, authInput: AuthContextInput): Promise<Blob> {
+async function fetchFileAsBlob(url: string, authInput: AuthContextInput, cacheKey?: string): Promise<Blob> {
   if (/^(blob|data):/i.test(url)) {
     const localResponse = await fetch(url);
     if (!localResponse.ok) {
@@ -586,6 +633,10 @@ async function fetchFileAsBlob(url: string, authInput: AuthContextInput): Promis
   if (!response.ok) {
     throw new Error(`Failed to fetch file: ${response.status} ${response.statusText}`);
   }
+  const dispositionFilename = parseContentDispositionFilename(response.headers?.get?.('content-disposition'));
+  if (dispositionFilename && cacheKey) {
+    serverFilenameCache.set(cacheKey, dispositionFilename);
+  }
   return response.blob();
 }
 
@@ -606,14 +657,19 @@ export async function getLoadedFileBlob(
   }
   const sessionKey = buildAuthSessionCacheKey(apiClient, explicitToken);
   const cacheKey = getBlobCacheKey(file, downloadUrl);
-  return loadedBlobCache.getOrLoad(sessionKey, cacheKey, () => fetchFileAsBlob(downloadUrl, authInput));
+  return loadedBlobCache.getOrLoad(sessionKey, cacheKey, () => fetchFileAsBlob(downloadUrl, authInput, cacheKey));
 }
 
 // ─── Authenticated download helper ─────────────────────────────────
 
 async function downloadFileWithAuth(file: unknown, authInput: AuthContextInput): Promise<void> {
+  const { apiClient } = normalizeAuthContext(authInput);
+  const downloadUrl = buildAuthenticatedDownloadUrl(file, 'inline', apiClient);
+  const cacheKey = getBlobCacheKey(file, downloadUrl);
   const blob = await getLoadedFileBlob(file, authInput, 'attachment');
-  const fileName = getFileDisplayName(file);
+  const displayName = getFileDisplayName(file);
+  const serverName = serverFilenameCache.get(cacheKey);
+  const fileName = displayName === 'download' && serverName ? serverName : displayName;
   const a = document.createElement('a');
   const objectUrl = URL.createObjectURL(blob);
   a.href = objectUrl;
@@ -1164,13 +1220,24 @@ function AuthPptxInlinePreviewer({ file }: any) {
 
 const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<any>) => {
   return function AuthWrappedPreviewer(props: any) {
-    const { open, onOpenChange, onClose, file, index, list, onSwitchIndex, onDownload: _originalOnDownload } = props;
+    const {
+      open,
+      onOpenChange,
+      onClose,
+      file: rawFile,
+      fileCollection,
+      index,
+      list,
+      onSwitchIndex,
+      onDownload: _originalOnDownload,
+    } = props;
+    const file = useMemo(() => mergeFileCollectionContext(rawFile, fileCollection), [rawFile, fileCollection]);
     const apiClient = useAPIClient();
     const t = useT();
     const [previewMode, setPreviewMode] = useState<'visual' | 'raw'>('visual');
 
     useEffect(() => {
-      if (open) {
+      if (open !== false) {
         ensurePreviewModalStyles();
       }
     }, [open]);
@@ -1178,7 +1245,7 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<any>) => {
     // Override onDownload with authenticated version
     const authOnDownload = useCallback(
       async (fileOverride?: unknown) => {
-        const target = fileOverride || file;
+        const target = fileOverride ? mergeFileCollectionContext(fileOverride, fileCollection) : file;
         if (!target) return;
         try {
           await downloadFileWithAuth(target, apiClient);
@@ -1186,11 +1253,11 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<any>) => {
           message.error(t('Failed to download file'));
         }
       },
-      [file, apiClient, t],
+      [file, fileCollection, apiClient, t],
     );
 
     if (typeof open !== 'boolean') {
-      return <Previewer {...props} onDownload={authOnDownload} />;
+      return <Previewer {...props} file={file} onDownload={authOnDownload} />;
     }
 
     const title = getFileDisplayName(file);
@@ -1271,7 +1338,7 @@ const wrapWithAuthModalPreviewer = (Previewer: React.ComponentType<any>) => {
           {previewMode === 'raw' ? (
             <AuthRawTextPreviewer file={file} />
           ) : (
-            <Previewer {...props} onDownload={authOnDownload} />
+            <Previewer {...props} file={file} onDownload={authOnDownload} />
           )}
         </div>
       </Modal>
@@ -1462,10 +1529,11 @@ function AuthRawTextPreviewer({ file }: any) {
 // - Authenticated preview for PDF/image/text
 // - Authenticated download for ALL files (including non-previewable)
 
-function AuthCatchAllModalPreviewer({ index, list, onSwitchIndex }: any) {
+function AuthCatchAllModalPreviewer({ index, list, fileCollection, onSwitchIndex }: any) {
   const t = useT();
   const apiClient = useAPIClient();
-  const file = list[index];
+  const rawFile = list[index];
+  const file = useMemo(() => mergeFileCollectionContext(rawFile, fileCollection), [rawFile, fileCollection]);
   const [downloading, setDownloading] = useState(false);
   const [previewMode, setPreviewMode] = useState<'visual' | 'raw'>('visual');
   const [activeTab, setActiveTab] = useState<'preview' | 'ocr'>('preview');
