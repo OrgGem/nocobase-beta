@@ -1,0 +1,18 @@
+{
+  "Register callback": "注册回调",
+  "Wait for callback": "等待回调",
+  "Integration user ID": "集成用户 ID",
+  "Callback timeout in seconds": "回调超时（秒）",
+  "Reference field in callback body": "回调内容中的关联字段",
+  "Expected reference value": "预期关联值",
+  "Wait ID from registration": "注册节点生成的等待 ID",
+  "Continue on timeout": "超时后继续",
+  "Invalid integration user ID": "集成用户 ID 无效",
+  "Invalid callback timeout": "回调超时时间无效",
+  "Invalid reference field or value": "关联字段或值无效",
+  "Invalid callback wait ID": "回调等待 ID 无效",
+  "Callback registration is unavailable for this job": "此任务无法使用该回调注册",
+  "Callback nodes require an asynchronous workflow": "回调节点需要异步工作流",
+  "Use one authentication header": "请选择一种身份验证请求头",
+  "A JSON object or array is required": "需要 JSON 对象或数组"
+}

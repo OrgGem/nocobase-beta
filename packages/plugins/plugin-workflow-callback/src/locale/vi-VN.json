@@ -1,0 +1,18 @@
+{
+  "Register callback": "Đăng ký callback",
+  "Wait for callback": "Chờ callback",
+  "Integration user ID": "ID tài khoản tích hợp",
+  "Callback timeout in seconds": "Thời hạn nhận callback (giây)",
+  "Reference field in callback body": "Tên trường đối chiếu trong body",
+  "Expected reference value": "Giá trị đối chiếu dự kiến",
+  "Wait ID from registration": "Wait ID từ node đăng ký",
+  "Continue on timeout": "Tiếp tục khi hết hạn",
+  "Invalid integration user ID": "ID tài khoản tích hợp không hợp lệ",
+  "Invalid callback timeout": "Thời hạn callback không hợp lệ",
+  "Invalid reference field or value": "Trường hoặc giá trị đối chiếu không hợp lệ",
+  "Invalid callback wait ID": "Wait ID không hợp lệ",
+  "Callback registration is unavailable for this job": "Job này không thể dùng đăng ký callback đã chọn",
+  "Callback nodes require an asynchronous workflow": "Node callback cần workflow bất đồng bộ và nằm ngoài transaction đang mở",
+  "Use one authentication header": "Chỉ dùng một header xác thực",
+  "A JSON object or array is required": "Body phải là một object hoặc mảng JSON"
+}

@@ -1,0 +1,18 @@
+{
+  "Register callback": "Register callback",
+  "Wait for callback": "Wait for callback",
+  "Integration user ID": "Integration user ID",
+  "Callback timeout in seconds": "Callback timeout in seconds",
+  "Reference field in callback body": "Reference field in callback body",
+  "Expected reference value": "Expected reference value",
+  "Wait ID from registration": "Wait ID from registration",
+  "Continue on timeout": "Continue on timeout",
+  "Invalid integration user ID": "Invalid integration user ID",
+  "Invalid callback timeout": "Invalid callback timeout",
+  "Invalid reference field or value": "Invalid reference field or value",
+  "Invalid callback wait ID": "Invalid callback wait ID",
+  "Callback registration is unavailable for this job": "Callback registration is unavailable for this job",
+  "Callback nodes require an asynchronous workflow": "Callback nodes require an asynchronous workflow",
+  "Use one authentication header": "Use one authentication header",
+  "A JSON object or array is required": "A JSON object or array is required"
+}
