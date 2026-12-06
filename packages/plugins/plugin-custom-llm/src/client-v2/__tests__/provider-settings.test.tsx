@@ -42,6 +42,7 @@ describe('modern Custom LLM provider settings', () => {
         apiKey: 'local-test-key',
         apiMode: 'chat-completions',
         claudeModelAliases: ['claude-sonnet-internal', 'claude-opus-internal'],
+        maxCompletionTokens: 32768,
       },
       onFinish,
     );
@@ -49,6 +50,7 @@ describe('modern Custom LLM provider settings', () => {
     expect(screen.getByText('Chat Completions')).toBeInTheDocument();
     expect(screen.getByText('claude-sonnet-internal')).toBeInTheDocument();
     expect(screen.getByText('claude-opus-internal')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('32768')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     await waitFor(() => {
@@ -57,6 +59,7 @@ describe('modern Custom LLM provider settings', () => {
           options: expect.objectContaining({
             apiMode: 'chat-completions',
             claudeModelAliases: ['claude-sonnet-internal', 'claude-opus-internal'],
+            maxCompletionTokens: 32768,
           }),
         }),
       );

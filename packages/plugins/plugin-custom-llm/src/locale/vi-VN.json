@@ -28,6 +28,7 @@
   "Options": "Tùy chọn",
   "Temperature": "Nhiệt độ",
   "Max completion tokens": "Số token tối đa",
+  "Max completion tokens description": "Giới hạn token đầu ra mặc định cho dịch vụ này. Để trống hoặc đặt -1 để dùng mặc định của gateway/model; đặt số dương (ví dụ 16384 hoặc 32768) khi gateway mặc định giới hạn thấp như 4096.",
   "Top P": "Top P",
   "Frequency penalty": "Hình phạt tần suất",
   "Presence penalty": "Hình phạt sự hiện diện",

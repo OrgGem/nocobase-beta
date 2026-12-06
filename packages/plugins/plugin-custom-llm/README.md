@@ -28,8 +28,10 @@ to AI Employee chats where individual model options are not passed to the provid
 
 For an OpenAI-compatible LiteLLM response, leave `responseMapping` unset. Mapping is only needed when the gateway
 returns a different response shape. The provider checks both mapped and unmapped Chat Completions streams for
-upstream errors and premature closure, and reports `length` and `content_filter` as incomplete responses. A gateway
-must send `[DONE]` or a successful `finish_reason` before closing the stream.
+upstream errors and premature closure, and reports `content_filter` and empty, tool-call, structured-JSON, or
+`strictOutputLimit` `length` stops as incomplete responses while allowing non-empty plain-text `length` completions
+to finish. A gateway must send `[DONE]` or a successful `finish_reason` before closing the stream. You can also set
+service-level **Max completion tokens** when a gateway defaults omitted `max_tokens` to a low ceiling (such as 4096).
 
 The chat error includes a reference ID. Search the NocoBase backend log for that ID to find the safe error code,
 request stage, session, model alias, HTTP status, finish reason and LiteLLM request ID when available. Prompts,

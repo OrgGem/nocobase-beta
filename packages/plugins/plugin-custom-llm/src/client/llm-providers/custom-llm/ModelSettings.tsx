@@ -44,6 +44,11 @@ const Options: React.FC = () => {
                       'x-decorator': 'FormItem',
                       'x-component': 'InputNumber',
                       default: -1,
+                      'x-component-props': {
+                        min: -1,
+                        step: 1024,
+                      },
+                      description: tval('Max completion tokens description', { ns: namespace }),
                     },
                     topP: {
                       title: tval('Top P', { ns: namespace }),
@@ -154,7 +159,11 @@ const Options: React.FC = () => {
                       type: 'number',
                       'x-decorator': 'FormItem',
                       'x-component': 'InputNumber',
-                      default: 8192,
+                      default: 128000,
+                      'x-component-props': {
+                        min: 1,
+                        step: 1024,
+                      },
                       'x-reactions': {
                         dependencies: ['.enableTokenTruncation'],
                         fulfill: { state: { visible: '{{$deps[0]}}' } },

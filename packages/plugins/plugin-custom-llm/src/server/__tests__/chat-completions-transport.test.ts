@@ -323,20 +323,20 @@ describe('Chat Completions transport', () => {
     );
   });
 
-  it('turns a JSON output-limit response into a safe error with its request id', async () => {
+  it('turns an empty or strict JSON output-limit response into a safe error with its request id', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(
         async () =>
           new Response(
             JSON.stringify({
-              choices: [{ message: { role: 'assistant', content: 'partial' }, finish_reason: 'length' }],
+              choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'length' }],
             }),
             { status: 200, headers: { 'content-type': 'application/json', 'x-request-id': 'litellm-json-9' } },
           ),
       ),
     );
-    const logger = { error: vi.fn() };
+    const logger = { error: vi.fn(), warn: vi.fn() };
     await expect(createFetch({ logger })(URL, { headers: { accept: 'application/json' } })).rejects.toMatchObject({
       code: 'OUTPUT_LIMIT',
       message: expect.stringContaining('Reference:'),
@@ -346,6 +346,95 @@ describe('Chat Completions transport', () => {
       expect.objectContaining({ stage: 'response', requestId: 'litellm-json-9', finishReason: 'length' }),
     );
     expect(isChatCompletionFailure(new Error('network disconnected'))).toBe(false);
+  });
+
+  it('allows non-empty plain-text responses with finish_reason length while still rejecting tool-call, JSON, or strict length stops', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input, init) => {
+        const accept = new Headers(init?.headers).get('accept') || '';
+        if (accept.includes('text/event-stream')) {
+          return sseResponse(
+            completionEvent(null, { content: '## Chapter 1\n\nUsable guide content' }),
+            completionEvent('length'),
+            'data: [DONE]\n\n',
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: { role: 'assistant', content: '## Chapter 1\n\nUsable guide content' },
+                finish_reason: 'length',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json', 'x-request-id': 'litellm-length-ok' } },
+        );
+      }),
+    );
+    const logger = { error: vi.fn(), warn: vi.fn() };
+    const fetch = createFetch({ logger, model: 'claude-sonnet' });
+
+    const jsonRes = await fetch(URL, { method: 'POST', headers: { accept: 'application/json' }, body: '{}' });
+    expect(await jsonRes.text()).toContain('Usable guide content');
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      '[CustomLLM] Chat completion reached output token limit with partial text',
+      expect.objectContaining({ stage: 'response', finishReason: 'length', requestId: 'litellm-length-ok' }),
+    );
+
+    const streamRes = await fetch(URL, {
+      method: 'POST',
+      headers: { accept: 'text/event-stream' },
+      body: JSON.stringify({ stream: true }),
+    });
+    expect(await streamRes.text()).toContain('Usable guide content');
+
+    await expect(
+      fetch(URL, {
+        method: 'POST',
+        headers: { accept: 'application/json' },
+        body: JSON.stringify({ response_format: { type: 'json_object' } }),
+      }),
+    ).rejects.toMatchObject({ code: 'OUTPUT_LIMIT' });
+
+    await expect(
+      createFetch({ logger, strictOutputLimit: true })(URL, {
+        method: 'POST',
+        headers: { accept: 'application/json' },
+        body: '{}',
+      }),
+    ).rejects.toMatchObject({ code: 'OUTPUT_LIMIT' });
+  });
+
+  it('rejects tool-call streams truncated by finish_reason length even if text preceded the tool call', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        sseResponse(
+          completionEvent(null, { content: 'Let me check that.' }),
+          completionEvent(null, {
+            tool_calls: [
+              { index: 0, id: 'call-1', type: 'function', function: { name: 'lookup', arguments: '{"q":' } },
+            ],
+          }),
+          completionEvent('length'),
+          'data: [DONE]\n\n',
+        ),
+      ),
+    );
+    const response = await createFetch()(URL, { headers: { accept: 'text/event-stream' } });
+    const reader = getReader(response);
+    let failure: unknown;
+    try {
+      while (!(await reader.read()).done) {
+        // Drain stream until truncated tool-call failure surfaces.
+      }
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toMatchObject({ name: 'ChatCompletionFailure', code: 'OUTPUT_LIMIT' });
   });
 
   it('preserves ordinary OpenAI compatible responses when mapping content and tool calls', async () => {

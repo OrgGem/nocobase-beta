@@ -213,6 +213,53 @@ describe('CustomLLMProvider host compatibility', () => {
     expect(configuredKeyProvider.chatModel.invocationParams({})).toMatchObject({ prompt_cache_key: 'request-key' });
   });
 
+  it('applies service-level maxCompletionTokens when modelOptions omits or sets -1, and strips non-positive limits', () => {
+    const serviceDefaultProvider = new CustomLLMProvider({
+      app: createApp(),
+      serviceOptions: {
+        apiKey: 'test-key',
+        baseURL: 'https://api.example.com/v1',
+        maxCompletionTokens: 32768,
+      },
+      modelOptions: { model: 'claude-sonnet-4-5', llmService: 'shared-litellm' },
+    });
+    const workflowDefaultMinusOneProvider = new CustomLLMProvider({
+      app: createApp(),
+      serviceOptions: {
+        apiKey: 'test-key',
+        baseURL: 'https://api.example.com/v1',
+        maxCompletionTokens: 16384,
+      },
+      modelOptions: { model: 'claude-sonnet-4-5', maxCompletionTokens: -1 },
+    });
+    const modelOverrideProvider = new CustomLLMProvider({
+      app: createApp(),
+      serviceOptions: {
+        apiKey: 'test-key',
+        baseURL: 'https://api.example.com/v1',
+        maxCompletionTokens: 16384,
+      },
+      modelOptions: { model: 'claude-sonnet-4-5', maxCompletionTokens: 8192 },
+    });
+    const unconfiguredMinusOneProvider = new CustomLLMProvider({
+      app: createApp(),
+      serviceOptions: {
+        apiKey: 'test-key',
+        baseURL: 'https://api.example.com/v1',
+        maxCompletionTokens: -1,
+        requestConfig: JSON.stringify({ extraBody: { max_tokens: -1 } }),
+      },
+      modelOptions: { model: 'claude-sonnet-4-5', maxCompletionTokens: -1 },
+    });
+
+    expect(serviceDefaultProvider.chatModel.invocationParams({})).toMatchObject({ max_tokens: 32768 });
+    expect(workflowDefaultMinusOneProvider.chatModel.invocationParams({})).toMatchObject({ max_tokens: 16384 });
+    expect(modelOverrideProvider.chatModel.invocationParams({})).toMatchObject({ max_tokens: 8192 });
+    const unconfiguredParams = unconfiguredMinusOneProvider.chatModel.invocationParams({});
+    expect(unconfiguredParams.max_tokens).toBeUndefined();
+    expect(unconfiguredParams.max_completion_tokens).toBeUndefined();
+  });
+
   it('preserves the saved assistant message creation timestamp', () => {
     const createdAt = new Date('2026-11-10T00:00:00.000Z');
     const message = {

@@ -99,6 +99,13 @@ export function ProviderSettingsForm() {
       >
         <Select mode="tags" tokenSeparators={[',']} placeholder={t('Enter exact model aliases')} />
       </Form.Item>
+      <Form.Item
+        name={['options', 'maxCompletionTokens']}
+        label={t('Max completion tokens')}
+        extra={t('Max completion tokens description')}
+      >
+        <InputNumber min={-1} step={1024} placeholder="-1" style={{ width: '100%' }} />
+      </Form.Item>
       <Form.Item name={['options', 'disableStream']} valuePropName="checked" extra={t('Disable streaming description')}>
         <Checkbox>{t('Disable streaming')}</Checkbox>
       </Form.Item>
@@ -199,8 +206,13 @@ function ModelOptions() {
       <Form.Item name={['options', 'temperature']} label={t('Temperature')} initialValue={0.7}>
         <InputNumber min={0} max={2} step={0.1} />
       </Form.Item>
-      <Form.Item name={['options', 'maxCompletionTokens']} label={t('Max completion tokens')} initialValue={-1}>
-        <InputNumber />
+      <Form.Item
+        name={['options', 'maxCompletionTokens']}
+        label={t('Max completion tokens')}
+        extra={t('Max completion tokens description')}
+        initialValue={-1}
+      >
+        <InputNumber min={-1} step={1024} />
       </Form.Item>
       <Form.Item name={['options', 'topP']} label={t('Top P')} initialValue={1}>
         <InputNumber min={0} max={1} step={0.1} />
@@ -254,8 +266,8 @@ function ModelOptions() {
         <Checkbox>{t('Auto-truncate History')}</Checkbox>
       </Form.Item>
       {enableTokenTruncation && (
-        <Form.Item name={['options', 'maxContextTokens']} label={t('Max Context Tokens')} initialValue={8192}>
-          <InputNumber min={1} />
+        <Form.Item name={['options', 'maxContextTokens']} label={t('Max Context Tokens')} initialValue={128000}>
+          <InputNumber min={1} step={1024} />
         </Form.Item>
       )}
     </>

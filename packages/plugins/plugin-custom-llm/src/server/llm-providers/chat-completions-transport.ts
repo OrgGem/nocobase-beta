@@ -24,7 +24,11 @@ export type TransportOptions = {
   retry?: RetryOptions;
   sessionId?: string;
   model?: string;
-  logger?: { error(message: string, meta: Record<string, unknown>): void };
+  strictOutputLimit?: boolean;
+  logger?: {
+    error(message: string, meta: Record<string, unknown>): void;
+    warn?(message: string, meta: Record<string, unknown>): void;
+  };
   sdkErrorEnvelope?: boolean;
 };
 
@@ -317,6 +321,72 @@ function requestExplicitlyNonStreaming(init?: RequestInit): boolean {
   }
 }
 
+function requestExpectsStructuredJson(init?: RequestInit): boolean {
+  if (typeof init?.body !== 'string') return false;
+  try {
+    const responseFormat = asObject(asObject(JSON.parse(init.body))?.response_format);
+    return responseFormat?.type === 'json_object' || responseFormat?.type === 'json_schema';
+  } catch {
+    return false;
+  }
+}
+
+function extractTextFromPayloadContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((item) => {
+        const block = asObject(item);
+        return block && typeof block.text === 'string' ? block.text : '';
+      })
+      .join('');
+  }
+  const object = asObject(content);
+  return typeof object?.text === 'string' ? object.text : '';
+}
+
+function hasVisibleTextInPayload(data: unknown, mapping?: Record<string, string>, streaming = false): boolean {
+  const mappedContent = getByPath(data, mapping?.content);
+  const standardContent =
+    getByPath(data, streaming ? 'choices.0.delta.content' : 'choices.0.message.content') ??
+    getByPath(data, streaming ? 'delta.content' : 'message.content');
+  const text = extractTextFromPayloadContent(mappedContent !== undefined ? mappedContent : standardContent);
+  return text.trim().length > 0;
+}
+
+function hasToolCallsInPayload(data: unknown, mapping?: Record<string, string>, streaming = false): boolean {
+  const toolCalls =
+    getByPath(data, mapping?.tool_calls) ??
+    getByPath(data, streaming ? 'choices.0.delta.tool_calls' : 'choices.0.message.tool_calls') ??
+    getByPath(data, streaming ? 'delta.tool_calls' : 'message.tool_calls');
+  if (Array.isArray(toolCalls) && toolCalls.length > 0) return true;
+  const functionCall =
+    getByPath(data, streaming ? 'choices.0.delta.function_call' : 'choices.0.message.function_call') ??
+    getByPath(data, streaming ? 'delta.function_call' : 'message.function_call');
+  return Boolean(asObject(functionCall) && Object.keys(asObject(functionCall) ?? {}).length > 0);
+}
+
+function warnTruncatedTextCompletion(details: FailureDetails, options: TransportOptions): void {
+  const metadata: Record<string, unknown> = {
+    stage: details.stage,
+    finishReason: 'length',
+  };
+  const fields = {
+    sessionId: safeIdentifier(options.sessionId),
+    model: safeIdentifier(options.model),
+    status: details.status,
+    requestId: details.requestId,
+  };
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== undefined) metadata[key] = value;
+  }
+  try {
+    options.logger?.warn?.('[CustomLLM] Chat completion reached output token limit with partial text', metadata);
+  } catch {
+    // Logging warnings must never interrupt valid text completions.
+  }
+}
+
 function responseHeaders(headers: Headers, contentType: string): Headers {
   const result = new Headers(headers);
   result.delete('content-length');
@@ -333,12 +403,31 @@ function getFinishReason(data: unknown, mapping?: Record<string, string>): unkno
   );
 }
 
+type LengthFailureContext = {
+  hasVisibleText: boolean;
+  hasToolCalls: boolean;
+  expectsStructuredJson: boolean;
+};
+
 function failForFinishReason(
   reason: unknown,
   details: FailureDetails,
   options: TransportOptions,
+  lengthContext?: LengthFailureContext,
 ): ChatCompletionFailure | undefined {
-  if (reason === 'length') return makeFailure('OUTPUT_LIMIT', { ...details, finishReason: reason }, options);
+  if (reason === 'length') {
+    const shouldRejectLength =
+      options.strictOutputLimit === true ||
+      lengthContext === undefined ||
+      lengthContext.expectsStructuredJson ||
+      lengthContext.hasToolCalls ||
+      !lengthContext.hasVisibleText;
+    if (shouldRejectLength) {
+      return makeFailure('OUTPUT_LIMIT', { ...details, finishReason: reason }, options);
+    }
+    warnTruncatedTextCompletion(details, options);
+    return undefined;
+  }
   if (reason === 'content_filter') return makeFailure('CONTENT_FILTER', { ...details, finishReason: reason }, options);
   if (reason === 'abort' || reason === 'error') {
     return makeFailure('UPSTREAM_STREAM_ERROR', { ...details, finishReason: reason }, options);
@@ -509,6 +598,7 @@ function createCheckedStream(
   response: Response,
   options: TransportOptions,
   signal?: AbortSignal | null,
+  expectsStructuredJson = false,
 ): ReadableStream<Uint8Array> | undefined {
   if (!response.body) return undefined;
   const reader = response.body.getReader();
@@ -522,6 +612,8 @@ function createCheckedStream(
 
   async function* checked(): AsyncGenerator<Uint8Array> {
     let complete = false;
+    let sawVisibleText = false;
+    let sawToolCalls = false;
     try {
       for await (const event of readEvents(reader)) {
         const raw = event.data.trim();
@@ -548,10 +640,18 @@ function createCheckedStream(
             options,
           );
         }
+        if (hasVisibleTextInPayload(parsed, options.mapping, true)) sawVisibleText = true;
+        if (hasToolCallsInPayload(parsed, options.mapping, true)) sawToolCalls = true;
         const reason = getFinishReason(parsed, options.mapping);
-        const failure = failForFinishReason(reason, details, options);
+        const failure = failForFinishReason(reason, details, options, {
+          hasVisibleText: sawVisibleText,
+          hasToolCalls: sawToolCalls,
+          expectsStructuredJson,
+        });
         if (failure) throw failure;
-        if (reason === 'stop' || reason === 'tool_calls' || reason === 'function_call') complete = true;
+        if (reason === 'stop' || reason === 'length' || reason === 'tool_calls' || reason === 'function_call') {
+          complete = true;
+        }
         const object = asObject(parsed);
         if (!object) throw makeFailure('MALFORMED_STREAM', details, options);
         const mapped = options.mapping?.content ? mapCompletion(object, options.mapping, true) : object;
@@ -619,6 +719,7 @@ function createTransportFetch(options: TransportOptions, matchAnyURL: boolean) {
     if (!matchAnyURL && !isChatCompletionsURL(url)) return fetch(url, init);
 
     const streaming = requestIsStreaming(init);
+    const expectsStructuredJson = requestExpectsStructuredJson(init);
     const configuredRetries = options.retry?.maxRetries;
     const maxRetries = options.retry
       ? typeof configuredRetries === 'number' && configuredRetries >= 0
@@ -684,7 +785,7 @@ function createTransportFetch(options: TransportOptions, matchAnyURL: boolean) {
           options,
         );
       }
-      const body = createCheckedStream(response, options, init?.signal);
+      const body = createCheckedStream(response, options, init?.signal, expectsStructuredJson);
       if (!body)
         return reportBeforeHeaders(
           makeFailure('STREAM_INCOMPLETE', { stage: 'stream', status: response.status, requestId }, options),
@@ -750,6 +851,11 @@ function createTransportFetch(options: TransportOptions, matchAnyURL: boolean) {
       getFinishReason(body, options.mapping),
       { stage: 'response', status: response.status, requestId },
       options,
+      {
+        hasVisibleText: hasVisibleTextInPayload(body, options.mapping, false),
+        hasToolCalls: hasToolCallsInPayload(body, options.mapping, false),
+        expectsStructuredJson,
+      },
     );
     if (failure) return reportBeforeHeaders(failure, options);
     const object = asObject(body);

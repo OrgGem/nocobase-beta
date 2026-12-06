@@ -41,6 +41,19 @@ export const ProviderSettingsForm: React.FC = () => {
             },
             description: tval('Claude model aliases description', { ns: namespace }),
           },
+          maxCompletionTokens: {
+            title: tval('Max completion tokens', { ns: namespace }),
+            type: 'number',
+            'x-decorator': 'FormItem',
+            'x-component': 'InputNumber',
+            'x-component-props': {
+              placeholder: '-1',
+              min: -1,
+              step: 1024,
+              style: { width: '100%' },
+            },
+            description: tval('Max completion tokens description', { ns: namespace }),
+          },
           disableStream: {
             title: tval('Disable streaming', { ns: namespace }),
             type: 'boolean',

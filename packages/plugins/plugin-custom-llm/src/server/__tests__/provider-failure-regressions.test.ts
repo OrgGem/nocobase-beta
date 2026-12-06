@@ -152,7 +152,7 @@ describe('CustomLLMProvider typed failure regressions', () => {
   );
 
   it.each([false, true])(
-    'does not retry a successful HTTP response with finish_reason length (tool retry=%s)',
+    'does not retry an empty thinking-exhausted HTTP response with finish_reason length (tool retry=%s)',
     async (enableToolRetry) => {
       const requests: Array<{ url: string; init?: RequestInit }> = [];
       const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -162,7 +162,7 @@ describe('CustomLLMProvider typed failure regressions', () => {
             id: 'chatcmpl-output-limit',
             object: 'chat.completion',
             model: 'gemini-route',
-            choices: [{ index: 0, message: { role: 'assistant', content: 'partial answer' }, finish_reason: 'length' }],
+            choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'length' }],
           }),
           { status: 200, headers: { 'content-type': 'application/json', 'x-request-id': 'output-limit-1' } },
         );
@@ -178,6 +178,32 @@ describe('CustomLLMProvider typed failure regressions', () => {
       expect(requests).toHaveLength(1);
     },
   );
+
+  it('returns usable plain-text content when HTTP 200 finishes with finish_reason length', async () => {
+    const fetchMock = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          id: 'chatcmpl-text-length',
+          object: 'chat.completion',
+          model: 'gemini-route',
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: '## Chapter 1\n\nGenerated chapter body' },
+              finish_reason: 'length',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json', 'x-request-id': 'text-length-1' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const model = createProvider({ error: vi.fn() }, true).createModel();
+    const result = await model.invoke([new HumanMessage('Write chapter 1')]);
+
+    expect(result.content).toBe('## Chapter 1\n\nGenerated chapter body');
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
 
   it('rejects an SSE response when the SDK request explicitly disabled streaming', async () => {
     const requests: Array<{ url: string; init?: RequestInit }> = [];

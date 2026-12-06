@@ -28,6 +28,7 @@
   "Options": "选项",
   "Temperature": "温度",
   "Max completion tokens": "最大完成令牌数",
+  "Max completion tokens description": "此服务请求的默认最大输出令牌数。留空或设为 -1 以使用网关/模型默认值；当网关默认限制过低（例如 4096）时，可设置正整数（例如 16384 或 32768）。",
   "Top P": "Top P",
   "Frequency penalty": "频率惩罚",
   "Presence penalty": "存在惩罚",

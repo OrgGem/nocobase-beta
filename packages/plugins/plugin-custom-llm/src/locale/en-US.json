@@ -28,6 +28,7 @@
   "Options": "Options",
   "Temperature": "Temperature",
   "Max completion tokens": "Max completion tokens",
+  "Max completion tokens description": "Default maximum output tokens for requests using this service. Leave empty or -1 to use the gateway/model default; set a positive value (e.g. 16384 or 32768) when your gateway defaults to a low limit such as 4096.",
   "Top P": "Top P",
   "Frequency penalty": "Frequency penalty",
   "Presence penalty": "Presence penalty",

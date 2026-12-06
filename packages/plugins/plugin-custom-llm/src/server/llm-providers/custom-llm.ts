@@ -105,6 +105,7 @@ function createCompatibleCompletionsClass(
   enableReasoning: boolean,
   normalizeClaudeSampling: boolean,
   transportOptions: TransportOptions,
+  useMaxCompletionTokens?: boolean,
 ) {
   const ChatOpenAICompletions = getChatOpenAICompletions();
   if (!ChatOpenAICompletions) {
@@ -256,6 +257,31 @@ function createCompatibleCompletionsClass(
     async completionWithRetry(request: any, requestOptions?: any): Promise<any> {
       const contexts = requestOptions?.[REQUEST_MESSAGE_CONTEXTS_KEY];
       if (Array.isArray(contexts)) restoreRequestMessageContexts(request, contexts);
+      if (request && typeof request === 'object') {
+        if (request.max_tokens !== undefined && resolvePositiveInteger(request.max_tokens) === undefined) {
+          delete request.max_tokens;
+        }
+        if (
+          request.max_completion_tokens !== undefined &&
+          resolvePositiveInteger(request.max_completion_tokens) === undefined
+        ) {
+          delete request.max_completion_tokens;
+        }
+        if (
+          (normalizeClaudeSampling || useMaxCompletionTokens === false) &&
+          request.max_completion_tokens !== undefined
+        ) {
+          if (request.max_tokens === undefined) {
+            request.max_tokens = request.max_completion_tokens;
+          }
+          delete request.max_completion_tokens;
+        } else if (useMaxCompletionTokens === true && request.max_tokens !== undefined) {
+          if (request.max_completion_tokens === undefined) {
+            request.max_completion_tokens = request.max_tokens;
+          }
+          delete request.max_tokens;
+        }
+      }
       if (normalizeClaudeSampling) {
         if (request.temperature === -1) delete request.temperature;
         if (request.top_p === -1) delete request.top_p;
@@ -305,9 +331,15 @@ function createKeepAliveChunk() {
   });
 }
 
-function normalizePositiveNumber(value: any, fallback: number): number {
+function normalizePositiveNumber(value: unknown, fallback: number): number {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function resolvePositiveInteger(value: unknown): number | undefined {
+  if (value === null || value === undefined || value === '') return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
 }
 
 function hasToolCallDelta(chunk: any): boolean {
@@ -600,7 +632,9 @@ function estimateTokens(msg: any): number {
  * The system message (if first) and the most recent messages are preserved.
  */
 function truncateMessages(messages: any[], maxTokens: number): any[] {
-  if (!Array.isArray(messages) || messages.length === 0) return messages;
+  if (!Array.isArray(messages) || messages.length === 0 || !Number.isFinite(maxTokens) || maxTokens <= 0) {
+    return messages;
+  }
 
   let totalTokens = messages.reduce((sum, m) => sum + estimateTokens(m), 0);
   if (totalTokens <= maxTokens) return messages;
@@ -893,6 +927,15 @@ export class CustomLLMProvider extends LLMProvider {
       Object.assign(modelKwargs, reqConfig.extraBody);
     }
 
+    for (const key of ['max_tokens', 'max_completion_tokens'] as const) {
+      if (
+        Object.prototype.hasOwnProperty.call(modelKwargs, key) &&
+        resolvePositiveInteger(modelKwargs[key]) === undefined
+      ) {
+        delete modelKwargs[key];
+      }
+    }
+
     // Exclude plugin-specific fields from the LangChain config spread.
     // Fields like maxToolRetries, enableToolRetry, enableVision etc. are not
     // LangChain constructor params and could cause collisions (e.g. maxRetries).
@@ -904,6 +947,8 @@ export class CustomLLMProvider extends LLMProvider {
       enableToolRetry: _etr,
       maxToolRetries: _mtr,
       enableVision: _ev,
+      maxCompletionTokens: rawModelMaxCompletionTokens,
+      maxTokens: rawModelMaxTokens,
       ...langchainModelOptions
     } = this.modelOptions || {};
     const config: Record<string, any> = {
@@ -915,6 +960,20 @@ export class CustomLLMProvider extends LLMProvider {
       },
       verbose: false,
     };
+
+    const modelMaxTokens =
+      resolvePositiveInteger(rawModelMaxCompletionTokens) ?? resolvePositiveInteger(rawModelMaxTokens);
+    const serviceMaxTokens =
+      resolvePositiveInteger(this.serviceOptions?.maxCompletionTokens) ??
+      resolvePositiveInteger(this.serviceOptions?.maxTokens);
+    const kwargsHasMaxTokens =
+      resolvePositiveInteger(modelKwargs.max_completion_tokens) !== undefined ||
+      resolvePositiveInteger(modelKwargs.max_tokens) !== undefined;
+    if (modelMaxTokens !== undefined) {
+      config.maxCompletionTokens = modelMaxTokens;
+    } else if (!kwargsHasMaxTokens && serviceMaxTokens !== undefined) {
+      config.maxCompletionTokens = serviceMaxTokens;
+    }
 
     if (
       (isOpenAI || reqConfig.useReasoningEffort === true) &&
@@ -963,6 +1022,7 @@ export class CustomLLMProvider extends LLMProvider {
       retry: reqConfig.retry,
       sessionId: this.requestContext?.sessionId,
       model: typeof this.modelOptions?.model === 'string' ? this.modelOptions.model : undefined,
+      strictOutputLimit: resConfig.strictOutputLimit === true,
       logger: this.app?.logger,
       sdkErrorEnvelope: true,
     };
@@ -987,6 +1047,7 @@ export class CustomLLMProvider extends LLMProvider {
       enableReasoning === true,
       claudeAliases.includes(scope.model),
       transportOptions,
+      typeof reqConfig.useMaxCompletionTokens === 'boolean' ? reqConfig.useMaxCompletionTokens : undefined,
     );
     // A response can fail after HTTP 200. Do not let AsyncCaller resend it.
     // Non-streaming HTTP retries remain available through requestConfig.retry.
