@@ -130,6 +130,7 @@ describe('Git Review workflow instruction runtime registration', () => {
     expect(v1ContextVars.children?.map((item) => item.value)).toEqual([
       'approverIds',
       'diff',
+      'numberedDiff',
       'instructions',
       'headSha',
       'baseSha',
@@ -202,6 +203,7 @@ describe('Git Review workflow instruction runtime registration', () => {
     expect(v2ContextVars.children?.map((item) => item.value)).toEqual([
       'approverIds',
       'diff',
+      'numberedDiff',
       'instructions',
       'headSha',
       'baseSha',
