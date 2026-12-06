@@ -1,0 +1,1035 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import {
+  BranchesOutlined,
+  CheckCircleOutlined,
+  CloseCircleOutlined,
+  CloudUploadOutlined,
+  DeleteOutlined,
+  EditOutlined,
+  ExclamationCircleOutlined,
+  FileTextOutlined,
+  PlayCircleOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  RobotOutlined,
+  RollbackOutlined,
+  SafetyCertificateOutlined,
+  StopOutlined,
+  SyncOutlined,
+} from '@ant-design/icons';
+import {
+  Alert,
+  Button,
+  Card,
+  Descriptions,
+  Drawer,
+  Empty,
+  Flex,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Popconfirm,
+  Select,
+  Space,
+  Switch,
+  Table,
+  Tabs,
+  Tag,
+  Typography,
+  message,
+} from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { CI_MANAGER_RESOURCE, CI_PIPELINES_COLLECTION } from '../constants';
+import { useWorkflowCiRuntime } from '../runtime-context';
+import type { CiApprovalState, CiDeployOutcome, CiGateRunRecord, CiGateRunState, CiPipelineRecord } from '../types';
+
+interface CiMetaPayload {
+  tenants: Array<{ id: number; key: string; name: string }>;
+  gitRepos: Array<{ id: number; name: string }>;
+  portainerInstances: Array<{ id: number; name: string }>;
+  portainerPipelines: Array<{ id: number; name: string; deployEnabled?: boolean }>;
+  agentLoopPatterns: Array<{ id: number; key: string; name: string }>;
+  users: Array<{ id: number; username: string; nickname: string }>;
+}
+
+function unwrapBody<T>(resp: { data: { data?: T } | T }): T {
+  const outer = resp.data;
+  if (outer && typeof outer === 'object' && 'data' in outer && outer.data !== undefined) {
+    return outer.data as T;
+  }
+  return outer as T;
+}
+
+function renderGateStateTag(state: CiGateRunState | string): React.ReactNode {
+  switch (state) {
+    case 'succeeded':
+      return (
+        <Tag color="success" icon={<CheckCircleOutlined />}>
+          SUCCEEDED
+        </Tag>
+      );
+    case 'waiting_approval':
+      return <Tag color="warning">WAITING BASELINE APPROVAL</Tag>;
+    case 'failed':
+      return (
+        <Tag color="error" icon={<CloseCircleOutlined />}>
+          FAILED / BLOCKED
+        </Tag>
+      );
+    case 'canceled':
+      return <Tag>CANCELED</Tag>;
+    case 'queued':
+      return <Tag>QUEUED</Tag>;
+    default:
+      return (
+        <Tag color="processing" icon={<SyncOutlined spin />}>
+          {String(state).toUpperCase()}
+        </Tag>
+      );
+  }
+}
+
+function renderVerdictAxisTag(verdict?: string | null, reasonCode?: string | null): React.ReactNode {
+  if (!verdict) return <Tag>—</Tag>;
+  const color =
+    verdict === 'passed'
+      ? 'success'
+      : verdict === 'diff_mismatch'
+        ? 'warning'
+        : verdict === 'canceled'
+          ? 'default'
+          : 'error';
+  return (
+    <Space size={4} wrap>
+      <Tag color={color}>{verdict.toUpperCase()}</Tag>
+      {reasonCode && reasonCode !== 'ALL_REQUIRED_PASSED' ? <Tag>{reasonCode}</Tag> : null}
+    </Space>
+  );
+}
+
+function renderApprovalAxisTag(state?: CiApprovalState | string | null): React.ReactNode {
+  const s = state || 'not_required';
+  switch (s) {
+    case 'approved':
+      return <Tag color="success">QA APPROVED</Tag>;
+    case 'pending':
+      return <Tag color="warning">PENDING QA</Tag>;
+    case 'invalidated':
+      return <Tag color="volcano">INVALIDATED</Tag>;
+    case 'rejected':
+      return <Tag color="error">REJECTED</Tag>;
+    default:
+      return <Tag>NOT REQUIRED</Tag>;
+  }
+}
+
+function renderDeployAxisTag(outcome?: CiDeployOutcome | string | null): React.ReactNode {
+  const o = outcome || 'not_applicable';
+  switch (o) {
+    case 'deployed':
+      return (
+        <Tag color="success" icon={<CheckCircleOutlined />}>
+          DEPLOYED
+        </Tag>
+      );
+    case 'rolled_back':
+      return (
+        <Tag color="orange" icon={<RollbackOutlined />}>
+          ROLLED BACK
+        </Tag>
+      );
+    case 'ops_intervention_required':
+      return (
+        <Tag color="red" icon={<StopOutlined />}>
+          OPS INTERVENTION
+        </Tag>
+      );
+    case 'blocked':
+      return <Tag color="error">BLOCKED</Tag>;
+    case 'failed':
+      return <Tag color="error">DEPLOY FAILED</Tag>;
+    case 'pending':
+      return (
+        <Tag color="processing" icon={<SyncOutlined spin />}>
+          PENDING
+        </Tag>
+      );
+    default:
+      return <Tag>N/A</Tag>;
+  }
+}
+
+export interface CiPipelinesSettingsViewProps {
+  section?: 'all' | 'pipelines' | 'runs';
+}
+
+export const CiPipelinesSettingsView: React.FC<CiPipelinesSettingsViewProps> = ({ section = 'all' }) => {
+  const { api, t } = useWorkflowCiRuntime();
+  const [pipelines, setPipelines] = useState<CiPipelineRecord[]>([]);
+  const [gateRuns, setGateRuns] = useState<CiGateRunRecord[]>([]);
+  const [meta, setMeta] = useState<CiMetaPayload>({
+    tenants: [],
+    gitRepos: [],
+    portainerInstances: [],
+    portainerPipelines: [],
+    agentLoopPatterns: [],
+    users: [],
+  });
+  const [loading, setLoading] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingPipeline, setEditingPipeline] = useState<CiPipelineRecord | null>(null);
+  const [pipelineForm] = Form.useForm();
+
+  const [selectedRun, setSelectedRun] = useState<CiGateRunRecord | null>(null);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [pipeResp, runsResp, metaResp] = await Promise.all([
+        api.request<{ data?: CiPipelineRecord[] }>({
+          url: `${CI_PIPELINES_COLLECTION}:list`,
+          method: 'get',
+          params: { sort: ['id'], pageSize: 100 },
+        }),
+        api.request<{ data?: CiGateRunRecord[] }>({
+          url: `${CI_MANAGER_RESOURCE}:listGateRuns`,
+          method: 'get',
+          params: { limit: 30 },
+        }),
+        api
+          .request<{ data?: CiMetaPayload }>({
+            url: `${CI_MANAGER_RESOURCE}:listMeta`,
+            method: 'get',
+          })
+          .catch(() => ({
+            data: {
+              data: {
+                tenants: [],
+                gitRepos: [],
+                portainerInstances: [],
+                portainerPipelines: [],
+                agentLoopPatterns: [],
+                users: [],
+              },
+            },
+          })),
+      ]);
+      const parsedPipes = unwrapBody<CiPipelineRecord[]>(pipeResp);
+      const parsedRuns = unwrapBody<CiGateRunRecord[]>(runsResp);
+      setPipelines(Array.isArray(parsedPipes) ? parsedPipes : []);
+      setGateRuns(Array.isArray(parsedRuns) ? parsedRuns : []);
+      const parsedMeta = unwrapBody<Partial<CiMetaPayload>>(metaResp);
+      if (parsedMeta && typeof parsedMeta === 'object') {
+        setMeta({
+          tenants: Array.isArray(parsedMeta.tenants) ? parsedMeta.tenants : [],
+          gitRepos: Array.isArray(parsedMeta.gitRepos) ? parsedMeta.gitRepos : [],
+          portainerInstances: Array.isArray(parsedMeta.portainerInstances) ? parsedMeta.portainerInstances : [],
+          portainerPipelines: Array.isArray(parsedMeta.portainerPipelines) ? parsedMeta.portainerPipelines : [],
+          agentLoopPatterns: Array.isArray(parsedMeta.agentLoopPatterns) ? parsedMeta.agentLoopPatterns : [],
+          users: Array.isArray(parsedMeta.users) ? parsedMeta.users : [],
+        });
+      }
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    loadAll().catch(() => undefined);
+  }, [loadAll]);
+
+  const opsSummary = useMemo(() => {
+    const haltedPipelines = pipelines.filter((p) => Boolean(p.promotionHalted));
+    const pendingApprovals = gateRuns.filter((r) => r.state === 'waiting_approval' || r.approvalState === 'pending');
+    const retryingGit = gateRuns.filter((r) => r.gitFeedbackSyncState === 'retrying');
+    const pendingCleanups = gateRuns.filter(
+      (r) =>
+        Boolean(r.ephemeralContainerId) &&
+        (r.state === 'succeeded' || r.state === 'failed' || r.state === 'canceled' || r.state === 'waiting_approval'),
+    );
+    return {
+      haltedPipelines,
+      pendingApprovalsCount: pendingApprovals.length,
+      retryingGitCount: retryingGit.length,
+      pendingCleanupsCount: pendingCleanups.length,
+    };
+  }, [gateRuns, pipelines]);
+
+  const openCreateModal = () => {
+    setEditingPipeline(null);
+    pipelineForm.resetFields();
+    pipelineForm.setFieldsValue({
+      enabled: true,
+      branchPattern: '*',
+      protectedBranchesText: 'main, master, release/*',
+      triggerOnPush: true,
+      triggerOnMergeRequest: true,
+      pollMergeRequests: false,
+      runnerBackend: 'external_ci',
+      runnerTimeoutMs: 300000,
+      publishCommitStatus: true,
+      statusContext: 'nocobase/ci-test-manager',
+      publishPrComment: true,
+      enrichGitReview: true,
+      deployGateMode: 'none',
+      dbBackwardCompatible: true,
+      enableAiTriage: true,
+      smokeOnClusterHotReload: false,
+    });
+    setModalOpen(true);
+  };
+
+  const openEditModal = (record: CiPipelineRecord) => {
+    setEditingPipeline(record);
+    pipelineForm.setFieldsValue({
+      ...record,
+      protectedBranchesText: Array.isArray(record.protectedBranches) ? record.protectedBranches.join(', ') : '',
+      qaAppServicesText: Array.isArray(record.qaAppServices) ? record.qaAppServices.join(', ') : '',
+      runnerEnvJson: record.runnerEnv ? JSON.stringify(record.runnerEnv, null, 2) : '',
+    });
+    setModalOpen(true);
+  };
+
+  const handleSavePipeline = async () => {
+    try {
+      const raw = (await pipelineForm.validateFields()) as Record<string, unknown>;
+      const envJson = String(raw.runnerEnvJson ?? '').trim();
+      let runnerEnv: Record<string, string> | null = null;
+      if (envJson) {
+        runnerEnv = JSON.parse(envJson) as Record<string, string>;
+      }
+      const protectedBranchesText = String(raw.protectedBranchesText ?? '').trim();
+      const protectedBranches = protectedBranchesText
+        ? protectedBranchesText
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : null;
+      const qaAppServicesText = String(raw.qaAppServicesText ?? '').trim();
+      const qaAppServices = qaAppServicesText
+        ? qaAppServicesText
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : null;
+
+      const payload: Record<string, unknown> = {
+        ...raw,
+        runnerEnv,
+        protectedBranches,
+        qaAppServices,
+      };
+      delete payload.runnerEnvJson;
+      delete payload.protectedBranchesText;
+      delete payload.qaAppServicesText;
+
+      if (editingPipeline) {
+        await api.request({
+          url: `${CI_PIPELINES_COLLECTION}:update`,
+          method: 'post',
+          params: { filterByTk: editingPipeline.id },
+          data: payload,
+        });
+      } else {
+        await api.request({
+          url: `${CI_PIPELINES_COLLECTION}:create`,
+          method: 'post',
+          data: payload,
+        });
+      }
+      message.success(t('CI Pipeline saved successfully'));
+      setModalOpen(false);
+      await loadAll();
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleDeletePipeline = async (id: number) => {
+    try {
+      await api.request({
+        url: `${CI_PIPELINES_COLLECTION}:destroy`,
+        method: 'post',
+        params: { filterByTk: id },
+      });
+      await loadAll();
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleClearPromotionHalt = async (pipelineId: number) => {
+    setBusyKey(`halt-${pipelineId}`);
+    try {
+      await api.request({
+        url: `${CI_MANAGER_RESOURCE}:clearPromotionHalt`,
+        method: 'post',
+        data: { pipelineId },
+      });
+      message.success(t('Cleared promotion halt on pipeline'));
+      await loadAll();
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleTriggerManual = async (pipeline: CiPipelineRecord) => {
+    setBusyKey(`run-${pipeline.id}`);
+    try {
+      await api.request({
+        url: `${CI_MANAGER_RESOURCE}:triggerGate`,
+        method: 'post',
+        data: { pipelineId: pipeline.id, eventType: 'manual', branch: 'main' },
+      });
+      message.success(t('CI Gate run queued via workflow'));
+      await loadAll();
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePollMrsNow = async () => {
+    setBusyKey('poll-mr');
+    try {
+      await api.request({
+        url: `${CI_MANAGER_RESOURCE}:pollNow`,
+        method: 'post',
+      });
+      message.success(t('Polled open Merge Requests for CI changes'));
+      await loadAll();
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleApproveAndPromote = async (gateRunId: number) => {
+    setBusyKey(`approve-${gateRunId}`);
+    try {
+      await api.request({
+        url: `${CI_MANAGER_RESOURCE}:approveDiffAndPromote`,
+        method: 'post',
+        data: { gateRunId },
+      });
+      message.success(t('Approved dataset baselines and promoted deployment'));
+      await loadAll();
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRefreshClick = () => {
+    loadAll().catch(() => undefined);
+  };
+
+  const pipelineColumns: ColumnsType<CiPipelineRecord> = [
+    {
+      title: t('Pipeline'),
+      key: 'name',
+      render: (_, row) => (
+        <Space direction="vertical" size={2}>
+          <Space size={6} wrap>
+            <Typography.Text strong>{row.name}</Typography.Text>
+            <Tag color={row.enabled ? 'blue' : 'default'}>{row.key}</Tag>
+            {row.promotionHalted ? (
+              <Tag color="red" icon={<StopOutlined />}>
+                {t('PROMOTION HALTED')}
+              </Tag>
+            ) : null}
+          </Space>
+          <Typography.Text
+            type="secondary"
+            copyable={{ text: `/api/${CI_MANAGER_RESOURCE}:webhook?pipelineKey=${row.key}` }}
+          >
+            {`/api/${CI_MANAGER_RESOURCE}:webhook?pipelineKey=${row.key}`}
+          </Typography.Text>
+        </Space>
+      ),
+    },
+    {
+      title: t('Runner Backend'),
+      dataIndex: 'runnerBackend',
+      width: 190,
+      render: (val: string, row) => (
+        <Space direction="vertical" size={2}>
+          <Tag color="geekblue">{val}</Tag>
+          {row.qaStackId ? <Tag color="cyan">{`QA Stack #${row.qaStackId}`}</Tag> : null}
+        </Space>
+      ),
+    },
+    {
+      title: t('Deploy Gate'),
+      dataIndex: 'deployGateMode',
+      width: 200,
+      render: (mode: string, row) => (
+        <Space direction="vertical" size={2}>
+          <Tag color={mode === 'none' ? 'default' : 'purple'} icon={<SafetyCertificateOutlined />}>
+            {mode}
+          </Tag>
+          {Array.isArray(row.gateApproverIds) && row.gateApproverIds.length > 0 ? (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {`${t('Approvers')}: ${row.gateApproverIds.length}`}
+            </Typography.Text>
+          ) : null}
+        </Space>
+      ),
+    },
+    {
+      title: t('AI & Git Features'),
+      key: 'features',
+      render: (_, row) => (
+        <Space size={4} wrap>
+          {row.publishCommitStatus ? <Tag color="cyan">Commit Status</Tag> : null}
+          {row.publishPrComment ? <Tag color="cyan">Sticky PR Comment</Tag> : null}
+          {row.enableAiTriage ? (
+            <Tag color="gold" icon={<RobotOutlined />}>
+              AI Triage
+            </Tag>
+          ) : null}
+          {row.smokeOnClusterHotReload ? <Tag color="green">Hot-Reload Smoke</Tag> : null}
+        </Space>
+      ),
+    },
+    {
+      title: t('Actions'),
+      key: 'actions',
+      width: 280,
+      render: (_, row) => (
+        <Space size={6} wrap>
+          {row.promotionHalted ? (
+            <Button
+              size="small"
+              danger
+              loading={busyKey === `halt-${row.id}`}
+              onClick={() => {
+                handleClearPromotionHalt(row.id).catch(() => undefined);
+              }}
+            >
+              {t('Clear Halt')}
+            </Button>
+          ) : null}
+          <Button
+            size="small"
+            type="primary"
+            icon={<PlayCircleOutlined />}
+            loading={busyKey === `run-${row.id}`}
+            onClick={() => {
+              handleTriggerManual(row).catch(() => undefined);
+            }}
+          >
+            {t('Run CI')}
+          </Button>
+          <Button size="small" icon={<EditOutlined />} aria-label={t('Edit')} onClick={() => openEditModal(row)} />
+          <Popconfirm
+            title={t('Delete this CI pipeline?')}
+            onConfirm={() => {
+              handleDeletePipeline(row.id).catch(() => undefined);
+            }}
+          >
+            <Button size="small" danger icon={<DeleteOutlined />} aria-label={t('Delete')} />
+          </Popconfirm>
+        </Space>
+      ),
+    },
+  ];
+
+  const runColumns: ColumnsType<CiGateRunRecord> = [
+    {
+      title: '#',
+      dataIndex: 'id',
+      width: 65,
+      render: (id: number) => `#${id}`,
+    },
+    {
+      title: t('Event & Branch'),
+      key: 'branch',
+      render: (_, row) => (
+        <Space size={4} wrap>
+          <Tag>{row.eventType}</Tag>
+          <BranchesOutlined />
+          <Typography.Text code>{row.branch}</Typography.Text>
+          {row.mrIid ? <Tag color="purple">!{row.mrIid}</Tag> : null}
+          <Typography.Text type="secondary">{row.commitSha.slice(0, 8)}</Typography.Text>
+          {row.buildRunId ? <Tag color="blue">{`Build #${row.buildRunId}`}</Tag> : null}
+        </Space>
+      ),
+    },
+    {
+      title: t('Test Verdict'),
+      key: 'testVerdict',
+      width: 190,
+      render: (_, row) => (
+        <Space size={4} wrap>
+          {row.testRunId ? <Typography.Text code>#{row.testRunId}</Typography.Text> : null}
+          {renderVerdictAxisTag(row.testVerdict, row.verdictReasonCode)}
+        </Space>
+      ),
+    },
+    {
+      title: t('Approval Decision'),
+      dataIndex: 'approvalState',
+      width: 145,
+      render: (st: CiApprovalState | undefined) => renderApprovalAxisTag(st),
+    },
+    {
+      title: t('Deploy Outcome'),
+      dataIndex: 'deployOutcome',
+      width: 165,
+      render: (outcome: CiDeployOutcome | undefined) => renderDeployAxisTag(outcome),
+    },
+    {
+      title: t('Gate State'),
+      dataIndex: 'state',
+      width: 185,
+      render: (st: CiGateRunState) => renderGateStateTag(st),
+    },
+    {
+      title: t('Actions'),
+      key: 'actions',
+      width: 240,
+      render: (_, row) => (
+        <Space size={6} wrap>
+          {row.state === 'waiting_approval' && row.approvalState === 'pending' ? (
+            <Button
+              size="small"
+              type="primary"
+              icon={<CloudUploadOutlined />}
+              loading={busyKey === `approve-${row.id}`}
+              onClick={() => {
+                handleApproveAndPromote(row.id).catch(() => undefined);
+              }}
+            >
+              {t('Approve & Promote')}
+            </Button>
+          ) : null}
+          <Button size="small" icon={<FileTextOutlined />} onClick={() => setSelectedRun(row)}>
+            {t('Logs & Triage')}
+          </Button>
+        </Space>
+      ),
+    },
+  ];
+
+  const renderOperationalAlerts = () => (
+    <Space direction="vertical" size={8} style={{ width: '100%', marginBottom: 12 }}>
+      {opsSummary.haltedPipelines.map((hp) => (
+        <Alert
+          key={hp.id}
+          type="error"
+          showIcon
+          icon={<ExclamationCircleOutlined />}
+          message={`${t('Promotion Halted')}: ${hp.name} (${hp.key})`}
+          description={hp.promotionHaltReason || t('Ops intervention required before resuming production deployments.')}
+          action={
+            <Button
+              size="small"
+              danger
+              loading={busyKey === `halt-${hp.id}`}
+              onClick={() => {
+                handleClearPromotionHalt(hp.id).catch(() => undefined);
+              }}
+            >
+              {t('Clear Halt')}
+            </Button>
+          }
+        />
+      ))}
+      {opsSummary.pendingApprovalsCount > 0 ||
+      opsSummary.retryingGitCount > 0 ||
+      opsSummary.pendingCleanupsCount > 0 ? (
+        <Flex gap={8} wrap="wrap">
+          {opsSummary.pendingApprovalsCount > 0 ? (
+            <Tag color="warning">{`${t('Pending QA Approvals')}: ${opsSummary.pendingApprovalsCount}`}</Tag>
+          ) : null}
+          {opsSummary.retryingGitCount > 0 ? (
+            <Tag color="processing">{`${t('Git Feedback Retrying')}: ${opsSummary.retryingGitCount}`}</Tag>
+          ) : null}
+          {opsSummary.pendingCleanupsCount > 0 ? (
+            <Tag color="orange">{`${t('Pending Container Cleanups')}: ${opsSummary.pendingCleanupsCount}`}</Tag>
+          ) : null}
+        </Flex>
+      ) : null}
+    </Space>
+  );
+
+  const renderPipelinesTab = () => (
+    <Card
+      aria-label={t('CI Pipelines & Webhooks')}
+      title={t('CI Pipelines & Webhooks')}
+      extra={
+        <Space>
+          <Button
+            icon={<SyncOutlined />}
+            loading={busyKey === 'poll-mr'}
+            onClick={() => {
+              handlePollMrsNow().catch(() => undefined);
+            }}
+          >
+            {t('Poll Open MRs')}
+          </Button>
+          <Button type="primary" icon={<PlusOutlined />} onClick={openCreateModal}>
+            {t('Create CI Pipeline')}
+          </Button>
+          <Button aria-label={t('Refresh')} icon={<ReloadOutlined spin={loading} />} onClick={handleRefreshClick} />
+        </Space>
+      }
+    >
+      {renderOperationalAlerts()}
+      <Table<CiPipelineRecord>
+        rowKey="id"
+        size="middle"
+        loading={loading}
+        columns={pipelineColumns}
+        dataSource={pipelines}
+        locale={{ emptyText: <Empty description={t('No CI pipelines configured yet.')} /> }}
+      />
+    </Card>
+  );
+
+  const renderRunsTab = () => (
+    <Card
+      aria-label={t('CI Gate Runs & Approvals')}
+      title={t('CI Gate Runs & Approvals')}
+      extra={<Button aria-label={t('Refresh')} icon={<ReloadOutlined spin={loading} />} onClick={handleRefreshClick} />}
+    >
+      {renderOperationalAlerts()}
+      <Table<CiGateRunRecord>
+        rowKey="id"
+        size="small"
+        loading={loading}
+        columns={runColumns}
+        dataSource={gateRuns}
+        locale={{ emptyText: <Empty description={t('No CI Gate runs executed yet.')} /> }}
+      />
+    </Card>
+  );
+
+  return (
+    <section aria-label={t('CI Testing & Quality Gate Workflows')}>
+      {section === 'pipelines' ? renderPipelinesTab() : null}
+      {section === 'runs' ? renderRunsTab() : null}
+      {section === 'all' ? (
+        <Tabs
+          items={[
+            {
+              key: 'pipelines',
+              label: t('CI Pipelines & Webhooks'),
+              children: renderPipelinesTab(),
+            },
+            {
+              key: 'runs',
+              label: t('CI Gate Runs & Approvals'),
+              children: renderRunsTab(),
+            },
+          ]}
+        />
+      ) : null}
+
+      <Modal
+        open={modalOpen}
+        width={800}
+        title={editingPipeline ? t('Edit CI Pipeline') : t('Create CI Pipeline')}
+        onCancel={() => setModalOpen(false)}
+        onOk={() => {
+          handleSavePipeline().catch(() => undefined);
+        }}
+      >
+        <Form form={pipelineForm} layout="vertical">
+          <Flex gap={12}>
+            <Form.Item style={{ flex: 1 }} name="key" label={t('Pipeline Key')} rules={[{ required: true }]}>
+              <Input placeholder="orders-pr-ci" disabled={Boolean(editingPipeline)} />
+            </Form.Item>
+            <Form.Item style={{ flex: 2 }} name="name" label={t('Pipeline Name')} rules={[{ required: true }]}>
+              <Input placeholder="Orders Service PR & Pre-Deploy CI Gate" />
+            </Form.Item>
+            <Form.Item name="enabled" label={t('Enabled')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+          </Flex>
+
+          <Flex gap={12}>
+            <Form.Item style={{ flex: 1 }} name="tenantId" label={t('Target Test Tenant')} rules={[{ required: true }]}>
+              <Select
+                options={meta.tenants.map((item) => ({
+                  label: `${item.name} (${item.key})`,
+                  value: item.id,
+                }))}
+              />
+            </Form.Item>
+            <Form.Item style={{ flex: 1 }} name="gitRepositoryId" label={t('Git Repository')}>
+              <Select
+                allowClear
+                options={meta.gitRepos.map((repo) => ({
+                  label: repo.name,
+                  value: repo.id,
+                }))}
+              />
+            </Form.Item>
+            <Form.Item style={{ flex: 1 }} name="branchPattern" label={t('Branch Pattern')}>
+              <Input placeholder="main, develop, feature/*" />
+            </Form.Item>
+          </Flex>
+
+          <Flex gap={12} wrap="wrap">
+            <Form.Item name="triggerOnPush" label={t('Trigger on Push')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+            <Form.Item name="triggerOnMergeRequest" label={t('Trigger on PR / MR')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+            <Form.Item name="pollMergeRequests" label={t('Poll MRs (NAT Fallback)')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+            <Form.Item
+              style={{ flex: 1, minWidth: 220 }}
+              name="webhookSecret"
+              label={t('Git Webhook HMAC / Token Secret')}
+            >
+              <Input.Password placeholder="GitHub X-Hub-Signature-256 or GitLab Token secret" />
+            </Form.Item>
+          </Flex>
+
+          <Flex gap={12}>
+            <Form.Item style={{ flex: 1 }} name="runnerBackend" label={t('Runner Backend')}>
+              <Select
+                options={[
+                  { label: t('External CI (GitHub Actions / GitLab CI Ingest)'), value: 'external_ci' },
+                  { label: t('Portainer One-shot Ephemeral Container'), value: 'portainer_ephemeral' },
+                  { label: t('Cluster Manager Ephemeral Container / K8s'), value: 'cluster_ephemeral' },
+                  { label: t('Test Manager Default Connectors'), value: 'test_manager_default' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item style={{ flex: 1 }} name="portainerInstanceId" label={t('Portainer Instance')}>
+              <Select
+                allowClear
+                options={meta.portainerInstances.map((inst) => ({ label: inst.name, value: inst.id }))}
+              />
+            </Form.Item>
+            <Form.Item style={{ width: 150 }} name="portainerEndpointId" label={t('Endpoint ID')}>
+              <InputNumber style={{ width: '100%' }} min={1} />
+            </Form.Item>
+          </Flex>
+
+          <Flex gap={12}>
+            <Form.Item style={{ width: 150 }} name="qaEndpointId" label={t('QA Endpoint ID')}>
+              <InputNumber style={{ width: '100%' }} min={1} />
+            </Form.Item>
+            <Form.Item style={{ width: 150 }} name="qaStackId" label={t('QA Stack ID (Lease)')}>
+              <InputNumber style={{ width: '100%' }} min={1} />
+            </Form.Item>
+            <Form.Item style={{ flex: 1 }} name="qaAppServicesText" label={t('QA App Services (comma-separated)')}>
+              <Input placeholder="app, worker" />
+            </Form.Item>
+          </Flex>
+
+          <Flex gap={12}>
+            <Form.Item style={{ flex: 1 }} name="runnerImage" label={t('Ephemeral Runner Docker Image')}>
+              <Input placeholder="mcr.microsoft.com/playwright:v1.50.0-noble" />
+            </Form.Item>
+            <Form.Item style={{ width: 180 }} name="runnerNetwork" label={t('Docker Network')}>
+              <Input placeholder="nocobase-net" />
+            </Form.Item>
+            <Form.Item style={{ width: 160 }} name="runnerTimeoutMs" label={t('Timeout (ms)')}>
+              <InputNumber style={{ width: '100%' }} min={10000} step={10000} />
+            </Form.Item>
+          </Flex>
+
+          <Form.Item name="runnerCommand" label={t('Ephemeral Container Command (optional)')}>
+            <Input.TextArea
+              rows={2}
+              placeholder='npx vitest run --reporter=junit --outputFile=/tmp/junit.xml && curl -X POST "$NOCOBASE_REPORT_URL" -H "x-test-callback-token: $NOCOBASE_REPORT_TOKEN" -F "runId=$TEST_RUN_ID"'
+            />
+          </Form.Item>
+
+          <Form.Item name="runnerEnvJson" label={t('Extra Runner Env JSON')}>
+            <Input.TextArea rows={2} placeholder='{"NODE_ENV":"test"}' />
+          </Form.Item>
+
+          <Flex gap={12}>
+            <Form.Item style={{ flex: 1 }} name="deployGateMode" label={t('Pre-Deploy Quality Gate Mode')}>
+              <Select
+                options={[
+                  { label: t('No Runtime Promotion (CI Feedback Only)'), value: 'none' },
+                  { label: t('Auto-Promote Runtime Stack when Passed'), value: 'gate_deploy' },
+                  { label: t('Require Baseline Approval on Diff Mismatch'), value: 'manual_on_diff_mismatch' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item style={{ flex: 1 }} name="portainerPipelineId" label={t('Linked Portainer Build Pipeline')}>
+              <Select
+                allowClear
+                options={meta.portainerPipelines.map((p) => ({
+                  label: p.deployEnabled ? `${p.name} (deployEnabled=true)` : `${p.name} (Build-Only)`,
+                  value: p.id,
+                }))}
+              />
+            </Form.Item>
+            <Form.Item style={{ width: 150 }} name="deployEndpointId" label={t('Prod Endpoint ID')}>
+              <InputNumber style={{ width: '100%' }} min={1} />
+            </Form.Item>
+            <Form.Item style={{ width: 150 }} name="deployStackId" label={t('Runtime Stack ID')}>
+              <InputNumber style={{ width: '100%' }} min={1} />
+            </Form.Item>
+          </Flex>
+
+          <Flex gap={12}>
+            <Form.Item style={{ flex: 1 }} name="gateApproverIds" label={t('Authorized QA Gate Approvers')}>
+              <Select
+                mode="multiple"
+                allowClear
+                placeholder={t('Select dedicated QA approvers (no bypass)')}
+                options={meta.users.map((u) => ({
+                  label: `${u.nickname} (@${u.username || u.id})`,
+                  value: u.id,
+                }))}
+              />
+            </Form.Item>
+            <Form.Item style={{ flex: 1 }} name="protectedBranchesText" label={t('Protected Release Branches')}>
+              <Input placeholder="main, master, release/*" />
+            </Form.Item>
+            <Form.Item name="dbBackwardCompatible" label={t('Auto-Rollback Safe (DB Compat)')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+          </Flex>
+
+          <Flex gap={12} wrap="wrap">
+            <Form.Item name="publishCommitStatus" label={t('Publish Commit Status')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+            <Form.Item name="publishPrComment" label={t('Sticky PR Comment')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+            <Form.Item name="enrichGitReview" label={t('Enrich AI Git Review')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+            <Form.Item name="enableAiTriage" label={t('Enable AI Triage')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+            <Form.Item name="smokeOnClusterHotReload" label={t('Cluster Hot-Reload Smoke')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+          </Flex>
+
+          <Flex gap={12}>
+            <Form.Item style={{ flex: 1 }} name="statusContext" label={t('Commit Status Context')}>
+              <Input placeholder="nocobase/ci-test-manager" />
+            </Form.Item>
+            <Form.Item style={{ flex: 1 }} name="agentLoopPatternKey" label={t('Agent Orchestrator Loop Pattern')}>
+              <Select
+                allowClear
+                options={meta.agentLoopPatterns.map((pat) => ({
+                  label: `${pat.name} (${pat.key})`,
+                  value: pat.key,
+                }))}
+              />
+            </Form.Item>
+          </Flex>
+        </Form>
+      </Modal>
+
+      <Drawer
+        open={Boolean(selectedRun)}
+        width={720}
+        title={selectedRun ? `${t('CI Gate Run')} #${selectedRun.id} (${selectedRun.commitSha.slice(0, 8)})` : ''}
+        onClose={() => setSelectedRun(null)}
+      >
+        {selectedRun ? (
+          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+            <Descriptions bordered size="small" column={2}>
+              <Descriptions.Item label={t('Commit SHA')}>
+                <Typography.Text code>{selectedRun.commitSha}</Typography.Text>
+              </Descriptions.Item>
+              <Descriptions.Item label={t('Build Provenance')}>
+                {selectedRun.buildRunId ? <Tag color="blue">{`Build #${selectedRun.buildRunId}`}</Tag> : '—'}
+              </Descriptions.Item>
+              <Descriptions.Item label={t('Test Verdict')}>
+                {renderVerdictAxisTag(selectedRun.testVerdict, selectedRun.verdictReasonCode)}
+              </Descriptions.Item>
+              <Descriptions.Item label={t('Approval Decision')}>
+                {renderApprovalAxisTag(selectedRun.approvalState)}
+              </Descriptions.Item>
+              <Descriptions.Item label={t('Deploy Outcome')}>
+                {renderDeployAxisTag(selectedRun.deployOutcome)}
+              </Descriptions.Item>
+              <Descriptions.Item label={t('Git Feedback Sync')}>
+                <Tag>{selectedRun.gitFeedbackSyncState || 'not_applicable'}</Tag>
+              </Descriptions.Item>
+            </Descriptions>
+
+            {selectedRun.approvalRecord?.approvedBy ? (
+              <Alert
+                type="success"
+                showIcon
+                message={`${t('Approved by')} ${selectedRun.approvalRecord.approvedBy} (${
+                  selectedRun.approvalRecord.approvedAt || ''
+                })`}
+              />
+            ) : null}
+
+            {selectedRun.rollbackRecord ? (
+              <Alert
+                type={selectedRun.rollbackRecord.rollbackSucceeded ? 'warning' : 'error'}
+                showIcon
+                message={
+                  selectedRun.rollbackRecord.rollbackSucceeded
+                    ? t('Automatic Production Rollback Verified')
+                    : t('Production Rollback Skipped / Failed — Ops Intervention Required')
+                }
+                description={selectedRun.rollbackRecord.detail}
+              />
+            ) : null}
+
+            {selectedRun.errorMessage ? <Alert type="error" showIcon message={selectedRun.errorMessage} /> : null}
+            {selectedRun.triageResult ? (
+              <Alert
+                type={selectedRun.triageResult.classification === 'baseline_change' ? 'warning' : 'info'}
+                showIcon
+                message={`${t('AI Failure Triage')}: ${selectedRun.triageResult.classification} (${Math.round(
+                  selectedRun.triageResult.confidence * 100,
+                )}%)`}
+                description={
+                  <Space direction="vertical" size={4}>
+                    <Typography.Text>{selectedRun.triageResult.rootCause}</Typography.Text>
+                    <Typography.Text type="secondary">{selectedRun.triageResult.suggestedAction}</Typography.Text>
+                    {selectedRun.triageResult.triageError ? (
+                      <Typography.Text type="warning">{selectedRun.triageResult.triageError}</Typography.Text>
+                    ) : null}
+                  </Space>
+                }
+              />
+            ) : null}
+            <Card size="small" title={t('Execution Logs')}>
+              <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}>
+                {selectedRun.logs || t('No logs recorded.')}
+              </pre>
+            </Card>
+          </Space>
+        ) : null}
+      </Drawer>
+    </section>
+  );
+};
+
+export default CiPipelinesSettingsView;
