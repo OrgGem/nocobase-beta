@@ -343,6 +343,33 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
       await next();
     },
 
+    async provisionPipelineWorkflow(ctx: Context, next: Next) {
+      const rawBody = isRecord(ctx.action.params.values)
+        ? ctx.action.params.values
+        : isRecord(ctx.request.body)
+          ? ctx.request.body
+          : {};
+      const values = isRecord(rawBody.values) ? rawBody.values : rawBody;
+      try {
+        ctx.body = await service.provisionPipelineWorkflow({
+          pipelineId: values.pipelineId !== undefined ? Number(values.pipelineId) : undefined,
+          workflowType: typeof values.workflowType === 'string' ? values.workflowType : undefined,
+          workflowKey: typeof values.workflowKey === 'string' ? values.workflowKey : undefined,
+          title: typeof values.title === 'string' ? values.title : undefined,
+        });
+      } catch (err: unknown) {
+        const status =
+          isRecord(err) && typeof err.statusCode === 'number'
+            ? err.statusCode
+            : isRecord(err) && typeof err.status === 'number'
+              ? err.status
+              : 400;
+        const msg = err instanceof Error ? err.message : String(err);
+        ctx.throw(status, msg);
+      }
+      await next();
+    },
+
     async executePipeline(ctx: Context, next: Next) {
       const principal = await service.access.fromContext(ctx);
       service.access.require(principal, 'executePipeline');

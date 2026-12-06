@@ -1,11 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React, { useEffect, useState } from 'react';
-import { Form, Input, Select, Button, message, InputNumber, Spin, Alert, Switch, Space, Card, Tag } from 'antd';
+import {
+  Form,
+  Input,
+  Select,
+  Radio,
+  Button,
+  message,
+  InputNumber,
+  Spin,
+  Alert,
+  Switch,
+  Space,
+  Card,
+  Tag,
+  Table,
+} from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { SaveOutlined, LinkOutlined, CheckCircleOutlined, SyncOutlined, ApartmentOutlined } from '@ant-design/icons';
 import { useFlowContext } from '@nocobase/flow-engine';
 import { useT } from '../locale';
-import { ClientServiceConfig, ServiceConfig, WorkflowQueueStatus, errorMessage, unwrapData } from '../types';
+import {
+  ClientServiceConfig,
+  DU_WORKFLOW_TYPE_SPECS,
+  DuWorkflowType,
+  EndpointDef,
+  ServiceConfig,
+  WorkflowQueueStatus,
+  WorkflowTypeRuntimeSummary,
+  errorMessage,
+  resolveEffectiveWorkflowTypeLimits,
+  unwrapData,
+} from '../types';
 
 interface LlmServiceOption {
   llmService: string;
@@ -26,37 +53,53 @@ export const ServiceConfigTab = () => {
   const [settingUpQueue, setSettingUpQueue] = useState(false);
   const [loadError, setLoadError] = useState<string>();
   const [llmServices, setLlmServices] = useState<LlmServiceOption[]>([]);
+  const [endpoints, setEndpoints] = useState<EndpointDef[]>([]);
+  const [registeredOcrProvider, setRegisteredOcrProvider] = useState<string | null>(null);
   const [healthInfo, setHealthInfo] = useState<Record<string, unknown> | null>(null);
   const [queueStatus, setQueueStatus] = useState<WorkflowQueueStatus | null>(null);
 
   const watchedEngineMode = Form.useWatch('engineMode', form) || 'builtin';
   const watchedLlmService = Form.useWatch('llmService', form);
   const watchedVisionLlmService = Form.useWatch('visionLlmService', form);
+  const watchedDeliveryMode = Form.useWatch('llmDocumentDeliveryMode', form) || 'split_pages';
 
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
       try {
-        const [configRes, llmRes, queueRes] = await Promise.all([
+        const [configRes, llmRes, queueRes, endpointsRes] = await Promise.all([
           api.request({ url: 'docUnderstanding:getConfig' }),
           api.request({ url: 'docUnderstanding:listLlmServices' }).catch(() => null),
           api.request({ url: 'docUnderstanding:getWorkflowQueueStatus' }).catch(() => null),
+          api.request({ url: 'docUnderstanding:listEndpoints' }).catch(() => null),
         ]);
         if (cancelled) return;
         const loadedConfig = unwrapData<Partial<ClientServiceConfig>>(configRes, {});
+        setRegisteredOcrProvider(loadedConfig.registeredOcrProvider || null);
         form.setFieldsValue({
           engineMode: 'builtin',
           publicGatewayEnabled: true,
+          llmDocumentDeliveryMode: 'split_pages',
+          llmPagesPerBatch: 5,
           maxFileSizeBytes: 10485760,
           maxFilesPerRequest: 20,
           ...loadedConfig,
+          workflowTypeLimits: resolveEffectiveWorkflowTypeLimits(loadedConfig.workflowTypeLimits),
           llmService: loadedConfig.llmService || undefined,
           llmModel: loadedConfig.llmModel || undefined,
           visionLlmService: loadedConfig.visionLlmService || undefined,
           visionLlmModel: loadedConfig.visionLlmModel || undefined,
+          llmDocumentDeliveryMode: loadedConfig.llmDocumentDeliveryMode === 'full_file' ? 'full_file' : 'split_pages',
+          llmPagesPerBatch: loadedConfig.llmPagesPerBatch ?? 5,
+          ocrEndpointId: loadedConfig.ocrEndpointId ?? undefined,
         });
         if (llmRes) {
-          setLlmServices(unwrapData<LlmServiceOption[]>(llmRes, []));
+          const parsedServices = unwrapData<unknown>(llmRes, []);
+          setLlmServices(Array.isArray(parsedServices) ? (parsedServices as LlmServiceOption[]) : []);
+        }
+        if (endpointsRes) {
+          const parsedEndpoints = unwrapData<unknown>(endpointsRes, []);
+          setEndpoints(Array.isArray(parsedEndpoints) ? (parsedEndpoints as EndpointDef[]) : []);
         }
         if (queueRes) {
           const parsedQueue = unwrapData<Partial<WorkflowQueueStatus>>(queueRes, {});
@@ -85,11 +128,23 @@ export const ServiceConfigTab = () => {
           payload[key] = values[key] || null;
         }
       }
+      if ('ocrEndpointId' in values) {
+        payload.ocrEndpointId = values.ocrEndpointId ?? null;
+      }
       await api.request({
         url: 'docUnderstanding:updateConfig',
         method: 'POST',
         data: payload,
       });
+      if (queueStatus) {
+        const refreshedQueue = await api.request({ url: 'docUnderstanding:getWorkflowQueueStatus' }).catch(() => null);
+        if (refreshedQueue) {
+          const parsedQueue = unwrapData<Partial<WorkflowQueueStatus>>(refreshedQueue, {});
+          if (typeof parsedQueue.available === 'boolean') {
+            setQueueStatus(parsedQueue as WorkflowQueueStatus);
+          }
+        }
+      }
       message.success(t('Configuration saved successfully'));
     } catch (error) {
       message.error(`${t('Failed to save config')}: ${errorMessage(error)}`);
@@ -172,8 +227,106 @@ export const ServiceConfigTab = () => {
     }
   };
 
+  const typeSummaryMap = new Map<DuWorkflowType, WorkflowTypeRuntimeSummary>(
+    (queueStatus?.typeWorkflows || []).map((item) => [item.workflowType, item]),
+  );
+
+  const workflowLimitColumns: ColumnsType<(typeof DU_WORKFLOW_TYPE_SPECS)[number]> = [
+    {
+      title: t('Workflow Type'),
+      dataIndex: 'workflowType',
+      width: 170,
+      render: (wfType: DuWorkflowType, spec) => (
+        <Space size={4} wrap>
+          <Tag color={spec.kind === 'pipeline' ? 'purple' : 'cyan'}>{wfType}</Tag>
+        </Space>
+      ),
+    },
+    {
+      title: t('Dedicated Workflow'),
+      dataIndex: 'defaultWorkflowKey',
+      width: 240,
+      render: (defaultKey: string, spec) => {
+        const summary = typeSummaryMap.get(spec.workflowType);
+        return (
+          <div style={{ fontSize: 12 }}>
+            {summary?.workflowId ? (
+              <a
+                href={`/admin/settings/workflow/workflows/${encodeURIComponent(String(summary.workflowId))}`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                <code>{defaultKey}</code>
+                <Tag color="geekblue" style={{ marginLeft: 6 }}>{`#${summary.workflowId}`}</Tag>
+              </a>
+            ) : (
+              <code>{defaultKey}</code>
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      title: t('Active / Queued'),
+      width: 170,
+      render: (_: unknown, spec) => {
+        const summary = typeSummaryMap.get(spec.workflowType);
+        const active = summary?.activeRuns ?? 0;
+        const queued = summary?.queuedRuns ?? 0;
+        const wfCount = summary?.workflowCount ?? 1;
+        return (
+          <Space size={4} wrap>
+            <Tag color={active > 0 ? 'processing' : 'default'}>{`${active} ${t('Running')}`}</Tag>
+            {queued > 0 && <Tag color="blue">{`${queued} ${t('Queued')}`}</Tag>}
+            <Tag>{`${wfCount} wf`}</Tag>
+          </Space>
+        );
+      },
+    },
+    {
+      title: t('Max Concurrency'),
+      width: 130,
+      render: (_: unknown, spec) => (
+        <Form.Item
+          name={['workflowTypeLimits', spec.workflowType, 'maxConcurrency']}
+          initialValue={spec.defaultMaxConcurrency}
+          style={{ marginBottom: 0 }}
+        >
+          <InputNumber
+            min={1}
+            max={100}
+            precision={0}
+            size="small"
+            style={{ width: 88 }}
+            aria-label={`${t('Max Concurrency')} (${spec.workflowType})`}
+          />
+        </Form.Item>
+      ),
+    },
+    {
+      title: t('Max Workflows'),
+      width: 130,
+      render: (_: unknown, spec) => (
+        <Form.Item
+          name={['workflowTypeLimits', spec.workflowType, 'maxWorkflows']}
+          initialValue={spec.defaultMaxWorkflows}
+          style={{ marginBottom: 0 }}
+        >
+          <InputNumber
+            min={1}
+            max={50}
+            precision={0}
+            size="small"
+            style={{ width: 88 }}
+            aria-label={`${t('Max Workflows')} (${spec.workflowType})`}
+          />
+        </Form.Item>
+      ),
+    },
+  ];
+
   return (
-    <Form form={form} layout="vertical" onFinish={onFinish} style={{ maxWidth: 760 }}>
+    <Form form={form} layout="vertical" onFinish={onFinish} style={{ maxWidth: 900 }}>
       {loadError && <Alert message={loadError} type="error" showIcon style={{ marginBottom: 16 }} />}
 
       <Alert
@@ -200,13 +353,18 @@ export const ServiceConfigTab = () => {
       />
 
       <Space style={{ marginBottom: 16 }} wrap>
-        <Button icon={<CheckCircleOutlined />} onClick={handleCheckHealth} loading={checkingHealth}>
+        <Button htmlType="button" icon={<CheckCircleOutlined />} onClick={handleCheckHealth} loading={checkingHealth}>
           {t('Check Service Health')}
         </Button>
-        <Button icon={<SyncOutlined />} onClick={handleSyncCatalog} loading={syncingCatalog}>
+        <Button htmlType="button" icon={<SyncOutlined />} onClick={handleSyncCatalog} loading={syncingCatalog}>
           {t('Sync du-rework Catalog (36 profiles)')}
         </Button>
-        <Button icon={<ApartmentOutlined />} onClick={handleSetupWorkflowQueue} loading={settingUpQueue}>
+        <Button
+          htmlType="button"
+          icon={<ApartmentOutlined />}
+          onClick={handleSetupWorkflowQueue}
+          loading={settingUpQueue}
+        >
           {t('Provision / Repair Managed Workflows')}
         </Button>
       </Space>
@@ -230,6 +388,24 @@ export const ServiceConfigTab = () => {
           </Space>
         </Card>
       )}
+
+      <Card size="small" style={{ marginBottom: 16 }} title={t('Workflow Type Limits (Concurrency & Max Workflows)')}>
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={t(
+            'Each business/action type runs on its own NocoBase Workflow. Excess concurrent runs wait cleanly in QUEUED state until slots free up.',
+          )}
+        />
+        <Table
+          rowKey="workflowType"
+          size="small"
+          pagination={false}
+          columns={workflowLimitColumns}
+          dataSource={[...DU_WORKFLOW_TYPE_SPECS]}
+        />
+      </Card>
 
       {healthInfo && (
         <Card size="small" style={{ marginBottom: 16 }} title={t('Runtime Health')}>
@@ -319,6 +495,67 @@ export const ServiceConfigTab = () => {
               ) : (
                 <Input aria-label={t('Vision / OCR Model (Optional)')} placeholder="gemini-2.5-flash / gpt-4o" />
               )}
+            </Form.Item>
+            <Form.Item
+              name="llmDocumentDeliveryMode"
+              label={t('Document Delivery Mode to LLM')}
+              initialValue="split_pages"
+              help={t(
+                'Choose whether Document Understanding splits pages locally or sends the raw file directly to a multimodal LLM provider',
+              )}
+              style={{ gridColumn: watchedDeliveryMode === 'split_pages' ? 'auto' : '1 / -1' }}
+            >
+              <Radio.Group
+                options={[
+                  { value: 'split_pages', label: t('Split pages before sending to LLM provider') },
+                  { value: 'full_file', label: t('Forward whole file directly to LLM provider') },
+                ]}
+              />
+            </Form.Item>
+            {watchedDeliveryMode === 'split_pages' && (
+              <Form.Item
+                name="llmPagesPerBatch"
+                label={t('Pages per Batch (Split Mode)')}
+                initialValue={5}
+                help={t('Number of pages grouped per LLM request when splitting documents')}
+              >
+                <InputNumber
+                  style={{ width: '100%' }}
+                  min={1}
+                  max={50}
+                  precision={0}
+                  aria-label={t('Pages per Batch (Split Mode)')}
+                />
+              </Form.Item>
+            )}
+            <Form.Item
+              name="ocrEndpointId"
+              label={
+                <Space size={8} wrap>
+                  <span>{t('External OCR Endpoint (Optional)')}</span>
+                  {registeredOcrProvider && (
+                    <Tag color="success">{`${t('Registered OCR Plugin')}: ${registeredOcrProvider}`}</Tag>
+                  )}
+                </Space>
+              }
+              help={t(
+                'Delegate OCR of scanned PDFs and images to a dedicated OCR plugin or HTTP endpoint instead of Vision LLM',
+              )}
+              style={{ gridColumn: '1 / -1' }}
+            >
+              <Select
+                allowClear
+                showSearch
+                optionFilterProp="label"
+                aria-label={t('External OCR Endpoint (Optional)')}
+                placeholder={t('None (use Vision LLM or registered OCR plugin)')}
+                options={endpoints
+                  .filter((ep) => ep.enabled !== false && ep.protocolMode !== 'builtin_du')
+                  .map((ep) => ({
+                    value: ep.id,
+                    label: `${ep.name} (${ep.method} ${ep.subpath})`,
+                  }))}
+              />
             </Form.Item>
           </div>
         )}
@@ -412,18 +649,22 @@ export const ServiceConfigTab = () => {
               {fields.map((field) => (
                 <Space key={field.key} wrap align="baseline">
                   <Form.Item name={[field.name, 'workflowKey']} label={t('Workflow key')} rules={[{ required: true }]}>
-                    <Input />
+                    <Input autoCorrect="off" autoCapitalize="none" spellCheck={false} />
                   </Form.Item>
                   <Form.Item name={[field.name, 'userId']} label={t('Service user ID')} rules={[{ required: true }]}>
                     <InputNumber min={1} precision={0} />
                   </Form.Item>
                   <Form.Item name={[field.name, 'roleName']} label={t('Role name')} rules={[{ required: true }]}>
-                    <Input />
+                    <Input autoCorrect="off" autoCapitalize="none" spellCheck={false} />
                   </Form.Item>
-                  <Button onClick={() => remove(field.name)}>{t('Remove')}</Button>
+                  <Button htmlType="button" onClick={() => remove(field.name)}>
+                    {t('Remove')}
+                  </Button>
                 </Space>
               ))}
-              <Button onClick={() => add()}>{t('Add workflow identity')}</Button>
+              <Button htmlType="button" onClick={() => add()}>
+                {t('Add workflow identity')}
+              </Button>
             </>
           )}
         </Form.List>

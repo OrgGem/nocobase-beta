@@ -13,15 +13,29 @@ export type {
   JobTimelineEvent,
   EngineMode,
   ProtocolMode,
+  LlmDocumentDeliveryMode,
+  ExternalOcrProvider,
+  ExternalOcrRequest,
+  ExternalOcrResult,
   OperationView,
   UsageSummaryView,
   UsageMetrics,
   WaitState,
   DocumentInputCoverage,
   DuOperationState,
+  DuWorkflowType,
+  WorkflowTypeLimit,
+  WorkflowTypeLimitsMap,
+  WorkflowTypeRuntimeSummary,
   WorkflowQueueStatus,
   ManagedWorkflowRevisionInfo,
 } from '../server/types';
+
+export {
+  DU_WORKFLOW_TYPE_SPECS,
+  getDefaultWorkflowKeyForType,
+  resolveEffectiveWorkflowTypeLimits,
+} from '../server/contracts/du-contracts';
 
 export interface ApiEnvelope<T> {
   data?: {

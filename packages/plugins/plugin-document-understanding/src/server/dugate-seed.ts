@@ -13,7 +13,12 @@
  */
 
 import type { Database } from '@nocobase/database';
-import { DU_BUSINESS_CATALOG, type DuCatalogEntry } from './contracts/du-contracts';
+import {
+  DU_BUSINESS_CATALOG,
+  getDefaultWorkflowKeyForType,
+  resolveDuWorkflowType,
+  type DuCatalogEntry,
+} from './contracts/du-contracts';
 
 const DEFAULT_POLL_INTERVAL = 3_000;
 const DEFAULT_POLL_TIMEOUT = 300_000;
@@ -65,7 +70,10 @@ function buildInputMappingFromSchema(entry: DuCatalogEntry): Record<string, stri
   return mapping;
 }
 
-export async function seedDugateEndpoints(db: Database): Promise<{ endpoints: number; pipelines: number }> {
+export async function seedDugateEndpoints(
+  db: Database,
+  options?: { forceResetSteps?: boolean },
+): Promise<{ endpoints: number; pipelines: number }> {
   const endpointsRepo = db.getRepository('doc_understanding_endpoints');
   const pipelinesRepo = db.getRepository('doc_understanding_pipelines');
   const stepsRepo = db.getRepository('doc_understanding_pipeline_steps');
@@ -96,6 +104,8 @@ export async function seedDugateEndpoints(db: Database): Promise<{ endpoints: nu
     const endpointId = endpointNameToId.get(entry.endpointName);
     if (!endpointId) continue;
 
+    const workflowType = resolveDuWorkflowType(entry.businessId, entry.action);
+    const defaultWfKey = getDefaultWorkflowKeyForType(workflowType);
     const description = `[${entry.businessId}@${entry.businessVersion}] ${entry.description}`;
     const inputMapping = buildInputMappingFromSchema(entry);
     const outputMapping = {
@@ -110,28 +120,42 @@ export async function seedDugateEndpoints(db: Database): Promise<{ endpoints: nu
 
     const existingPipeline = await pipelinesRepo.findOne({ filter: { name: entry.pipelineName } });
     if (existingPipeline) {
-      await stepsRepo.destroy({ filter: { pipelineId: existingPipeline.id } });
+      const existingPlain =
+        typeof (existingPipeline as { toJSON?: () => Record<string, unknown> }).toJSON === 'function'
+          ? (existingPipeline as { toJSON: () => Record<string, unknown> }).toJSON()
+          : (existingPipeline as unknown as Record<string, unknown>);
+      const hasExistingSteps =
+        typeof stepsRepo.count === 'function'
+          ? (await stepsRepo.count({ filter: { pipelineId: existingPipeline.id } })) > 0
+          : Boolean(await stepsRepo.findOne({ filter: { pipelineId: existingPipeline.id } }));
+      const shouldResetSteps = options?.forceResetSteps === true || !hasExistingSteps;
+
       await pipelinesRepo.update({
         filterByTk: existingPipeline.id,
         values: {
           description,
-          enabled: existingPipeline.enabled ?? true,
+          enabled: existingPlain.enabled ?? true,
           inputSchema: entry.inputSchema,
-          outputMapping,
+          outputMapping: existingPlain.outputMapping || outputMapping,
+          workflowType: (existingPlain.workflowType as string | undefined) || workflowType,
+          workflowKey: (existingPlain.workflowKey as string | undefined) || defaultWfKey,
         },
       });
-      await stepsRepo.create({
-        values: {
-          pipelineId: existingPipeline.id,
-          stepOrder: 1,
-          name: `${entry.businessId}/${entry.action}`,
-          endpointId,
-          inputMapping,
-          outputAlias: 'result',
-          onError: 'fail',
-          retryCount: 0,
-        },
-      });
+      if (shouldResetSteps) {
+        await stepsRepo.destroy({ filter: { pipelineId: existingPipeline.id } });
+        await stepsRepo.create({
+          values: {
+            pipelineId: existingPipeline.id,
+            stepOrder: 1,
+            name: `${entry.businessId}/${entry.action}`,
+            endpointId,
+            inputMapping,
+            outputAlias: 'result',
+            onError: 'fail',
+            retryCount: 0,
+          },
+        });
+      }
     } else {
       const created = await pipelinesRepo.create({
         values: {
@@ -140,6 +164,8 @@ export async function seedDugateEndpoints(db: Database): Promise<{ endpoints: nu
           enabled: true,
           inputSchema: entry.inputSchema,
           outputMapping,
+          workflowType,
+          workflowKey: defaultWfKey,
         },
       });
       await stepsRepo.create({

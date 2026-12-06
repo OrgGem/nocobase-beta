@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { CollectionOptions } from '@nocobase/database';
 
 export default {
@@ -8,6 +17,8 @@ export default {
     { type: 'text', name: 'description' },
     { type: 'json', name: 'inputSchema' },
     { type: 'json', name: 'outputMapping' },
+    { type: 'string', name: 'workflowType', length: 64 },
+    { type: 'string', name: 'workflowKey', length: 120 },
     { type: 'boolean', name: 'enabled', defaultValue: true },
     {
       type: 'hasMany',

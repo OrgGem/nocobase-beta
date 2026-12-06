@@ -187,6 +187,7 @@ export class PluginDocumentUnderstandingServer extends Plugin {
         createPipeline: actions.createPipeline,
         updatePipeline: actions.updatePipeline,
         deletePipeline: actions.deletePipeline,
+        provisionPipelineWorkflow: actions.provisionPipelineWorkflow,
         executePipeline: actions.executePipeline,
         getJobStatus: actions.getJobStatus,
         listJobs: actions.listJobs,

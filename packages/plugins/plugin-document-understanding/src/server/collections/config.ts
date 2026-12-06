@@ -28,8 +28,12 @@ export default {
     { type: 'string', name: 'llmModel', length: 120 },
     { type: 'string', name: 'visionLlmService', length: 120 },
     { type: 'string', name: 'visionLlmModel', length: 120 },
+    { type: 'string', name: 'llmDocumentDeliveryMode', length: 32, defaultValue: 'split_pages' },
+    { type: 'integer', name: 'llmPagesPerBatch', defaultValue: 5 },
+    { type: 'integer', name: 'ocrEndpointId' },
     { type: 'integer', name: 'maxFileSizeBytes', defaultValue: 10485760 },
     { type: 'integer', name: 'maxFilesPerRequest', defaultValue: 20 },
     { type: 'boolean', name: 'publicGatewayEnabled', defaultValue: true },
+    { type: 'json', name: 'workflowTypeLimits', defaultValue: {} },
   ],
 } as CollectionOptions;

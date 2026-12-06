@@ -170,7 +170,8 @@ describe('Canonical du-rework catalog seed & automatic legacy migration', () => 
     return {
       store,
       findOne: vi.fn(
-        async ({ filter }: { filter?: { name?: string } }) => store.find((r) => r.name === filter?.name) ?? null,
+        async ({ filter }: { filter?: Record<string, unknown> }) =>
+          store.find((r) => Object.entries(filter || {}).every(([k, v]) => r[k] === v)) ?? null,
       ),
       create: vi.fn(async ({ values }: { values: Record<string, unknown> }) => {
         const record: MockRecord = { id: store.length + 1, ...values };

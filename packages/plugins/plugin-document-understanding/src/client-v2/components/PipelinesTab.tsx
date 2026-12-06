@@ -27,8 +27,10 @@ import {
   Empty,
   Badge,
   Alert,
+  Upload,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import type { UploadFile } from 'antd/es/upload/interface';
 import {
   PlusOutlined,
   DeleteOutlined,
@@ -38,15 +40,29 @@ import {
   ThunderboltOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
+  UploadOutlined,
+  ApartmentOutlined,
 } from '@ant-design/icons';
 import { useFlowContext } from '@nocobase/flow-engine';
 import { useT } from '../locale';
-import { EndpointDef, JobState, PipelineDef, PipelineStepDef, errorMessage, unwrapData } from '../types';
+import {
+  DU_WORKFLOW_TYPE_SPECS,
+  DuWorkflowType,
+  EndpointDef,
+  JobState,
+  PipelineDef,
+  PipelineStepDef,
+  WorkflowQueueStatus,
+  errorMessage,
+  getDefaultWorkflowKeyForType,
+  unwrapData,
+} from '../types';
 
 const { TextArea } = Input;
 const { Panel } = Collapse;
 
 const STATUS_COLORS: Record<string, string> = {
+  queued: 'blue',
   pending: 'default',
   running: 'processing',
   polling: 'processing',
@@ -235,7 +251,7 @@ const StepEditor: React.FC<{
     return (
       <div style={{ textAlign: 'center', padding: '20px 0' }}>
         <Empty description={t('No steps yet')} imageStyle={{ height: 40 }} />
-        <Button type="dashed" icon={<PlusOutlined />} onClick={addStep} style={{ marginTop: 8 }}>
+        <Button htmlType="button" type="dashed" icon={<PlusOutlined />} onClick={addStep} style={{ marginTop: 8 }}>
           {t('Add First Step')}
         </Button>
       </div>
@@ -250,6 +266,7 @@ const StepEditor: React.FC<{
           const headerExtra = (
             <Space size={4} onClick={(e) => e.stopPropagation()}>
               <Button
+                htmlType="button"
                 size="small"
                 disabled={index === 0}
                 icon={<ArrowUpOutlined />}
@@ -257,6 +274,7 @@ const StepEditor: React.FC<{
                 aria-label={t('Move step up')}
               />
               <Button
+                htmlType="button"
                 size="small"
                 disabled={index === steps.length - 1}
                 icon={<ArrowDownOutlined />}
@@ -264,7 +282,13 @@ const StepEditor: React.FC<{
                 aria-label={t('Move step down')}
               />
               <Popconfirm title={t('Remove step?')} okText={t('Delete')} onConfirm={() => removeStep(index)}>
-                <Button size="small" danger icon={<DeleteOutlined />} aria-label={t('Remove step?')} />
+                <Button
+                  htmlType="button"
+                  size="small"
+                  danger
+                  icon={<DeleteOutlined />}
+                  aria-label={t('Remove step?')}
+                />
               </Popconfirm>
             </Space>
           );
@@ -406,7 +430,13 @@ const StepEditor: React.FC<{
           );
         })}
       </Collapse>
-      <Button type="dashed" icon={<PlusOutlined />} onClick={addStep} style={{ marginTop: 8, width: '100%' }}>
+      <Button
+        htmlType="button"
+        type="dashed"
+        icon={<PlusOutlined />}
+        onClick={addStep}
+        style={{ marginTop: 8, width: '100%' }}
+      >
         {t('Add Step')}
       </Button>
     </div>
@@ -418,6 +448,8 @@ interface PipelineFormValues {
   name: string;
   description?: string;
   enabled: boolean;
+  workflowType?: DuWorkflowType;
+  workflowKey?: string;
   inputSchema?: unknown;
   outputMapping?: Record<string, unknown> | null;
 }
@@ -428,20 +460,25 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
   const t = useT();
   const [pipelines, setPipelines] = useState<PipelineDef[]>([]);
   const [endpoints, setEndpoints] = useState<EndpointDef[]>([]);
+  const [queueStatus, setQueueStatus] = useState<WorkflowQueueStatus | null>(null);
+  const [provisioningWf, setProvisioningWf] = useState(false);
   const [loading, setLoading] = useState(false);
   const [visible, setVisible] = useState(false);
   const [form] = Form.useForm<PipelineFormValues>();
+  const watchedWorkflowType = Form.useWatch('workflowType', form) || 'custom-pipeline';
   const [editingId, setEditingId] = useState<number | null>(null);
   const [steps, setSteps] = useState<StepData[]>([]);
   const [playgroundVisible, setPlaygroundVisible] = useState(false);
   const [playgroundPipeline, setPlaygroundPipeline] = useState<PipelineDef | null>(null);
   const [playgroundInput, setPlaygroundInput] = useState('{}');
   const [playgroundInputError, setPlaygroundInputError] = useState('');
+  const [playgroundFiles, setPlaygroundFiles] = useState<UploadFile[]>([]);
   const [playgroundJob, setPlaygroundJob] = useState<JobState | null>(null);
   const [playgroundRunning, setPlaygroundRunning] = useState(false);
   const playgroundTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const statusLabels: Record<string, string> = {
+    queued: t('Queued'),
     pending: t('Pending'),
     running: t('Running'),
     polling: t('Polling'),
@@ -453,7 +490,7 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
   const fetchData = useCallback(async () => {
     setLoading(true);
     try {
-      const [pRes, eRes] = await Promise.all([
+      const [pRes, eRes, qRes] = await Promise.all([
         api.request({
           headers: roleName ? { 'X-DU-Role': roleName } : undefined,
           url: 'docUnderstanding:listPipelines',
@@ -462,9 +499,16 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
           headers: roleName ? { 'X-DU-Role': roleName } : undefined,
           url: 'docUnderstanding:listEndpoints',
         }),
+        api.request({ url: 'docUnderstanding:getWorkflowQueueStatus' }).catch(() => null),
       ]);
       setPipelines(unwrapData<PipelineDef[]>(pRes, []));
       setEndpoints(unwrapData<EndpointDef[]>(eRes, []));
+      if (qRes) {
+        const parsedQueue = unwrapData<Partial<WorkflowQueueStatus>>(qRes, {});
+        if (typeof parsedQueue.available === 'boolean') {
+          setQueueStatus(parsedQueue as WorkflowQueueStatus);
+        }
+      }
     } finally {
       setLoading(false);
     }
@@ -485,16 +529,24 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
   const openAdd = () => {
     setEditingId(null);
     form.resetFields();
+    form.setFieldsValue({
+      enabled: true,
+      workflowType: 'custom-pipeline',
+      workflowKey: getDefaultWorkflowKeyForType('custom-pipeline'),
+    });
     setSteps([]);
     setVisible(true);
   };
 
   const openEdit = (record: PipelineDef) => {
     setEditingId(record.id);
+    const wfType: DuWorkflowType = record.workflowType || 'custom-pipeline';
     form.setFieldsValue({
       name: record.name,
       description: record.description,
       enabled: record.enabled,
+      workflowType: wfType,
+      workflowKey: record.workflowKey || getDefaultWorkflowKeyForType(wfType),
       inputSchema: record.inputSchema,
       outputMapping: record.outputMapping,
     });
@@ -515,6 +567,34 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
       })),
     );
     setVisible(true);
+  };
+
+  const handleProvisionDedicatedWorkflow = async () => {
+    setProvisioningWf(true);
+    try {
+      const currentType: DuWorkflowType = form.getFieldValue('workflowType') || 'custom-pipeline';
+      const currentName = form.getFieldValue('name') || currentType;
+      const res = await api.request({
+        headers: roleName ? { 'X-DU-Role': roleName } : undefined,
+        url: 'docUnderstanding:provisionPipelineWorkflow',
+        method: 'POST',
+        data: {
+          pipelineId: editingId ?? undefined,
+          workflowType: currentType,
+          title: `DU · ${currentName}`,
+        },
+      });
+      const provisioned = unwrapData<{ workflowKey?: string; workflowId?: number | string }>(res, {});
+      if (provisioned.workflowKey) {
+        form.setFieldValue('workflowKey', provisioned.workflowKey);
+        message.success(`${t('Provisioned dedicated NocoBase Workflow')}: ${provisioned.workflowKey}`);
+        await fetchData();
+      }
+    } catch (err) {
+      message.error(errorMessage(err));
+    } finally {
+      setProvisioningWf(false);
+    }
   };
 
   const handleDelete = async (id: number) => {
@@ -572,6 +652,7 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
     stopPlaygroundPolling();
     setPlaygroundPipeline(record);
     setPlaygroundJob(null);
+    setPlaygroundFiles([]);
     setPlaygroundRunning(false);
     setPlaygroundInputError('');
     setPlaygroundInput(stringifyJson(buildDefaultInputFromSchema(record.inputSchema)));
@@ -583,6 +664,7 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
     setPlaygroundVisible(false);
     setPlaygroundPipeline(null);
     setPlaygroundJob(null);
+    setPlaygroundFiles([]);
     setPlaygroundRunning(false);
   };
 
@@ -604,14 +686,29 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
     setPlaygroundJob(null);
 
     try {
+      let requestData: FormData | Record<string, unknown>;
+      if (playgroundFiles.length > 0) {
+        const formData = new FormData();
+        formData.append('pipelineId', String(playgroundPipeline.id));
+        formData.append('input', JSON.stringify(input ?? {}));
+        for (const item of playgroundFiles) {
+          if (item.originFileObj) {
+            formData.append('files', item.originFileObj, item.name);
+          }
+        }
+        requestData = formData;
+      } else {
+        requestData = {
+          pipelineId: playgroundPipeline.id,
+          input,
+        };
+      }
+
       const res = await api.request({
         headers: roleName ? { 'X-DU-Role': roleName } : undefined,
         url: 'docUnderstanding:executePipeline',
         method: 'POST',
-        data: {
-          pipelineId: playgroundPipeline.id,
-          input,
-        },
+        data: requestData,
       });
       const jobId = unwrapData<{ jobId?: number }>(res, {}).jobId;
       if (!jobId) {
@@ -691,9 +788,30 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
     }
   };
 
+  const selectedTypeSummary = (queueStatus?.typeWorkflows || []).find(
+    (item) => item.workflowType === watchedWorkflowType,
+  );
+  const availableWorkflowKeyOptions = Array.from(
+    new Set([getDefaultWorkflowKeyForType(watchedWorkflowType), ...(selectedTypeSummary?.workflowKeys || [])]),
+  );
+
   const columns: ColumnsType<PipelineDef> = [
     { title: t('ID'), dataIndex: 'id', width: 64, render: (id: number) => `#${id}` },
-    { title: t('Name'), dataIndex: 'name', width: 200 },
+    { title: t('Name'), dataIndex: 'name', width: 180 },
+    {
+      title: t('Workflow'),
+      width: 210,
+      render: (_: unknown, record) => {
+        const wfType = record.workflowType || 'custom-pipeline';
+        const wfKey = record.workflowKey || getDefaultWorkflowKeyForType(wfType);
+        return (
+          <Space size={4} wrap>
+            <Tag color="cyan">{wfType}</Tag>
+            <Tag color="geekblue">{wfKey}</Tag>
+          </Space>
+        );
+      },
+    },
     {
       title: t('Steps'),
       dataIndex: 'steps',
@@ -807,6 +925,44 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
             <TextArea rows={2} placeholder={t('What this pipeline does')} />
           </Form.Item>
 
+          <Card size="small" title={t('NocoBase Workflow Binding')} style={{ marginBottom: 16 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 16px' }}>
+              <Form.Item name="workflowType" label={t('Workflow Type')} initialValue="custom-pipeline">
+                <Select
+                  onChange={(nextType: DuWorkflowType) => {
+                    form.setFieldValue('workflowKey', getDefaultWorkflowKeyForType(nextType));
+                  }}
+                  options={DU_WORKFLOW_TYPE_SPECS.map((spec) => ({
+                    value: spec.workflowType,
+                    label: `${spec.workflowType} (${spec.kind})`,
+                  }))}
+                />
+              </Form.Item>
+              <Form.Item
+                name="workflowKey"
+                label={t('Workflow Key')}
+                help={
+                  selectedTypeSummary
+                    ? `${t('Workflows for type')}: ${selectedTypeSummary.workflowCount}/${
+                        selectedTypeSummary.maxWorkflows
+                      } · ${t('Max Concurrency')}: ${selectedTypeSummary.maxConcurrency}`
+                    : undefined
+                }
+              >
+                <Select showSearch options={availableWorkflowKeyOptions.map((key) => ({ value: key, label: key }))} />
+              </Form.Item>
+            </div>
+            <Button
+              htmlType="button"
+              size="small"
+              icon={<ApartmentOutlined />}
+              loading={provisioningWf}
+              onClick={handleProvisionDedicatedWorkflow}
+            >
+              {t('Create Dedicated Workflow')}
+            </Button>
+          </Card>
+
           <Card
             title={t('Pipeline Steps')}
             size="small"
@@ -883,18 +1039,31 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
         )}
         <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 16 }}>
           <div>
+            <div style={{ marginBottom: 12 }}>
+              <label style={{ fontWeight: 500, marginBottom: 6, display: 'block' }}>
+                {t('Upload Input Documents')}
+              </label>
+              <Upload
+                multiple
+                beforeUpload={() => false}
+                fileList={playgroundFiles}
+                onChange={({ fileList }) => setPlaygroundFiles(fileList)}
+              >
+                <Button icon={<UploadOutlined />}>{t('Select Files')}</Button>
+              </Upload>
+            </div>
             <label htmlFor="playground-input" style={{ fontWeight: 500, marginBottom: 6, display: 'block' }}>
               {t('Input JSON')}
             </label>
             <TextArea
               id="playground-input"
-              rows={16}
+              rows={12}
               value={playgroundInput}
               onChange={(e) => {
                 setPlaygroundInput(e.target.value);
                 if (playgroundInputError) setPlaygroundInputError('');
               }}
-              placeholder='{ "document_url": "https://..." }'
+              placeholder='{ "file_url": "uploads/..." }'
               status={playgroundInputError ? 'error' : undefined}
               style={{ fontFamily: 'monospace', fontSize: 12 }}
             />
@@ -942,6 +1111,16 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
                     <Tag>
                       {t('Step')} {playgroundJob.currentStep}
                     </Tag>
+                  )}
+                  {playgroundJob.workflowKey && <Tag color="geekblue">{playgroundJob.workflowKey}</Tag>}
+                  {playgroundJob.executionId && (
+                    <a
+                      href={`/admin/settings/workflow/executions/${encodeURIComponent(playgroundJob.executionId)}`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <Tag color="purple">{`${t('Workflow Execution')} #${playgroundJob.executionId}`}</Tag>
+                    </a>
                   )}
                 </Space>
 

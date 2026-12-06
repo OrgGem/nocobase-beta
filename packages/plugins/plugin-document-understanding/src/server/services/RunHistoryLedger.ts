@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Database } from '@nocobase/database';
-import { DU_BUSINESS_CATALOG, type DuOperationState, type ProblemDetails } from '../contracts/du-contracts';
-import type { EngineMode, JobRunSource, JobState, JobStatus, JobTimelineEvent } from '../types';
+import {
+  DU_BUSINESS_CATALOG,
+  resolveDuWorkflowType,
+  type DuOperationState,
+  type DuWorkflowType,
+  type ProblemDetails,
+} from '../contracts/du-contracts';
+import type { EngineMode, JobRunSource, JobState, JobStatus, JobTimelineEvent, PipelineDef } from '../types';
 import type { ArtifactRecord } from './ArtifactStorageService';
 import type { OperationRecord } from './OperationOrchestrator';
 import type { DuPrincipal } from './DuAccessService';
@@ -23,11 +29,32 @@ function toPlain<T>(row: unknown): T {
   return row as T;
 }
 
-function mapOperationStateToJobStatus(state: DuOperationState): JobStatus {
+function resolveEffectiveVariant(action?: string | null, variant?: string | null): string | null {
+  if (variant && variant.trim()) return variant.trim();
+  switch (action) {
+    case 'ingest':
+      return 'parse';
+    case 'extract':
+      return 'invoice';
+    case 'analyze':
+      return 'classify';
+    case 'transform':
+      return 'convert';
+    case 'generate':
+      return 'summary';
+    case 'compare':
+      return 'diff';
+    default:
+      return null;
+  }
+}
+
+function mapOperationStateToJobStatus(state: DuOperationState, executionId?: string | null): JobStatus {
   switch (state) {
+    case 'QUEUED':
+      return executionId ? 'running' : 'queued';
     case 'PENDING_INGESTION':
     case 'ACCEPTED':
-    case 'QUEUED':
       return 'pending';
     case 'RUNNING':
     case 'WAITING_CHILDREN':
@@ -59,30 +86,63 @@ export class RunHistoryLedger {
     this.logger = logger;
   }
 
-  async resolveCatalogPipelineId(
+  async resolveConfiguredPipeline(
     businessId?: string | null,
     action?: string | null,
     variant?: string | null,
-  ): Promise<number | null> {
+  ): Promise<PipelineDef | null> {
     if (!businessId || !action) return null;
     try {
+      const effectiveVariant = resolveEffectiveVariant(action, variant);
       const profile =
         DU_BUSINESS_CATALOG.find(
           (p) =>
             p.businessId === businessId &&
             p.action === action &&
-            (!p.discriminatorValue || !variant || p.discriminatorValue === variant),
+            (!p.discriminatorValue || p.discriminatorValue === effectiveVariant),
         ) || DU_BUSINESS_CATALOG.find((p) => p.businessId === businessId && p.action === action);
-      if (!profile) return null;
-      const row = await this.db.getRepository(PIPELINES_COLLECTION).findOne({
-        filter: { name: profile.pipelineName },
-      });
-      if (!row) return null;
-      const plain = toPlain<{ id?: number }>(row);
-      return typeof plain.id === 'number' ? plain.id : null;
+
+      const repo = this.db.getRepository(PIPELINES_COLLECTION);
+      if (profile) {
+        const byName = await repo.findOne({
+          filter: { name: profile.pipelineName },
+          appends: ['steps', 'steps.endpoint'],
+        });
+        if (byName) {
+          const plain = toPlain<PipelineDef>(byName);
+          plain.steps = [...(plain.steps || [])].sort((a, b) => a.stepOrder - b.stepOrder);
+          return plain;
+        }
+      }
+
+      const allRows = await repo.find({ appends: ['steps', 'steps.endpoint'] });
+      for (const row of allRows) {
+        const plain = toPlain<PipelineDef>(row);
+        const sortedSteps = [...(plain.steps || [])].sort((a, b) => a.stepOrder - b.stepOrder);
+        const firstEp = sortedSteps[0]?.endpoint;
+        if (
+          firstEp &&
+          firstEp.businessId === businessId &&
+          firstEp.actionName === action &&
+          (!firstEp.discriminatorValue || !effectiveVariant || firstEp.discriminatorValue === effectiveVariant)
+        ) {
+          plain.steps = sortedSteps;
+          return plain;
+        }
+      }
+      return null;
     } catch {
       return null;
     }
+  }
+
+  async resolveCatalogPipelineId(
+    businessId?: string | null,
+    action?: string | null,
+    variant?: string | null,
+  ): Promise<number | null> {
+    const pipeline = await this.resolveConfiguredPipeline(businessId, action, variant);
+    return typeof pipeline?.id === 'number' ? pipeline.id : null;
   }
 
   async appendTimelineByJobId(
@@ -136,13 +196,18 @@ export class RunHistoryLedger {
     ingressPath?: string;
     parentJobId?: number;
     stepLabel?: string;
+    pipelineId?: number | null;
     businessId: string;
     action: string;
     variant?: string | null;
     engineMode?: EngineMode;
     correlationId: string;
+    workflowType?: DuWorkflowType | null;
     workflowKey?: string;
     workflowRevisionId?: string;
+    queuedForSlot?: boolean;
+    activeCount?: number;
+    maxConcurrency?: number;
     input: Record<string, unknown>;
     artifacts: ArtifactRecord[];
   }): Promise<number | null> {
@@ -163,6 +228,7 @@ export class RunHistoryLedger {
               action: params.action,
               variant: params.variant ?? undefined,
               artifactCount: params.artifacts.length,
+              workflowKey: params.workflowKey,
               workflowRevisionId: params.workflowRevisionId,
             },
           },
@@ -170,7 +236,11 @@ export class RunHistoryLedger {
         return params.parentJobId;
       }
 
-      const pipelineId = await this.resolveCatalogPipelineId(params.businessId, params.action, params.variant);
+      const pipelineId =
+        params.pipelineId !== undefined
+          ? params.pipelineId
+          : await this.resolveCatalogPipelineId(params.businessId, params.action, params.variant);
+      const effectiveWorkflowType = params.workflowType ?? resolveDuWorkflowType(params.businessId, params.action);
       const timeline: JobTimelineEvent[] = [
         {
           at: nowIso,
@@ -182,6 +252,7 @@ export class RunHistoryLedger {
           meta: {
             source: params.source,
             path: params.ingressPath,
+            pipelineId: pipelineId ?? undefined,
             tenantId: params.principal.tenantId,
             roleName: params.principal.roleName,
             authType: params.principal.kind,
@@ -197,11 +268,17 @@ export class RunHistoryLedger {
         timeline.push({
           at: nowIso,
           stage: 'workflow_queue',
-          status: 'info',
-          message: `Enqueued on NocoBase Workflow Queue (${params.workflowKey} #${params.workflowRevisionId})`,
+          status: params.queuedForSlot ? 'warning' : 'info',
+          message: params.queuedForSlot
+            ? `Queued waiting for "${effectiveWorkflowType}" concurrency slot (${params.activeCount ?? 0}/${
+                params.maxConcurrency ?? 1
+              } active) -> ${params.workflowKey}`
+            : `Enqueued on NocoBase Workflow Queue (${params.workflowKey} #${params.workflowRevisionId})`,
           meta: {
+            workflowType: effectiveWorkflowType,
             workflowKey: params.workflowKey,
             workflowRevisionId: params.workflowRevisionId,
+            queuedForSlot: Boolean(params.queuedForSlot),
           },
         });
       }
@@ -236,19 +313,20 @@ export class RunHistoryLedger {
           action: params.action,
           variant: params.variant ?? null,
           engineMode: params.engineMode || 'builtin',
-          status: 'pending',
+          status: params.queuedForSlot ? 'queued' : 'pending',
           input: params.input,
           currentStep: 1,
           stepResults: {},
           externalTaskIds: {},
           operationId: params.operationId,
+          workflowType: effectiveWorkflowType,
           workflowKey: params.workflowKey ?? null,
           workflowRevisionId: params.workflowRevisionId ?? null,
           timeline,
           startedAt: new Date(),
           createdById: params.principal.userId ?? null,
           ownedBy: this.nodeId,
-          leaseExpiresAt: new Date(Date.now() + DEFAULT_JOB_LEASE_MS),
+          leaseExpiresAt: params.queuedForSlot ? null : new Date(Date.now() + DEFAULT_JOB_LEASE_MS),
         },
       });
       const plain = toPlain<{ id: number }>(created);
@@ -461,8 +539,12 @@ export class RunHistoryLedger {
           });
         }
 
-        const pipelineId = await this.resolveCatalogPipelineId(op.businessId, op.action, op.variant);
-        const status = mapOperationStateToJobStatus(op.state);
+        const pipelineId =
+          typeof op.pipelineId === 'number'
+            ? op.pipelineId
+            : await this.resolveCatalogPipelineId(op.businessId, op.action, op.variant);
+        const status = mapOperationStateToJobStatus(op.state, op.executionId);
+        const workflowType = op.workflowType ?? resolveDuWorkflowType(op.businessId, op.action);
         const rawSource = op.submission?._source;
         const source: JobRunSource =
           rawSource === 'public_api' ||
@@ -505,6 +587,7 @@ export class RunHistoryLedger {
             timeline,
             externalTaskIds: op.externalOperationId ? { '1': op.externalOperationId } : {},
             operationId: op.operationId,
+            workflowType,
             workflowKey: op.workflowKey ?? null,
             workflowRevisionId: op.workflowRevisionId ?? null,
             executionId: op.executionId ?? null,

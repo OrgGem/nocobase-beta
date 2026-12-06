@@ -246,4 +246,127 @@ describe('ServiceConfigTab Vision / OCR model selection', () => {
     });
     expect(await screen.findByText('Operation Queue: #103')).toBeTruthy();
   });
+
+  it('renders per-type workflow limits and submits updated maxConcurrency and maxWorkflows', async () => {
+    mockRequest.mockImplementation(async (req: { url: string; method?: string }) => {
+      if (req.url === 'docUnderstanding:getConfig') {
+        return {
+          data: {
+            data: {
+              baseUrl: 'http://localhost:8000',
+              authType: 'none',
+              engineMode: 'builtin',
+              workflowTypeLimits: {
+                extract: { maxConcurrency: 2, maxWorkflows: 4 },
+              },
+            },
+          },
+        };
+      }
+      return { data: { data: {} } };
+    });
+
+    render(<ServiceConfigTab />);
+
+    const extractConcurrency = (await screen.findByLabelText('Max Concurrency (extract)')) as HTMLInputElement;
+    const extractMaxWfs = screen.getByLabelText('Max Workflows (extract)') as HTMLInputElement;
+    expect(extractConcurrency.value).toBe('2');
+    expect(extractMaxWfs.value).toBe('4');
+
+    fireEvent.change(extractConcurrency, { target: { value: '6' } });
+    fireEvent.blur(extractConcurrency);
+    fireEvent.click(screen.getByRole('button', { name: /Save Configuration/ }));
+
+    await waitFor(() => {
+      expect(mockRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          url: 'docUnderstanding:updateConfig',
+          method: 'POST',
+          data: expect.objectContaining({
+            workflowTypeLimits: expect.objectContaining({
+              extract: { maxConcurrency: 6, maxWorkflows: 4 },
+            }),
+          }),
+        }),
+      );
+    });
+  });
+
+  it('configures LLM document delivery mode (split_pages vs full_file) and external OCR endpoint delegation', async () => {
+    mockRequest.mockImplementation(async (req: { url: string; method?: string }) => {
+      if (req.url === 'docUnderstanding:getConfig') {
+        return {
+          data: {
+            data: {
+              baseUrl: 'http://localhost:8000',
+              authType: 'none',
+              engineMode: 'builtin',
+              llmDocumentDeliveryMode: 'split_pages',
+              llmPagesPerBatch: 4,
+              ocrEndpointId: null,
+              registeredOcrProvider: 'plugin-ocr-custom',
+            },
+          },
+        };
+      }
+      if (req.url === 'docUnderstanding:listEndpoints') {
+        return {
+          data: {
+            data: [
+              {
+                id: 77,
+                name: 'custom-tesseract-service',
+                method: 'POST',
+                subpath: '/api/ocr:recognize',
+                protocolMode: 'legacy_rest',
+                enabled: true,
+              },
+              {
+                id: 1,
+                name: 'du-core-ingest',
+                method: 'POST',
+                subpath: '/api/du/v1/businesses/document-core/actions/ingest',
+                protocolMode: 'builtin_du',
+                enabled: true,
+              },
+            ],
+          },
+        };
+      }
+      return { data: { data: {} } };
+    });
+
+    render(<ServiceConfigTab />);
+
+    // Displays registered OCR plugin badge and split-pages batch input
+    expect(await screen.findByText('Registered OCR Plugin: plugin-ocr-custom')).toBeTruthy();
+    const batchInput = screen.getByLabelText('Pages per Batch (Split Mode)') as HTMLInputElement;
+    expect(batchInput.value).toBe('4');
+
+    // Select external OCR endpoint
+    const ocrEndpointSelect = screen.getByRole('combobox', { name: 'External OCR Endpoint (Optional)' });
+    fireEvent.mouseDown(ocrEndpointSelect);
+    fireEvent.click(await findSelectOption('custom-tesseract-service (POST /api/ocr:recognize)'));
+
+    // Switch to full_file delivery mode -> Pages per Batch input hides cleanly
+    const fullFileRadio = screen.getByLabelText('Forward whole file directly to LLM provider');
+    fireEvent.click(fullFileRadio);
+    await waitFor(() => {
+      expect(screen.queryByLabelText('Pages per Batch (Split Mode)')).toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Save Configuration/ }));
+    await waitFor(() => {
+      expect(mockRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          url: 'docUnderstanding:updateConfig',
+          method: 'POST',
+          data: expect.objectContaining({
+            llmDocumentDeliveryMode: 'full_file',
+            ocrEndpointId: 77,
+          }),
+        }),
+      );
+    });
+  });
 });

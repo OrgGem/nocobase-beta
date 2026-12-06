@@ -685,12 +685,312 @@ describe('Document Understanding du-rework Public Gateway & Built-in Business En
       expect(wfJob).toBeTruthy();
       expect(wfJob?.status).toBe('completed');
     } finally {
+      aiMgr.getLLMService.mockResolvedValue({
+        model: 'gpt-4o-mini',
+        provider: {
+          invoke: (...args: unknown[]) => mockLlmInvoke(...args),
+        },
+      });
       await plugin.service.updateConfig({
         maxFileSizeBytes: 10485760,
         llmService: null,
         llmModel: null,
         visionLlmService: null,
         visionLlmModel: null,
+      });
+    }
+  });
+
+  it('rejects empty/blank documents with 422 INVALID_SCHEMA and rasterizes scanned PDFs via Vision OCR', async () => {
+    const keyRes = await issueNativeKey({
+      values: { name: 'Scanned PDF Key', tenantId: 'tenant-pdf' },
+    });
+    const apiKey = keyRes.body.data.token;
+
+    const uploadViaGateway = async (fileName: string, mimeType: string, buf: Buffer): Promise<string> => {
+      const initRes = await anonAgent
+        .post('/api/du/v1/uploads')
+        .set('Authorization', `Bearer ${apiKey}`)
+        .send({ fileName, mimeType, sizeBytes: buf.length });
+      expect(initRes.status).toBe(201);
+      const artifactId = initRes.body.artifactId as string;
+      const putRes = await anonAgent
+        .put(`/api/du/v1/uploads/${artifactId}/content`)
+        .set('Authorization', `Bearer ${apiKey}`)
+        .set('Content-Type', 'application/octet-stream')
+        .send(buf);
+      expect(putRes.status).toBe(201);
+      return artifactId;
+    };
+
+    // 1. Whitespace-only text document must fail with 422 INVALID_SCHEMA instead of sending "### File: ..." to LLM
+    const blankArtId = await uploadViaGateway('blank.txt', 'text/plain', Buffer.from('   \n\t  '));
+
+    const blankSub = await anonAgent
+      .post('/api/du/v1/businesses/document-core/actions/extract?sync=true')
+      .set('Authorization', `Bearer ${apiKey}`)
+      .send({
+        input: { type: 'invoice' },
+        artifacts: [{ artifactId: blankArtId }],
+      });
+    expect([200, 202]).toContain(blankSub.status);
+
+    const blankOp = await anonAgent
+      .get(`/api/du/v1/operations/${blankSub.body.operationId}?wait=5`)
+      .set('Authorization', `Bearer ${apiKey}`);
+    expect(blankOp.body.state).toBe('FAILED');
+    expect(blankOp.body.error?.status).toBe(422);
+    expect(mockLlmInvoke).not.toHaveBeenCalled();
+
+    // 2. Scanned PDF (vector graphics only, zero text layer) triggers PDF page rasterization + Vision LLM OCR
+    const buildMinimalScannedPdf = (): Buffer => {
+      const objs = [
+        '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+        '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+        '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R >>\nendobj\n',
+        '4 0 obj\n<< /Length 29 >>\nstream\n0.85 g 20 20 260 160 re f\nendstream\nendobj\n',
+      ];
+      let pdf = '%PDF-1.4\n';
+      const offsets: number[] = [];
+      for (const obj of objs) {
+        offsets.push(Buffer.byteLength(pdf, 'ascii'));
+        pdf += obj;
+      }
+      const xrefOffset = Buffer.byteLength(pdf, 'ascii');
+      pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+      for (const off of offsets) {
+        pdf += `${String(off).padStart(10, '0')} 00000 n \n`;
+      }
+      pdf += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+      return Buffer.from(pdf, 'ascii');
+    };
+    const scannedPdfBytes = buildMinimalScannedPdf();
+
+    let visionPromptParts: unknown = null;
+    let callIdx = 0;
+    mockLlmInvoke.mockImplementation(async (payload: { messages?: Array<{ role: string; content: unknown }> }) => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        visionPromptParts = payload?.messages?.find((m) => m.role === 'user')?.content;
+        return {
+          content: 'INVOICE #SCAN-7788\nTotal: $950.00',
+          usage_metadata: { input_tokens: 120, output_tokens: 20 },
+        };
+      }
+      return {
+        content: JSON.stringify({ invoiceNumber: 'SCAN-7788', totalAmount: 950 }),
+        usage_metadata: { input_tokens: 60, output_tokens: 18 },
+      };
+    });
+
+    const scannedArtId = await uploadViaGateway('scanned-invoice.pdf', 'application/pdf', scannedPdfBytes);
+
+    const scanSub = await anonAgent
+      .post('/api/du/v1/businesses/document-core/actions/extract?sync=true')
+      .set('Authorization', `Bearer ${apiKey}`)
+      .send({
+        input: { type: 'invoice' },
+        artifacts: [{ artifactId: scannedArtId }],
+      });
+    expect([200, 202]).toContain(scanSub.status);
+
+    const scanOp = await anonAgent
+      .get(`/api/du/v1/operations/${scanSub.body.operationId}?wait=10`)
+      .set('Authorization', `Bearer ${apiKey}`);
+    expect(scanOp.body.state).toBe('SUCCEEDED');
+    expect(Array.isArray(visionPromptParts)).toBe(true);
+    expect((visionPromptParts as Array<Record<string, unknown>>).some((part) => part.type === 'image_url')).toBe(true);
+
+    const scanResult = await anonAgent
+      .get(`/api/du/v1/operations/${scanSub.body.operationId}/result`)
+      .set('Authorization', `Bearer ${apiKey}`);
+    expect(scanResult.status).toBe(200);
+    expect(mockLlmInvoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('supports full_file vs split_pages LLM delivery modes and external OCR custom plugin delegation without Tesseract', async () => {
+    const keyRes = await issueNativeKey({
+      values: { name: 'Delivery Mode & External OCR Key', tenantId: 'tenant-delivery' },
+    });
+    const apiKey = keyRes.body.data.token;
+
+    const uploadViaGateway = async (fileName: string, mimeType: string, buf: Buffer): Promise<string> => {
+      const initRes = await anonAgent
+        .post('/api/du/v1/uploads')
+        .set('Authorization', `Bearer ${apiKey}`)
+        .send({ fileName, mimeType, sizeBytes: buf.length });
+      expect(initRes.status).toBe(201);
+      const artifactId = initRes.body.artifactId as string;
+      const putRes = await anonAgent
+        .put(`/api/du/v1/uploads/${artifactId}/content`)
+        .set('Authorization', `Bearer ${apiKey}`)
+        .set('Content-Type', 'application/octet-stream')
+        .send(buf);
+      expect(putRes.status).toBe(201);
+      return artifactId;
+    };
+
+    const buildMultiPageScannedPdf = (pageCount: number): Buffer => {
+      const kids = Array.from({ length: pageCount }, (_v, idx) => `${3 + idx * 2} 0 R`).join(' ');
+      const objs = [
+        '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+        `2 0 obj\n<< /Type /Pages /Kids [${kids}] /Count ${pageCount} >>\nendobj\n`,
+      ];
+      for (let i = 0; i < pageCount; i += 1) {
+        const pageObj = 3 + i * 2;
+        const streamObj = pageObj + 1;
+        objs.push(
+          `${pageObj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents ${streamObj} 0 R >>\nendobj\n`,
+        );
+        objs.push(`${streamObj} 0 obj\n<< /Length 29 >>\nstream\n0.85 g 20 20 260 160 re f\nendstream\nendobj\n`);
+      }
+      let pdf = '%PDF-1.4\n';
+      const offsets: number[] = [];
+      for (const obj of objs) {
+        offsets.push(Buffer.byteLength(pdf, 'ascii'));
+        pdf += obj;
+      }
+      const xrefOffset = Buffer.byteLength(pdf, 'ascii');
+      pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+      for (const off of offsets) {
+        pdf += `${String(off).padStart(10, '0')} 00000 n \n`;
+      }
+      pdf += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+      return Buffer.from(pdf, 'ascii');
+    };
+
+    const plugin = app.pm.get('plugin-document-understanding') as PluginDocumentUnderstandingServer;
+    const twoPagePdfBytes = buildMultiPageScannedPdf(2);
+    const pdfArtId = await uploadViaGateway('two-page-scan.pdf', 'application/pdf', twoPagePdfBytes);
+
+    try {
+      // 1. full_file mode sends the entire raw PDF directly to the LLM provider in 1 call (no local page splitting)
+      await plugin.service.updateConfig({
+        llmDocumentDeliveryMode: 'full_file',
+        llmPagesPerBatch: 5,
+      });
+
+      let fullFileUserContent: unknown = null;
+      mockLlmInvoke.mockReset();
+      mockLlmInvoke.mockImplementation(async (payload: { messages?: Array<{ role: string; content: unknown }> }) => {
+        fullFileUserContent = payload?.messages?.find((m) => m.role === 'user')?.content;
+        return {
+          content: JSON.stringify({ invoiceNumber: 'FULL-FILE-001', total: 1200, currency: 'USD' }),
+          usage_metadata: { input_tokens: 200, output_tokens: 25 },
+        };
+      });
+
+      const fullFileSub = await anonAgent
+        .post('/api/du/v1/businesses/document-core/actions/extract?sync=true')
+        .set('Authorization', `Bearer ${apiKey}`)
+        .send({
+          input: { type: 'invoice' },
+          artifacts: [{ artifactId: pdfArtId }],
+        });
+      expect([200, 202]).toContain(fullFileSub.status);
+
+      const fullFileOp = await anonAgent
+        .get(`/api/du/v1/operations/${fullFileSub.body.operationId}?wait=10`)
+        .set('Authorization', `Bearer ${apiKey}`);
+      expect(fullFileOp.body.state).toBe('SUCCEEDED');
+      expect(mockLlmInvoke).toHaveBeenCalledTimes(1);
+      expect(Array.isArray(fullFileUserContent)).toBe(true);
+      const filePart = (fullFileUserContent as Array<Record<string, unknown>>).find((p) => p.type === 'file');
+      expect(filePart).toBeTruthy();
+      expect((filePart?.file as Record<string, unknown>)?.filename).toBe('two-page-scan.pdf');
+      expect(String((filePart?.file as Record<string, unknown>)?.file_data)).toContain('data:application/pdf;base64,');
+
+      // 2. split_pages mode with llmPagesPerBatch = 1 splits a 2-page PDF into 2 Vision OCR batches + 1 extraction call
+      await plugin.service.updateConfig({
+        llmDocumentDeliveryMode: 'split_pages',
+        llmPagesPerBatch: 1,
+      });
+
+      mockLlmInvoke.mockReset();
+      let splitCallCount = 0;
+      mockLlmInvoke.mockImplementation(async () => {
+        splitCallCount += 1;
+        if (splitCallCount <= 2) {
+          return {
+            content: `Scanned Page ${splitCallCount} Content`,
+            usage_metadata: { input_tokens: 90, output_tokens: 15 },
+          };
+        }
+        return {
+          content: JSON.stringify({ invoiceNumber: 'SPLIT-BATCH-002', total: 2400 }),
+          usage_metadata: { input_tokens: 80, output_tokens: 20 },
+        };
+      });
+
+      const splitSub = await anonAgent
+        .post('/api/du/v1/businesses/document-core/actions/extract?sync=true')
+        .set('Authorization', `Bearer ${apiKey}`)
+        .send({
+          input: { type: 'invoice' },
+          artifacts: [{ artifactId: pdfArtId }],
+        });
+      expect([200, 202]).toContain(splitSub.status);
+
+      const splitOp = await anonAgent
+        .get(`/api/du/v1/operations/${splitSub.body.operationId}?wait=10`)
+        .set('Authorization', `Bearer ${apiKey}`);
+      expect(splitOp.body.state).toBe('SUCCEEDED');
+      expect(mockLlmInvoke).toHaveBeenCalledTimes(3);
+
+      // 3. External OCR custom plugin hook (registerOcrProvider) handles OCR cleanly without calling Vision LLM
+      const externalOcrSpy = vi
+        .fn()
+        .mockImplementation(async (req: { fileName: string; renderedPages?: unknown[] }) => ({
+          pages: [
+            { pageNumber: 1, text: `External OCR Header for ${req.fileName}` },
+            { pageNumber: 2, text: 'Invoice #EXT-OCR-999 Total: 5000 USD' },
+          ],
+          providerName: 'plugin-external-ocr-test',
+        }));
+      plugin.service.registerOcrProvider({
+        name: 'plugin-external-ocr-test',
+        extractText: externalOcrSpy,
+      });
+
+      const health = await plugin.service.getGatewayHealth();
+      expect(health.ocrExtension).toEqual({
+        providerRegistered: true,
+        providerName: 'plugin-external-ocr-test',
+        ocrEndpointId: null,
+      });
+
+      mockLlmInvoke.mockReset();
+      let reasoningPromptSeen = '';
+      mockLlmInvoke.mockImplementation(async (payload: { messages?: Array<{ role: string; content: unknown }> }) => {
+        reasoningPromptSeen = String(payload?.messages?.find((m) => m.role === 'user')?.content || '');
+        return {
+          content: JSON.stringify({ invoiceNumber: 'EXT-OCR-999', total: 5000, currency: 'USD' }),
+          usage_metadata: { input_tokens: 70, output_tokens: 20 },
+        };
+      });
+
+      const extOcrSub = await anonAgent
+        .post('/api/du/v1/businesses/document-core/actions/extract?sync=true')
+        .set('Authorization', `Bearer ${apiKey}`)
+        .send({
+          input: { type: 'invoice' },
+          artifacts: [{ artifactId: pdfArtId }],
+        });
+      expect([200, 202]).toContain(extOcrSub.status);
+
+      const extOcrOp = await anonAgent
+        .get(`/api/du/v1/operations/${extOcrSub.body.operationId}?wait=10`)
+        .set('Authorization', `Bearer ${apiKey}`);
+      expect(extOcrOp.body.state).toBe('SUCCEEDED');
+      expect(externalOcrSpy).toHaveBeenCalledTimes(1);
+      expect(mockLlmInvoke).toHaveBeenCalledTimes(1);
+      expect(reasoningPromptSeen).toContain('EXT-OCR-999');
+    } finally {
+      plugin.service.registerOcrProvider(undefined);
+      await plugin.service.updateConfig({
+        llmDocumentDeliveryMode: 'split_pages',
+        llmPagesPerBatch: 5,
+        ocrEndpointId: null,
       });
     }
   });

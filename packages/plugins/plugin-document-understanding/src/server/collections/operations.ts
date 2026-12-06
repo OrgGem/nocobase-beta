@@ -39,6 +39,8 @@ export default {
     { type: 'json', name: 'warnings' },
     { type: 'json', name: 'errorProblem' },
     { type: 'string', name: 'externalOperationId', length: 128 },
+    { type: 'integer', name: 'pipelineId' },
+    { type: 'string', name: 'workflowType', length: 64 },
     { type: 'string', name: 'workflowKey', length: 100 },
     { type: 'string', name: 'workflowRevisionId', length: 64 },
     { type: 'string', name: 'executionId', length: 64 },

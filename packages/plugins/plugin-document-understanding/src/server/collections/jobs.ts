@@ -40,6 +40,7 @@ export default {
     { type: 'json', name: 'timeline' },
     { type: 'json', name: 'externalTaskIds' },
     { type: 'string', name: 'operationId', length: 64 },
+    { type: 'string', name: 'workflowType', length: 64 },
     { type: 'string', name: 'workflowKey', length: 100 },
     { type: 'string', name: 'workflowRevisionId', length: 64 },
     { type: 'string', name: 'executionId', length: 64 },

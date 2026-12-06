@@ -5,7 +5,12 @@ import { existsSync, realpathSync, readFileSync, statSync } from 'fs';
 import { basename, resolve, sep } from 'path';
 import type { Database } from '@nocobase/database';
 import mime from 'mime-types';
-import { TERMINAL_OPERATION_STATES } from '../contracts/du-contracts';
+import {
+  isDuWorkflowType,
+  resolveDuWorkflowType,
+  TERMINAL_OPERATION_STATES,
+  type DuWorkflowType,
+} from '../contracts/du-contracts';
 import { ExternalApiClient, FileInput } from './ExternalApiClient';
 import type { DuPrincipal } from './DuAccessService';
 import type { OperationOrchestrator } from './OperationOrchestrator';
@@ -244,6 +249,17 @@ export class PipelineExecutor {
     }
   }
 
+  inferPipelineWorkflowType(pipeline: PipelineDef): DuWorkflowType {
+    if (isDuWorkflowType(pipeline.workflowType)) {
+      return pipeline.workflowType;
+    }
+    const sortedSteps = [...(pipeline.steps || [])].sort((a, b) => a.stepOrder - b.stepOrder);
+    if (sortedSteps.length === 1 && sortedSteps[0]?.endpoint?.actionName) {
+      return resolveDuWorkflowType(sortedSteps[0].endpoint.businessId, sortedSteps[0].endpoint.actionName);
+    }
+    return 'custom-pipeline';
+  }
+
   async execute(
     pipelineId: number,
     input: Record<string, unknown>,
@@ -271,7 +287,7 @@ export class PipelineExecutor {
     if (!pipeline.enabled) throw new Error(`Pipeline ${pipelineId} is disabled`);
 
     const adapter = this.requireWorkflowAdapter();
-    const dispatch = await adapter.preparePipelineDispatch();
+    const workflowType = this.inferPipelineWorkflowType(pipeline);
 
     const resolvedFiles: FileInput[] = [];
     const tryAddFile = async (urlOrPath: string, fieldName = 'file') => {
@@ -294,7 +310,7 @@ export class PipelineExecutor {
       }
     }
 
-    const urlFields = ['file_url', 'file_urls', 'file', 'files'];
+    const urlFields = ['file_url', 'file_urls', 'document_url', 'file', 'files'];
     for (const key of urlFields) {
       const val = input[key];
       if (!val) continue;
@@ -371,48 +387,6 @@ export class PipelineExecutor {
     const startedAt = new Date();
     const nowIso = startedAt.toISOString();
 
-    const initialTimeline: JobTimelineEvent[] = [
-      {
-        at: nowIso,
-        stage: 'ingress',
-        status: 'info',
-        message: `Started pipeline "${pipeline.name}" via ${source}`,
-        meta: {
-          pipelineId,
-          source,
-          tenantId: principal.tenantId,
-          roleName: principal.roleName,
-          authType: principal.kind,
-          credentialFingerprint: principal.credentialFingerprint,
-          userId,
-          correlationId,
-        },
-      },
-      {
-        at: nowIso,
-        stage: 'workflow_queue',
-        status: 'info',
-        message: `Enqueued on NocoBase Workflow Queue (${dispatch.workflowKey} #${dispatch.workflowRevisionId})`,
-        meta: { workflowKey: dispatch.workflowKey, workflowRevisionId: dispatch.workflowRevisionId },
-      },
-    ];
-
-    if (resolvedFiles.length > 0) {
-      initialTimeline.push({
-        at: nowIso,
-        stage: 'input_artifacts',
-        status: 'info',
-        message: `Prepared ${resolvedFiles.length} input file(s) for pipeline`,
-        meta: {
-          files: resolvedFiles.map((f) => ({
-            fileName: f.filename,
-            mimeType: f.mimeType,
-            sizeBytes: f.buffer?.length ?? 0,
-          })),
-        },
-      });
-    }
-
     // Store private pipeline input snapshot BEFORE creating the trigger row so `executions.context.data` stays minimal.
     await this.db.getRepository(CHECKPOINTS_COLLECTION).create({
       values: {
@@ -429,34 +403,106 @@ export class PipelineExecutor {
       },
     });
 
-    const jobRow = await jobsRepo.create({
-      values: {
-        pipelineId,
-        source,
-        tenantId: principal.tenantId,
-        roleName: principal.roleName,
-        authType: principal.kind,
-        credentialFingerprint: principal.credentialFingerprint ?? null,
-        correlationId,
-        workflowKey: dispatch.workflowKey,
-        workflowRevisionId: dispatch.workflowRevisionId,
-        status: 'pending',
-        input: {
-          inputKeys: Object.keys(input),
-          fileCount: resolvedFiles.length,
-        },
-        currentStep: 1,
-        stepResults: {},
-        externalTaskIds: {},
-        timeline: initialTimeline,
-        startedAt,
-        createdById: userId,
-        ownedBy: this.nodeId,
-        leaseExpiresAt: new Date(Date.now() + DEFAULT_JOB_LEASE_MS),
-      },
-    });
+    const createJobUnderGate = async (): Promise<{ job: JobState; workflowRevisionId: string }> => {
+      const dispatch = await adapter.preparePipelineDispatch({
+        workflowType,
+        workflowKey: pipeline.workflowKey,
+      });
 
-    return toPlain<JobState>(jobRow);
+      const initialTimeline: JobTimelineEvent[] = [
+        {
+          at: nowIso,
+          stage: 'ingress',
+          status: 'info',
+          message: `Started pipeline "${pipeline.name}" via ${source}`,
+          meta: {
+            pipelineId,
+            source,
+            tenantId: principal.tenantId,
+            roleName: principal.roleName,
+            authType: principal.kind,
+            credentialFingerprint: principal.credentialFingerprint,
+            userId,
+            correlationId,
+          },
+        },
+        {
+          at: nowIso,
+          stage: 'workflow_queue',
+          status: dispatch.queuedForSlot ? 'warning' : 'info',
+          message: dispatch.queuedForSlot
+            ? `Queued waiting for "${dispatch.workflowType}" concurrency slot (${dispatch.activeCount ?? 0}/${
+                dispatch.maxConcurrency ?? 1
+              } active) -> ${dispatch.workflowKey}`
+            : `Enqueued on NocoBase Workflow Queue (${dispatch.workflowKey} #${dispatch.workflowRevisionId})`,
+          meta: {
+            workflowType: dispatch.workflowType,
+            workflowKey: dispatch.workflowKey,
+            workflowRevisionId: dispatch.workflowRevisionId,
+            queuedForSlot: Boolean(dispatch.queuedForSlot),
+          },
+        },
+      ];
+
+      if (resolvedFiles.length > 0) {
+        initialTimeline.push({
+          at: nowIso,
+          stage: 'input_artifacts',
+          status: 'info',
+          message: `Prepared ${resolvedFiles.length} input file(s) for pipeline`,
+          meta: {
+            files: resolvedFiles.map((f) => ({
+              fileName: f.filename,
+              mimeType: f.mimeType,
+              sizeBytes: f.buffer?.length ?? 0,
+            })),
+          },
+        });
+      }
+
+      const jobRow = await jobsRepo.create({
+        values: {
+          pipelineId,
+          source,
+          tenantId: principal.tenantId,
+          roleName: principal.roleName,
+          authType: principal.kind,
+          credentialFingerprint: principal.credentialFingerprint ?? null,
+          correlationId,
+          workflowType: dispatch.workflowType,
+          workflowKey: dispatch.workflowKey,
+          workflowRevisionId: dispatch.workflowRevisionId,
+          status: dispatch.queuedForSlot ? 'queued' : 'pending',
+          input: {
+            inputKeys: Object.keys(input),
+            fileCount: resolvedFiles.length,
+          },
+          currentStep: 1,
+          stepResults: {},
+          externalTaskIds: {},
+          timeline: initialTimeline,
+          startedAt,
+          createdById: userId,
+          ownedBy: this.nodeId,
+          leaseExpiresAt: dispatch.queuedForSlot ? null : new Date(Date.now() + DEFAULT_JOB_LEASE_MS),
+        },
+      });
+
+      return { job: toPlain<JobState>(jobRow), workflowRevisionId: dispatch.workflowRevisionId };
+    };
+
+    const { job, workflowRevisionId } = adapter.runWithAdmissionLock
+      ? await adapter.runWithAdmissionLock(workflowType, createJobUnderGate)
+      : await createJobUnderGate();
+
+    if (job.status === 'pending' && adapter.dispatchPipelineExecution) {
+      await adapter.dispatchPipelineExecution({
+        workflowRevisionId,
+        jobId: job.id,
+      });
+    }
+
+    return job;
   }
 
   /* ─── Domain Pipeline Methods Called by `plugin-workflow-document-understanding` ─── */
@@ -571,13 +617,52 @@ export class PipelineExecutor {
     };
   }
 
-  private isCanonicalEndpoint(endpoint: EndpointDef): boolean {
+  isCanonicalEndpoint(endpoint: EndpointDef): boolean {
     if (!this.orchestrator) return false;
     return (
-      endpoint.protocolMode === 'builtin_du' ||
-      endpoint.protocolMode === 'du_rework_v1' ||
-      Boolean(endpoint.businessId && endpoint.actionName)
+      endpoint.protocolMode !== 'legacy_rest' &&
+      (endpoint.protocolMode === 'builtin_du' ||
+        endpoint.protocolMode === 'du_rework_v1' ||
+        Boolean(endpoint.businessId && endpoint.actionName))
     );
+  }
+
+  async executeCustomRestStepDirect(params: {
+    step: PipelineStepDef;
+    mappedBody: Record<string, unknown>;
+    files: FileInput[];
+    signal?: AbortSignal;
+  }): Promise<unknown> {
+    const { step, mappedBody, files, signal } = params;
+    const fileFieldName = step.endpoint.fileFieldName || 'file';
+    const mappedFiles = files.map((f) => ({
+      ...f,
+      fieldName: fileFieldName,
+    }));
+
+    const result = await this.apiClient.call({
+      endpoint: step.endpoint,
+      body: mappedBody,
+      files: mappedFiles,
+      signal,
+    });
+
+    const isAsyncAccepted =
+      step.endpoint.executionMode === 'polling' ||
+      result.status === 202 ||
+      (isRecord(result.data) && result.data.done === false);
+
+    if (isAsyncAccepted) {
+      const taskId = extractTaskId(result.data, step.endpoint);
+      if (taskId) {
+        return this.pollCustomRestEndpoint(step.endpoint, taskId, signal);
+      }
+      if (step.endpoint.executionMode === 'polling') {
+        throw new Error('Polling taskId not found in response');
+      }
+    }
+
+    return result.data;
   }
 
   private async pollCustomRestEndpoint(endpoint: EndpointDef, taskId: string, signal?: AbortSignal): Promise<unknown> {
@@ -690,7 +775,15 @@ export class PipelineExecutor {
       }
       try {
         if (this.isCanonicalEndpoint(step.endpoint) && this.orchestrator) {
-          return await this.executeCanonicalStepDomain(job, step, outputAlias, mappedBody, context, params.signal);
+          return await this.executeCanonicalStepDomain(
+            job,
+            pipeline,
+            step,
+            outputAlias,
+            mappedBody,
+            context,
+            params.signal,
+          );
         }
 
         const fileFieldName = step.endpoint.fileFieldName || 'file';
@@ -790,6 +883,7 @@ export class PipelineExecutor {
 
   private async executeCanonicalStepDomain(
     job: JobState,
+    pipeline: PipelineDef,
     step: PipelineStepDef,
     outputAlias: string,
     mappedBody: Record<string, unknown>,
@@ -826,6 +920,7 @@ export class PipelineExecutor {
       source: job.source || 'pipeline',
       parentJobId: job.id,
       stepLabel: `Step ${step.stepOrder}: ${step.name}`,
+      preferredWorkflowKey: pipeline.workflowKey ?? undefined,
     });
 
     if (signal?.aborted) {
@@ -933,6 +1028,9 @@ export class PipelineExecutor {
       },
     });
 
+    await this.getWorkflowAdapter()
+      ?.onPipelineJobSettled?.({ jobId, workflowType: job.workflowType })
+      .catch(() => undefined);
     await this.onJobSettled?.(jobId).catch(() => undefined);
 
     return {
@@ -969,6 +1067,9 @@ export class PipelineExecutor {
       },
     });
 
+    await this.getWorkflowAdapter()
+      ?.onPipelineJobSettled?.({ jobId, workflowType: current.workflowType })
+      .catch(() => undefined);
     await this.onJobSettled?.(jobId).catch(() => undefined);
   }
 

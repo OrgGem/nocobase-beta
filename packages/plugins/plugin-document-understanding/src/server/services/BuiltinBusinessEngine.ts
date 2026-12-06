@@ -13,6 +13,7 @@ import type { DuPrincipal } from './DuAccessService';
 import type { Application } from '@nocobase/server';
 import {
   createProblem,
+  expandPageRanges,
   LC_RULESET_ID,
   LC_RULESET_VERSION,
   parsePageRangeString,
@@ -24,7 +25,14 @@ import {
   type UsageMetrics,
   type WaitState,
 } from '../contracts/du-contracts';
-import type { ServiceConfig } from '../types';
+import type {
+  ExternalOcrProvider,
+  ExternalOcrRenderedPage,
+  ExternalOcrRequest,
+  ExternalOcrResult,
+  LlmDocumentDeliveryMode,
+  ServiceConfig,
+} from '../types';
 import {
   ArtifactStorageService,
   DuHttpError,
@@ -107,6 +115,15 @@ export type EngineExecutionOutcome =
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function combineSubstantiveDocumentText(inlineText: string, docs: readonly ParsedDocument[]): string {
+  const nonEmptyDocs = docs
+    .map((d) => ({ fileName: d.fileName, content: (d.markdown || d.text || '').trim() }))
+    .filter((d) => d.content.length > 0);
+  return [inlineText.trim(), ...nonEmptyDocs.map((d) => `### File: ${d.fileName}\n${d.content}`)]
+    .filter(Boolean)
+    .join('\n\n');
 }
 
 function extractMessageText(content: unknown): string {
@@ -325,9 +342,24 @@ class UsageAccumulator {
   }
 }
 
+export interface OcrExtensionHooks {
+  getOcrProvider?: () => ExternalOcrProvider | undefined;
+  invokeOcrEndpoint?: (endpointId: number, request: ExternalOcrRequest) => Promise<ExternalOcrResult>;
+}
+
+function estimateUserContentChars(userContent: string | Array<Record<string, unknown>>): number {
+  if (typeof userContent === 'string') return userContent.length;
+  return userContent.reduce((sum, part) => {
+    if (typeof part.text === 'string') return sum + part.text.length;
+    if (part.type === 'file' || part.type === 'image_url') return sum + 4000;
+    return sum + 200;
+  }, 0);
+}
+
 export class BuiltinBusinessEngine {
   private readonly app: Application;
   private readonly artifactStorage: ArtifactStorageService;
+  private readonly ocrHooks?: OcrExtensionHooks;
   private readonly runSchemaPipeline?: (
     pipelineRef: { pipelineId?: number; pipelineName?: string },
     input: Record<string, unknown>,
@@ -344,10 +376,194 @@ export class BuiltinBusinessEngine {
       userId?: number,
       principal?: DuPrincipal,
     ) => Promise<Record<string, unknown>>,
+    ocrHooks?: OcrExtensionHooks,
   ) {
     this.app = app;
     this.artifactStorage = artifactStorage;
     this.runSchemaPipeline = runSchemaPipeline;
+    this.ocrHooks = ocrHooks;
+  }
+
+  private resolveDeliveryMode(ctx: EngineExecutionContext): LlmDocumentDeliveryMode {
+    const override = ctx.input.documentDeliveryMode;
+    if (override === 'full_file' || override === 'split_pages') {
+      return override;
+    }
+    return ctx.config.llmDocumentDeliveryMode === 'full_file' ? 'full_file' : 'split_pages';
+  }
+
+  private resolvePagesPerBatch(ctx: EngineExecutionContext): number {
+    const raw = ctx.input.pagesPerBatch ?? ctx.config.llmPagesPerBatch ?? 5;
+    return Math.min(50, Math.max(1, Math.trunc(Number(raw) || 5)));
+  }
+
+  private buildArtifactContentBlock(artifact: ArtifactRecord, buffer?: Buffer): Record<string, unknown> {
+    const raw = buffer ?? this.artifactStorage.readArtifactBuffer(artifact);
+    const mimeType = artifact.mimeType || 'application/octet-stream';
+    if (mimeType.startsWith('image/')) {
+      return {
+        type: 'image_url',
+        image_url: { url: `data:${mimeType};base64,${raw.toString('base64')}` },
+      };
+    }
+    return {
+      type: 'file',
+      file: {
+        filename: artifact.fileName,
+        file_data: `data:${mimeType};base64,${raw.toString('base64')}`,
+      },
+    };
+  }
+
+  private prepareFullFileLlmBlocks(
+    ctx: EngineExecutionContext,
+    artifactsToInclude: readonly ArtifactRecord[],
+    inlineText = '',
+  ): {
+    blocks: Array<Record<string, unknown>>;
+    outcomes: CoverageOutcome[];
+    hasSubstantiveInput: boolean;
+  } {
+    const pagesInput = typeof ctx.input.pages === 'string' ? ctx.input.pages : undefined;
+    const attachmentBlocks: Array<Record<string, unknown>> = [];
+    const outcomes: CoverageOutcome[] = [];
+    const manifestNotes: string[] = [];
+    let nonEmptyFiles = 0;
+
+    for (const artifact of artifactsToInclude) {
+      const selection = this.resolveSelectionForArtifact(artifact.artifactId, ctx.planItems, pagesInput);
+      const buf = this.artifactStorage.readArtifactBuffer(artifact);
+      const isTextLike =
+        artifact.mimeType.startsWith('text/') ||
+        artifact.mimeType === 'application/json' ||
+        /\.(txt|md|csv|json|html|htm)$/i.test(artifact.fileName);
+      const substantive = isTextLike ? buf.toString('utf8').trim().length > 0 : buf.length > 0;
+      if (substantive) {
+        nonEmptyFiles += 1;
+        attachmentBlocks.push(this.buildArtifactContentBlock(artifact, buf));
+        const rangeHint =
+          selection.kind === 'ranges'
+            ? ` (focus on pages: ${selection.ranges.map((r) => `${r.from}-${r.to}`).join(', ')})`
+            : '';
+        manifestNotes.push(`- ${artifact.fileName} (${artifact.mimeType})${rangeHint}`);
+      }
+      outcomes.push({
+        artifactId: artifact.artifactId,
+        selection,
+        status: 'processed',
+        outputRefs: [],
+      });
+    }
+
+    const headerText = [
+      inlineText.trim(),
+      manifestNotes.length > 0 ? `Attached document file(s):\n${manifestNotes.join('\n')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    return {
+      blocks: [{ type: 'text', text: headerText || 'Process the attached document(s).' }, ...attachmentBlocks],
+      outcomes,
+      hasSubstantiveInput: inlineText.trim().length > 0 || nonEmptyFiles > 0,
+    };
+  }
+
+  private async tryExternalOcr(params: {
+    ctx: EngineExecutionContext;
+    artifact: ArtifactRecord;
+    selection: PageSelectionSpec;
+    fileBuffer: Buffer;
+    renderedPages?: ExternalOcrRenderedPage[];
+    digitize?: boolean;
+  }): Promise<{
+    pages: Array<{ pageNumber: number; text: string }>;
+    markdown: string;
+    text: string;
+    parser: string;
+  } | null> {
+    const provider = this.ocrHooks?.getOcrProvider?.();
+    const endpointId = params.ctx.config.ocrEndpointId;
+    if (!provider && !(endpointId && this.ocrHooks?.invokeOcrEndpoint)) {
+      return null;
+    }
+
+    const request: ExternalOcrRequest = {
+      operationId: params.ctx.operationId,
+      tenantId: params.ctx.tenantId,
+      artifactId: params.artifact.artifactId,
+      fileName: params.artifact.fileName,
+      mimeType: params.artifact.mimeType,
+      fileBuffer: params.fileBuffer,
+      renderedPages: params.renderedPages,
+      selection: params.selection,
+      digitize: params.digitize,
+      language: typeof params.ctx.input.language === 'string' ? params.ctx.input.language : undefined,
+      signal: params.ctx.signal,
+    };
+
+    const rawResult = provider
+      ? await provider.extractText(request)
+      : await (this.ocrHooks?.invokeOcrEndpoint as NonNullable<OcrExtensionHooks['invokeOcrEndpoint']>)(
+          endpointId as number,
+          request,
+        );
+
+    const pages =
+      rawResult.pages && rawResult.pages.length > 0
+        ? rawResult.pages.map((p, idx) => ({
+            pageNumber: Number(p.pageNumber) || idx + 1,
+            text: (p.text || '').trim(),
+          }))
+        : [
+            {
+              pageNumber: 1,
+              text: (rawResult.markdown || rawResult.text || '').trim(),
+            },
+          ];
+
+    const joinedFromPages = pages
+      .map((p) => (pages.length > 1 ? `<!-- page ${p.pageNumber} -->\n${p.text}` : p.text))
+      .join('\n\n')
+      .trim();
+    const markdown = (rawResult.markdown || joinedFromPages || rawResult.text || '').trim();
+    const text = (rawResult.text || pages.map((p) => p.text).join('\n\n') || markdown).trim();
+
+    return {
+      pages,
+      markdown,
+      text,
+      parser: rawResult.providerName || provider?.name || `ocr-endpoint-${String(endpointId)}`,
+    };
+  }
+
+  private async renderPdfInPageBatches(
+    artifact: ArtifactRecord,
+    selection: PageSelectionSpec,
+    batchSize: number,
+  ): Promise<Array<Array<{ pageNumber: number; pngBuffer: Buffer; totalPageCount: number }>>> {
+    const firstBatch = await this.artifactStorage.renderPdfPagesToPngBuffers(artifact, selection, batchSize);
+    if (firstBatch.length === 0) {
+      return [];
+    }
+    const totalPageCount = firstBatch[0].totalPageCount;
+    const allSelectedNums = expandPageRanges(selection, totalPageCount);
+    const renderedFirst = new Set(firstBatch.map((p) => p.pageNumber));
+    const remainingNums = allSelectedNums.filter((n) => !renderedFirst.has(n));
+    const batches: Array<Array<{ pageNumber: number; pngBuffer: Buffer; totalPageCount: number }>> = [firstBatch];
+
+    for (let idx = 0; idx < remainingNums.length; idx += batchSize) {
+      const slice = remainingNums.slice(idx, idx + batchSize);
+      const nextBatch = await this.artifactStorage.renderPdfPagesToPngBuffers(
+        artifact,
+        { kind: 'ranges', ranges: slice.map((n) => ({ from: n, to: n })) },
+        slice.length,
+      );
+      if (nextBatch.length > 0) {
+        batches.push(nextBatch);
+      }
+    }
+    return batches;
   }
 
   resolveAiManager(): AiManagerRuntime | null {
@@ -514,12 +730,10 @@ export class BuiltinBusinessEngine {
     const metaIn = response.usage_metadata?.input_tokens ?? response.response_metadata?.tokenUsage?.promptTokens;
     const metaOut = response.usage_metadata?.output_tokens ?? response.response_metadata?.tokenUsage?.completionTokens;
     const measured = typeof metaIn === 'number' || typeof metaOut === 'number';
-    const serializedUser =
-      typeof params.userContent === 'string' ? params.userContent : JSON.stringify(params.userContent);
+    const userCharEstimate = estimateUserContentChars(params.userContent);
 
     params.usage.add({
-      inputTokens:
-        typeof metaIn === 'number' ? metaIn : Math.ceil((params.systemPrompt.length + serializedUser.length) / 4),
+      inputTokens: typeof metaIn === 'number' ? metaIn : Math.ceil((params.systemPrompt.length + userCharEstimate) / 4),
       outputTokens: typeof metaOut === 'number' ? metaOut : Math.ceil(text.length / 4),
       model: actualModel,
       provider: activeTarget.llmService,
@@ -565,6 +779,8 @@ export class BuiltinBusinessEngine {
     options: { forceVisionOcr?: boolean; digitize?: boolean } = {},
   ): Promise<{ docs: ParsedDocument[]; outcomes: CoverageOutcome[] }> {
     const pagesInput = typeof ctx.input.pages === 'string' ? ctx.input.pages : undefined;
+    const deliveryMode = this.resolveDeliveryMode(ctx);
+    const batchSize = this.resolvePagesPerBatch(ctx);
     const docs: ParsedDocument[] = [];
     const outcomes: CoverageOutcome[] = [];
 
@@ -572,41 +788,140 @@ export class BuiltinBusinessEngine {
       const selection = this.resolveSelectionForArtifact(artifact.artifactId, ctx.planItems, pagesInput);
       const parsed = await this.artifactStorage.parseArtifactPages(artifact, selection);
 
+      const isPdf = artifact.mimeType === 'application/pdf' || artifact.fileName.toLowerCase().endsWith('.pdf');
       if (
         (options.forceVisionOcr || options.digitize || parsed.requiresVision) &&
         (!parsed.text.trim() || options.digitize || options.forceVisionOcr)
       ) {
-        const buffer = this.artifactStorage.readArtifactBuffer(artifact);
-        if (artifact.mimeType.startsWith('image/')) {
+        if (deliveryMode === 'full_file') {
+          const buffer = this.artifactStorage.readArtifactBuffer(artifact);
           const prompt = options.digitize
-            ? 'Digitize this handwritten/printed form accurately, preserving all labels, values, and checkbox states ([x]/[ ]) in clean Markdown.'
-            : 'Transcribe all visible text, tables, headers, and stamps from this document image into clean Markdown.';
-          const ocrMd = await this.invokeLlm({
-            config: ctx.config,
-            systemPrompt: prompt,
-            vision: true,
-            usage,
-            userContent: [
-              { type: 'text', text: prompt },
-              {
-                type: 'image_url',
-                image_url: { url: `data:${artifact.mimeType};base64,${buffer.toString('base64')}` },
-              },
-            ],
+            ? 'Digitize all pages of this document accurately, preserving all labels, values, tables, and checkbox states ([x]/[ ]) in clean Markdown.'
+            : 'Transcribe all visible text, tables, headers, and stamps from this document into clean Markdown.';
+          const rangeHint =
+            selection.kind === 'ranges'
+              ? ` Focus strictly on pages ${selection.ranges.map((r) => `${r.from}-${r.to}`).join(', ')}.`
+              : '';
+          const ocrMd = (
+            await this.invokeLlm({
+              config: ctx.config,
+              systemPrompt: `${prompt}${rangeHint}`,
+              vision: artifact.mimeType.startsWith('image/'),
+              usage,
+              userContent: [
+                { type: 'text', text: `${prompt}${rangeHint}` },
+                this.buildArtifactContentBlock(artifact, buffer),
+              ],
+            })
+          ).trim();
+          parsed.markdown = ocrMd;
+          parsed.text = ocrMd;
+          parsed.parser = options.digitize ? 'llm-full-file-digitize' : 'llm-full-file-ocr';
+        } else if (artifact.mimeType.startsWith('image/')) {
+          const buffer = this.artifactStorage.readArtifactBuffer(artifact);
+          const externalOcr = await this.tryExternalOcr({
+            ctx,
+            artifact,
+            selection,
+            fileBuffer: buffer,
+            renderedPages: [{ pageNumber: 1, pngBuffer: buffer }],
+            digitize: options.digitize,
           });
-          parsed.markdown = ocrMd.trim();
-          parsed.text = ocrMd.trim();
-          parsed.parser = options.digitize ? 'vision-digitize' : 'vision-ocr';
+          if (externalOcr) {
+            parsed.selectedPages = externalOcr.pages;
+            parsed.markdown = externalOcr.markdown;
+            parsed.text = externalOcr.text;
+            parsed.parser = externalOcr.parser;
+          } else {
+            const prompt = options.digitize
+              ? 'Digitize this handwritten/printed form accurately, preserving all labels, values, and checkbox states ([x]/[ ]) in clean Markdown.'
+              : 'Transcribe all visible text, tables, headers, and stamps from this document image into clean Markdown.';
+            const ocrMd = (
+              await this.invokeLlm({
+                config: ctx.config,
+                systemPrompt: prompt,
+                vision: true,
+                usage,
+                userContent: [
+                  { type: 'text', text: prompt },
+                  {
+                    type: 'image_url',
+                    image_url: { url: `data:${artifact.mimeType};base64,${buffer.toString('base64')}` },
+                  },
+                ],
+              })
+            ).trim();
+            parsed.markdown = ocrMd;
+            parsed.text = ocrMd;
+            parsed.parser = options.digitize ? 'vision-digitize' : 'vision-ocr';
+          }
+        } else if (isPdf && (!parsed.text.trim() || options.forceVisionOcr)) {
+          const fileBuffer = this.artifactStorage.readArtifactBuffer(artifact);
+          const pageBatches = await this.renderPdfInPageBatches(artifact, selection, batchSize);
+          const flatRendered = pageBatches.flat().map((p) => ({ pageNumber: p.pageNumber, pngBuffer: p.pngBuffer }));
+          const externalOcr = await this.tryExternalOcr({
+            ctx,
+            artifact,
+            selection,
+            fileBuffer,
+            renderedPages: flatRendered,
+            digitize: options.digitize,
+          });
+          if (externalOcr) {
+            parsed.totalPageCount = Math.max(pageBatches[0]?.[0]?.totalPageCount || 1, externalOcr.pages.length);
+            parsed.selectedPages = externalOcr.pages;
+            parsed.markdown = externalOcr.markdown;
+            parsed.text = externalOcr.text;
+            parsed.parser = externalOcr.parser;
+          } else if (pageBatches.length > 0) {
+            const prompt = options.digitize
+              ? 'Digitize these PDF pages accurately, preserving all labels, values, tables, and checkbox states ([x]/[ ]) in clean Markdown.'
+              : 'Transcribe all visible text, tables, headers, and stamps from these PDF pages into clean Markdown.';
+            const batchMarkdowns: string[] = [];
+            const allRenderedPages = pageBatches.flat();
+            for (const batch of pageBatches) {
+              const batchMd = (
+                await this.invokeLlm({
+                  config: ctx.config,
+                  systemPrompt: prompt,
+                  vision: true,
+                  usage,
+                  userContent: [
+                    { type: 'text', text: prompt },
+                    ...batch.map((p) => ({
+                      type: 'image_url',
+                      image_url: { url: `data:image/png;base64,${p.pngBuffer.toString('base64')}` },
+                    })),
+                  ],
+                })
+              ).trim();
+              if (batchMd) {
+                const label =
+                  pageBatches.length > 1
+                    ? `<!-- pages ${batch[0].pageNumber}-${batch[batch.length - 1].pageNumber} -->\n${batchMd}`
+                    : batchMd;
+                batchMarkdowns.push(label);
+              }
+            }
+            const combinedOcrMd = batchMarkdowns.join('\n\n').trim();
+            parsed.totalPageCount = allRenderedPages[0].totalPageCount;
+            parsed.selectedPages = allRenderedPages.map((p, idx) => ({
+              pageNumber: p.pageNumber,
+              text: idx === 0 ? combinedOcrMd : '',
+            }));
+            parsed.markdown = combinedOcrMd;
+            parsed.text = combinedOcrMd;
+            parsed.parser = options.digitize ? 'pdf-vision-digitize' : 'pdf-vision-ocr';
+          } else if (parsed.text.trim() && options.digitize) {
+            const digitized = await this.digitizePagesInBatches(ctx, parsed, batchSize, usage);
+            parsed.markdown = digitized;
+            parsed.text = digitized;
+            parsed.parser = 'llm-digitize';
+          }
         } else if (parsed.text.trim() && options.digitize) {
-          const digitized = await this.invokeLlm({
-            config: ctx.config,
-            systemPrompt:
-              'Normalize and structure all form fields, checkboxes, and tables from this raw document text into clean Markdown.',
-            userContent: parsed.text,
-            usage,
-          });
-          parsed.markdown = digitized.trim();
-          parsed.text = digitized.trim();
+          const digitized = await this.digitizePagesInBatches(ctx, parsed, batchSize, usage);
+          parsed.markdown = digitized;
+          parsed.text = digitized;
           parsed.parser = 'llm-digitize';
         }
       }
@@ -622,6 +937,70 @@ export class BuiltinBusinessEngine {
     }
 
     return { docs, outcomes };
+  }
+
+  private async digitizePagesInBatches(
+    ctx: EngineExecutionContext,
+    parsed: ParsedDocument,
+    batchSize: number,
+    usage: UsageAccumulator,
+  ): Promise<string> {
+    const pages = parsed.selectedPages.length > 0 ? parsed.selectedPages : [{ pageNumber: 1, text: parsed.text }];
+    const chunks: string[] = [];
+    for (let idx = 0; idx < pages.length; idx += batchSize) {
+      const slice = pages.slice(idx, idx + batchSize);
+      const rawChunk = slice
+        .map((p) => (pages.length > 1 ? `<!-- page ${p.pageNumber} -->\n${p.text}` : p.text))
+        .join('\n\n')
+        .trim();
+      if (!rawChunk) continue;
+      const digitizedChunk = (
+        await this.invokeLlm({
+          config: ctx.config,
+          systemPrompt:
+            'Normalize and structure all form fields, checkboxes, and tables from this raw document text into clean Markdown.',
+          userContent: rawChunk,
+          usage,
+        })
+      ).trim();
+      if (digitizedChunk) chunks.push(digitizedChunk);
+    }
+    return chunks.join('\n\n').trim();
+  }
+
+  private async prepareActionUserContent(
+    ctx: EngineExecutionContext,
+    usage: UsageAccumulator,
+    inlineText: string,
+    actionLabel: string,
+  ): Promise<{ userContent: string | Array<Record<string, unknown>>; outcomes: CoverageOutcome[] }> {
+    if (this.resolveDeliveryMode(ctx) === 'full_file' && ctx.artifacts.length > 0) {
+      const prepared = this.prepareFullFileLlmBlocks(ctx, ctx.artifacts, inlineText);
+      if (!prepared.hasSubstantiveInput) {
+        throw new DuHttpError(
+          createProblem(
+            422,
+            'INVALID_SCHEMA',
+            `No readable document content or input text could be extracted for ${actionLabel}`,
+          ),
+        );
+      }
+      return { userContent: prepared.blocks, outcomes: prepared.outcomes };
+    }
+
+    const { docs, outcomes } =
+      ctx.artifacts.length > 0 ? await this.readAndOcrDocuments(ctx, usage) : { docs: [], outcomes: [] };
+    const combinedText = combineSubstantiveDocumentText(inlineText, docs);
+    if (!combinedText.trim()) {
+      throw new DuHttpError(
+        createProblem(
+          422,
+          'INVALID_SCHEMA',
+          `No readable document content or input text could be extracted for ${actionLabel}`,
+        ),
+      );
+    }
+    return { userContent: combinedText, outcomes };
   }
 
   async execute(ctx: EngineExecutionContext): Promise<EngineExecutionOutcome> {
@@ -826,17 +1205,7 @@ export class BuiltinBusinessEngine {
     }
 
     const inlineText = typeof ctx.input.text === 'string' ? ctx.input.text : '';
-    const { docs, outcomes } =
-      ctx.artifacts.length > 0 ? await this.readAndOcrDocuments(ctx, usage) : { docs: [], outcomes: [] };
-    const combinedText = [inlineText, ...docs.map((d) => `### File: ${d.fileName}\n${d.markdown || d.text}`)]
-      .filter(Boolean)
-      .join('\n\n');
-
-    if (!combinedText.trim()) {
-      throw new DuHttpError(
-        createProblem(422, 'INVALID_SCHEMA', 'No document content or input text provided for extract'),
-      );
-    }
+    const { userContent, outcomes } = await this.prepareActionUserContent(ctx, usage, inlineText, 'extract');
 
     const schemaPrompts: Record<string, string> = {
       invoice:
@@ -857,7 +1226,7 @@ export class BuiltinBusinessEngine {
     const data = await this.invokeLlmJson({
       config: ctx.config,
       systemPrompt: `You are a high-precision Document Understanding extraction engine.\n${schemaPrompts[variant]}`,
-      userContent: combinedText,
+      userContent,
       usage,
     });
 
@@ -890,11 +1259,7 @@ export class BuiltinBusinessEngine {
     }
 
     const inlineText = typeof ctx.input.text === 'string' ? ctx.input.text : '';
-    const { docs, outcomes } =
-      ctx.artifacts.length > 0 ? await this.readAndOcrDocuments(ctx, usage) : { docs: [], outcomes: [] };
-    const combinedText = [inlineText, ...docs.map((d) => `### File: ${d.fileName}\n${d.markdown || d.text}`)]
-      .filter(Boolean)
-      .join('\n\n');
+    const { userContent, outcomes } = await this.prepareActionUserContent(ctx, usage, inlineText, 'analyze');
 
     const taskPrompts: Record<string, string> = {
       classify: `Classify the document into categories (${JSON.stringify(
@@ -920,7 +1285,7 @@ export class BuiltinBusinessEngine {
     const data = await this.invokeLlmJson({
       config: ctx.config,
       systemPrompt: `You are an enterprise Document Understanding analysis engine.\n${taskPrompts[task]}`,
-      userContent: combinedText,
+      userContent,
       usage,
     });
 
@@ -954,10 +1319,45 @@ export class BuiltinBusinessEngine {
     }
 
     const inlineText = typeof ctx.input.text === 'string' ? ctx.input.text : '';
+    const outputFormat = String(ctx.input.outputFormat || ctx.input.output_format || 'text');
+
+    if (
+      this.resolveDeliveryMode(ctx) === 'full_file' &&
+      ctx.artifacts.length > 0 &&
+      (variant === 'translate' || variant === 'rewrite')
+    ) {
+      const prepared = this.prepareFullFileLlmBlocks(ctx, ctx.artifacts, inlineText);
+      const systemPrompt =
+        variant === 'translate'
+          ? `Translate the document accurately into "${String(
+              ctx.input.targetLanguage || ctx.input.target_language || 'en',
+            )}" with a "${String(ctx.input.tone || 'professional')}" tone. Preserve Markdown structure and numbers.`
+          : `Rewrite the document in "${String(ctx.input.style || 'executive')}" style and "${String(
+              ctx.input.tone || 'clear',
+            )}" tone while preserving factual accuracy.`;
+      const transformedText = await this.invokeLlm({
+        config: ctx.config,
+        systemPrompt,
+        userContent: prepared.blocks,
+        usage,
+      });
+      return {
+        kind: 'completed',
+        outputPayload: {
+          version: 'document-core-result-v1',
+          data: { transformedText, outputFormat },
+          provenance: { slot: 'reasoning', action: 'transform', variant },
+        },
+        extraOutputArtifacts: [],
+        coverageOutcomes: prepared.outcomes,
+        usage: usage.toMetrics(),
+        warnings,
+      };
+    }
+
     const { docs, outcomes } =
       ctx.artifacts.length > 0 ? await this.readAndOcrDocuments(ctx, usage) : { docs: [], outcomes: [] };
     const sourceText = [inlineText, ...docs.map((d) => d.markdown || d.text)].filter(Boolean).join('\n\n');
-    const outputFormat = String(ctx.input.outputFormat || ctx.input.output_format || 'text');
 
     let transformedText = sourceText;
     let slot: string | undefined;
@@ -1052,11 +1452,7 @@ export class BuiltinBusinessEngine {
     }
 
     const inlineText = typeof ctx.input.text === 'string' ? ctx.input.text : '';
-    const { docs, outcomes } =
-      ctx.artifacts.length > 0 ? await this.readAndOcrDocuments(ctx, usage) : { docs: [], outcomes: [] };
-    const combinedText = [inlineText, ...docs.map((d) => `### File: ${d.fileName}\n${d.markdown || d.text}`)]
-      .filter(Boolean)
-      .join('\n\n');
+    const { userContent, outcomes } = await this.prepareActionUserContent(ctx, usage, inlineText, 'generate');
 
     const prompts: Record<string, string> = {
       summary: `Generate a ${String(ctx.input.format || 'bullets')} summary in at most ${Number(
@@ -1082,7 +1478,7 @@ export class BuiltinBusinessEngine {
     const data = await this.invokeLlmJson({
       config: ctx.config,
       systemPrompt: `You are a grounded Document Understanding generation engine.\n${prompts[task]}`,
-      userContent: combinedText,
+      userContent,
       usage,
     });
 
@@ -1112,6 +1508,38 @@ export class BuiltinBusinessEngine {
           errors: [{ pointer: '/input/mode', message: 'Invalid enum value' }],
         }),
       );
+    }
+
+    if (mode !== 'diff' && this.resolveDeliveryMode(ctx) === 'full_file' && ctx.artifacts.length >= 2) {
+      const prepared = this.prepareFullFileLlmBlocks(
+        ctx,
+        ctx.artifacts.slice(0, 2),
+        'Compare the first attached file (SOURCE) against the second attached file (TARGET).',
+      );
+      const prompt =
+        mode === 'semantic'
+          ? `Compare SOURCE vs TARGET clauses${
+              ctx.input.focus ? ` focusing on "${String(ctx.input.focus)}"` : ''
+            }. Return JSON: { "changes": [{ "clauseTitle": string, "sourceExcerpt": string, "targetExcerpt": string, "changeType": "ADDED" | "REMOVED" | "MODIFIED", "legalSignificance": "NEGLIGIBLE" | "MODERATE" | "HIGH", "commentary": string }] }.`
+          : 'Generate a version changelog between SOURCE and TARGET. Return JSON: { "summary": string, "breakingChanges": string[], "additions": string[], "modifications": string[], "removals": string[] }.';
+      const data = await this.invokeLlmJson({
+        config: ctx.config,
+        systemPrompt: prompt,
+        userContent: prepared.blocks,
+        usage,
+      });
+      return {
+        kind: 'completed',
+        outputPayload: {
+          version: 'document-core-result-v1',
+          data,
+          provenance: { slot: 'reasoning', action: 'compare', variant: mode },
+        },
+        extraOutputArtifacts: [],
+        coverageOutcomes: prepared.outcomes,
+        usage: usage.toMetrics(),
+        warnings,
+      };
     }
 
     const { docs, outcomes } =
@@ -1189,23 +1617,44 @@ export class BuiltinBusinessEngine {
       outcomes = (ctx.checkpointData.outcomes as CoverageOutcome[]) || [];
     } else {
       await ctx.onProgress?.(20, 'Classifying and extracting disbursement documents');
-      const parsedBundle = await this.readAndOcrDocuments(ctx, usage);
-      outcomes = parsedBundle.outcomes;
-
-      perFileRecords = await mapWithConcurrency(parsedBundle.docs, maxConcurrency, async (doc) => {
-        const res = await this.invokeLlmJson({
-          config: ctx.config,
-          systemPrompt:
-            'Classify this credit disbursement document (e.g. promissory_note, vat_invoice, disbursement_request, contract, resolution) and extract key financial fields. Return JSON: { "docType": string, "extracted": Record<string, unknown> }.',
-          userContent: `File: ${doc.fileName}\n\n${doc.markdown || doc.text}`,
-          usage,
+      if (this.resolveDeliveryMode(ctx) === 'full_file') {
+        const outcomeBag: CoverageOutcome[] = [];
+        perFileRecords = await mapWithConcurrency(ctx.artifacts, maxConcurrency, async (artifact) => {
+          const prepared = this.prepareFullFileLlmBlocks(ctx, [artifact], `File: ${artifact.fileName}`);
+          outcomeBag.push(...prepared.outcomes);
+          const res = await this.invokeLlmJson({
+            config: ctx.config,
+            systemPrompt:
+              'Classify this credit disbursement document (e.g. promissory_note, vat_invoice, disbursement_request, contract, resolution) and extract key financial fields. Return JSON: { "docType": string, "extracted": Record<string, unknown> }.',
+            userContent: prepared.blocks,
+            usage,
+          });
+          return {
+            fileName: artifact.fileName,
+            docType: typeof res.docType === 'string' ? res.docType : 'supporting_document',
+            extracted: isRecord(res.extracted) ? res.extracted : res,
+          };
         });
-        return {
-          fileName: doc.fileName,
-          docType: typeof res.docType === 'string' ? res.docType : 'supporting_document',
-          extracted: isRecord(res.extracted) ? res.extracted : res,
-        };
-      });
+        outcomes = outcomeBag;
+      } else {
+        const parsedBundle = await this.readAndOcrDocuments(ctx, usage);
+        outcomes = parsedBundle.outcomes;
+
+        perFileRecords = await mapWithConcurrency(parsedBundle.docs, maxConcurrency, async (doc) => {
+          const res = await this.invokeLlmJson({
+            config: ctx.config,
+            systemPrompt:
+              'Classify this credit disbursement document (e.g. promissory_note, vat_invoice, disbursement_request, contract, resolution) and extract key financial fields. Return JSON: { "docType": string, "extracted": Record<string, unknown> }.',
+            userContent: `File: ${doc.fileName}\n\n${doc.markdown || doc.text}`,
+            usage,
+          });
+          return {
+            fileName: doc.fileName,
+            docType: typeof res.docType === 'string' ? res.docType : 'supporting_document',
+            extracted: isRecord(res.extracted) ? res.extracted : res,
+          };
+        });
+      }
 
       if (requireApproval && !ctx.resumedInput) {
         return {
@@ -1297,6 +1746,44 @@ export class BuiltinBusinessEngine {
     if (ctx.checkpointData && isRecord(ctx.checkpointData.comparisonPayload)) {
       comparisonPayload = ctx.checkpointData.comparisonPayload;
       outcomes = (ctx.checkpointData.outcomes as CoverageOutcome[]) || [];
+    } else if (this.resolveDeliveryMode(ctx) === 'full_file') {
+      if (ctx.artifacts.length < 2) {
+        throw new DuHttpError(createProblem(422, 'INVALID_SCHEMA', 'doc-compare workflow requires 2 input artifacts'));
+      }
+      const prepared = this.prepareFullFileLlmBlocks(
+        ctx,
+        ctx.artifacts.slice(0, 2),
+        `Compare SOURCE (${ctx.artifacts[0].fileName}) against TARGET (${ctx.artifacts[1].fileName}).`,
+      );
+      outcomes = prepared.outcomes;
+      comparisonPayload = await this.invokeLlmJson({
+        config: ctx.config,
+        systemPrompt:
+          'Perform deep structural and cross-reference comparison between two long documents. Return JSON: { "structureClaims": [{"section": string, "status": "unchanged" | "modified" | "added" | "removed" | "moved", "detail": string}], "referenceClaims": [{"reference": string, "status": "resolved" | "unresolved" | "contradicted", "detail": string}], "report": string }.',
+        userContent: prepared.blocks,
+        usage,
+      });
+
+      if (ctx.input.requireHumanReview === true && !ctx.resumedInput) {
+        return {
+          kind: 'waiting_input',
+          waitState: {
+            waitId: 'doc-compare-review',
+            prompt: 'Confirm structural and cross-reference comparison claims before finalizing.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                approved: { type: 'boolean', default: true },
+                note: { type: 'string' },
+              },
+              required: ['approved'],
+            },
+            previewData: comparisonPayload,
+          },
+          checkpointData: { comparisonPayload, outcomes },
+          usage: usage.toMetrics(),
+        };
+      }
     } else {
       const parsedBundle = await this.readAndOcrDocuments(ctx, usage);
       outcomes = parsedBundle.outcomes;
@@ -1600,35 +2087,58 @@ export class BuiltinBusinessEngine {
       itemReviews = ctx.checkpointData.itemReviews as Array<Record<string, unknown>>;
       outcomes = (ctx.checkpointData.outcomes as CoverageOutcome[]) || [];
     } else {
-      const parsedBundle = await this.readAndOcrDocuments(ctx, usage);
-      outcomes = parsedBundle.outcomes;
       const useAi = ctx.input.useAi !== false && Boolean(this.resolveAiManager());
+      if (useAi && this.resolveDeliveryMode(ctx) === 'full_file') {
+        const outcomeBag: CoverageOutcome[] = [];
+        itemReviews = await mapWithConcurrency(ctx.artifacts, 4, async (artifact) => {
+          const prepared = this.prepareFullFileLlmBlocks(ctx, [artifact], `File: ${artifact.fileName}`);
+          outcomeBag.push(...prepared.outcomes);
+          const aiItem = await this.invokeLlmJson({
+            config: ctx.config,
+            systemPrompt: `Review this document item against criteria ${JSON.stringify(
+              ctx.input.criteria || ['completeness', 'consistency'],
+            )}. Return JSON: { "status": "PASS" | "REVIEW_REQUIRED", "summary": string, "issues": string[] }.`,
+            userContent: prepared.blocks,
+            usage,
+          });
+          return {
+            fileName: artifact.fileName,
+            format: artifact.fileName.split('.').pop()?.toLowerCase() || 'bin',
+            pageCount: 1,
+            ...aiItem,
+          };
+        });
+        outcomes = outcomeBag;
+      } else {
+        const parsedBundle = await this.readAndOcrDocuments(ctx, usage);
+        outcomes = parsedBundle.outcomes;
 
-      itemReviews = await mapWithConcurrency(parsedBundle.docs, 4, async (doc) => {
-        if (!useAi) {
+        itemReviews = await mapWithConcurrency(parsedBundle.docs, 4, async (doc) => {
+          if (!useAi) {
+            return {
+              fileName: doc.fileName,
+              format: doc.detectedFormat,
+              pageCount: doc.selectedPages.length,
+              charCount: doc.text.length,
+              status: doc.text.length > 0 ? 'PASS' : 'EMPTY',
+            };
+          }
+          const aiItem = await this.invokeLlmJson({
+            config: ctx.config,
+            systemPrompt: `Review this document item against criteria ${JSON.stringify(
+              ctx.input.criteria || ['completeness', 'consistency'],
+            )}. Return JSON: { "status": "PASS" | "REVIEW_REQUIRED", "summary": string, "issues": string[] }.`,
+            userContent: `File: ${doc.fileName}\n\n${doc.markdown || doc.text}`,
+            usage,
+          });
           return {
             fileName: doc.fileName,
             format: doc.detectedFormat,
             pageCount: doc.selectedPages.length,
-            charCount: doc.text.length,
-            status: doc.text.length > 0 ? 'PASS' : 'EMPTY',
+            ...aiItem,
           };
-        }
-        const aiItem = await this.invokeLlmJson({
-          config: ctx.config,
-          systemPrompt: `Review this document item against criteria ${JSON.stringify(
-            ctx.input.criteria || ['completeness', 'consistency'],
-          )}. Return JSON: { "status": "PASS" | "REVIEW_REQUIRED", "summary": string, "issues": string[] }.`,
-          userContent: `File: ${doc.fileName}\n\n${doc.markdown || doc.text}`,
-          usage,
         });
-        return {
-          fileName: doc.fileName,
-          format: doc.detectedFormat,
-          pageCount: doc.selectedPages.length,
-          ...aiItem,
-        };
-      });
+      }
 
       if (ctx.input.requireApproval === true && !ctx.resumedInput) {
         return {

@@ -6,15 +6,27 @@ import type { Application } from '@nocobase/server';
 import type { Database } from '@nocobase/database';
 import { ExternalApiClient, FileInput } from './ExternalApiClient';
 import { PipelineExecutor } from './PipelineExecutor';
-import { ArtifactStorageService } from './ArtifactStorageService';
+import { ArtifactStorageService, DuHttpError } from './ArtifactStorageService';
 import { BuiltinBusinessEngine } from './BuiltinBusinessEngine';
 import { ExternalDuReworkClient } from './ExternalDuReworkClient';
 import { OperationOrchestrator } from './OperationOrchestrator';
 import { settleUserWorkflowNodesForPipelineJob } from '../workflow/DocumentUnderstandingInstruction';
 import { seedDugateEndpoints } from '../dugate-seed';
 import {
+  createProblem,
+  getDefaultWorkflowKeyForType,
+  getDuWorkflowTypeSpec,
+  isDuWorkflowType,
+  resolveDuWorkflowType,
+  resolveEffectiveWorkflowTypeLimits,
+  type DuWorkflowType,
+} from '../contracts/du-contracts';
+import {
   ClientServiceConfig,
   EndpointDef,
+  ExternalOcrProvider,
+  ExternalOcrRequest,
+  ExternalOcrResult,
   JobRunSource,
   JobState,
   PipelineDef,
@@ -35,6 +47,7 @@ export class DocumentUnderstandingService {
   public pipelineExecutor!: PipelineExecutor;
   public orchestrator!: OperationOrchestrator;
   private workflowAdapter?: WorkflowQueueAdapter;
+  private ocrProvider?: ExternalOcrProvider;
   private initialized = false;
   private initializationPromise?: Promise<void>;
   private processedWebhookDeliveries = new Set<string>();
@@ -54,6 +67,14 @@ export class DocumentUnderstandingService {
 
   getWorkflowAdapter(): WorkflowQueueAdapter | undefined {
     return this.workflowAdapter;
+  }
+
+  registerOcrProvider(provider?: ExternalOcrProvider): void {
+    this.ocrProvider = provider;
+  }
+
+  getOcrProvider(): ExternalOcrProvider | undefined {
+    return this.ocrProvider;
   }
 
   async getWorkflowQueueStatus(): Promise<WorkflowQueueStatus> {
@@ -95,7 +116,7 @@ export class DocumentUnderstandingService {
   private async doInitialize(): Promise<void> {
     const config = await this.ensureConfig();
 
-    const artifactStorage = new ArtifactStorageService(this.db);
+    const artifactStorage = new ArtifactStorageService(this.db, undefined, this.app.logger);
     const builtinEngine = new BuiltinBusinessEngine(
       this.app,
       artifactStorage,
@@ -121,6 +142,10 @@ export class DocumentUnderstandingService {
         }
         throw new Error(`Schema workflow pipeline #${target.id} timed out`);
       },
+      {
+        getOcrProvider: () => this.ocrProvider,
+        invokeOcrEndpoint: (endpointId, ocrReq) => this.invokeConfiguredOcrEndpoint(endpointId, ocrReq),
+      },
     );
 
     this.orchestrator = new OperationOrchestrator({
@@ -143,8 +168,94 @@ export class DocumentUnderstandingService {
       () => this.workflowAdapter,
       (jobId) => settleUserWorkflowNodesForPipelineJob(this.app, this, jobId),
     );
+    this.orchestrator.setPipelineExecutor(this.pipelineExecutor);
 
     this.initialized = true;
+  }
+
+  private async invokeConfiguredOcrEndpoint(
+    endpointId: number,
+    ocrReq: ExternalOcrRequest,
+  ): Promise<ExternalOcrResult> {
+    const endpointRow = await this.db.getRepository('doc_understanding_endpoints').findOne({
+      filterByTk: endpointId,
+    });
+    const endpoint = endpointRow
+      ? ((typeof (endpointRow as { toJSON?: () => EndpointDef }).toJSON === 'function'
+          ? (endpointRow as { toJSON: () => EndpointDef }).toJSON()
+          : endpointRow) as unknown as EndpointDef)
+      : undefined;
+    if (!endpoint || endpoint.enabled === false) {
+      throw new DuHttpError(
+        createProblem(
+          503,
+          'TEMPORARY_UNAVAILABLE',
+          `Configured external OCR endpoint #${endpointId} is missing or disabled`,
+        ),
+      );
+    }
+
+    const files: FileInput[] = [
+      {
+        fieldName: endpoint.fileFieldName || 'file',
+        buffer: ocrReq.fileBuffer,
+        filename: ocrReq.fileName,
+        mimeType: ocrReq.mimeType,
+      },
+    ];
+
+    let rawData: unknown;
+    try {
+      const response = await this.apiClient.call({
+        endpoint,
+        body: {
+          operationId: ocrReq.operationId,
+          tenantId: ocrReq.tenantId,
+          artifactId: ocrReq.artifactId,
+          digitize: Boolean(ocrReq.digitize),
+          language: ocrReq.language || 'auto',
+          selection: ocrReq.selection,
+        },
+        files,
+        signal: ocrReq.signal,
+      });
+      rawData = response.data;
+    } catch (err) {
+      throw new DuHttpError(
+        createProblem(
+          502,
+          'UPSTREAM_PROVIDER_ERROR',
+          `External OCR endpoint "${endpoint.name}" failed: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
+    }
+
+    const envelope = isRecord(rawData) && isRecord(rawData.data) ? rawData.data : isRecord(rawData) ? rawData : {};
+    const pages = Array.isArray(envelope.pages)
+      ? envelope.pages.filter(isRecord).map((p, idx) => ({
+          pageNumber: Number(p.pageNumber) || idx + 1,
+          text: typeof p.text === 'string' ? p.text : typeof p.markdown === 'string' ? p.markdown : '',
+        }))
+      : undefined;
+    const markdown =
+      typeof envelope.markdown === 'string'
+        ? envelope.markdown
+        : typeof envelope.text === 'string'
+          ? envelope.text
+          : undefined;
+    const text =
+      typeof envelope.text === 'string'
+        ? envelope.text
+        : typeof envelope.markdown === 'string'
+          ? envelope.markdown
+          : undefined;
+
+    return {
+      pages,
+      markdown,
+      text,
+      providerName: `endpoint:${endpoint.name}`,
+    };
   }
 
   private async ensureConfig(): Promise<ServiceConfig> {
@@ -161,6 +272,9 @@ export class DocumentUnderstandingService {
           pollInterval: 5000,
           pollTimeout: 300000,
           engineMode: 'builtin',
+          llmDocumentDeliveryMode: 'split_pages',
+          llmPagesPerBatch: 5,
+          ocrEndpointId: null,
           maxFileSizeBytes: 10485760,
           maxFilesPerRequest: 20,
           publicGatewayEnabled: true,
@@ -185,6 +299,7 @@ export class DocumentUnderstandingService {
       ...config,
       hasAuthKey: Boolean(authKey),
       hasWebhookSecret: Boolean(webhookSecret),
+      ...(this.ocrProvider ? { registeredOcrProvider: this.ocrProvider.name } : {}),
     };
   }
 
@@ -199,6 +314,7 @@ export class DocumentUnderstandingService {
             typeof actor.workflowKey !== 'string' ||
             !actor.workflowKey.trim() ||
             managedQueueKeys.has(actor.workflowKey.trim()) ||
+            actor.workflowKey.trim().startsWith('workflow-du-') ||
             !Number.isSafeInteger(actor.userId) ||
             actor.userId <= 0 ||
             typeof actor.roleName !== 'string' ||
@@ -214,12 +330,31 @@ export class DocumentUnderstandingService {
     const conf = await configRepo.findOne();
     if (conf) {
       const values = { ...data };
+      if (values.workflowTypeLimits !== undefined) {
+        values.workflowTypeLimits = resolveEffectiveWorkflowTypeLimits(values.workflowTypeLimits);
+      }
+      if (values.llmDocumentDeliveryMode !== undefined) {
+        values.llmDocumentDeliveryMode = values.llmDocumentDeliveryMode === 'full_file' ? 'full_file' : 'split_pages';
+      }
+      if (values.llmPagesPerBatch !== undefined) {
+        values.llmPagesPerBatch = Math.min(50, Math.max(1, Math.trunc(Number(values.llmPagesPerBatch) || 5)));
+      }
+      if ('ocrEndpointId' in values) {
+        const parsedEndpointId = Number(values.ocrEndpointId);
+        values.ocrEndpointId =
+          values.ocrEndpointId !== null && Number.isSafeInteger(parsedEndpointId) && parsedEndpointId > 0
+            ? parsedEndpointId
+            : null;
+      }
       if (!values.authKey) delete values.authKey;
       if (!values.authKey && 'authKey' in values) delete values.authKey;
       if (!values.webhookSecret) delete values.webhookSecret;
       await configRepo.update({ filterByTk: conf.id, values });
     }
     await this.initialize();
+    if (data.workflowTypeLimits !== undefined && this.workflowAdapter?.drainConcurrencyQueue) {
+      await this.workflowAdapter.drainConcurrencyQueue().catch(() => undefined);
+    }
   }
 
   async workflowPrincipal(workflowId: number | string): Promise<DuPrincipal> {
@@ -243,6 +378,13 @@ export class DocumentUnderstandingService {
     return {
       status: workflowQueue.available ? 'ok' : 'degraded',
       engineMode: config.engineMode || 'builtin',
+      llmDocumentDeliveryMode: config.llmDocumentDeliveryMode || 'split_pages',
+      llmPagesPerBatch: config.llmPagesPerBatch ?? 5,
+      ocrExtension: {
+        providerRegistered: Boolean(this.ocrProvider),
+        providerName: this.ocrProvider?.name ?? null,
+        ocrEndpointId: config.ocrEndpointId ?? null,
+      },
       orchestrationQueue: 'nocobase-workflow',
       workflowQueue,
       publicGatewayEnabled: config.publicGatewayEnabled !== false,
@@ -258,7 +400,7 @@ export class DocumentUnderstandingService {
   }
 
   async syncCatalog(): Promise<{ endpoints: number; pipelines: number }> {
-    return seedDugateEndpoints(this.db);
+    return seedDugateEndpoints(this.db, { forceResetSteps: true });
   }
 
   destroy(): void {
@@ -327,13 +469,75 @@ export class DocumentUnderstandingService {
 
   async createPipeline(data: Partial<PipelineDef>): Promise<PipelineDef> {
     this.validateStepAliases(data.steps);
-    const created = await this.db.getRepository('doc_understanding_pipelines').create({ values: data });
+    const wfType: DuWorkflowType = isDuWorkflowType(data.workflowType)
+      ? data.workflowType
+      : data.steps?.length === 1 && data.steps[0]?.endpoint?.actionName
+        ? resolveDuWorkflowType(data.steps[0].endpoint.businessId, data.steps[0].endpoint.actionName)
+        : 'custom-pipeline';
+    const values: Partial<PipelineDef> = {
+      ...data,
+      workflowType: wfType,
+      workflowKey: data.workflowKey?.trim() || getDefaultWorkflowKeyForType(wfType),
+    };
+    const created = await this.db.getRepository('doc_understanding_pipelines').create({ values });
     return created as unknown as PipelineDef;
   }
 
   async updatePipeline(id: number, data: Partial<PipelineDef>): Promise<void> {
     this.validateStepAliases(data.steps);
-    await this.db.getRepository('doc_understanding_pipelines').update({ filterByTk: id, values: data });
+    const values: Partial<PipelineDef> = { ...data };
+    if (values.workflowType !== undefined && !isDuWorkflowType(values.workflowType)) {
+      values.workflowType = 'custom-pipeline';
+    }
+    if (values.workflowKey !== undefined) {
+      values.workflowKey = values.workflowKey?.trim() || null;
+    }
+    await this.db.getRepository('doc_understanding_pipelines').update({ filterByTk: id, values });
+  }
+
+  async provisionPipelineWorkflow(params: {
+    pipelineId?: number;
+    workflowType?: string;
+    workflowKey?: string;
+    title?: string;
+  }): Promise<{ workflowId: number | string; workflowKey: string; workflowType: DuWorkflowType }> {
+    await this.ensureInitialized();
+    if (!this.workflowAdapter?.provisionDedicatedWorkflow) {
+      throw new Error('plugin-workflow-document-understanding is not loaded or enabled');
+    }
+    let resolvedType: DuWorkflowType | undefined = isDuWorkflowType(params.workflowType)
+      ? params.workflowType
+      : undefined;
+    if (!resolvedType && params.pipelineId && Number.isSafeInteger(params.pipelineId) && params.pipelineId > 0) {
+      const existingPipe = await this.db.getRepository('doc_understanding_pipelines').findOne({
+        filterByTk: params.pipelineId,
+      });
+      const existingWfType = existingPipe
+        ? ((existingPipe as unknown as { workflowType?: unknown }).workflowType as string | undefined)
+        : undefined;
+      if (isDuWorkflowType(existingWfType)) {
+        resolvedType = existingWfType;
+      }
+    }
+    const wfType: DuWorkflowType = resolvedType || 'custom-pipeline';
+    const spec = getDuWorkflowTypeSpec(wfType);
+    const title = params.title?.trim() || `${spec.title} (Custom)`;
+    const provisioned = await this.workflowAdapter.provisionDedicatedWorkflow({
+      workflowType: wfType,
+      kind: spec.kind,
+      workflowKey: params.workflowKey?.trim() || undefined,
+      title,
+    });
+    if (params.pipelineId && Number.isSafeInteger(params.pipelineId) && params.pipelineId > 0) {
+      await this.db.getRepository('doc_understanding_pipelines').update({
+        filterByTk: params.pipelineId,
+        values: {
+          workflowType: provisioned.workflowType,
+          workflowKey: provisioned.workflowKey,
+        },
+      });
+    }
+    return provisioned;
   }
 
   private validateStepAliases(steps?: Array<{ outputAlias?: string }>) {

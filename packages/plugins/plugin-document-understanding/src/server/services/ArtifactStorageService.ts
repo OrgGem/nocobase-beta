@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { execFile } from 'child_process';
 import * as crypto from 'crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { createRequire } from 'module';
 import { basename, extname, resolve, sep } from 'path';
+import { promisify } from 'util';
 import type { Database } from '@nocobase/database';
 import mime from 'mime-types';
 import {
@@ -111,11 +114,67 @@ function toPlainRecord<T>(row: unknown): T {
   return row as T;
 }
 
+const execFileAsync = promisify(execFile);
+
+interface StorageLoggerLike {
+  warn?: (...args: unknown[]) => void;
+}
+
+interface RasterizedPdfPageWire {
+  pageNumber: number;
+  pngBase64: string;
+  totalPageCount: number;
+}
+
+/**
+ * Executed in an isolated Node child process so host sandboxes (`ses` / `lockdown`
+ * freezing `WeakMap.prototype`) or VM module loaders never break `pdfjs-dist` rendering.
+ */
+const PDF_RASTERIZE_SUBPROCESS_SCRIPT = [
+  'const fs = require("fs");',
+  'const { createRequire } = require("module");',
+  'const [anchorPath, pdfPath, selectionJson, maxPagesRaw] = process.argv.slice(1);',
+  'const r = createRequire(anchorPath);',
+  'globalThis.pdfjsWorker = r("pdfjs-dist/legacy/build/pdf.worker.mjs");',
+  'const pdfjs = r("pdfjs-dist/legacy/build/pdf.mjs");',
+  'const { createCanvas } = r("@napi-rs/canvas");',
+  'function expandPages(sel, total) {',
+  '  if (!sel || sel.kind === "all") return Array.from({ length: total }, (_, i) => i + 1);',
+  '  const out = new Set();',
+  '  for (const rng of sel.ranges || []) {',
+  '    const from = Math.max(1, Number(rng.from) || 1);',
+  '    const to = Math.min(total, Number(rng.to) || total);',
+  '    for (let p = from; p <= to; p += 1) out.add(p);',
+  '  }',
+  '  return Array.from(out).sort((a, b) => a - b);',
+  '}',
+  '(async () => {',
+  '  const buf = fs.readFileSync(pdfPath);',
+  '  const task = pdfjs.getDocument({ data: new Uint8Array(buf), disableFontFace: true, useSystemFonts: true });',
+  '  const doc = await task.promise;',
+  '  const totalPageCount = Math.max(doc.numPages || 1, 1);',
+  '  const maxPages = Math.max(1, Number(maxPagesRaw) || 5);',
+  '  const selected = expandPages(JSON.parse(selectionJson), totalPageCount).slice(0, maxPages);',
+  '  const rendered = [];',
+  '  for (const pageNumber of selected) {',
+  '    const page = await doc.getPage(pageNumber);',
+  '    const viewport = page.getViewport({ scale: 2.0 });',
+  '    const canvas = createCanvas(Math.max(1, Math.ceil(viewport.width)), Math.max(1, Math.ceil(viewport.height)));',
+  '    await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;',
+  '    rendered.push({ pageNumber, pngBase64: canvas.toBuffer("image/png").toString("base64"), totalPageCount });',
+  '    if (page.cleanup) page.cleanup();',
+  '  }',
+  '  if (doc.cleanup) await doc.cleanup();',
+  '  if (task.destroy) await task.destroy();',
+  '  process.stdout.write("__DU_PDF_PAGES__" + JSON.stringify(rendered));',
+  '})().catch((err) => { process.stderr.write(err && err.stack ? err.stack : String(err)); process.exit(1); });',
+].join('\n');
+
 function resolveAiWorkerLoader(): LoadByWorkerFn | null {
   try {
     // Loaded lazily so pure unit tests without worker runtime stay fast and deterministic.
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const aiModule = require('@nocobase/ai') as { loadByWorker?: LoadByWorkerFn };
+    const nodeRequire = createRequire(__filename);
+    const aiModule = nodeRequire('@nocobase/ai') as { loadByWorker?: LoadByWorkerFn };
     return typeof aiModule.loadByWorker === 'function' ? aiModule.loadByWorker : null;
   } catch {
     return null;
@@ -125,9 +184,11 @@ function resolveAiWorkerLoader(): LoadByWorkerFn | null {
 export class ArtifactStorageService {
   private readonly db: Database;
   private readonly storageRoot: string;
+  private readonly logger?: StorageLoggerLike;
 
-  constructor(db: Database, customStorageRoot?: string) {
+  constructor(db: Database, customStorageRoot?: string, logger?: StorageLoggerLike) {
     this.db = db;
+    this.logger = logger;
     this.storageRoot =
       customStorageRoot || resolve(process.cwd(), 'storage', 'uploads', 'doc-understanding', 'artifacts');
     mkdirSync(this.storageRoot, { recursive: true });
@@ -546,8 +607,12 @@ export class ArtifactStorageService {
             });
             parserName = 'nocobase-ai-worker';
           }
-        } catch {
-          // Fall through to lightweight fallback below
+        } catch (err) {
+          this.logger?.warn?.(
+            `Document Understanding worker parser fallback for "${record.fileName}": ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
         }
       }
 
@@ -605,5 +670,56 @@ export class ArtifactStorageService {
       requiresVision,
       parser: parserName,
     };
+  }
+
+  /**
+   * Renders selected PDF pages to PNG buffers using pdfjs-dist and @napi-rs/canvas
+   * so scanned/image-only PDFs or explicit `ocr`/`digitize` runs can be processed by Vision LLMs.
+   */
+  async renderPdfPagesToPngBuffers(
+    record: ArtifactRecord,
+    selection: PageSelectionSpec = { kind: 'all' },
+    maxPages = 5,
+  ): Promise<Array<{ pageNumber: number; pngBuffer: Buffer; totalPageCount: number }>> {
+    try {
+      const safePath = this.assertSafeStoragePath(record.storagePath);
+      if (!existsSync(safePath)) {
+        return [];
+      }
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+          '-e',
+          PDF_RASTERIZE_SUBPROCESS_SCRIPT,
+          __filename,
+          safePath,
+          JSON.stringify(selection),
+          String(Math.max(1, maxPages)),
+        ],
+        {
+          timeout: 60_000,
+          maxBuffer: 64 * 1024 * 1024,
+          windowsHide: true,
+        },
+      );
+      const marker = '__DU_PDF_PAGES__';
+      const markerIndex = stdout.indexOf(marker);
+      if (markerIndex < 0) {
+        return [];
+      }
+      const parsed = JSON.parse(stdout.slice(markerIndex + marker.length)) as RasterizedPdfPageWire[];
+      return parsed.map((item) => ({
+        pageNumber: item.pageNumber,
+        pngBuffer: Buffer.from(item.pngBase64, 'base64'),
+        totalPageCount: item.totalPageCount,
+      }));
+    } catch (err) {
+      this.logger?.warn?.(
+        `Document Understanding PDF rasterization unavailable for "${record.fileName}": ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return [];
+    }
   }
 }

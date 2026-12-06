@@ -33,6 +33,7 @@ import {
 } from '../types';
 
 const STATUS_COLORS: Record<string, string> = {
+  queued: 'blue',
   pending: 'default',
   running: 'processing',
   polling: 'processing',
@@ -82,6 +83,7 @@ export const JobsTab = ({ roleName }: { roleName?: string }) => {
   const [resumeForm] = Form.useForm();
 
   const statusLabels: Record<string, string> = {
+    queued: t('Queued'),
     pending: t('Pending'),
     running: t('Running'),
     polling: t('Polling'),
@@ -430,6 +432,8 @@ export const JobsTab = ({ roleName }: { roleName?: string }) => {
                 {activeJob.credentialFingerprint && <Tag>{activeJob.credentialFingerprint}</Tag>}
                 {activeJob.apiKeyPrefix && <Tag>{`Key: ${activeJob.apiKeyPrefix}...`}</Tag>}
                 {activeJob.operationId && <Tag color="geekblue">{`Op: ${activeJob.operationId}`}</Tag>}
+                {activeJob.workflowType && <Tag color="cyan">{`${t('Workflow Type')}: ${activeJob.workflowType}`}</Tag>}
+                {activeJob.workflowKey && <Tag color="blue">{activeJob.workflowKey}</Tag>}
                 {activeJob.executionId && (
                   <a
                     href={`/admin/settings/workflow/executions/${encodeURIComponent(activeJob.executionId)}`}

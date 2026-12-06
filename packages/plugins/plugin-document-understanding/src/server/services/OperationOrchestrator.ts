@@ -9,12 +9,16 @@ import type { Application } from '@nocobase/server';
 import type { Database } from '@nocobase/database';
 import {
   createProblem,
+  isDuWorkflowType,
+  resolveDuWorkflowType,
   TERMINAL_OPERATION_STATES,
   type ArtifactEnvelopeItem,
+  type CoverageOutcome,
   type DocumentInputCoverage,
   type DocumentInputPlan,
   type DocumentInputPlanItem,
   type DuOperationState,
+  type DuWorkflowType,
   type OperationProgress,
   type OperationView,
   type PageSelectionSpec,
@@ -29,6 +33,7 @@ import type {
   DomainExecutionOutcome,
   JobRunSource,
   JobTimelineEvent,
+  PipelineDef,
   ServiceConfig,
   UsageSummaryView,
   WaitingInputDomainOutcome,
@@ -36,7 +41,9 @@ import type {
 } from '../types';
 import { ArtifactStorageService, DuHttpError, type ArtifactRecord } from './ArtifactStorageService';
 import { BuiltinBusinessEngine } from './BuiltinBusinessEngine';
+import type { FileInput } from './ExternalApiClient';
 import { ExternalDuReworkClient } from './ExternalDuReworkClient';
+import type { ExecutionContext, PipelineExecutor } from './PipelineExecutor';
 import { RunHistoryLedger } from './RunHistoryLedger';
 import { settleUserWorkflowNodesForOperation } from '../workflow/DocumentUnderstandingInstruction';
 
@@ -83,6 +90,8 @@ export interface OperationRecord {
   warnings?: string[] | null;
   errorProblem?: ProblemDetails | null;
   externalOperationId?: string | null;
+  pipelineId?: number | null;
+  workflowType?: DuWorkflowType | null;
   workflowKey?: string | null;
   workflowRevisionId?: string | null;
   executionId?: string | null;
@@ -207,6 +216,7 @@ export class OperationOrchestrator {
   public readonly historyLedger: RunHistoryLedger;
   private readonly getConfig: () => Promise<ServiceConfig>;
   private readonly getWorkflowAdapter: () => WorkflowQueueAdapter | undefined;
+  private pipelineExecutor?: PipelineExecutor;
   private readonly nodeId: string;
   private readonly stateEvents = new EventEmitter();
 
@@ -229,6 +239,10 @@ export class OperationOrchestrator {
     this.nodeId = params.nodeId;
     this.historyLedger = new RunHistoryLedger(params.db, params.nodeId, params.app?.logger);
     this.stateEvents.setMaxListeners(200);
+  }
+
+  setPipelineExecutor(executor: PipelineExecutor): void {
+    this.pipelineExecutor = executor;
   }
 
   private requireWorkflowAdapter(correlationId?: string): WorkflowQueueAdapter {
@@ -261,6 +275,7 @@ export class OperationOrchestrator {
     ingressPath?: string;
     parentJobId?: number;
     stepLabel?: string;
+    preferredWorkflowKey?: string;
   }): Promise<{
     httpStatus: 200 | 202;
     operationId: string;
@@ -376,23 +391,31 @@ export class OperationOrchestrator {
     }
 
     const adapter = this.requireWorkflowAdapter(correlationId);
-    const dispatch = await adapter.prepareOperationDispatch().catch((err: unknown) => {
-      if (err instanceof DuHttpError) throw err;
+    const variant = resolveVariantFromInput(action, effectiveInput) ?? null;
+    const matchedPipeline = params.parentJobId
+      ? null
+      : await this.historyLedger.resolveConfiguredPipeline(businessId, action, variant);
+
+    if (matchedPipeline && !matchedPipeline.enabled) {
       throw new DuHttpError(
         createProblem(
           503,
-          'WORKFLOW_QUEUE_UNAVAILABLE',
-          err instanceof Error ? err.message : 'Managed operation workflow is unavailable',
+          'PIPELINE_DISABLED',
+          `Configured pipeline "${matchedPipeline.name}" for ${businessId}/${action} is disabled`,
           { correlationId },
         ),
       );
-    });
+    }
+
+    const workflowType: DuWorkflowType = isDuWorkflowType(matchedPipeline?.workflowType)
+      ? matchedPipeline.workflowType
+      : resolveDuWorkflowType(businessId, action);
+    const preferredWorkflowKey = params.preferredWorkflowKey || matchedPipeline?.workflowKey || undefined;
 
     const documentInputPlan = this.buildDocumentInputPlan(resolvedArtifacts, submission);
     const operationId = crypto.randomUUID();
     const deadlineMs = config.pollTimeout || 300_000;
     const deadlineAt = new Date(Date.now() + deadlineMs);
-    const variant = resolveVariantFromInput(action, effectiveInput) ?? null;
     const runSource: JobRunSource =
       params.source || (principal.kind === 'nocobase_api_key' ? 'public_api' : 'admin_ui');
 
@@ -409,8 +432,8 @@ export class OperationOrchestrator {
       _urlPrefix: urlPrefix,
     };
 
-    // Persist private submission checkpoint & unified history row BEFORE creating the trigger row
-    // so `executions.context.data` never stores sensitive document inputs/callbacks and history exists before worker claim.
+    // Persist private submission checkpoint BEFORE creating the trigger row
+    // so `executions.context.data` never stores sensitive document inputs/callbacks.
     await this.db.getRepository(CHECKPOINTS_COLLECTION).create({
       values: {
         scopeType: 'operation',
@@ -419,24 +442,6 @@ export class OperationOrchestrator {
         status: 'completed',
         payload: privateSubmission,
       },
-    });
-
-    await this.historyLedger.recordOperationStart({
-      operationId,
-      principal,
-      source: runSource,
-      ingressPath: params.ingressPath,
-      parentJobId: params.parentJobId,
-      stepLabel: params.stepLabel,
-      businessId,
-      action,
-      variant,
-      engineMode: config.engineMode || 'builtin',
-      correlationId,
-      workflowKey: dispatch.workflowKey,
-      workflowRevisionId: dispatch.workflowRevisionId,
-      input: effectiveInput,
-      artifacts: resolvedArtifacts,
     });
 
     if (resolvedArtifacts.length > 0) {
@@ -450,41 +455,110 @@ export class OperationOrchestrator {
       });
     }
 
-    // Creating this row triggers NocoBase's managed `workflow-du-operation-managed` Collection Trigger!
-    await opsRepo.create({
-      values: {
+    const admitAndCreateOperation = async (): Promise<{
+      initialState: DuOperationState;
+      workflowRevisionId: string;
+      rowId: number | string;
+    }> => {
+      const dispatch = await adapter
+        .prepareOperationDispatch({
+          workflowType,
+          workflowKey: preferredWorkflowKey,
+          bypassConcurrencyGate: Boolean(params.parentJobId),
+        })
+        .catch((err: unknown) => {
+          if (err instanceof DuHttpError) throw err;
+          throw new DuHttpError(
+            createProblem(
+              503,
+              'WORKFLOW_QUEUE_UNAVAILABLE',
+              err instanceof Error ? err.message : 'Managed operation workflow is unavailable',
+              { correlationId },
+            ),
+          );
+        });
+
+      const initialState: DuOperationState = dispatch.queuedForSlot ? 'QUEUED' : 'ACCEPTED';
+
+      await this.historyLedger.recordOperationStart({
         operationId,
-        tenantId: principal.tenantId,
-        roleName: principal.roleName,
-        authType: principal.kind,
-        credentialFingerprint: principal.credentialFingerprint,
+        principal,
+        source: runSource,
+        ingressPath: params.ingressPath,
+        parentJobId: params.parentJobId,
+        stepLabel: params.stepLabel,
+        pipelineId: matchedPipeline?.id ?? null,
         businessId,
-        businessVersion,
         action,
         variant,
-        state: 'ACCEPTED',
-        stateVersion: 1,
+        engineMode: config.engineMode || 'builtin',
         correlationId,
-        clientReference: submission.clientReference ?? null,
-        idempotencyKey: idempotencyKey?.trim() || null,
-        requestFingerprint: fingerprint,
+        workflowType: dispatch.workflowType,
         workflowKey: dispatch.workflowKey,
         workflowRevisionId: dispatch.workflowRevisionId,
-        submission: {
-          artifactCount: resolvedArtifacts.length,
-          inputKeys: Object.keys(effectiveInput),
-          hasCallback: Boolean(submission.callback?.url),
-          ...(params.parentJobId ? { _parentJobId: params.parentJobId } : {}),
-          _source: runSource,
+        queuedForSlot: dispatch.queuedForSlot,
+        activeCount: dispatch.activeCount,
+        maxConcurrency: dispatch.maxConcurrency,
+        input: effectiveInput,
+        artifacts: resolvedArtifacts,
+      });
+
+      const createdRow = await opsRepo.create({
+        values: {
+          operationId,
+          tenantId: principal.tenantId,
+          roleName: principal.roleName,
+          authType: principal.kind,
+          credentialFingerprint: principal.credentialFingerprint,
+          businessId,
+          businessVersion,
+          action,
+          variant,
+          pipelineId: matchedPipeline?.id ?? null,
+          workflowType: dispatch.workflowType,
+          state: initialState,
+          stateVersion: 1,
+          correlationId,
+          clientReference: submission.clientReference ?? null,
+          idempotencyKey: idempotencyKey?.trim() || null,
+          requestFingerprint: fingerprint,
+          workflowKey: dispatch.workflowKey,
+          workflowRevisionId: dispatch.workflowRevisionId,
+          submission: {
+            artifactCount: resolvedArtifacts.length,
+            inputKeys: Object.keys(effectiveInput),
+            hasCallback: Boolean(submission.callback?.url),
+            ...(params.parentJobId ? { _parentJobId: params.parentJobId } : {}),
+            _source: runSource,
+          },
+          progress: { percent: 0, message: initialState },
+          documentInputPlan,
+          deadlineAt,
+          ownedBy: this.nodeId,
+          leaseExpiresAt: dispatch.queuedForSlot ? null : new Date(Date.now() + DEFAULT_OPERATION_LEASE_MS),
+          createdById: principal.userId ?? null,
         },
-        progress: { percent: 0, message: 'ACCEPTED' },
-        documentInputPlan,
-        deadlineAt,
-        ownedBy: this.nodeId,
-        leaseExpiresAt: new Date(Date.now() + DEFAULT_OPERATION_LEASE_MS),
-        createdById: principal.userId ?? null,
-      },
-    });
+      });
+      const plainCreated = toPlain<{ id: number | string }>(createdRow);
+
+      return {
+        initialState,
+        workflowRevisionId: dispatch.workflowRevisionId,
+        rowId: plainCreated.id,
+      };
+    };
+
+    const { initialState, workflowRevisionId, rowId } = adapter.runWithAdmissionLock
+      ? await adapter.runWithAdmissionLock(workflowType, admitAndCreateOperation)
+      : await admitAndCreateOperation();
+
+    if (initialState === 'ACCEPTED' && adapter.dispatchOperationExecution) {
+      await adapter.dispatchOperationExecution({
+        workflowRevisionId,
+        rowId,
+        operationId,
+      });
+    }
 
     if (params.waitCompletionMs && params.waitCompletionMs > 0) {
       await this.waitForOperation(
@@ -511,7 +585,7 @@ export class OperationOrchestrator {
     return {
       httpStatus: 202,
       operationId,
-      state: 'ACCEPTED',
+      state: initialState,
       stateVersion: 1,
       replayed: false,
       correlationId,
@@ -650,6 +724,32 @@ export class OperationOrchestrator {
       return this.executeExternalDomainStep(op, privateSub, artifacts, config, stepStartMs, params);
     }
 
+    if (op.pipelineId && !privateSub._parentJobId) {
+      const pipelineRow = await this.db.getRepository('doc_understanding_pipelines').findOne({
+        filter: { id: op.pipelineId },
+        appends: ['steps', 'steps.endpoint'],
+      });
+      const matchedPipeline = pipelineRow ? toPlain<PipelineDef>(pipelineRow) : null;
+      if (matchedPipeline && !matchedPipeline.enabled) {
+        throw new DuHttpError(
+          createProblem(503, 'PIPELINE_DISABLED', `Configured pipeline "${matchedPipeline.name}" is disabled`),
+        );
+      }
+      if (matchedPipeline && Array.isArray(matchedPipeline.steps) && matchedPipeline.steps.length > 0) {
+        return this.executeConfiguredPipelineForOperation({
+          op,
+          privateSub,
+          pipeline: matchedPipeline,
+          artifacts,
+          config,
+          stepStartMs,
+          resumedInput: params.resumedInput,
+          checkpointData: params.checkpointData,
+          signal: params.signal,
+        });
+      }
+    }
+
     const planItems = op.documentInputPlan?.items || [];
     const outcome = await this.builtinEngine.execute({
       operationId: params.operationId,
@@ -692,6 +792,242 @@ export class OperationOrchestrator {
       usage: outcome.usage,
       warnings: outcome.warnings,
       durationMs,
+    };
+  }
+
+  private async executeConfiguredPipelineForOperation(params: {
+    op: OperationRecord;
+    privateSub: PrivateOperationSubmission;
+    pipeline: PipelineDef;
+    artifacts: ArtifactRecord[];
+    config: ServiceConfig;
+    stepStartMs: number;
+    resumedInput?: Record<string, unknown>;
+    checkpointData?: Record<string, unknown>;
+    signal?: AbortSignal;
+  }): Promise<DomainExecutionOutcome> {
+    const { op, privateSub, pipeline, artifacts, config, stepStartMs, resumedInput, checkpointData, signal } = params;
+    const opsRepo = this.db.getRepository(OPERATIONS_COLLECTION);
+    const planItems = op.documentInputPlan?.items || [];
+    const sortedSteps = [...(pipeline.steps || [])].sort((a, b) => a.stepOrder - b.stepOrder);
+
+    let cachedRestFiles: FileInput[] | null = null;
+    const getRestFiles = (): FileInput[] => {
+      if (!cachedRestFiles) {
+        cachedRestFiles = artifacts.map((art) => ({
+          fieldName: 'file',
+          buffer: this.artifactStorage.readArtifactBuffer(art),
+          filename: art.fileName,
+          mimeType: art.mimeType,
+        }));
+      }
+      return cachedRestFiles;
+    };
+
+    const execCtx: ExecutionContext = {
+      principal: privateSub._principal,
+      input: privateSub.input,
+      files: [],
+      artifactIds: artifacts.map((a) => a.artifactId),
+      stepResults: {},
+      jobId: 0,
+      userId: op.createdById ?? undefined,
+    };
+
+    const accumulatedUsage: UsageMetrics = {
+      inputTokens: 0,
+      outputTokens: 0,
+      costMicrousd: 0,
+      costStatus: 'estimated',
+      model: config.llmModel || 'builtin',
+      provider: config.llmService || 'builtin',
+      measurement: 'estimated',
+    };
+    const extraOutputArtifactIds: string[] = [];
+    const coverageOutcomes: CoverageOutcome[] = [];
+    const warnings: string[] = [];
+    let lastPayload: Record<string, unknown> = {};
+
+    for (let idx = 0; idx < sortedSteps.length; idx += 1) {
+      const step = sortedSteps[idx];
+      const outputAlias = step.outputAlias || String(step.stepOrder);
+
+      if (
+        this.pipelineExecutor &&
+        step.condition &&
+        !this.pipelineExecutor.evaluateCondition(step.condition, execCtx)
+      ) {
+        await this.syncJobForOperation(op, privateSub, [
+          {
+            at: new Date().toISOString(),
+            stage: 'pipeline_step',
+            status: 'info',
+            message: `Pipeline "${pipeline.name}" step ${step.stepOrder} ("${step.name}") skipped by condition`,
+          },
+        ]);
+        continue;
+      }
+
+      if (step.endpoint && !step.endpoint.enabled) {
+        throw new DuHttpError(
+          createProblem(
+            503,
+            'ENDPOINT_DISABLED',
+            `Endpoint "${step.endpoint.name}" in pipeline "${pipeline.name}" is disabled`,
+          ),
+        );
+      }
+
+      const rawMapped =
+        this.pipelineExecutor && step.inputMapping && Object.keys(step.inputMapping).length > 0
+          ? this.pipelineExecutor.resolveMapping(step.inputMapping, execCtx)
+          : {};
+      const definedMapped = Object.fromEntries(Object.entries(rawMapped).filter(([, val]) => val !== undefined));
+      const stepInput: Record<string, unknown> = {
+        ...(idx === 0 ? privateSub.input : {}),
+        ...definedMapped,
+      };
+      if (
+        step.endpoint?.discriminatorField &&
+        step.endpoint.discriminatorValue &&
+        stepInput[step.endpoint.discriminatorField] === undefined
+      ) {
+        stepInput[step.endpoint.discriminatorField] = step.endpoint.discriminatorValue;
+      }
+
+      let retries = step.onError === 'retry' ? Math.max(0, step.retryCount || 0) : 0;
+      let stepErr: unknown = null;
+      let stepCompleted = false;
+
+      while (retries >= 0) {
+        if (signal?.aborted) {
+          throw new DuHttpError(createProblem(499, 'CANCELLED', 'Operation execution aborted'));
+        }
+        try {
+          const isCanonical =
+            !step.endpoint || !this.pipelineExecutor || this.pipelineExecutor.isCanonicalEndpoint(step.endpoint);
+          if (isCanonical) {
+            const stepBusinessId = step.endpoint?.businessId || op.businessId;
+            const stepAction = step.endpoint?.actionName || op.action;
+            const isLastStep = idx === sortedSteps.length - 1;
+            const outcome = await this.builtinEngine.execute({
+              operationId: op.operationId,
+              tenantId: op.tenantId,
+              businessId: stepBusinessId,
+              action: stepAction,
+              input: stepInput,
+              artifacts,
+              planItems,
+              config,
+              resumedInput: isLastStep ? resumedInput : undefined,
+              checkpointData: isLastStep ? checkpointData : undefined,
+              principal: privateSub._principal,
+              userId: op.createdById ?? undefined,
+              signal,
+              onProgress: async (percent, message) => {
+                await opsRepo.update({
+                  filter: { operationId: op.operationId },
+                  values: { progress: { percent, message } },
+                });
+              },
+            });
+
+            accumulatedUsage.inputTokens += outcome.usage.inputTokens;
+            accumulatedUsage.outputTokens += outcome.usage.outputTokens;
+            accumulatedUsage.costMicrousd += outcome.usage.costMicrousd;
+            accumulatedUsage.model = outcome.usage.model || accumulatedUsage.model;
+            accumulatedUsage.provider = outcome.usage.provider || accumulatedUsage.provider;
+            accumulatedUsage.costStatus = outcome.usage.costStatus;
+            accumulatedUsage.measurement = outcome.usage.measurement;
+
+            if (outcome.kind === 'waiting_input') {
+              return {
+                kind: 'waiting_input',
+                waitState: outcome.waitState,
+                checkpointData: outcome.checkpointData,
+                usage: accumulatedUsage,
+                durationMs: Math.max(0, Date.now() - stepStartMs),
+              };
+            }
+
+            lastPayload = outcome.outputPayload;
+            execCtx.stepResults[outputAlias] = { response: outcome.outputPayload, ...outcome.outputPayload };
+            for (const extra of outcome.extraOutputArtifacts) {
+              extraOutputArtifactIds.push(extra.artifactId);
+            }
+            if (outcome.coverageOutcomes.length > 0 && coverageOutcomes.length === 0) {
+              coverageOutcomes.push(...outcome.coverageOutcomes);
+            }
+            warnings.push(...outcome.warnings);
+          } else if (this.pipelineExecutor) {
+            const restOut = await this.pipelineExecutor.executeCustomRestStepDirect({
+              step,
+              mappedBody: stepInput,
+              files: getRestFiles(),
+              signal,
+            });
+            lastPayload = isRecord(restOut) ? restOut : { result: restOut };
+            execCtx.stepResults[outputAlias] = { response: restOut, ...(isRecord(restOut) ? restOut : {}) };
+          }
+
+          if (sortedSteps.length > 1) {
+            await this.syncJobForOperation(op, privateSub, [
+              {
+                at: new Date().toISOString(),
+                stage: 'pipeline_step',
+                status: 'success',
+                message: `Pipeline "${pipeline.name}" completed step ${step.stepOrder} ("${step.name}")`,
+                meta: { stepOrder: step.stepOrder, outputAlias },
+              },
+            ]);
+          }
+          stepCompleted = true;
+          break;
+        } catch (err: unknown) {
+          stepErr = err;
+          if (signal?.aborted) throw err;
+          retries -= 1;
+        }
+      }
+
+      if (!stepCompleted) {
+        if (step.onError === 'skip') {
+          const warnMsg = `Step ${step.stepOrder} ("${step.name}") skipped after error: ${
+            stepErr instanceof Error ? stepErr.message : String(stepErr)
+          }`;
+          warnings.push(warnMsg);
+          await this.syncJobForOperation(op, privateSub, [
+            {
+              at: new Date().toISOString(),
+              stage: 'pipeline_step',
+              status: 'warning',
+              message: warnMsg,
+            },
+          ]);
+          continue;
+        }
+        throw stepErr || new Error(`Pipeline step "${step.name}" failed`);
+      }
+    }
+
+    let finalPayload: Record<string, unknown> = { ...lastPayload };
+    if (this.pipelineExecutor && pipeline.outputMapping && Object.keys(pipeline.outputMapping).length > 0) {
+      const mapped = this.pipelineExecutor.resolveMapping(pipeline.outputMapping, execCtx);
+      const compactMapped = Object.fromEntries(Object.entries(mapped).filter(([, val]) => val !== undefined));
+      finalPayload = { ...finalPayload, ...compactMapped };
+    }
+    if (sortedSteps.length > 1) {
+      finalPayload._pipelineSteps = Object.keys(execCtx.stepResults);
+    }
+
+    return {
+      kind: 'completed',
+      outputPayload: finalPayload,
+      extraOutputArtifactIds,
+      coverageOutcomes,
+      usage: accumulatedUsage,
+      warnings,
+      durationMs: Math.max(0, Date.now() - stepStartMs),
     };
   }
 
@@ -842,6 +1178,7 @@ export class OperationOrchestrator {
       operationId: params.operationId,
       parentJobId: privateSub._parentJobId,
       state: 'WAITING_INPUT',
+      workflowType: op.workflowType,
     });
   }
 
@@ -1014,6 +1351,7 @@ export class OperationOrchestrator {
       operationId: params.operationId,
       parentJobId: privateSub._parentJobId,
       state: 'SUCCEEDED',
+      workflowType: op.workflowType,
     });
     await settleUserWorkflowNodesForOperation(this.app, undefined, params.operationId).catch(() => undefined);
   }
@@ -1081,6 +1419,7 @@ export class OperationOrchestrator {
       operationId: params.operationId,
       parentJobId: privateSub._parentJobId,
       state: targetState,
+      workflowType: op.workflowType,
     });
     await settleUserWorkflowNodesForOperation(this.app, undefined, params.operationId).catch(() => undefined);
   }
@@ -1207,6 +1546,8 @@ export class OperationOrchestrator {
       stateVersion: op.stateVersion,
       ...(op.correlationId ? { correlationId: op.correlationId } : {}),
       ...(op.clientReference ? { clientReference: op.clientReference } : {}),
+      ...(typeof op.pipelineId === 'number' ? { pipelineId: op.pipelineId } : {}),
+      ...(op.workflowType ? { workflowType: op.workflowType } : {}),
       ...(op.workflowKey ? { workflowKey: op.workflowKey } : {}),
       ...(op.workflowRevisionId ? { workflowRevisionId: op.workflowRevisionId } : {}),
       ...(op.executionId ? { executionId: op.executionId } : {}),
@@ -1384,6 +1725,7 @@ export class OperationOrchestrator {
         operationId,
         parentJobId: privateSub._parentJobId,
         state: 'CANCELLED',
+        workflowType: op.workflowType,
       });
     }
     await settleUserWorkflowNodesForOperation(this.app, undefined, operationId).catch(() => undefined);
