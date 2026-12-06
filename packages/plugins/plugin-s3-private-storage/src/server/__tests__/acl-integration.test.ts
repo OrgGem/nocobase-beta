@@ -221,4 +221,124 @@ describe('checkParentCollectionAccess', () => {
 
     expect(result).toBe(false);
   });
+
+  it('supports belongsTo relations, Sequelize model.associations foreignKey, and fallback to file collection view permission when unreferenced', async () => {
+    const app: any = {
+      pm: { get: () => ({ registerStorageType: () => {} }) },
+      resourceManager: { registerActionHandler: () => {}, getResource: () => null },
+      acl: createACL({
+        'ocrDemoInvoices:view': ['member'],
+        'documents:view': ['member'],
+        'attachments:view': ['member'],
+      }),
+      on: () => {},
+      environment: null,
+      log: {
+        child: () => ({ info: () => {}, debug: () => {}, warn: () => {}, error: () => {} }),
+      },
+      context: { reqId: 'test' },
+      db: {
+        collections: new Map([
+          [
+            'ocrDemoInvoices',
+            {
+              name: 'ocrDemoInvoices',
+              fields: new Map([
+                [
+                  'invoicePdf',
+                  {
+                    name: 'invoicePdf',
+                    type: 'belongsToMany',
+                    options: {
+                      target: 'attachments',
+                      through: 'invoices_attachments',
+                    },
+                  },
+                ],
+              ]),
+              model: {
+                name: 'ocrDemoInvoices',
+                primaryKeyAttribute: 'id',
+                associations: {
+                  invoicePdf: { foreignKey: 'ocrDemoInvoiceId', otherKey: 'attachmentId' },
+                },
+              },
+            },
+          ],
+          [
+            'documents',
+            {
+              name: 'documents',
+              fields: new Map([
+                [
+                  'file',
+                  {
+                    name: 'file',
+                    type: 'belongsTo',
+                    options: {
+                      target: 'attachments',
+                      foreignKey: 'fileId',
+                    },
+                  },
+                ],
+              ]),
+              model: { name: 'documents', primaryKeyAttribute: 'id' },
+            },
+          ],
+        ]),
+        getCollection: (name: string) => {
+          if (name === 'invoices_attachments') {
+            return {
+              name: 'invoices_attachments',
+              repository: {
+                find: async ({ filter }: any) =>
+                  String(filter.attachmentId) === '10'
+                    ? [{ get: (k: string) => (k === 'ocrDemoInvoiceId' ? 77 : undefined) }]
+                    : [],
+              },
+            };
+          }
+          if (name === 'ocrDemoInvoices') {
+            return {
+              name: 'ocrDemoInvoices',
+              model: { primaryKeyAttribute: 'id' },
+              repository: { count: async () => 1 },
+            };
+          }
+          if (name === 'documents') {
+            return {
+              name: 'documents',
+              model: { primaryKeyAttribute: 'id' },
+              repository: {
+                count: async ({ filter }: any) => {
+                  const raw = filter?.$and ? filter.$and[0] : filter;
+                  return String(raw?.fileId) === '20' ? 1 : 0;
+                },
+              },
+            };
+          }
+          return null;
+        },
+        getRepository: (name: string) =>
+          name === 'attachments'
+            ? {
+                findOne: async ({ filterByTk }: any) => (String(filterByTk) === '30' ? { id: 30 } : null),
+              }
+            : null,
+      },
+    };
+
+    const plugin = new PluginS3PrivateStorageServer(app, {
+      name: 'plugin-s3-private-storage',
+      packageName: 'plugin-s3-private-storage',
+    });
+
+    const ctx = { db: app.db, state: { currentRoles: ['member'], currentUser: { id: 5 } } };
+    // 1) belongsToMany with camelCase association foreignKey ocrDemoInvoiceId
+    expect(await (plugin as any).checkParentCollectionAccess('10', 'attachments', ['member'], ctx)).toBe(true);
+    // 2) belongsTo (m2o) parent relation
+    expect(await (plugin as any).checkParentCollectionAccess('20', 'attachments', ['member'], ctx)).toBe(true);
+    // 3) Standalone attachment unreferenced by any parent falls back to attachments:view
+    expect(await (plugin as any).checkParentCollectionAccess('30', 'attachments', ['member'], ctx)).toBe(true);
+  });
 });

@@ -9,7 +9,7 @@ import {
   DeleteObjectsCommand,
   GetObjectCommand,
 } from '@aws-sdk/client-s3';
-import { Upload } from '@aws-sdk/lib-storage';
+import { Upload } from '../s3-stream-upload';
 import { STORAGE_TYPE_S3_PRIVATE } from '../../constants';
 import { getPrivateS3StreamUrl } from './get-file-url';
 import { resolveCredentialsProvider } from '../aws-credentials';
@@ -294,7 +294,7 @@ export default class S3PrivateStorage extends StorageType {
    * Override getFileURL to return proxy URL instead of S3 URL.
    * The proxy endpoint will handle ACL and streaming.
    */
-  getFileURL(file, preview) {
-    return getPrivateS3StreamUrl(file, preview);
+  getFileURL(file, preview, options?: { download?: boolean }) {
+    return getPrivateS3StreamUrl(file, preview, options);
   }
 }

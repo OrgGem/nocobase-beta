@@ -1,4 +1,13 @@
-﻿import { buildContentDisposition } from '../content-disposition';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+﻿import { buildContentDisposition, resolveSafeStreamDispositionMode } from '../content-disposition';
 
 describe('buildContentDisposition', () => {
   it('produces attachment with ASCII fallback and UTF-8 filename*', () => {
@@ -38,5 +47,14 @@ describe('buildContentDisposition', () => {
   it('falls back to "file" when the name is empty', () => {
     const value = buildContentDisposition('', 'attachment');
     expect(value).toContain('filename="file"');
+  });
+
+  it('forces attachment disposition for active scriptable content even when mode is inline', () => {
+    expect(resolveSafeStreamDispositionMode('inline', 'xss.html', 'text/html')).toBe('attachment');
+    expect(resolveSafeStreamDispositionMode('inline', 'vector.svg', 'image/svg+xml')).toBe('attachment');
+    expect(resolveSafeStreamDispositionMode('inline', 'feed.xml', 'application/xml')).toBe('attachment');
+    expect(resolveSafeStreamDispositionMode('inline', 'report.pdf', 'application/pdf')).toBe('inline');
+    expect(resolveSafeStreamDispositionMode('inline', 'photo.png', 'image/png')).toBe('inline');
+    expect(resolveSafeStreamDispositionMode('attachment', 'photo.png', 'image/png')).toBe('attachment');
   });
 });

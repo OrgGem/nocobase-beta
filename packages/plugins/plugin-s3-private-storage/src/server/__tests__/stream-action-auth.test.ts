@@ -1,4 +1,14 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 ﻿import { PluginS3PrivateStorageServer } from '../plugin';
+import { createPrivateStreamFileAccessMiddleware } from '../stream-auth';
 
 function createTestContext() {
   const thrown: Array<{ status: number; message: string }> = [];
@@ -158,5 +168,40 @@ describe('streamAction collection validation', () => {
       expect(thrown.length).toBeGreaterThan(0);
       expect(thrown[0].status).toBe(404);
     }
+  });
+});
+
+describe('createPrivateStreamFileAccessMiddleware', () => {
+  it('enables cookie fileAccess only on GET/HEAD /api/attachments:stream and restores state afterwards', async () => {
+    const middleware = createPrivateStreamFileAccessMiddleware({ API_BASE_PATH: '/api' });
+
+    let observedDuringGet: unknown;
+    const getCtx = { method: 'GET', path: '/api/attachments:stream', state: {} as Record<string, unknown> };
+    await middleware(getCtx, async () => {
+      observedDuringGet = getCtx.state.fileAccess;
+    });
+    expect(observedDuringGet).toEqual({ stream: true });
+    expect(getCtx.state.fileAccess).toBeUndefined();
+
+    let observedDuringHead: unknown;
+    const headCtx = { method: 'HEAD', path: '/api/attachments:stream', state: {} as Record<string, unknown> };
+    await middleware(headCtx, async () => {
+      observedDuringHead = headCtx.state.fileAccess;
+    });
+    expect(observedDuringHead).toEqual({ stream: true });
+
+    let observedDuringPost: unknown;
+    const postCtx = { method: 'POST', path: '/api/attachments:stream', state: {} as Record<string, unknown> };
+    await middleware(postCtx, async () => {
+      observedDuringPost = postCtx.state.fileAccess;
+    });
+    expect(observedDuringPost).toBeUndefined();
+
+    let observedOtherRoute: unknown;
+    const otherCtx = { method: 'GET', path: '/api/users:list', state: {} as Record<string, unknown> };
+    await middleware(otherCtx, async () => {
+      observedOtherRoute = otherCtx.state.fileAccess;
+    });
+    expect(observedOtherRoute).toBeUndefined();
   });
 });
