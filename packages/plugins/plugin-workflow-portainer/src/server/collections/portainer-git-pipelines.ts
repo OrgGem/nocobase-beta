@@ -10,7 +10,10 @@
 import type { CollectionOptions } from '@nocobase/database';
 import {
   DEFAULT_BUILD_TIMEOUT_MS,
+  DEFAULT_IMAGE_KEEP_COUNT,
+  DEFAULT_IMAGE_MAX_AGE_DAYS,
   DEFAULT_POLL_INTERVAL_SEC,
+  DEFAULT_PROTECTED_IMAGE_TAGS,
   DEFAULT_TIMEOUT_MS,
   PORTAINER_GIT_PIPELINES_COLLECTION,
 } from '../../shared/constants';
@@ -51,6 +54,13 @@ export default {
     { name: 'deployPrune', type: 'boolean', defaultValue: false },
     { name: 'deployEnvText', type: 'text' },
     { name: 'deployTimeoutMs', type: 'integer', defaultValue: DEFAULT_TIMEOUT_MS },
+    { name: 'imageRepoFilter', type: 'string', length: 500 },
+    { name: 'imageCleanupEnabled', type: 'boolean', defaultValue: false },
+    { name: 'imageKeepCount', type: 'integer', defaultValue: DEFAULT_IMAGE_KEEP_COUNT },
+    { name: 'imageMaxAgeDays', type: 'integer', defaultValue: DEFAULT_IMAGE_MAX_AGE_DAYS },
+    { name: 'imageProtectedTags', type: 'string', length: 500, defaultValue: DEFAULT_PROTECTED_IMAGE_TAGS },
+    { name: 'imagePruneDangling', type: 'boolean', defaultValue: true },
+    { name: 'imagePruneBuildCache', type: 'boolean', defaultValue: false },
     { name: 'lastRunId', type: 'bigInt' },
     { name: 'lastRunState', type: 'string', length: 32 },
     { name: 'lastRunAt', type: 'date' },

@@ -33,7 +33,9 @@ const METADATA_READ_ACTIONS = [
   'listStacks',
   'getStackDetail',
   'getStackOverview',
+  'listContainers',
   'getContainerLogs',
+  'listImages',
 ] as const;
 
 function maskSecretFields(payload: unknown): unknown {

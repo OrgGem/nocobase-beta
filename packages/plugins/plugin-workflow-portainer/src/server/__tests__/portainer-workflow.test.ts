@@ -22,6 +22,7 @@ import {
   assertValidPortainerUrl,
   computeDockerContainerStats,
   demuxDockerLogBuffer,
+  encodeDockerImagePathRef,
   PortainerApiError,
   PortainerClient,
 } from '../services/PortainerClient';
@@ -153,11 +154,95 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
           return;
         }
 
+        if (req.method === 'GET' && url.pathname === '/api/endpoints') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify([
+              { Id: 2, Name: 'Staging Docker', Type: 1, Status: 1 },
+              { Id: 3, Name: 'Prod Docker', Type: 1, Status: 1 },
+            ]),
+          );
+          return;
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/stacks') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify([
+              { Id: 10, Name: 'api-build-stack', EndpointId: 2, Status: 1 },
+              { Id: 20, Name: 'api-prod-deploy', EndpointId: 3, Status: 1 },
+            ]),
+          );
+          return;
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/endpoints/2/docker/containers/abcdef1234567890/start') {
+          res.writeHead(304);
+          res.end();
+          return;
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/endpoints/2/docker/containers/abcdef1234567890/stop') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/endpoints/2/docker/containers/abcdef1234567890/restart') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+
+        if (req.method === 'DELETE' && url.pathname === '/api/endpoints/2/docker/containers/abcdef1234567890') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+
+        if (req.method === 'GET' && url.pathname.endsWith('/docker/images/json')) {
+          const isEp2 = url.pathname.includes('/endpoints/2/');
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify([
+              {
+                Id: isEp2 ? 'sha256:111122223333444455556666' : 'sha256:aaaabbbbccccddddeeeeffff',
+                RepoTags: isEp2 ? ['registry.local/api:v1.4.0'] : ['postgres:16', 'postgres:latest'],
+                Size: 80_000_000,
+                Created: isEp2 ? 1765000000 : 1764000000,
+              },
+            ]),
+          );
+          return;
+        }
+
         if (req.method === 'GET' && url.pathname.endsWith('/docker/containers/json')) {
           const filters = url.searchParams.get('filters') || '';
-          if (filters.includes('api-prod-deploy') && recorded.some((r) => r.url.includes('/stop'))) {
+          if (filters.includes('api-prod-deploy') && recorded.some((r) => r.url.includes('/stacks/20/stop'))) {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify([]));
+            return;
+          }
+          if (url.pathname.includes('/endpoints/3/')) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify([
+                {
+                  Id: 'fedcba0987654321',
+                  Names: ['/standalone-redis'],
+                  Image: 'redis:7-alpine',
+                  State: 'exited',
+                  Status: 'Exited (0) 5 minutes ago',
+                  Ports: [{ PrivatePort: 6379, Type: 'tcp' }],
+                  Mounts: [{ Type: 'volume', Name: 'redis_data', Destination: '/data', RW: true }],
+                  NetworkSettings: {
+                    Networks: {
+                      bridge: { IPAddress: '172.17.0.9' },
+                    },
+                  },
+                },
+              ]),
+            );
             return;
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -167,8 +252,20 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
                 Id: 'abcdef1234567890',
                 Names: ['/api-build-stack-app-1'],
                 Image: 'registry.local/api:v1.4.0',
+                ImageID: 'sha256:111122223333444455556666',
                 State: 'running',
                 Status: 'Up 12 seconds (healthy)',
+                Labels: {
+                  'com.docker.compose.project': 'api-build-stack',
+                  'com.docker.compose.service': 'app',
+                },
+                Ports: [{ IP: '0.0.0.0', PublicPort: 8080, PrivatePort: 3000, Type: 'tcp' }],
+                Mounts: [{ Type: 'volume', Name: 'app_uploads', Destination: '/var/app/uploads', RW: true }],
+                NetworkSettings: {
+                  Networks: {
+                    api_net: { IPAddress: '172.20.0.5' },
+                  },
+                },
               },
             ]),
           );
@@ -461,8 +558,10 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
     expect(maskedRow.apiKey).toBe(SECRET_MASK);
     expect(maskedRow.gitAccessToken).toBe(SECRET_MASK);
     expect(allowRules.has('getStackOverview')).toBe(true);
+    expect(allowRules.has('listContainers')).toBe(true);
     expect(allowRules.has('getContainerLogs')).toBe(true);
     expect(allowRules.has('controlStack')).toBe(false);
+    expect(allowRules.has('controlContainer')).toBe(false);
   });
 
   it('computes live Docker container stats, demuxes binary log frames, and builds getStackOverview', async () => {
@@ -520,6 +619,8 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
     expect(demuxDockerLogBuffer(Buffer.from('plain tty log\n', 'utf8'))).toBe('plain tty log\n');
     expect(() => assertValidContainerId('../bad-path')).toThrow(PortainerApiError);
     expect(assertValidContainerId('afb6265776d5')).toBe('afb6265776d5');
+    expect(encodeDockerImagePathRef('local/portainer-e2e:v0.6.0')).toBe('local/portainer-e2e%3Av0.6.0');
+    expect(encodeDockerImagePathRef('local/portainer-e2e:v0.6.0')).not.toContain('%2F');
 
     const app = createFakeApp({
       id: 1,
@@ -555,5 +656,136 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
     expect(dbSecret?.value).toBe(SECRET_MASK);
     expect(existingFlag?.sensitive).toBe(false);
     expect(existingFlag?.value).toBe('keep-me');
+  });
+
+  it('lists containers across endpoints with filters/pagination, controls start/stop/restart/remove, and correlates multi-endpoint images with services', async () => {
+    const app = createFakeApp({
+      id: 1,
+      name: 'Primary Portainer',
+      baseUrl,
+      apiKey: 'enc:ptr_test_key_123',
+      enabled: true,
+      defaultTimeoutMs: 10_000,
+    });
+
+    vi.spyOn(PortainerClient.prototype, 'getContainerLiveStats').mockResolvedValue({
+      cpuPercent: 8.5,
+      memUsageBytes: 64 * 1024 * 1024,
+      memLimitBytes: 512 * 1024 * 1024,
+      memPercent: 12.5,
+      netRxBytes: 1024,
+      netTxBytes: 512,
+      blockReadBytes: 0,
+      blockWriteBytes: 0,
+      pids: 5,
+    });
+
+    const actions = createPortainerResourceActions(app);
+    const makeCtx = (params: Record<string, unknown>) =>
+      ({
+        action: { params },
+        t: (k: string) => k,
+        throw: (code: number, msg: string) => {
+          throw new Error(`${code}:${msg}`);
+        },
+        body: undefined as unknown,
+      }) as unknown as Context;
+
+    // 1. Multi-endpoint container listing with full metadata
+    const listAllCtx = makeCtx({ instanceId: 1, page: 1, pageSize: 10 });
+    await actions.listContainers(listAllCtx, async () => {});
+    const allRes = listAllCtx.body as {
+      containers: Array<{
+        name: string;
+        service?: string;
+        stackName?: string;
+        stackId?: number | null;
+        endpointName?: string;
+        networks?: Array<{ name: string; ipAddress?: string }>;
+        mounts?: Array<{ name?: string; destination: string }>;
+        stats?: { cpuPercent: number } | null;
+      }>;
+      summary: { totalCount: number; runningCount: number; stoppedCount: number };
+      filterOptions: { stacks: string[]; volumes: string[]; networks: string[] };
+    };
+    expect(allRes.summary).toMatchObject({ totalCount: 2, runningCount: 1, stoppedCount: 1 });
+    expect(allRes.filterOptions.stacks).toEqual(['api-build-stack']);
+    expect(allRes.filterOptions.networks).toEqual(['api_net', 'bridge']);
+    expect(allRes.filterOptions.volumes).toEqual(['app_uploads', 'redis_data']);
+    const runningApp = allRes.containers.find((c) => c.name === 'api-build-stack-app-1');
+    expect(runningApp).toMatchObject({
+      service: 'app',
+      stackName: 'api-build-stack',
+      stackId: 10,
+      endpointName: 'Staging Docker',
+      networks: [{ name: 'api_net', ipAddress: '172.20.0.5' }],
+      stats: { cpuPercent: 8.5 },
+    });
+
+    // 2. Filtering by standalone stack + volume
+    const standaloneCtx = makeCtx({
+      instanceId: 1,
+      stack: '__standalone__',
+      volume: 'redis_data',
+      includeStats: false,
+    });
+    await actions.listContainers(standaloneCtx, async () => {});
+    const standaloneRes = standaloneCtx.body as { containers: Array<{ name: string }> };
+    expect(standaloneRes.containers.map((c) => c.name)).toEqual(['standalone-redis']);
+
+    // 3. Container lifecycle actions: start (304 idempotent), stop, restart, remove (force + v)
+    for (const op of ['start', 'stop', 'restart'] as const) {
+      const ctrlCtx = makeCtx({
+        instanceId: 1,
+        endpointId: 2,
+        containerId: 'abcdef1234567890',
+        operation: op,
+      });
+      await actions.controlContainer(ctrlCtx, async () => {});
+      expect(ctrlCtx.body).toMatchObject({ ok: true, operation: op });
+    }
+
+    const rmCtx = makeCtx({
+      instanceId: 1,
+      endpointId: 2,
+      containerId: 'abcdef1234567890',
+      operation: 'remove',
+      force: true,
+      removeVolumes: true,
+    });
+    await actions.controlContainer(rmCtx, async () => {});
+    expect(rmCtx.body).toMatchObject({ ok: true, operation: 'remove' });
+    const deleteCall = recorded.find(
+      (r) => r.method === 'DELETE' && r.url.startsWith('/api/endpoints/2/docker/containers/abcdef1234567890'),
+    );
+    expect(deleteCall?.url).toContain('force=true');
+    expect(deleteCall?.url).toContain('v=true');
+
+    // 4. Multi-endpoint images catalog with environment name and container service usage
+    const imagesCtx = makeCtx({ instanceId: 1, containerService: 'app' });
+    await actions.listImages(imagesCtx, async () => {});
+    const imagesRes = imagesCtx.body as {
+      endpointId: number | null;
+      images: Array<{
+        endpointId?: number;
+        endpointName?: string;
+        inUse: boolean;
+        usedByContainers: Array<{ name: string; serviceName?: string; stackName?: string }>;
+      }>;
+    };
+    expect(imagesRes.endpointId).toBeNull();
+    expect(imagesRes.images).toHaveLength(1);
+    expect(imagesRes.images[0]).toMatchObject({
+      endpointId: 2,
+      endpointName: 'Staging Docker',
+      inUse: true,
+      usedByContainers: [
+        expect.objectContaining({
+          name: 'api-build-stack-app-1',
+          serviceName: 'app',
+          stackName: 'api-build-stack',
+        }),
+      ],
+    });
   });
 });

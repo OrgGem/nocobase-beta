@@ -17,6 +17,12 @@ NocoBase 2.x workflow integration (`client` v1, `client-v2`, and `server`) for o
   - **Asynchronous Settlement**: Runs as a non-blocking background workflow job and polls asynchronous Portainer deployments (`Status = 3` Deploying → `1` Active / `4` Error) before advancing downstream nodes.
 - **Workflow Node: `Control / Inspect Stack` (`portainer-stack-control`)**:
   - Supports **Inspect Stack & Health** (container running/total counts and Docker health states), **Start Stack**, and **Stop Stack**.
+- **Scheduled Git Build & Deploy Pipelines (`portainerGitPipelines` / `portainerGitPipelineRuns`)**:
+  - Polls Git branches via `plugin-git-manager`, runs Step 1 Build Stack (`settlement` or `container_exit_zero`) and optional Step 2 Runtime Compose Stack redeploy with dynamic `GIT_COMMIT_SHA`, `GIT_SHORT_SHA`, `GIT_BRANCH`, and `IMAGE_TAG` templating.
+  - **Live Build & Deploy Logs**: Streams redacted pipeline stage progress and live build/runtime container logs (`getPipelineRunLogs`) while runs are in progress, and persists build log snapshots on each run record.
+- **Docker Image Management & Volume Retention (`Docker Images` tab)**:
+  - Lists Docker images via Portainer's Docker proxy API (`/api/endpoints/{id}/docker/images/...`), correlates images to the Git flow/run that built them, and detects container in-use status.
+  - Supports **Retag / Add Tag / Untag** (`POST .../images/{id}/tag`, `DELETE .../images/{ref}`) and **Rule-based Unused Image Cleanup** (`keepLatestCount`, `maxAgeDays`, `protectedTags`, dangling `<none>` prune, and BuildKit cache prune) both on demand (with Dry-Run Preview) and automatically after successful pipeline runs.
 
 ## Build & Test
 

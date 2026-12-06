@@ -21,7 +21,10 @@ import {
 import type Application from '@nocobase/server';
 import {
   DEFAULT_BUILD_TIMEOUT_MS,
+  DEFAULT_IMAGE_KEEP_COUNT,
+  DEFAULT_IMAGE_MAX_AGE_DAYS,
   DEFAULT_POLL_INTERVAL_SEC,
+  DEFAULT_PROTECTED_IMAGE_TAGS,
   DEFAULT_TIMEOUT_MS,
   GIT_PIPELINE_WORKFLOW_KEY,
   INSTRUCTION_TYPES,
@@ -36,15 +39,26 @@ import type {
   BuildWaitMode,
   GitPipelineTriggerSource,
   ID,
+  PortainerBuiltServiceArtifact,
   PortainerContainerInspectSummary,
   PortainerGitPipelineRecord,
   PortainerGitPipelineRunRecord,
   PortainerGitPipelineStageSummary,
+  PortainerImageCleanupResult,
 } from '../../shared/types';
 import { redactLogText, resolvePortainerInstance, type PortainerLogFn } from '../instructions/helpers';
 import { executePortainerRedeploy } from '../instructions/PortainerStackRedeployInstruction';
 import { fetchRemoteBranchHead } from './GitBranchWatcher';
-import { clampTimeoutMs, PortainerApiError } from './PortainerClient';
+import { clampTimeoutMs, PortainerApiError, splitDockerImageRef } from './PortainerClient';
+import {
+  clampImageKeepCount,
+  clampImageMaxAgeDays,
+  evaluateAndCleanupImages,
+  extractComposeServiceImages,
+  KNOWN_BUILDER_REPOS,
+  parsePatternList,
+  resolvePipelineImageScope,
+} from './PortainerImageService';
 
 const WORKFLOW_TIMEOUT_MS = 3_600_000;
 const SCHEDULER_TICK_MS = 30_000;
@@ -155,12 +169,15 @@ export async function waitForBuildStackExitZero(params: {
   timeoutMs: number;
   pollIntervalMs?: number;
   signal?: AbortSignal;
+  appendLog?: PortainerLogFn;
+  onSuccessLogs?: (logTail: string) => void;
 }): Promise<PortainerContainerInspectSummary[]> {
   const instance = await resolvePortainerInstance(params.app, params.instanceId ?? null);
   const pollInterval = Math.max(50, params.pollIntervalMs ?? 1500);
   const deadline = params.redeployStartedAtMs + clampTimeoutMs(params.timeoutMs, DEFAULT_BUILD_TIMEOUT_MS);
   const emptyGraceDeadline = Math.min(deadline, Date.now() + 10_000);
   let restartedStaleExited = false;
+  let lastLoggedStates = '';
 
   const settled = false;
   while (!settled) {
@@ -183,6 +200,12 @@ export async function waitForBuildStackExitZero(params: {
       listed.map((c) => instance.client.inspectContainer(params.endpointId, c.id, params.signal)),
     );
 
+    const stateSnapshot = inspected.map((c) => `${c.name || c.id}:${c.state}`).join(', ');
+    if (stateSnapshot && stateSnapshot !== lastLoggedStates) {
+      lastLoggedStates = stateSnapshot;
+      params.appendLog?.('BUILD_PROGRESS', `Builder container state(s): ${stateSnapshot}`);
+    }
+
     const anyActive = inspected.some(
       (c) => c.running || ['created', 'running', 'restarting', 'paused', 'removing'].includes(c.state),
     );
@@ -195,6 +218,7 @@ export async function waitForBuildStackExitZero(params: {
       });
       if (allStale) {
         restartedStaleExited = true;
+        params.appendLog?.('BUILD_RESTART', `Restarting previously exited builder stack "${params.stackName}"`);
         const started = await instance.client.startStack(params.stackId, params.endpointId, params.signal);
         await instance.client.waitForStackSettlement(params.stackId, started, {
           timeoutMs: params.timeoutMs,
@@ -209,9 +233,9 @@ export async function waitForBuildStackExitZero(params: {
       const failed = inspected.find((c) => c.state !== 'exited' || c.exitCode !== 0 || c.oomKilled);
       if (failed) {
         const logTail = await instance.client
-          .getContainerLogs(params.endpointId, failed.id, 60, params.signal)
+          .getContainerLogs(params.endpointId, failed.id, 80, params.signal)
           .catch(() => '');
-        const cleanTail = logTail.trim().slice(-1500);
+        const cleanTail = redactLogText(logTail.trim()).slice(-2000);
         const reason = failed.oomKilled
           ? 'OOMKilled'
           : `state=${failed.state}, exitCode=${failed.exitCode ?? 'unknown'}`;
@@ -219,6 +243,15 @@ export async function waitForBuildStackExitZero(params: {
           `Build container "${failed.name || failed.id}" failed (${reason})${cleanTail ? `:\n${cleanTail}` : ''}`,
           { code: 'BUILD_CONTAINER_FAILED', status: 502 },
         );
+      }
+      if (params.onSuccessLogs && inspected[0]) {
+        const successTail = await instance.client
+          .getContainerLogs(params.endpointId, inspected[0].id, 80, params.signal)
+          .catch(() => '');
+        const cleanSuccess = redactLogText(successTail.trim()).slice(-3000);
+        if (cleanSuccess) {
+          params.onSuccessLogs(cleanSuccess);
+        }
       }
       return inspected;
     }
@@ -278,6 +311,13 @@ export function serializePipelineRow(
     deployPrune: Boolean(row.get('deployPrune')),
     deployEnvText: (row.get('deployEnvText') as string | null) ?? null,
     deployTimeoutMs: clampTimeoutMs(Number(row.get('deployTimeoutMs') ?? DEFAULT_TIMEOUT_MS), DEFAULT_TIMEOUT_MS),
+    imageRepoFilter: (row.get('imageRepoFilter') as string | null) ?? null,
+    imageCleanupEnabled: Boolean(row.get('imageCleanupEnabled')),
+    imageKeepCount: clampImageKeepCount(row.get('imageKeepCount'), DEFAULT_IMAGE_KEEP_COUNT),
+    imageMaxAgeDays: clampImageMaxAgeDays(row.get('imageMaxAgeDays'), DEFAULT_IMAGE_MAX_AGE_DAYS),
+    imageProtectedTags: (row.get('imageProtectedTags') as string | null) ?? DEFAULT_PROTECTED_IMAGE_TAGS,
+    imagePruneDangling: row.get('imagePruneDangling') !== false,
+    imagePruneBuildCache: Boolean(row.get('imagePruneBuildCache')),
     lastRunId: row.get('lastRunId') != null ? Number(row.get('lastRunId')) : null,
     lastRunState: (row.get('lastRunState') as PortainerGitPipelineRecord['lastRunState']) ?? null,
     lastRunAt: row.get('lastRunAt') ? new Date(String(row.get('lastRunAt'))).toISOString() : null,
@@ -295,6 +335,7 @@ export function serializePipelineRunRow(row: Model): PortainerGitPipelineRunReco
       maskedEnv[k] = isLikelySensitiveKey(k) ? SECRET_MASK : String(v ?? '');
     }
   }
+  const rawLogs = row.get('logs');
   return {
     id: Number(row.get('id')),
     pipelineId: Number(row.get('pipelineId')),
@@ -312,6 +353,8 @@ export function serializePipelineRunRow(row: Model): PortainerGitPipelineRunReco
     appliedEnv: maskedEnv,
     buildResult: (row.get('buildResult') as PortainerGitPipelineStageSummary | null) ?? null,
     deployResult: (row.get('deployResult') as PortainerGitPipelineRunRecord['deployResult']) ?? null,
+    cleanupResult: (row.get('cleanupResult') as PortainerGitPipelineRunRecord['cleanupResult']) ?? null,
+    logs: typeof rawLogs === 'string' && rawLogs ? redactLogText(rawLogs) : null,
     errorMessage: (row.get('errorMessage') as string | null) ?? null,
     startedAt: row.get('startedAt') ? new Date(String(row.get('startedAt'))).toISOString() : null,
     finishedAt: row.get('finishedAt') ? new Date(String(row.get('finishedAt'))).toISOString() : null,
@@ -872,12 +915,40 @@ export class GitPipelineService {
       });
     }
 
+    const claimedRunId = Number(claimed.get('id'));
+    const runLogLines: string[] = [
+      `${startedAt.toISOString()} [START] Claimed pipeline run #${claimedRunId} (execution #${executionId})`,
+    ];
+    let flushChain: Promise<unknown> = Promise.resolve();
+    const queueLogPersist = () => {
+      const snapshot = runLogLines.join('\n').slice(-120_000);
+      flushChain = flushChain
+        .then(() =>
+          runsRepo.update({
+            filter: { id: claimedRunId, state: 'running' },
+            values: { logs: snapshot },
+          }),
+        )
+        .catch(() => {});
+      return flushChain;
+    };
+
+    const emitLog: PortainerLogFn = (stage, message) => {
+      const redacted = redactLogText(message);
+      runLogLines.push(`${new Date().toISOString()} [${stage}] ${redacted}`);
+      appendLog?.(stage, message);
+      queueLogPersist();
+    };
+
     const pipelineId = Number(claimed.get('pipelineId'));
     const pipeline = await pipelinesRepo.findOne({ filterByTk: pipelineId });
     if (!pipeline) {
-      await this.finalizeRun(Number(claimed.get('id')), pipelineId, executionId, {
+      emitLog('ERROR', 'Pipeline configuration was deleted before execution');
+      await flushChain;
+      await this.finalizeRun(claimedRunId, pipelineId, executionId, {
         state: 'failed',
         currentStage: 'done',
+        logs: runLogLines.join('\n').slice(-120_000),
         errorMessage: 'Pipeline configuration was deleted before execution',
         startedAt,
       });
@@ -910,6 +981,7 @@ export class GitPipelineService {
 
     let buildSummary: PortainerGitPipelineStageSummary | null = null;
     let deploySummary: PortainerGitPipelineStageSummary | { skipped: true } | null = null;
+    let cleanupSummary: Omit<PortainerImageCleanupResult, 'candidates'> | null = null;
 
     try {
       const buildInstanceId = pipeline.get('buildInstanceId') != null ? Number(pipeline.get('buildInstanceId')) : null;
@@ -931,7 +1003,7 @@ export class GitPipelineService {
       }
 
       const buildStartMs = Date.now();
-      appendLog?.(
+      emitLog(
         'PIPELINE_BUILD',
         `Pipeline "${String(
           pipeline.get('name') ?? pipelineId,
@@ -956,12 +1028,13 @@ export class GitPipelineService {
           timeoutMs: buildTimeoutMs,
         },
         controller.signal,
-        appendLog,
+        emitLog,
       );
 
       let exitStates: PortainerContainerInspectSummary[] | undefined;
+      let buildLogTail: string | undefined;
       if (buildWaitMode === 'container_exit_zero') {
-        appendLog?.(
+        emitLog(
           'WAIT_EXIT_ZERO',
           `Waiting for builder container(s) on stack "${buildExec.stackName}" to exit with code 0`,
         );
@@ -975,9 +1048,29 @@ export class GitPipelineService {
           timeoutMs: buildTimeoutMs,
           pollIntervalMs: this.containerPollIntervalMs,
           signal: controller.signal,
+          appendLog: emitLog,
+          onSuccessLogs: (tail) => {
+            buildLogTail = tail;
+            emitLog('BUILD_LOG', `Builder container output tail:\n${tail}`);
+          },
         });
-        appendLog?.('BUILD_EXITED', `All ${exitStates.length} builder container(s) exited with code 0`);
+        emitLog('BUILD_EXITED', `All ${exitStates.length} builder container(s) exited with code 0`);
       }
+
+      const provenance = await this.captureBuildArtifactProvenance({
+        pipeline,
+        buildRunId: claimedRunId,
+        gitRepositoryId: Number(claimed.get('gitRepositoryId')),
+        commitSha,
+        dynamicEnv,
+        buildInstanceId: buildExec.instanceId,
+        buildEndpointId: Number(buildExec.endpointId),
+        buildStackId: Number(buildExec.stackId),
+        buildStackName: String(buildExec.stackName ?? ''),
+        buildWaitMode,
+        buildContainers: buildExec.containers,
+        signal: controller.signal,
+      });
 
       buildSummary = {
         stackId: Number(buildExec.stackId),
@@ -992,19 +1085,25 @@ export class GitPipelineService {
         totalCount: buildExec.totalCount,
         durationMs: Math.max(0, Date.now() - buildStartMs),
         containers: buildExec.containers,
+        ...provenance,
         ...(exitStates ? { exitStates } : {}),
+        ...(buildLogTail ? { logTail: buildLogTail } : {}),
       };
 
+      const hasDeploy = Boolean(pipeline.get('deployEnabled'));
+      const hasCleanup = Boolean(pipeline.get('imageCleanupEnabled'));
+      await flushChain;
       await runsRepo.update({
-        filter: { id: Number(claimed.get('id')), state: 'running' },
+        filter: { id: claimedRunId, state: 'running' },
         values: {
           appliedEnv: dynamicEnv,
           buildResult: buildSummary,
-          currentStage: pipeline.get('deployEnabled') ? 'deploy' : 'done',
+          currentStage: hasDeploy ? 'deploy' : hasCleanup ? 'cleanup' : 'done',
+          logs: runLogLines.join('\n').slice(-120_000),
         },
       });
 
-      if (pipeline.get('deployEnabled')) {
+      if (hasDeploy) {
         const deployStackIdRaw = pipeline.get('deployStackId');
         if (deployStackIdRaw == null || Number(deployStackIdRaw) <= 0) {
           throw new PortainerApiError('Runtime deploy stack ID is required when deployEnabled is true', {
@@ -1030,7 +1129,7 @@ export class GitPipelineService {
         }
 
         const deployStartMs = Date.now();
-        appendLog?.(
+        emitLog(
           'PIPELINE_DEPLOY',
           `Step 2 runtime deploy stackId=${deployStackId} ref=${effectiveDeployGitRef ?? 'default'}`,
         );
@@ -1050,7 +1149,7 @@ export class GitPipelineService {
             timeoutMs: deployTimeoutMs,
           },
           controller.signal,
-          appendLog,
+          emitLog,
         );
 
         if (deployExec.containers.length > 0 && !deployExec.healthy) {
@@ -1077,23 +1176,44 @@ export class GitPipelineService {
         deploySummary = { skipped: true };
       }
 
-      return await this.finalizeRun(Number(claimed.get('id')), pipelineId, executionId, {
+      if (hasCleanup) {
+        await flushChain;
+        await runsRepo.update({
+          filter: { id: claimedRunId, state: 'running' },
+          values: {
+            deployResult: deploySummary,
+            currentStage: 'cleanup',
+            logs: runLogLines.join('\n').slice(-120_000),
+          },
+        });
+        cleanupSummary = await this.runPostPipelineCleanup(pipeline, dynamicEnv, controller.signal, emitLog);
+      }
+
+      emitLog('COMPLETED', `Pipeline run #${claimedRunId} completed successfully`);
+      await flushChain;
+      return await this.finalizeRun(claimedRunId, pipelineId, executionId, {
         state: 'succeeded',
         currentStage: 'done',
         appliedEnv: dynamicEnv,
         buildResult: buildSummary,
         deployResult: deploySummary,
+        cleanupResult: cleanupSummary,
+        logs: runLogLines.join('\n').slice(-120_000),
         errorMessage: null,
         startedAt,
       });
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
-      await this.finalizeRun(Number(claimed.get('id')), pipelineId, executionId, {
+      emitLog('ERROR', errMsg);
+      await flushChain;
+      await this.finalizeRun(claimedRunId, pipelineId, executionId, {
         state: 'failed',
         currentStage: 'done',
         appliedEnv: dynamicEnv,
         buildResult: buildSummary,
         deployResult: deploySummary,
+        cleanupResult: cleanupSummary,
+        logs: runLogLines.join('\n').slice(-120_000),
         errorMessage: errMsg,
         startedAt,
       });
@@ -1101,6 +1221,207 @@ export class GitPipelineService {
     } finally {
       externalSignal?.removeEventListener('abort', onExternalAbort);
       this.activeControllers.delete(controller);
+    }
+  }
+
+  private async captureBuildArtifactProvenance(params: {
+    pipeline: Model;
+    buildRunId: number;
+    gitRepositoryId: number;
+    commitSha: string;
+    dynamicEnv: Record<string, string>;
+    buildInstanceId: number;
+    buildEndpointId: number;
+    buildStackId: number;
+    buildStackName: string;
+    buildWaitMode: BuildWaitMode;
+    buildContainers?: Array<{ service?: string; image?: string }>;
+    signal: AbortSignal;
+  }): Promise<
+    Pick<
+      PortainerGitPipelineStageSummary,
+      | 'buildRunId'
+      | 'gitRepositoryId'
+      | 'commitSha'
+      | 'resolvedImageTag'
+      | 'imageTagEnvName'
+      | 'dockerDaemonId'
+      | 'dockerArchitecture'
+      | 'dockerOs'
+      | 'serviceArtifacts'
+    >
+  > {
+    const rawTagEnvName = String(params.pipeline.get('imageTagEnvName') ?? '').trim();
+    const effectiveTagEnvName =
+      rawTagEnvName && params.dynamicEnv[rawTagEnvName]
+        ? rawTagEnvName
+        : params.dynamicEnv.GIT_SHORT_SHA
+          ? 'GIT_SHORT_SHA'
+          : rawTagEnvName || null;
+    const resolvedImageTag =
+      (rawTagEnvName && params.dynamicEnv[rawTagEnvName]) ||
+      params.dynamicEnv.GIT_SHORT_SHA ||
+      params.commitSha.slice(0, 7);
+
+    let dockerDaemonId: string | null = null;
+    let dockerArchitecture: string | null = null;
+    let dockerOs: string | null = null;
+    const serviceArtifacts: PortainerBuiltServiceArtifact[] = [];
+
+    try {
+      const buildInst = await resolvePortainerInstance(this.app, params.buildInstanceId);
+      const daemonInfo = await buildInst.client.getDockerInfo(params.buildEndpointId, params.signal);
+      if (daemonInfo) {
+        dockerDaemonId = daemonInfo.id;
+        dockerArchitecture = daemonInfo.architecture ?? null;
+        dockerOs = daemonInfo.osType ?? null;
+      }
+
+      const candidateServices: Array<{ serviceName?: string; repository: string }> = [];
+      const seenKeys = new Set<string>();
+      const pushCandidate = (serviceName: string | undefined, repository: string) => {
+        const cleanRepo = repository.trim();
+        if (!cleanRepo || cleanRepo.includes('*')) return;
+        if (params.buildWaitMode === 'container_exit_zero' && KNOWN_BUILDER_REPOS.has(cleanRepo.toLowerCase())) {
+          return;
+        }
+        const key = `${serviceName ?? ''}::${cleanRepo}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          candidateServices.push({ ...(serviceName ? { serviceName } : {}), repository: cleanRepo });
+        }
+      };
+
+      for (const explicitRepo of parsePatternList(params.pipeline.get('imageRepoFilter') as string | null)) {
+        pushCandidate(undefined, explicitRepo);
+      }
+
+      const buildFile = await buildInst.client.getStackFile(params.buildStackId, params.signal).catch(() => '');
+      for (const entry of extractComposeServiceImages(buildFile, params.buildStackName, params.dynamicEnv)) {
+        pushCandidate(entry.serviceName, entry.repository);
+      }
+
+      const deployStackId =
+        params.pipeline.get('deployStackId') != null ? Number(params.pipeline.get('deployStackId')) : null;
+      if (deployStackId && deployStackId > 0) {
+        const deployInstanceId =
+          params.pipeline.get('deployInstanceId') != null
+            ? Number(params.pipeline.get('deployInstanceId'))
+            : params.buildInstanceId;
+        const deployInst =
+          deployInstanceId !== buildInst.id
+            ? await resolvePortainerInstance(this.app, deployInstanceId).catch(() => null)
+            : buildInst;
+        if (deployInst) {
+          const deployFile = await deployInst.client.getStackFile(deployStackId, params.signal).catch(() => '');
+          const deployStackName = String(params.pipeline.get('deployStackName') ?? '').trim();
+          for (const entry of extractComposeServiceImages(deployFile, deployStackName, params.dynamicEnv)) {
+            pushCandidate(entry.serviceName, entry.repository);
+          }
+        }
+      }
+
+      if (params.buildWaitMode !== 'container_exit_zero' && Array.isArray(params.buildContainers)) {
+        for (const c of params.buildContainers) {
+          const { repository } = splitDockerImageRef(c.image || '');
+          if (repository && !KNOWN_BUILDER_REPOS.has(repository.toLowerCase())) {
+            pushCandidate(c.service, repository);
+          }
+        }
+      }
+
+      for (const candidate of candidateServices) {
+        const imageRef = `${candidate.repository}:${resolvedImageTag}`;
+        const inspected = await buildInst.client.inspectImage(params.buildEndpointId, imageRef, params.signal);
+        serviceArtifacts.push({
+          ...(candidate.serviceName ? { serviceName: candidate.serviceName } : {}),
+          imageRef,
+          repository: candidate.repository,
+          tag: resolvedImageTag,
+          imageConfigId: inspected?.id ?? null,
+          repoDigest: inspected?.repoDigests?.[0] ?? null,
+          architecture: inspected?.architecture ?? dockerArchitecture,
+          os: inspected?.os ?? dockerOs,
+        });
+      }
+    } catch {
+      // Provenance inspection degrades gracefully if Portainer endpoint is minimal
+    }
+
+    return {
+      buildRunId: params.buildRunId,
+      gitRepositoryId: params.gitRepositoryId,
+      commitSha: params.commitSha,
+      resolvedImageTag,
+      imageTagEnvName: effectiveTagEnvName,
+      dockerDaemonId,
+      dockerArchitecture,
+      dockerOs,
+      serviceArtifacts,
+    };
+  }
+
+  private async runPostPipelineCleanup(
+    pipeline: Model,
+    dynamicEnv: Record<string, string>,
+    signal: AbortSignal,
+    emitLog: PortainerLogFn,
+  ): Promise<Omit<PortainerImageCleanupResult, 'candidates'> | null> {
+    try {
+      const scope = await resolvePipelineImageScope(this.app, pipeline, { signal });
+      const tagVar = String(pipeline.get('imageTagEnvName') ?? 'IMAGE_TAG').trim();
+      const extraProtected = [...scope.protectedRunTags];
+      if (tagVar && dynamicEnv[tagVar]) {
+        extraProtected.push(dynamicEnv[tagVar]);
+      }
+      if (dynamicEnv.GIT_SHORT_SHA) {
+        extraProtected.push(dynamicEnv.GIT_SHORT_SHA);
+      }
+
+      const skipTaggedImages = scope.matchedRepositories.length === 0;
+      if (skipTaggedImages) {
+        emitLog(
+          'IMAGE_CLEANUP',
+          'No explicit or compose-detected image repository found for this pipeline; skipping tagged image deletion and running dangling/cache prune only.',
+        );
+      } else {
+        emitLog(
+          'IMAGE_CLEANUP',
+          `Evaluating unused image retention for repositories [${scope.matchedRepositories.join(
+            ', ',
+          )}] (keep=${clampImageKeepCount(pipeline.get('imageKeepCount'))}, maxAgeDays=${clampImageMaxAgeDays(
+            pipeline.get('imageMaxAgeDays'),
+          )})`,
+        );
+      }
+
+      const fullResult = await evaluateAndCleanupImages({
+        client: scope.instance.client,
+        instanceId: scope.instance.id,
+        endpointId: scope.endpointId,
+        repositoryPatterns: scope.matchedRepositories,
+        skipTaggedImages,
+        keepLatestCount: clampImageKeepCount(pipeline.get('imageKeepCount')),
+        maxAgeDays: clampImageMaxAgeDays(pipeline.get('imageMaxAgeDays')),
+        protectedTags: (pipeline.get('imageProtectedTags') as string | null) ?? DEFAULT_PROTECTED_IMAGE_TAGS,
+        extraProtectedTags: extraProtected,
+        extraProtectedImageIds: scope.protectedImageIds,
+        removeDangling: pipeline.get('imagePruneDangling') !== false,
+        pruneBuildCache: Boolean(pipeline.get('imagePruneBuildCache')),
+        dryRun: false,
+        signal,
+      });
+
+      const { candidates: _candidates, ...compact } = fullResult;
+      emitLog(
+        'IMAGE_CLEANUP',
+        `Cleanup finished: deletedImages=${compact.deletedImagesCount}, untagged=${compact.untaggedCount}, danglingPruned=${compact.danglingPrunedCount}, freedBytes=${compact.totalReclaimedBytes}`,
+      );
+      return compact;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      emitLog('WARN', `Post-pipeline image cleanup warning: ${msg}`);
+      return null;
     }
   }
 
@@ -1114,6 +1435,8 @@ export class GitPipelineService {
       appliedEnv?: Record<string, string>;
       buildResult?: PortainerGitPipelineStageSummary | null;
       deployResult?: PortainerGitPipelineStageSummary | { skipped: true } | null;
+      cleanupResult?: Omit<PortainerImageCleanupResult, 'candidates'> | null;
+      logs?: string | null;
       errorMessage: string | null;
       startedAt: Date;
     },
@@ -1141,6 +1464,8 @@ export class GitPipelineService {
             ...(outcome.appliedEnv ? { appliedEnv: outcome.appliedEnv } : {}),
             ...(typeof outcome.buildResult !== 'undefined' ? { buildResult: outcome.buildResult } : {}),
             ...(typeof outcome.deployResult !== 'undefined' ? { deployResult: outcome.deployResult } : {}),
+            ...(typeof outcome.cleanupResult !== 'undefined' ? { cleanupResult: outcome.cleanupResult } : {}),
+            ...(typeof outcome.logs === 'string' ? { logs: outcome.logs } : {}),
             errorMessage: outcome.errorMessage,
             finishedAt,
             durationMs,

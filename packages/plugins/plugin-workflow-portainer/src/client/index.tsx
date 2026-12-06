@@ -23,6 +23,8 @@ import { registerInstructionsV1 } from './instructions';
 
 const PortainerSettingsPage = React.lazy(() => import('../client-v2/components/PortainerSettingsPage'));
 const GitDeployPipelinesPage = React.lazy(() => import('../client-v2/components/GitDeployPipelinesPage'));
+const PortainerContainersPage = React.lazy(() => import('../client-v2/components/PortainerContainersPage'));
+const PortainerImagesPage = React.lazy(() => import('../client-v2/components/PortainerImagesPage'));
 
 function V1PortainerSettingsTabs() {
   const t = useT();
@@ -46,6 +48,24 @@ function V1PortainerSettingsTabs() {
           children: (
             <Suspense fallback={<Spin style={{ display: 'block', margin: '32px auto' }} />}>
               <GitDeployPipelinesPage />
+            </Suspense>
+          ),
+        },
+        {
+          key: 'containers',
+          label: t('Containers'),
+          children: (
+            <Suspense fallback={<Spin style={{ display: 'block', margin: '32px auto' }} />}>
+              <PortainerContainersPage />
+            </Suspense>
+          ),
+        },
+        {
+          key: 'images',
+          label: t('Docker Images'),
+          children: (
+            <Suspense fallback={<Spin style={{ display: 'block', margin: '32px auto' }} />}>
+              <PortainerImagesPage />
             </Suspense>
           ),
         },

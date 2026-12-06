@@ -183,9 +183,11 @@ describe('Portainer workflow dual-runtime client registration', () => {
       'buildResult',
     );
     expect(addMenuItem).toHaveBeenCalledTimes(1);
-    expect(addPageTabItem).toHaveBeenCalledTimes(2);
+    expect(addPageTabItem).toHaveBeenCalledTimes(4);
     expect(addPageTabItem).toHaveBeenCalledWith(expect.objectContaining({ key: 'instances' }));
     expect(addPageTabItem).toHaveBeenCalledWith(expect.objectContaining({ key: 'git-pipelines' }));
+    expect(addPageTabItem).toHaveBeenCalledWith(expect.objectContaining({ key: 'containers' }));
+    expect(addPageTabItem).toHaveBeenCalledWith(expect.objectContaining({ key: 'images' }));
   });
 
   it('loads and renders RedeployFieldset and ControlFieldset without relying on upstream isWorkflowVariableValue', async () => {

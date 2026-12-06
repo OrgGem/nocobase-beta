@@ -32,6 +32,8 @@ export default {
     { name: 'appliedEnv', type: 'json' },
     { name: 'buildResult', type: 'json' },
     { name: 'deployResult', type: 'json' },
+    { name: 'cleanupResult', type: 'json' },
+    { name: 'logs', type: 'text' },
     { name: 'errorMessage', type: 'text' },
     { name: 'startedAt', type: 'date' },
     { name: 'finishedAt', type: 'date' },

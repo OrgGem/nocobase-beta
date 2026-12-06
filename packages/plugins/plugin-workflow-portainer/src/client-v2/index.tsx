@@ -57,6 +57,24 @@ export class PluginWorkflowPortainerClientV2 extends Plugin<Record<string, never
       componentLoader: () =>
         import('./components/GitDeployPipelinesPage').then((m) => ({ default: m.GitDeployPipelinesPage })),
     });
+
+    this.pluginSettingsManager.addPageTabItem({
+      menuKey: MENU_KEY,
+      key: 'containers',
+      title: this.t('Containers'),
+      aclSnippet: PORTAINER_ACL_SNIPPET,
+      componentLoader: () =>
+        import('./components/PortainerContainersPage').then((m) => ({ default: m.PortainerContainersPage })),
+    });
+
+    this.pluginSettingsManager.addPageTabItem({
+      menuKey: MENU_KEY,
+      key: 'images',
+      title: this.t('Docker Images'),
+      aclSnippet: PORTAINER_ACL_SNIPPET,
+      componentLoader: () =>
+        import('./components/PortainerImagesPage').then((m) => ({ default: m.PortainerImagesPage })),
+    });
   }
 }
 

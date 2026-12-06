@@ -11,12 +11,23 @@ import type { Context, Next } from '@nocobase/actions';
 import type Application from '@nocobase/server';
 import {
   DEFAULT_BUILD_TIMEOUT_MS,
+  DEFAULT_IMAGE_KEEP_COUNT,
+  DEFAULT_IMAGE_MAX_AGE_DAYS,
+  DEFAULT_PROTECTED_IMAGE_TAGS,
   DEFAULT_TIMEOUT_MS,
   PLUGIN_NAMESPACE,
   PORTAINER_GIT_PIPELINE_RUNS_COLLECTION,
   PORTAINER_GIT_PIPELINES_COLLECTION,
 } from '../../shared/constants';
-import type { BuildWaitMode, ID } from '../../shared/types';
+import type {
+  BuildWaitMode,
+  ID,
+  PortainerContainerSummary,
+  PortainerGitPipelineStageSummary,
+  PortainerPipelineRunLogsResponse,
+  PortainerStageLiveLogs,
+} from '../../shared/types';
+import { redactLogText, resolvePortainerInstance } from '../instructions/helpers';
 import {
   canUserAccessGitRepository,
   fetchRemoteBranchHead,
@@ -31,6 +42,7 @@ import {
   serializePipelineRunRow,
 } from '../services/GitPipelineService';
 import { assertPositiveInt, clampTimeoutMs, PortainerApiError } from '../services/PortainerClient';
+import { clampImageKeepCount, clampImageMaxAgeDays } from '../services/PortainerImageService';
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -196,6 +208,16 @@ export function createGitPipelineResourceActions(app: Application, getService: (
             deployPrune: Boolean(input.deployPrune),
             deployEnvText: typeof input.deployEnvText === 'string' ? input.deployEnvText : null,
             deployTimeoutMs: clampTimeoutMs(Number(input.deployTimeoutMs ?? DEFAULT_TIMEOUT_MS), DEFAULT_TIMEOUT_MS),
+            imageRepoFilter: String(input.imageRepoFilter ?? '').trim() || null,
+            imageCleanupEnabled: Boolean(input.imageCleanupEnabled),
+            imageKeepCount: clampImageKeepCount(input.imageKeepCount, DEFAULT_IMAGE_KEEP_COUNT),
+            imageMaxAgeDays: clampImageMaxAgeDays(input.imageMaxAgeDays, DEFAULT_IMAGE_MAX_AGE_DAYS),
+            imageProtectedTags:
+              typeof input.imageProtectedTags === 'string'
+                ? input.imageProtectedTags.trim()
+                : DEFAULT_PROTECTED_IMAGE_TAGS,
+            imagePruneDangling: input.imagePruneDangling !== false,
+            imagePruneBuildCache: Boolean(input.imagePruneBuildCache),
           },
         });
 
@@ -329,6 +351,30 @@ export function createGitPipelineResourceActions(app: Application, getService: (
         }
         if (typeof input.deployTimeoutMs !== 'undefined') {
           updates.deployTimeoutMs = clampTimeoutMs(Number(input.deployTimeoutMs), DEFAULT_TIMEOUT_MS);
+        }
+        if (typeof input.imageRepoFilter !== 'undefined') {
+          updates.imageRepoFilter = String(input.imageRepoFilter ?? '').trim() || null;
+        }
+        if (typeof input.imageCleanupEnabled !== 'undefined') {
+          updates.imageCleanupEnabled = Boolean(input.imageCleanupEnabled);
+        }
+        if (typeof input.imageKeepCount !== 'undefined') {
+          updates.imageKeepCount = clampImageKeepCount(input.imageKeepCount, DEFAULT_IMAGE_KEEP_COUNT);
+        }
+        if (typeof input.imageMaxAgeDays !== 'undefined') {
+          updates.imageMaxAgeDays = clampImageMaxAgeDays(input.imageMaxAgeDays, DEFAULT_IMAGE_MAX_AGE_DAYS);
+        }
+        if (typeof input.imageProtectedTags !== 'undefined') {
+          updates.imageProtectedTags =
+            typeof input.imageProtectedTags === 'string'
+              ? input.imageProtectedTags.trim()
+              : DEFAULT_PROTECTED_IMAGE_TAGS;
+        }
+        if (typeof input.imagePruneDangling !== 'undefined') {
+          updates.imagePruneDangling = Boolean(input.imagePruneDangling);
+        }
+        if (typeof input.imagePruneBuildCache !== 'undefined') {
+          updates.imagePruneBuildCache = Boolean(input.imagePruneBuildCache);
         }
 
         if (nextRepoId !== currentRepoId || nextBranch !== currentBranch) {
@@ -468,6 +514,189 @@ export function createGitPipelineResourceActions(app: Application, getService: (
             };
           }
         }
+      } catch (error) {
+        sendPipelineError(ctx, error);
+      }
+      await next();
+    },
+
+    async getPipelineRunLogs(ctx: Context, next: Next) {
+      const input = getRequestValues(ctx);
+      const rawRunId = input.runId ?? input.filterByTk ?? input.id;
+      const tail = Math.min(2000, Math.max(20, Math.trunc(Number(input.tail) || 200)));
+      const includeLiveContainers = input.includeLiveContainers !== false && input.includeLiveContainers !== 'false';
+      const preferredBuildContainerId =
+        typeof input.buildContainerId === 'string' && input.buildContainerId.trim()
+          ? input.buildContainerId.trim()
+          : null;
+      const preferredDeployContainerId =
+        typeof input.deployContainerId === 'string' && input.deployContainerId.trim()
+          ? input.deployContainerId.trim()
+          : null;
+
+      try {
+        const runId = assertPositiveInt(rawRunId as ID, 'Pipeline Run ID');
+        const runRow = await app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION).findOne({
+          filterByTk: runId,
+        });
+        if (!runRow) {
+          ctx.throw(404, ctx.t('Pipeline run was not found', { ns: PLUGIN_NAMESPACE }));
+        }
+
+        const gitRepoId = Number(runRow.get('gitRepositoryId'));
+        if (!(await canUserAccessGitRepository(ctx, gitRepoId))) {
+          ctx.throw(403, ctx.t('Permission denied for this Git repository', { ns: PLUGIN_NAMESPACE }));
+        }
+
+        const pipelineId = Number(runRow.get('pipelineId'));
+        const pipelineRow = await app.db
+          .getRepository(PORTAINER_GIT_PIPELINES_COLLECTION)
+          .findOne({ filterByTk: pipelineId });
+        const serializedRun = serializePipelineRunRow(runRow);
+        let pipelineLogs = serializedRun.logs ?? '';
+
+        if (!pipelineLogs && serializedRun.executionId != null && app.db.getCollection('jobs')) {
+          const jobs = await app.db.getRepository('jobs').find({
+            filter: { executionId: serializedRun.executionId },
+            sort: ['id'],
+          });
+          const jobLogs = jobs
+            .map((j) => String(j.get('log') ?? '').trim())
+            .filter(Boolean)
+            .join('\n');
+          if (jobLogs) {
+            pipelineLogs = redactLogText(jobLogs);
+          }
+        }
+
+        const loadStageLive = async (
+          stage: 'build' | 'deploy',
+          stackId: number,
+          instanceIdHint: number | null,
+          endpointIdHint: number | null,
+          stackNameHint: string | null,
+          preferredContainerId: string | null,
+          fallbackLogTail?: string,
+        ): Promise<PortainerStageLiveLogs | null> => {
+          if (!stackId || stackId <= 0) {
+            return null;
+          }
+          try {
+            const instance = await resolvePortainerInstance(app, instanceIdHint);
+            const detail = await instance.client.getStackDetail(stackId).catch(() => null);
+            const endpointId = detail?.endpointId ?? endpointIdHint ?? 0;
+            const stackName = detail?.name || stackNameHint || `Stack #${stackId}`;
+            if (!endpointId || endpointId <= 0) {
+              return null;
+            }
+
+            const containers: PortainerContainerSummary[] = stackName
+              ? await instance.client.listStackContainers(endpointId, stackName).catch(() => [])
+              : [];
+
+            const selected =
+              (preferredContainerId ? containers.find((c) => c.id === preferredContainerId) : undefined) ??
+              containers.find((c) => c.state === 'running') ??
+              containers[0] ??
+              null;
+
+            let containerLogs = '';
+            if (selected) {
+              const rawLogs = await instance.client.getContainerLogs(endpointId, selected.id, tail).catch(() => '');
+              containerLogs = redactLogText(rawLogs);
+            }
+            if (!containerLogs && fallbackLogTail) {
+              containerLogs = redactLogText(fallbackLogTail);
+            }
+
+            return {
+              stage,
+              stackId,
+              stackName,
+              endpointId,
+              instanceId: instance.id,
+              stackStatus: detail?.status,
+              deploymentMessages: detail?.deployments,
+              containers,
+              selectedContainerId: selected?.id ?? null,
+              containerLogs,
+            };
+          } catch {
+            return null;
+          }
+        };
+
+        let buildLive: PortainerStageLiveLogs | null = null;
+        let deployLive: PortainerStageLiveLogs | null = null;
+
+        if (includeLiveContainers) {
+          const buildRes = serializedRun.buildResult;
+          const buildStackId = buildRes?.stackId ?? (pipelineRow ? Number(pipelineRow.get('buildStackId') ?? 0) : 0);
+          const buildInstId =
+            buildRes?.instanceId ??
+            (pipelineRow?.get('buildInstanceId') != null ? Number(pipelineRow.get('buildInstanceId')) : null);
+          const buildEpId =
+            buildRes?.endpointId ??
+            (pipelineRow?.get('buildEndpointId') != null ? Number(pipelineRow.get('buildEndpointId')) : null);
+          const buildName =
+            buildRes?.stackName ?? (pipelineRow ? (pipelineRow.get('buildStackName') as string | null) ?? null : null);
+
+          buildLive = await loadStageLive(
+            'build',
+            buildStackId,
+            buildInstId,
+            buildEpId,
+            buildName,
+            preferredBuildContainerId,
+            buildRes?.logTail,
+          );
+
+          const deployStageResult =
+            serializedRun.deployResult && 'stackId' in serializedRun.deployResult
+              ? (serializedRun.deployResult as PortainerGitPipelineStageSummary)
+              : null;
+          const shouldFetchDeploy =
+            serializedRun.deployEnabled &&
+            (Boolean(deployStageResult) ||
+              serializedRun.currentStage === 'deploy' ||
+              serializedRun.currentStage === 'cleanup' ||
+              serializedRun.currentStage === 'done');
+
+          if (shouldFetchDeploy) {
+            const deployStackId =
+              deployStageResult?.stackId ?? (pipelineRow ? Number(pipelineRow.get('deployStackId') ?? 0) : 0);
+            const deployInstId =
+              deployStageResult?.instanceId ??
+              (pipelineRow?.get('deployInstanceId') != null
+                ? Number(pipelineRow.get('deployInstanceId'))
+                : buildInstId);
+            const deployEpId =
+              deployStageResult?.endpointId ??
+              (pipelineRow?.get('deployEndpointId') != null ? Number(pipelineRow.get('deployEndpointId')) : null);
+            const deployName =
+              deployStageResult?.stackName ??
+              (pipelineRow ? (pipelineRow.get('deployStackName') as string | null) ?? null : null);
+
+            deployLive = await loadStageLive(
+              'deploy',
+              deployStackId,
+              deployInstId,
+              deployEpId,
+              deployName,
+              preferredDeployContainerId,
+            );
+          }
+        }
+
+        const payload: PortainerPipelineRunLogsResponse = {
+          run: serializedRun,
+          pipelineName: pipelineRow ? String(pipelineRow.get('name') ?? '') : `#${pipelineId}`,
+          pipelineLogs,
+          buildLive,
+          deployLive,
+          fetchedAt: new Date().toISOString(),
+        };
+        ctx.body = payload;
       } catch (error) {
         sendPipelineError(ctx, error);
       }

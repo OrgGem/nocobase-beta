@@ -14,11 +14,16 @@ import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS } from '../../shared
 import type {
   ID,
   PortainerContainerInspectSummary,
+  PortainerContainerMount,
+  PortainerContainerNetworkAttachment,
   PortainerContainerStats,
   PortainerContainerSummary,
   PortainerDeploymentRecord,
+  PortainerDockerDaemonInfo,
   PortainerEndpointSummary,
   PortainerEnvPair,
+  PortainerImageContainerRef,
+  PortainerImageSummary,
   PortainerStackDetail,
   PortainerStackSummary,
 } from '../../shared/types';
@@ -88,18 +93,40 @@ interface RawDockerPort {
   Type?: string;
 }
 
+interface RawDockerMount {
+  Type?: string;
+  Name?: string;
+  Source?: string;
+  Destination?: string;
+  RW?: boolean;
+}
+
 interface RawDockerContainer {
   Id?: string;
   Names?: string[];
   Image?: string;
+  ImageID?: string;
   State?: string;
   Status?: string;
   Created?: number;
   Labels?: Record<string, string>;
   Ports?: RawDockerPort[];
+  Mounts?: RawDockerMount[];
   NetworkSettings?: {
     Networks?: Record<string, { IPAddress?: string }>;
   };
+}
+
+interface RawDockerImage {
+  Id?: string;
+  ParentId?: string;
+  RepoTags?: string[] | null;
+  RepoDigests?: string[] | null;
+  Created?: number;
+  Size?: number;
+  SharedSize?: number;
+  Labels?: Record<string, string> | null;
+  Containers?: number;
 }
 
 interface RawDockerContainerInspect {
@@ -194,6 +221,72 @@ export function assertValidContainerId(rawContainerId: string | null | undefined
     });
   }
   return trimmed;
+}
+
+export function splitDockerImageRef(rawRef: string): { repository: string; tag: string } {
+  const withoutDigest = String(rawRef ?? '')
+    .trim()
+    .replace(/@sha256:[a-fA-F0-9]+$/, '');
+  const lastSlash = withoutDigest.lastIndexOf('/');
+  const lastColon = withoutDigest.lastIndexOf(':');
+  if (lastColon > lastSlash) {
+    return {
+      repository: withoutDigest.slice(0, lastColon),
+      tag: withoutDigest.slice(lastColon + 1),
+    };
+  }
+  return {
+    repository: withoutDigest,
+    tag: 'latest',
+  };
+}
+
+export function assertValidDockerRepository(rawRepo: string | null | undefined): string {
+  const trimmed = String(rawRepo ?? '').trim();
+  if (
+    !trimmed ||
+    trimmed.length > 255 ||
+    trimmed.includes('..') ||
+    trimmed.includes('//') ||
+    !/^[a-z0-9]+(?:[._/-]+[a-z0-9]+)*(?::[0-9]{1,5})?(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)*$/i.test(trimmed)
+  ) {
+    throw new PortainerApiError('Image repository name is invalid', { code: 'INVALID_PARAM' });
+  }
+  return trimmed;
+}
+
+export function assertValidDockerTag(rawTag: string | null | undefined): string {
+  const trimmed = String(rawTag ?? '').trim();
+  if (!trimmed || !/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(trimmed)) {
+    throw new PortainerApiError('Image tag must be 1-128 alphanumeric, underscore, dot, or dash characters', {
+      code: 'INVALID_PARAM',
+    });
+  }
+  return trimmed;
+}
+
+export function assertValidImageRefOrId(rawTarget: string | null | undefined): string {
+  const trimmed = String(rawTarget ?? '').trim();
+  if (!trimmed || trimmed.length > 320 || /[\s?#%]/.test(trimmed)) {
+    throw new PortainerApiError('Image ID or reference is required and must not contain spaces or query characters', {
+      code: 'INVALID_PARAM',
+    });
+  }
+  if (/^(?:sha256:)?[a-fA-F0-9]{12,64}$/.test(trimmed)) {
+    return trimmed;
+  }
+  const { repository, tag } = splitDockerImageRef(trimmed);
+  assertValidDockerRepository(repository);
+  assertValidDockerTag(tag);
+  return `${repository}:${tag}`;
+}
+
+export function encodeDockerImagePathRef(rawTarget: string): string {
+  const valid = assertValidImageRefOrId(rawTarget);
+  return valid
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
 }
 
 export function computeDockerContainerStats(raw: RawDockerStats | null | undefined): PortainerContainerStats {
@@ -363,6 +456,93 @@ export function toStackDetail(stack: RawPortainerStack): PortainerStackDetail {
     gitConfigFilePath: git?.ConfigFilePath ? String(git.ConfigFilePath) : undefined,
     gitCommitHash: git?.ConfigHash ? String(git.ConfigHash) : undefined,
     deployments,
+  };
+}
+
+function mapRawDockerContainer(
+  container: RawDockerContainer,
+  context?: {
+    endpointId?: number;
+    endpointName?: string;
+    stackIdByLowerName?: Map<string, number>;
+  },
+): PortainerContainerSummary {
+  const fullId = String(container.Id ?? '').trim();
+  const state = String(container.State ?? 'unknown').toLowerCase();
+  const status = String(container.Status ?? '');
+  const unhealthy = /\(unhealthy\)/i.test(status) || state === 'restarting' || state === 'dead';
+  const firstName = Array.isArray(container.Names) && container.Names[0] ? container.Names[0] : '';
+  const service =
+    container.Labels?.['com.docker.compose.service'] || container.Labels?.['com.docker.swarm.service.name'];
+  const stackName =
+    container.Labels?.['com.docker.compose.project'] || container.Labels?.['com.docker.stack.namespace'];
+  const stackId =
+    stackName && context?.stackIdByLowerName ? context.stackIdByLowerName.get(stackName.toLowerCase()) ?? null : null;
+
+  const portsSet = new Set<string>();
+  if (Array.isArray(container.Ports)) {
+    for (const p of container.Ports) {
+      const proto = p.Type || 'tcp';
+      if (p.PublicPort && p.PrivatePort) {
+        const hostPrefix = p.IP ? `${p.IP}:` : '';
+        portsSet.add(`${hostPrefix}${p.PublicPort}->${p.PrivatePort}/${proto}`);
+      } else if (p.PrivatePort) {
+        portsSet.add(`${p.PrivatePort}/${proto}`);
+      }
+    }
+  }
+
+  const ipAddresses: string[] = [];
+  const networks: PortainerContainerNetworkAttachment[] = [];
+  if (container.NetworkSettings?.Networks && typeof container.NetworkSettings.Networks === 'object') {
+    for (const [netName, net] of Object.entries(container.NetworkSettings.Networks)) {
+      const ip = net?.IPAddress ? String(net.IPAddress).trim() : '';
+      networks.push({
+        name: netName,
+        ...(ip ? { ipAddress: ip } : {}),
+      });
+      if (ip && !ipAddresses.includes(ip)) {
+        ipAddresses.push(ip);
+      }
+    }
+  }
+
+  const mounts: PortainerContainerMount[] = [];
+  if (Array.isArray(container.Mounts)) {
+    for (const m of container.Mounts) {
+      const destination = String(m?.Destination ?? '').trim();
+      if (!destination) continue;
+      const name = m?.Name ? String(m.Name).trim() : undefined;
+      const source = m?.Source ? String(m.Source).trim() : undefined;
+      mounts.push({
+        type: String(m?.Type ?? 'volume').toLowerCase(),
+        ...(name ? { name } : {}),
+        ...(source ? { source } : {}),
+        destination,
+        rw: m?.RW !== false,
+      });
+    }
+  }
+
+  return {
+    id: fullId.slice(0, 12),
+    ...(fullId ? { fullId } : {}),
+    name: firstName.replace(/^\/+/, ''),
+    ...(service ? { service: String(service) } : {}),
+    ...(stackName ? { stackName: String(stackName) } : {}),
+    ...(stackName ? { stackId } : {}),
+    ...(context?.endpointId ? { endpointId: context.endpointId } : {}),
+    ...(context?.endpointName ? { endpointName: context.endpointName } : {}),
+    image: String(container.Image ?? ''),
+    ...(container.ImageID ? { imageId: String(container.ImageID) } : {}),
+    state,
+    status,
+    healthy: state === 'running' && !unhealthy,
+    created: typeof container.Created === 'number' && container.Created > 0 ? container.Created : undefined,
+    ports: Array.from(portsSet),
+    ipAddresses,
+    networks,
+    mounts,
   };
 }
 
@@ -703,7 +883,12 @@ export class PortainerClient {
   async waitForStackSettlement(
     stackId: number,
     initialStack: RawPortainerStack,
-    options?: { timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal },
+    options?: {
+      timeoutMs?: number;
+      pollIntervalMs?: number;
+      signal?: AbortSignal;
+      onPoll?: (stack: RawPortainerStack) => void;
+    },
   ): Promise<RawPortainerStack> {
     let current = initialStack;
     const timeout = clampTimeoutMs(options?.timeoutMs, this.timeoutMs);
@@ -731,6 +916,7 @@ export class PortainerClient {
         options?.signal?.addEventListener('abort', onAbort, { once: true });
       });
       current = await this.getRawStack(stackId, options?.signal);
+      options?.onPoll?.(current);
     }
 
     if (Number(current?.Status) === 4) {
@@ -767,47 +953,107 @@ export class PortainerClient {
     if (!Array.isArray(raw)) {
       return [];
     }
-    return raw.map((container) => {
-      const state = String(container.State ?? 'unknown').toLowerCase();
-      const status = String(container.Status ?? '');
-      const unhealthy = /\(unhealthy\)/i.test(status) || state === 'restarting' || state === 'dead';
-      const firstName = Array.isArray(container.Names) && container.Names[0] ? container.Names[0] : '';
-      const service = container.Labels?.['com.docker.compose.service'];
+    return raw.map((container) => mapRawDockerContainer(container, { endpointId: validEndpointId }));
+  }
 
-      const portsSet = new Set<string>();
-      if (Array.isArray(container.Ports)) {
-        for (const p of container.Ports) {
-          const proto = p.Type || 'tcp';
-          if (p.PublicPort && p.PrivatePort) {
-            const hostPrefix = p.IP ? `${p.IP}:` : '';
-            portsSet.add(`${hostPrefix}${p.PublicPort}->${p.PrivatePort}/${proto}`);
-          } else if (p.PrivatePort) {
-            portsSet.add(`${p.PrivatePort}/${proto}`);
-          }
-        }
+  async listEndpointContainers(
+    endpointId: number,
+    options?: {
+      endpointName?: string;
+      stackIdByLowerName?: Map<string, number>;
+      signal?: AbortSignal;
+    },
+  ): Promise<PortainerContainerSummary[]> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    const raw = await this.request<RawDockerContainer[]>({
+      method: 'GET',
+      path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/containers/json`,
+      query: { all: 1 },
+      signal: options?.signal,
+    });
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+    return raw.map((container) =>
+      mapRawDockerContainer(container, {
+        endpointId: validEndpointId,
+        endpointName: options?.endpointName,
+        stackIdByLowerName: options?.stackIdByLowerName,
+      }),
+    );
+  }
+
+  async startContainer(endpointId: number, containerId: string, signal?: AbortSignal): Promise<void> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    const validContainerId = assertValidContainerId(containerId);
+    try {
+      await this.request<unknown>({
+        method: 'POST',
+        path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/containers/${encodeURIComponent(
+          validContainerId,
+        )}/start`,
+        timeoutMs: 30_000,
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof PortainerApiError && error.status === 304) {
+        return;
       }
+      throw error;
+    }
+  }
 
-      const ipAddresses: string[] = [];
-      if (container.NetworkSettings?.Networks && typeof container.NetworkSettings.Networks === 'object') {
-        for (const net of Object.values(container.NetworkSettings.Networks)) {
-          if (net?.IPAddress && !ipAddresses.includes(net.IPAddress)) {
-            ipAddresses.push(net.IPAddress);
-          }
-        }
+  async stopContainer(endpointId: number, containerId: string, signal?: AbortSignal): Promise<void> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    const validContainerId = assertValidContainerId(containerId);
+    try {
+      await this.request<unknown>({
+        method: 'POST',
+        path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/containers/${encodeURIComponent(
+          validContainerId,
+        )}/stop`,
+        timeoutMs: 30_000,
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof PortainerApiError && error.status === 304) {
+        return;
       }
+      throw error;
+    }
+  }
 
-      return {
-        id: String(container.Id ?? '').slice(0, 12),
-        name: firstName.replace(/^\/+/, ''),
-        service: service ? String(service) : undefined,
-        image: String(container.Image ?? ''),
-        state,
-        status,
-        healthy: state === 'running' && !unhealthy,
-        created: typeof container.Created === 'number' && container.Created > 0 ? container.Created : undefined,
-        ports: Array.from(portsSet),
-        ipAddresses,
-      };
+  async restartContainer(endpointId: number, containerId: string, signal?: AbortSignal): Promise<void> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    const validContainerId = assertValidContainerId(containerId);
+    await this.request<unknown>({
+      method: 'POST',
+      path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/containers/${encodeURIComponent(
+        validContainerId,
+      )}/restart`,
+      timeoutMs: 45_000,
+      signal,
+    });
+  }
+
+  async removeContainer(
+    endpointId: number,
+    containerId: string,
+    options?: { force?: boolean; removeVolumes?: boolean; signal?: AbortSignal },
+  ): Promise<void> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    const validContainerId = assertValidContainerId(containerId);
+    await this.request<unknown>({
+      method: 'DELETE',
+      path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/containers/${encodeURIComponent(
+        validContainerId,
+      )}`,
+      query: {
+        force: options?.force ? 'true' : 'false',
+        v: options?.removeVolumes ? 'true' : 'false',
+      },
+      timeoutMs: 30_000,
+      signal: options?.signal,
     });
   }
 
@@ -877,6 +1123,285 @@ export class PortainerClient {
       error: raw?.State?.Error ? String(raw.State.Error) : undefined,
       startedAt: raw?.State?.StartedAt ? String(raw.State.StartedAt) : undefined,
       finishedAt: raw?.State?.FinishedAt ? String(raw.State.FinishedAt) : undefined,
+    };
+  }
+
+  async getDockerInfo(endpointId: number, signal?: AbortSignal): Promise<PortainerDockerDaemonInfo | null> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    try {
+      const raw = await this.request<{
+        ID?: string;
+        Name?: string;
+        Architecture?: string;
+        OSType?: string;
+      }>({
+        method: 'GET',
+        path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/info`,
+        timeoutMs: 10_000,
+        signal,
+      });
+      const id = String(raw?.ID ?? '').trim();
+      if (!id) return null;
+      return {
+        id,
+        ...(raw?.Name ? { name: String(raw.Name) } : {}),
+        ...(raw?.Architecture ? { architecture: String(raw.Architecture) } : {}),
+        ...(raw?.OSType ? { osType: String(raw.OSType) } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async inspectImage(
+    endpointId: number,
+    imageRefOrId: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    id: string;
+    repoTags: string[];
+    repoDigests: string[];
+    architecture?: string;
+    os?: string;
+  } | null> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    const validRef = assertValidImageRefOrId(imageRefOrId);
+    try {
+      const raw = await this.request<{
+        Id?: string;
+        RepoTags?: string[] | null;
+        RepoDigests?: string[] | null;
+        Architecture?: string;
+        Os?: string;
+      }>({
+        method: 'GET',
+        path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/images/${encodeDockerImagePathRef(
+          validRef,
+        )}/json`,
+        timeoutMs: 15_000,
+        signal,
+      });
+      if (raw?.Id) {
+        return {
+          id: String(raw.Id),
+          repoTags: Array.isArray(raw.RepoTags) ? raw.RepoTags.map((t) => String(t)) : [],
+          repoDigests: Array.isArray(raw.RepoDigests) ? raw.RepoDigests.map((d) => String(d)) : [],
+          ...(raw.Architecture ? { architecture: String(raw.Architecture) } : {}),
+          ...(raw.Os ? { os: String(raw.Os) } : {}),
+        };
+      }
+    } catch {
+      // Fall back to listImages lookup when direct image inspect returns 404 or is unsupported
+    }
+
+    try {
+      const all = await this.listImages(validEndpointId, { signal });
+      const matched = all.find(
+        (img) => img.id === validRef || img.repoTags.includes(validRef) || img.repoDigests.includes(validRef),
+      );
+      if (!matched) return null;
+      return {
+        id: matched.id,
+        repoTags: matched.repoTags,
+        repoDigests: matched.repoDigests,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async listImages(
+    endpointId: number,
+    options?: { all?: boolean; endpointName?: string; signal?: AbortSignal },
+  ): Promise<PortainerImageSummary[]> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    const [rawImages, rawContainers] = await Promise.all([
+      this.request<RawDockerImage[]>({
+        method: 'GET',
+        path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/images/json`,
+        query: { all: options?.all ? 1 : 0 },
+        signal: options?.signal,
+      }),
+      this.request<RawDockerContainer[]>({
+        method: 'GET',
+        path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/containers/json`,
+        query: { all: 1 },
+        signal: options?.signal,
+      }).catch((): RawDockerContainer[] => []),
+    ]);
+
+    if (!Array.isArray(rawImages)) {
+      return [];
+    }
+
+    const containersByImageId = new Map<string, PortainerImageContainerRef[]>();
+    const containersByTag = new Map<string, PortainerImageContainerRef[]>();
+
+    for (const c of Array.isArray(rawContainers) ? rawContainers : []) {
+      const stackName =
+        c.Labels?.['com.docker.compose.project'] || c.Labels?.['com.docker.stack.namespace'] || undefined;
+      const serviceName =
+        c.Labels?.['com.docker.compose.service'] || c.Labels?.['com.docker.swarm.service.name'] || undefined;
+      const ref: PortainerImageContainerRef = {
+        id: String(c.Id ?? '').slice(0, 12),
+        name: (Array.isArray(c.Names) && c.Names[0] ? c.Names[0] : String(c.Id ?? '').slice(0, 12)).replace(/^\/+/, ''),
+        state: String(c.State ?? 'unknown').toLowerCase(),
+        ...(stackName ? { stackName } : {}),
+        ...(serviceName ? { serviceName } : {}),
+      };
+      const imgId = String(c.ImageID ?? '').trim();
+      if (imgId) {
+        const list = containersByImageId.get(imgId) ?? [];
+        list.push(ref);
+        containersByImageId.set(imgId, list);
+      }
+      const imgTag = String(c.Image ?? '').trim();
+      if (imgTag) {
+        const list = containersByTag.get(imgTag) ?? [];
+        list.push(ref);
+        containersByTag.set(imgTag, list);
+      }
+    }
+
+    const items = rawImages.map((raw): PortainerImageSummary => {
+      const id = String(raw.Id ?? '').trim();
+      const shortId = id.replace(/^sha256:/i, '').slice(0, 12);
+      const cleanTags = (Array.isArray(raw.RepoTags) ? raw.RepoTags : [])
+        .map((t) => String(t ?? '').trim())
+        .filter((t) => t.length > 0 && t !== '<none>:<none>' && !t.endsWith(':<none>') && !t.startsWith('<none>:'));
+      const repositories = Array.from(new Set(cleanTags.map((t) => splitDockerImageRef(t).repository).filter(Boolean)));
+      const repoDigests = (Array.isArray(raw.RepoDigests) ? raw.RepoDigests : [])
+        .map((d) => String(d ?? '').trim())
+        .filter((d) => d.length > 0 && !d.startsWith('<none>@'));
+
+      const usedMap = new Map<string, PortainerImageContainerRef>();
+      for (const c of containersByImageId.get(id) ?? []) {
+        if (c.id) usedMap.set(c.id, c);
+      }
+      for (const tag of cleanTags) {
+        for (const c of containersByTag.get(tag) ?? []) {
+          if (c.id) usedMap.set(c.id, c);
+        }
+      }
+      const usedByContainers = Array.from(usedMap.values());
+      const reportedContainers = typeof raw.Containers === 'number' && raw.Containers > 0 ? raw.Containers : 0;
+      const inUse = usedByContainers.length > 0 || reportedContainers > 0;
+
+      const labels: Record<string, string> = {};
+      if (raw.Labels && typeof raw.Labels === 'object') {
+        for (const [k, v] of Object.entries(raw.Labels)) {
+          labels[k] = String(v ?? '');
+        }
+      }
+
+      return {
+        id,
+        shortId,
+        endpointId: validEndpointId,
+        ...(options?.endpointName ? { endpointName: options.endpointName } : {}),
+        repoTags: cleanTags,
+        repositories,
+        repoDigests,
+        sizeBytes: Math.max(0, Number(raw.Size ?? 0)),
+        sharedSizeBytes: Math.max(0, Number(raw.SharedSize ?? 0)),
+        created: typeof raw.Created === 'number' && raw.Created > 0 ? raw.Created : undefined,
+        dangling: cleanTags.length === 0,
+        inUse,
+        usedByContainers,
+        ...(Object.keys(labels).length > 0 ? { labels } : {}),
+      };
+    });
+
+    items.sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
+    return items;
+  }
+
+  async tagImage(
+    endpointId: number,
+    imageIdOrRef: string,
+    repo: string,
+    tag: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    const validSource = assertValidImageRefOrId(imageIdOrRef);
+    const validRepo = assertValidDockerRepository(repo);
+    const validTag = assertValidDockerTag(tag);
+    await this.request<unknown>({
+      method: 'POST',
+      path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/images/${encodeDockerImagePathRef(
+        validSource,
+      )}/tag`,
+      query: { repo: validRepo, tag: validTag },
+      timeoutMs: 30_000,
+      signal,
+    });
+  }
+
+  async removeImage(
+    endpointId: number,
+    imageRefOrId: string,
+    options?: { force?: boolean; noprune?: boolean; signal?: AbortSignal },
+  ): Promise<Array<{ Untagged?: string; Deleted?: string }>> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    const validTarget = assertValidImageRefOrId(imageRefOrId);
+    const res = await this.request<Array<{ Untagged?: string; Deleted?: string }>>({
+      method: 'DELETE',
+      path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/images/${encodeDockerImagePathRef(
+        validTarget,
+      )}`,
+      query: {
+        force: options?.force ? 'true' : 'false',
+        noprune: options?.noprune ? 'true' : 'false',
+      },
+      timeoutMs: 60_000,
+      signal: options?.signal,
+    });
+    return Array.isArray(res) ? res : [];
+  }
+
+  async pruneDanglingImages(
+    endpointId: number,
+    signal?: AbortSignal,
+  ): Promise<{ deletedCount: number; reclaimedBytes: number; deletedRefs: string[] }> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    const res = await this.request<{
+      ImagesDeleted?: Array<{ Untagged?: string; Deleted?: string }> | null;
+      SpaceReclaimed?: number;
+    }>({
+      method: 'POST',
+      path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/images/prune`,
+      query: { filters: JSON.stringify({ dangling: ['true'] }) },
+      timeoutMs: 120_000,
+      signal,
+    });
+    const deletedEntries = Array.isArray(res?.ImagesDeleted) ? res.ImagesDeleted : [];
+    const deletedRefs = deletedEntries
+      .map((item) => String(item.Untagged || item.Deleted || '').trim())
+      .filter(Boolean);
+    return {
+      deletedCount: deletedEntries.filter((item) => Boolean(item.Deleted)).length || deletedRefs.length,
+      reclaimedBytes: Math.max(0, Number(res?.SpaceReclaimed ?? 0)),
+      deletedRefs,
+    };
+  }
+
+  async pruneBuildCache(
+    endpointId: number,
+    options?: { olderThanHours?: number; signal?: AbortSignal },
+  ): Promise<{ reclaimedBytes: number }> {
+    const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
+    const hours = Math.max(0, Math.trunc(Number(options?.olderThanHours ?? 0)));
+    const query = hours > 0 ? { filters: JSON.stringify({ until: [`${hours}h`] }) } : undefined;
+    const res = await this.request<{ SpaceReclaimed?: number }>({
+      method: 'POST',
+      path: `/api/endpoints/${encodeURIComponent(String(validEndpointId))}/docker/build/prune`,
+      query,
+      timeoutMs: 180_000,
+      signal: options?.signal,
+    });
+    return {
+      reclaimedBytes: Math.max(0, Number(res?.SpaceReclaimed ?? 0)),
     };
   }
 }

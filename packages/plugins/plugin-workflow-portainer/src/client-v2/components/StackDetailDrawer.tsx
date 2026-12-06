@@ -116,8 +116,10 @@ export function StackDetailDrawer({
   const [logTail, setLogTail] = useState<number>(100);
   const [logText, setLogText] = useState<string>('');
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [followContainerLogs, setFollowContainerLogs] = useState(false);
 
   const inFlightRef = useRef(false);
+  const logPreRef = useRef<HTMLPreElement | null>(null);
 
   const fetchOverview = useCallback(
     async (options?: { silent?: boolean; includeFile?: boolean }) => {
@@ -186,12 +188,14 @@ export function StackDetailDrawer({
   }, [autoRefresh, fetchOverview, instance, open, stack]);
 
   const fetchContainerLogs = useCallback(
-    async (target: PortainerContainerSummary, tailLines: number) => {
+    async (target: PortainerContainerSummary, tailLines: number, silent = false) => {
       if (!instance || !stack) {
         return;
       }
       const epId = overview?.detail.endpointId ?? stack.endpointId;
-      setLoadingLogs(true);
+      if (!silent) {
+        setLoadingLogs(true);
+      }
       try {
         const res = await api.request<{ data?: { logs?: string } }>({
           url: `${PORTAINER_RESOURCE}:getContainerLogs`,
@@ -205,9 +209,13 @@ export function StackDetailDrawer({
         });
         setLogText(String(res?.data?.data?.logs ?? ''));
       } catch {
-        message.error(t('Failed to fetch container logs'));
+        if (!silent) {
+          message.error(t('Failed to fetch container logs'));
+        }
       } finally {
-        setLoadingLogs(false);
+        if (!silent) {
+          setLoadingLogs(false);
+        }
       }
     },
     [api, instance, overview?.detail.endpointId, stack, t],
@@ -216,8 +224,28 @@ export function StackDetailDrawer({
   const openLogsModal = (container: PortainerContainerSummary) => {
     setLogContainer(container);
     setLogText('');
+    setFollowContainerLogs(container.state === 'running');
     fetchContainerLogs(container, logTail);
   };
+
+  useEffect(() => {
+    if (!logContainer || !followContainerLogs) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      fetchContainerLogs(logContainer, logTail, true);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [fetchContainerLogs, followContainerLogs, logContainer, logTail]);
+
+  useEffect(() => {
+    if (followContainerLogs && logPreRef.current) {
+      logPreRef.current.scrollTop = logPreRef.current.scrollHeight;
+    }
+  }, [followContainerLogs, logText]);
 
   const handleControlStack = async (operation: 'start' | 'stop') => {
     if (!instance || !stack) {
@@ -717,28 +745,43 @@ export function StackDetailDrawer({
       <Modal
         open={Boolean(logContainer)}
         width={840}
-        onCancel={() => setLogContainer(null)}
+        onCancel={() => {
+          setFollowContainerLogs(false);
+          setLogContainer(null);
+        }}
         footer={
-          <Flex justify="space-between" align="center">
-            <Space size="small">
-              <Typography.Text type="secondary">{t('Tail lines')}:</Typography.Text>
-              <Select<number>
-                size="small"
-                style={{ width: 110 }}
-                value={logTail}
-                aria-label={t('Tail lines')}
-                options={[
-                  { value: 50, label: '50' },
-                  { value: 100, label: '100' },
-                  { value: 300, label: '300' },
-                ]}
-                onChange={(nextTail) => {
-                  setLogTail(nextTail);
-                  if (logContainer) {
-                    fetchContainerLogs(logContainer, nextTail);
-                  }
-                }}
-              />
+          <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+            <Space size="middle" wrap>
+              <Space size={6}>
+                <Switch
+                  size="small"
+                  checked={followContainerLogs}
+                  aria-label={t('Follow live logs')}
+                  onChange={(checked) => setFollowContainerLogs(checked)}
+                />
+                <Typography.Text style={{ fontSize: 12 }}>{t('Follow live (3s)')}</Typography.Text>
+              </Space>
+              <Space size="small">
+                <Typography.Text type="secondary">{t('Tail lines')}:</Typography.Text>
+                <Select<number>
+                  size="small"
+                  style={{ width: 110 }}
+                  value={logTail}
+                  aria-label={t('Tail lines')}
+                  options={[
+                    { value: 50, label: '50' },
+                    { value: 100, label: '100' },
+                    { value: 300, label: '300' },
+                    { value: 500, label: '500' },
+                  ]}
+                  onChange={(nextTail) => {
+                    setLogTail(nextTail);
+                    if (logContainer) {
+                      fetchContainerLogs(logContainer, nextTail);
+                    }
+                  }}
+                />
+              </Space>
             </Space>
             <Space>
               <Button
@@ -753,7 +796,14 @@ export function StackDetailDrawer({
               >
                 {t('Refresh')}
               </Button>
-              <Button type="primary" htmlType="button" onClick={() => setLogContainer(null)}>
+              <Button
+                type="primary"
+                htmlType="button"
+                onClick={() => {
+                  setFollowContainerLogs(false);
+                  setLogContainer(null);
+                }}
+              >
                 {t('Close')}
               </Button>
             </Space>
@@ -763,6 +813,7 @@ export function StackDetailDrawer({
       >
         <Spin spinning={loadingLogs}>
           <pre
+            ref={logPreRef}
             tabIndex={0}
             role="region"
             aria-label={t('Container Logs')}

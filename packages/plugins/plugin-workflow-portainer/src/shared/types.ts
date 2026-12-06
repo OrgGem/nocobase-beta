@@ -105,18 +105,71 @@ export interface PortainerContainerStats {
   pids: number;
 }
 
+export interface PortainerContainerMount {
+  type: string;
+  name?: string;
+  source?: string;
+  destination: string;
+  rw: boolean;
+}
+
+export interface PortainerContainerNetworkAttachment {
+  name: string;
+  ipAddress?: string;
+}
+
 export interface PortainerContainerSummary {
   id: string;
+  fullId?: string;
   name: string;
   service?: string;
+  stackName?: string;
+  stackId?: number | null;
+  endpointId?: number;
+  endpointName?: string;
   image: string;
+  imageId?: string;
   state: string;
   status: string;
   healthy: boolean;
   created?: number;
   ports?: string[];
   ipAddresses?: string[];
+  networks?: PortainerContainerNetworkAttachment[];
+  mounts?: PortainerContainerMount[];
   stats?: PortainerContainerStats | null;
+}
+
+export type ContainerControlOperation = 'start' | 'stop' | 'restart' | 'remove';
+
+export interface PortainerContainersListSummary {
+  totalCount: number;
+  filteredCount: number;
+  runningCount: number;
+  stoppedCount: number;
+  unhealthyCount: number;
+}
+
+export interface PortainerContainersFilterOptions {
+  stacks: string[];
+  services: string[];
+  states: string[];
+  networks: string[];
+  images: string[];
+  volumes: string[];
+}
+
+export interface PortainerContainersListResponse {
+  instanceId: number;
+  instanceName: string;
+  endpointId: number | null;
+  endpoints: PortainerEndpointSummary[];
+  containers: PortainerContainerSummary[];
+  summary: PortainerContainersListSummary;
+  filterOptions: PortainerContainersFilterOptions;
+  page: number;
+  pageSize: number;
+  sampledAt: string;
 }
 
 export interface PortainerStackOverviewSummary {
@@ -165,8 +218,113 @@ export interface PortainerInstanceSummary {
 
 export type BuildWaitMode = 'settlement' | 'container_exit_zero';
 export type GitPipelineRunState = 'queued' | 'running' | 'succeeded' | 'failed';
-export type GitPipelineStage = 'queued' | 'build' | 'deploy' | 'done';
+export type GitPipelineStage = 'queued' | 'build' | 'deploy' | 'cleanup' | 'done';
 export type GitPipelineTriggerSource = 'schedule' | 'manual';
+
+export type ImageUsageFilter = 'all' | 'unused' | 'in_use' | 'dangling';
+
+export interface PortainerImageContainerRef {
+  id: string;
+  name: string;
+  state: string;
+  stackName?: string;
+  serviceName?: string;
+}
+
+export interface PortainerImageMatchedRun {
+  runId: number;
+  pipelineId: number;
+  pipelineName?: string;
+  commitSha: string;
+  branch: string;
+  state: GitPipelineRunState;
+  matchedTag?: string;
+  createdAt?: string;
+}
+
+export interface PortainerImageSummary {
+  id: string;
+  shortId: string;
+  endpointId?: number;
+  endpointName?: string;
+  repoTags: string[];
+  repositories: string[];
+  repoDigests: string[];
+  sizeBytes: number;
+  sharedSizeBytes: number;
+  created?: number;
+  dangling: boolean;
+  inUse: boolean;
+  usedByContainers: PortainerImageContainerRef[];
+  labels?: Record<string, string>;
+  matchedRun?: PortainerImageMatchedRun | null;
+}
+
+export interface PortainerImagesListSummary {
+  totalCount: number;
+  inUseCount: number;
+  unusedCount: number;
+  danglingCount: number;
+  totalSizeBytes: number;
+  unusedSizeBytes: number;
+}
+
+export interface PortainerImagesListResponse {
+  instanceId: number;
+  instanceName: string;
+  endpointId: number | null;
+  endpoints?: PortainerEndpointSummary[];
+  pipelineId?: number | null;
+  matchedRepositories?: string[];
+  images: PortainerImageSummary[];
+  summary: PortainerImagesListSummary;
+  sampledAt: string;
+}
+
+export interface PortainerImageCleanupRule {
+  repositoryFilter?: string | null;
+  keepLatestCount?: number;
+  maxAgeDays?: number;
+  protectedTags?: string | null;
+  removeDangling?: boolean;
+  pruneBuildCache?: boolean;
+}
+
+export type ImageCleanupDecision =
+  | 'delete_image'
+  | 'untag_only'
+  | 'keep_in_use'
+  | 'keep_protected'
+  | 'keep_recent'
+  | 'keep_age';
+
+export interface PortainerImageCleanupCandidate {
+  id: string;
+  shortId: string;
+  targetRef: string;
+  repoTags: string[];
+  sizeBytes: number;
+  created?: number;
+  dangling: boolean;
+  decision: ImageCleanupDecision;
+  reason: string;
+}
+
+export interface PortainerImageCleanupResult {
+  dryRun: boolean;
+  endpointId: number;
+  instanceId: number;
+  deletedImagesCount: number;
+  untaggedCount: number;
+  danglingPrunedCount: number;
+  reclaimedBytes: number;
+  buildCacheReclaimedBytes: number;
+  totalReclaimedBytes: number;
+  deletedRefs: string[];
+  errors: string[];
+  candidates: PortainerImageCleanupCandidate[];
+  executedAt: string;
+}
 
 export interface GitRepositorySummary {
   id: number;
@@ -229,6 +387,13 @@ export interface PortainerGitPipelineRecord {
   deployPrune: boolean;
   deployEnvText?: string | null;
   deployTimeoutMs: number;
+  imageRepoFilter?: string | null;
+  imageCleanupEnabled: boolean;
+  imageKeepCount: number;
+  imageMaxAgeDays: number;
+  imageProtectedTags?: string | null;
+  imagePruneDangling: boolean;
+  imagePruneBuildCache: boolean;
   lastRunId?: number | null;
   lastRunState?: GitPipelineRunState | null;
   lastRunAt?: string | null;
@@ -265,6 +430,31 @@ export interface PortainerGitPipelineInput {
   deployPrune?: boolean;
   deployEnvText?: string | null;
   deployTimeoutMs?: number;
+  imageRepoFilter?: string | null;
+  imageCleanupEnabled?: boolean;
+  imageKeepCount?: number;
+  imageMaxAgeDays?: number;
+  imageProtectedTags?: string | null;
+  imagePruneDangling?: boolean;
+  imagePruneBuildCache?: boolean;
+}
+
+export interface PortainerDockerDaemonInfo {
+  id: string;
+  name?: string;
+  architecture?: string;
+  osType?: string;
+}
+
+export interface PortainerBuiltServiceArtifact {
+  serviceName?: string;
+  imageRef: string;
+  repository: string;
+  tag: string;
+  imageConfigId?: string | null;
+  repoDigest?: string | null;
+  architecture?: string | null;
+  os?: string | null;
 }
 
 export interface PortainerGitPipelineStageSummary {
@@ -281,6 +471,16 @@ export interface PortainerGitPipelineStageSummary {
   durationMs: number;
   containers?: PortainerContainerSummary[];
   exitStates?: PortainerContainerInspectSummary[];
+  logTail?: string;
+  buildRunId?: number;
+  gitRepositoryId?: number;
+  commitSha?: string;
+  resolvedImageTag?: string | null;
+  imageTagEnvName?: string | null;
+  dockerDaemonId?: string | null;
+  dockerArchitecture?: string | null;
+  dockerOs?: string | null;
+  serviceArtifacts?: PortainerBuiltServiceArtifact[];
 }
 
 export interface PortainerGitPipelineRunRecord {
@@ -300,9 +500,33 @@ export interface PortainerGitPipelineRunRecord {
   appliedEnv?: Record<string, string> | null;
   buildResult?: PortainerGitPipelineStageSummary | null;
   deployResult?: PortainerGitPipelineStageSummary | { skipped: true } | null;
+  cleanupResult?: Omit<PortainerImageCleanupResult, 'candidates'> | null;
+  logs?: string | null;
   errorMessage?: string | null;
   startedAt?: string | null;
   finishedAt?: string | null;
   durationMs?: number | null;
   createdAt?: string;
+}
+
+export interface PortainerStageLiveLogs {
+  stage: 'build' | 'deploy';
+  stackId: number;
+  stackName: string;
+  endpointId: number;
+  instanceId: number;
+  stackStatus?: number;
+  deploymentMessages?: PortainerDeploymentRecord[];
+  containers: PortainerContainerSummary[];
+  selectedContainerId?: string | null;
+  containerLogs?: string;
+}
+
+export interface PortainerPipelineRunLogsResponse {
+  run: PortainerGitPipelineRunRecord;
+  pipelineName: string;
+  pipelineLogs: string;
+  buildLive?: PortainerStageLiveLogs | null;
+  deployLive?: PortainerStageLiveLogs | null;
+  fetchedAt: string;
 }

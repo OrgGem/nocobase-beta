@@ -186,7 +186,22 @@ export async function executePortainerRedeploy(
     );
   }
 
-  updatedStack = await instance.client.waitForStackSettlement(stackId, updatedStack, { timeoutMs, signal });
+  const seenDeployMessages = new Set<string>();
+  updatedStack = await instance.client.waitForStackSettlement(stackId, updatedStack, {
+    timeoutMs,
+    signal,
+    onPoll: (polled) => {
+      const entries = Array.isArray(polled?.DeploymentStatus) ? polled.DeploymentStatus : [];
+      const latest = entries[entries.length - 1];
+      if (latest?.Message) {
+        const key = `${latest.Time ?? 0}:${latest.Status ?? 0}:${latest.Message}`;
+        if (!seenDeployMessages.has(key)) {
+          seenDeployMessages.add(key);
+          appendLog?.('DEPLOYING', `Portainer stack #${stackId}: ${latest.Message}`);
+        }
+      }
+    },
+  });
   const stackStatus = Number(updatedStack?.Status ?? rawStack.Status ?? 1);
   const stackName = String(updatedStack?.Name ?? rawStack.Name ?? '');
   appendLog?.('SETTLED', `Stack "${stackName}" (#${stackId}) settled with status=${stackStatus}`);

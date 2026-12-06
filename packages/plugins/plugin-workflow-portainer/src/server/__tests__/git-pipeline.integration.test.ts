@@ -54,6 +54,57 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
   let builderExitCode = 0;
   let builderLogOutput = 'Step 4/4: pushed registry.local/portal:main-2222222\n';
 
+  interface MockDockerImage {
+    Id: string;
+    RepoTags: string[] | null;
+    Size: number;
+    Created: number;
+  }
+
+  let mockImages: MockDockerImage[] = [];
+
+  const resetMockImages = () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    mockImages = [
+      {
+        Id: 'sha256:aaaa111111111111111111111111111111111111111111111111111111111111',
+        RepoTags: ['registry.local/portal:main-2222222'],
+        Size: 120_000_000,
+        Created: nowSec - 60,
+      },
+      {
+        Id: 'sha256:bbbb222222222222222222222222222222222222222222222222222222222222',
+        RepoTags: ['registry.local/portal:latest'],
+        Size: 118_000_000,
+        Created: nowSec - 3600,
+      },
+      {
+        Id: 'sha256:cccc333333333333333333333333333333333333333333333333333333333333',
+        RepoTags: ['registry.local/portal:main-0000222'],
+        Size: 115_000_000,
+        Created: nowSec - 86_400 * 5,
+      },
+      {
+        Id: 'sha256:dddd444444444444444444444444444444444444444444444444444444444444',
+        RepoTags: ['registry.local/portal:main-0000111', 'registry.local/portal:prod'],
+        Size: 110_000_000,
+        Created: nowSec - 86_400 * 10,
+      },
+      {
+        Id: 'sha256:eeee555555555555555555555555555555555555555555555555555555555555',
+        RepoTags: ['<none>:<none>'],
+        Size: 45_000_000,
+        Created: nowSec - 86_400 * 8,
+      },
+      {
+        Id: 'sha256:ffff666666666666666666666666666666666666666666666666666666666666',
+        RepoTags: ['postgres:16'],
+        Size: 250_000_000,
+        Created: nowSec - 86_400 * 30,
+      },
+    ];
+  };
+
   beforeAll(async () => {
     portainerServer = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -130,14 +181,154 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
                   Id: '99999912345678909999991234567890',
                   Names: ['/portal-runtime-web-1'],
                   Image: 'registry.local/portal:latest',
+                  ImageID: 'sha256:bbbb222222222222222222222222222222222222222222222222222222222222',
                   State: 'running',
                   Status: 'Up 3 seconds (healthy)',
-                  Labels: { 'com.docker.compose.service': 'web' },
+                  Labels: {
+                    'com.docker.compose.project': 'portal-runtime',
+                    'com.docker.compose.service': 'web',
+                  },
                 },
               ]),
             );
             return;
           }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify([
+              {
+                Id: '99999912345678909999991234567890',
+                Names: ['/portal-runtime-web-1'],
+                Image: 'registry.local/portal:latest',
+                ImageID: 'sha256:bbbb222222222222222222222222222222222222222222222222222222222222',
+                State: 'running',
+                Status: 'Up 3 seconds (healthy)',
+                Labels: {
+                  'com.docker.compose.project': 'portal-runtime',
+                  'com.docker.compose.service': 'web',
+                },
+              },
+            ]),
+          );
+          return;
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/endpoints/2/docker/containers/999999123456/logs') {
+          res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+          res.end(Buffer.from('Runtime server listening on :13000\n', 'utf8'));
+          return;
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/endpoints/2/docker/info') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ID: 'DAEMON-PORTAINER-02',
+              Name: 'portainer-node-02',
+              Architecture: 'x86_64',
+              OSType: 'linux',
+            }),
+          );
+          return;
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/endpoints/2/docker/images/json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(mockImages));
+          return;
+        }
+
+        if (
+          req.method === 'GET' &&
+          url.pathname.startsWith('/api/endpoints/2/docker/images/') &&
+          url.pathname.endsWith('/json') &&
+          url.pathname !== '/api/endpoints/2/docker/images/json'
+        ) {
+          const encodedRef = url.pathname.slice('/api/endpoints/2/docker/images/'.length, -'/json'.length);
+          const ref = decodeURIComponent(encodedRef);
+          const found = mockImages.find((img) => img.Id === ref || img.RepoTags?.includes(ref));
+          if (!found) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ message: 'No such image' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              Id: found.Id,
+              RepoTags: found.RepoTags,
+              RepoDigests: found.RepoTags?.[0]
+                ? [
+                    `${
+                      found.RepoTags[0].split(':')[0]
+                    }@sha256:9988776655443322110099887766554433221100998877665544332211009988`,
+                  ]
+                : [],
+              Architecture: 'amd64',
+              Os: 'linux',
+            }),
+          );
+          return;
+        }
+
+        if (
+          req.method === 'POST' &&
+          url.pathname.startsWith('/api/endpoints/2/docker/images/') &&
+          url.pathname.endsWith('/tag')
+        ) {
+          const encodedSource = url.pathname.slice('/api/endpoints/2/docker/images/'.length, -'/tag'.length);
+          const source = decodeURIComponent(encodedSource);
+          const repo = url.searchParams.get('repo') || '';
+          const tag = url.searchParams.get('tag') || '';
+          const target = mockImages.find((img) => img.Id === source || img.RepoTags?.includes(source));
+          if (!target) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ message: 'No such image' }));
+            return;
+          }
+          const newRef = `${repo}:${tag}`;
+          const nextTags = (target.RepoTags ?? []).filter((t) => t !== '<none>:<none>');
+          if (!nextTags.includes(newRef)) {
+            nextTags.push(newRef);
+          }
+          target.RepoTags = nextTags;
+          res.writeHead(201);
+          res.end();
+          return;
+        }
+
+        if (req.method === 'DELETE' && url.pathname.startsWith('/api/endpoints/2/docker/images/')) {
+          const encodedRef = url.pathname.slice('/api/endpoints/2/docker/images/'.length);
+          const ref = decodeURIComponent(encodedRef);
+          const idx = mockImages.findIndex((img) => img.Id === ref || img.RepoTags?.includes(ref));
+          if (idx < 0) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ message: 'No such image' }));
+            return;
+          }
+          const matched = mockImages[idx];
+          if (matched.RepoTags && matched.RepoTags.includes(ref) && matched.RepoTags.length > 1) {
+            matched.RepoTags = matched.RepoTags.filter((t) => t !== ref);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify([{ Untagged: ref }]));
+            return;
+          }
+          mockImages.splice(idx, 1);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify([{ Deleted: matched.Id }]));
+          return;
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/endpoints/2/docker/images/prune') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ImagesDeleted: [], SpaceReclaimed: 0 }));
+          return;
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/endpoints/2/docker/build/prune') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ SpaceReclaimed: 16_000_000 }));
+          return;
         }
 
         if (req.method === 'GET' && url.pathname === '/api/endpoints/2/docker/containers/abcdef123456/json') {
@@ -320,6 +511,8 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
     recorded = [];
     builderExitCode = 0;
     builderPollCount = 0;
+    builderLogOutput = 'Step 4/4: pushed registry.local/portal:main-2222222\n';
+    resetMockImages();
     await app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION).destroy({ filter: {} });
     await app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION).destroy({ filter: {} });
   });
@@ -552,5 +745,201 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
         },
       });
     expect([401, 403]).toContain(unauthRes.status);
+  });
+
+  it('lists flow-built images, retags images, enforces in-use deletion guard, cleans unused images by rule, and serves live build/deploy logs', async () => {
+    const agent = await app.agent().login(adminUser);
+    currentGitHeadSha = '2222222222222222222222222222222222222222';
+    currentGitCommitMsg = 'Release candidate build';
+
+    const createRes = await agent.resource('portainerWorkflow').createPipeline({
+      values: {
+        name: 'Portal Flow with Retention',
+        enabled: true,
+        gitRepositoryId: 1,
+        branch: 'main',
+        injectGitEnv: true,
+        imageTagEnvName: 'IMAGE_TAG',
+        imageTagTemplate: '{{branch}}-{{shortSha}}',
+        buildStackId: 10,
+        buildStackName: 'portal-builder',
+        buildWaitMode: 'container_exit_zero',
+        deployEnabled: true,
+        deployStackId: 20,
+        deployStackName: 'portal-runtime',
+        deployRepullImage: true,
+        imageCleanupEnabled: true,
+        imageKeepCount: 1,
+        imageMaxAgeDays: 1,
+        imageProtectedTags: 'latest,prod',
+        imagePruneDangling: true,
+        imagePruneBuildCache: true,
+      },
+    });
+    expect(createRes.status).toBe(200);
+    const pipelineId = createRes.body.data.id as number;
+    expect(createRes.body.data.imageCleanupEnabled).toBe(true);
+    expect(createRes.body.data.imageKeepCount).toBe(1);
+
+    // Run pipeline -> triggers build, deploy, and automatic post-pipeline image cleanup
+    const runRes = await agent.resource('portainerWorkflow').runPipelineNow({ filterByTk: pipelineId });
+    expect(runRes.status).toBe(200);
+    const runId = runRes.body.data.id as number;
+
+    const settledRun = await waitFor(
+      async () => {
+        const res = await agent.resource('portainerWorkflow').listPipelineRuns({ pipelineId });
+        const rows = Array.isArray(res.body.data) ? res.body.data : res.body.data?.rows;
+        return rows?.[0] as {
+          id: number;
+          executionId: number | null;
+          state: string;
+          cleanupResult?: {
+            deletedImagesCount: number;
+            untaggedCount: number;
+            buildCacheReclaimedBytes: number;
+            totalReclaimedBytes: number;
+          } | null;
+        };
+      },
+      (row) => Boolean(row && row.state === 'succeeded'),
+      'pipeline run with auto-cleanup to succeed',
+    );
+    await waitFor(
+      async () => {
+        const ex = await app.db.getRepository('executions').findOne({ filterByTk: settledRun.executionId });
+        return Number(ex?.get('status'));
+      },
+      (st) => Number.isFinite(st) && st !== 0,
+      'execution 4 to settle',
+    );
+
+    // Verify auto-cleanup deleted main-0000222 (115MB) + dangling (45MB), untagged main-0000111 (kept :prod), kept :latest (inUse), kept :main-2222222 (latest 1), and left postgres:16 untouched!
+    expect(settledRun.cleanupResult).toBeTruthy();
+    expect(settledRun.cleanupResult?.deletedImagesCount).toBe(2);
+    expect(settledRun.cleanupResult?.untaggedCount).toBe(1);
+    expect(settledRun.cleanupResult?.buildCacheReclaimedBytes).toBe(16_000_000);
+    expect(settledRun.cleanupResult?.totalReclaimedBytes).toBe(115_000_000 + 45_000_000 + 16_000_000);
+    expect(mockImages.some((img) => img.RepoTags?.includes('postgres:16'))).toBe(true);
+    expect(mockImages.some((img) => img.RepoTags?.includes('registry.local/portal:prod'))).toBe(true);
+    expect(mockImages.some((img) => img.RepoTags?.includes('registry.local/portal:main-0000111'))).toBe(false);
+
+    // Fetch live/persisted build & deploy logs for the run + verify v0.5.0 buildResult provenance
+    const logsRes = await agent.resource('portainerWorkflow').getPipelineRunLogs({ runId, tail: 100 });
+    expect(logsRes.status).toBe(200);
+    expect(logsRes.body.data.pipelineLogs).toContain('Step 1 build stackId=10');
+    expect(logsRes.body.data.pipelineLogs).toContain('Cleanup finished:');
+    expect(logsRes.body.data.buildLive.containerLogs).toContain('pushed registry.local/portal:main-2222222');
+    expect(logsRes.body.data.deployLive.containerLogs).toContain('Runtime server listening on :13000');
+    expect(logsRes.body.data.run.buildResult.buildRunId).toBe(runId);
+    expect(logsRes.body.data.run.buildResult.commitSha).toHaveLength(40);
+    expect(logsRes.body.data.run.buildResult.resolvedImageTag).toBe('main-2222222');
+    expect(logsRes.body.data.run.buildResult.dockerDaemonId).toBe('DAEMON-PORTAINER-02');
+    expect(logsRes.body.data.run.buildResult.serviceArtifacts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          imageRef: 'registry.local/portal:main-2222222',
+          imageConfigId: 'sha256:aaaa111111111111111111111111111111111111111111111111111111111111',
+          architecture: 'amd64',
+          os: 'linux',
+        }),
+      ]),
+    );
+
+    // List images scoped to this flow -> correlates main-2222222 with runId and excludes postgres:16
+    const listRes = await agent.resource('portainerWorkflow').listImages({ pipelineId });
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.data.matchedRepositories).toContain('registry.local/portal');
+    const returnedTags = (listRes.body.data.images as Array<{ repoTags: string[] }>).flatMap((i) => i.repoTags);
+    expect(returnedTags).toContain('registry.local/portal:main-2222222');
+    expect(returnedTags).toContain('registry.local/portal:latest');
+    expect(returnedTags).not.toContain('postgres:16');
+
+    const builtImg = (
+      listRes.body.data.images as Array<{
+        id: string;
+        repoTags: string[];
+        inUse: boolean;
+        matchedRun?: { runId: number; commitSha: string };
+      }>
+    ).find((i) => i.repoTags.includes('registry.local/portal:main-2222222'));
+    expect(builtImg?.matchedRun?.runId).toBe(runId);
+
+    // Retag main-2222222 -> v1.0.0 and remove old tag
+    const retagRes = await agent.resource('portainerWorkflow').retagImage({
+      values: {
+        endpointId: 2,
+        imageId: builtImg?.id,
+        repository: 'registry.local/portal',
+        tag: 'v1.0.0',
+        removeSourceTag: 'registry.local/portal:main-2222222',
+      },
+    });
+    expect(retagRes.status).toBe(200);
+    expect(retagRes.body.data.newRef).toBe('registry.local/portal:v1.0.0');
+    expect(retagRes.body.data.removedSourceTag).toBe('registry.local/portal:main-2222222');
+
+    // Attempt to delete in-use image (:latest) -> blocked with 409
+    const delInUse = await agent.resource('portainerWorkflow').deleteImage({
+      values: {
+        endpointId: 2,
+        targetRef: 'registry.local/portal:latest',
+      },
+    });
+    expect(delInUse.status).toBe(409);
+
+    // Dry-run cleanup preview with keepLatestCount=0 -> marks v1.0.0 for deletion without actually deleting it
+    const previewRes = await agent.resource('portainerWorkflow').cleanupImages({
+      values: {
+        pipelineId,
+        keepLatestCount: 0,
+        maxAgeDays: 0,
+        protectedTags: 'latest,prod',
+        dryRun: true,
+      },
+    });
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.body.data.dryRun).toBe(true);
+    expect(previewRes.body.data.deletedImagesCount).toBe(1);
+    expect(mockImages.some((img) => img.RepoTags?.includes('registry.local/portal:v1.0.0'))).toBe(true);
+
+    // Protect v1.0.0 via ciPipelines.lastKnownGoodSnapshot -> cleanup must NOT delete or untag it!
+    if (!app.db.getCollection('ciPipelines')) {
+      app.db.collection({
+        name: 'ciPipelines',
+        fields: [
+          { name: 'id', type: 'bigInt', autoIncrement: true, primaryKey: true },
+          { name: 'portainerPipelineId', type: 'bigInt' },
+          { name: 'lastKnownGoodSnapshot', type: 'json' },
+        ],
+      });
+      await app.db.sync();
+    }
+    await app.db.getRepository('ciPipelines').create({
+      values: {
+        portainerPipelineId: pipelineId,
+        lastKnownGoodSnapshot: {
+          verifiedImageTag: 'v1.0.0',
+          verifiedAppImages: [
+            {
+              imageId: 'sha256:aaaa111111111111111111111111111111111111111111111111111111111111',
+              imageRef: 'registry.local/portal:v1.0.0',
+            },
+          ],
+        },
+      },
+    });
+    const protectedPreviewRes = await agent.resource('portainerWorkflow').cleanupImages({
+      values: {
+        pipelineId,
+        keepLatestCount: 0,
+        maxAgeDays: 0,
+        protectedTags: 'latest,prod',
+        dryRun: true,
+      },
+    });
+    expect(protectedPreviewRes.status).toBe(200);
+    expect(protectedPreviewRes.body.data.deletedImagesCount).toBe(0);
+    expect(protectedPreviewRes.body.data.untaggedCount).toBe(0);
   });
 });

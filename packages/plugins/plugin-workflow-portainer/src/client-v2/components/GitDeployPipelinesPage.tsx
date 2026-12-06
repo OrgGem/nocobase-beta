@@ -8,10 +8,12 @@
  */
 
 import {
+  AppstoreOutlined,
   BranchesOutlined,
   CheckCircleOutlined,
   DeleteOutlined,
   EditOutlined,
+  FileTextOutlined,
   HistoryOutlined,
   PlayCircleOutlined,
   PlusOutlined,
@@ -48,7 +50,10 @@ import type { ColumnsType } from 'antd/es/table';
 import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   DEFAULT_BUILD_TIMEOUT_MS,
+  DEFAULT_IMAGE_KEEP_COUNT,
+  DEFAULT_IMAGE_MAX_AGE_DAYS,
   DEFAULT_POLL_INTERVAL_SEC,
+  DEFAULT_PROTECTED_IMAGE_TAGS,
   DEFAULT_TIMEOUT_MS,
   MAX_POLL_INTERVAL_SEC,
   MAX_TIMEOUT_MS,
@@ -68,6 +73,9 @@ import type {
   PortainerStackSummary,
 } from '../../shared/types';
 import { useT } from '../locale';
+import { PipelineRunLogsDrawer } from './PipelineRunLogsDrawer';
+import { PortainerImagesPanel } from './PortainerImagesPage';
+import { formatBytes } from './StackDetailDrawer';
 
 interface PipelineFormValues {
   name: string;
@@ -98,6 +106,13 @@ interface PipelineFormValues {
   deployPrune: boolean;
   deployEnvText?: string;
   deployTimeoutMs: number;
+  imageRepoFilter?: string;
+  imageCleanupEnabled: boolean;
+  imageKeepCount: number;
+  imageMaxAgeDays: number;
+  imageProtectedTags?: string;
+  imagePruneDangling: boolean;
+  imagePruneBuildCache: boolean;
 }
 
 function extractApiErrorMessage(err: unknown, fallback: string): string {
@@ -324,9 +339,13 @@ export function GitDeployPipelinesPage() {
   const [runs, setRuns] = useState<PortainerGitPipelineRunRecord[]>([]);
   const [loadingRuns, setLoadingRuns] = useState(false);
 
+  const [logsTarget, setLogsTarget] = useState<{ runId: number; pipelineName: string } | null>(null);
+  const [imagesPipeline, setImagesPipeline] = useState<PortainerGitPipelineRecord | null>(null);
+
   const watchedRepoId = Form.useWatch('gitRepositoryId', form);
   const watchedDeployEnabled = Form.useWatch('deployEnabled', form);
   const watchedInjectGitEnv = Form.useWatch('injectGitEnv', form);
+  const watchedImageCleanupEnabled = Form.useWatch('imageCleanupEnabled', form);
 
   const loadInitialData = useCallback(async () => {
     setLoading(true);
@@ -448,6 +467,13 @@ export function GitDeployPipelinesPage() {
       deployRepullImage: true,
       deployPrune: false,
       deployTimeoutMs: DEFAULT_TIMEOUT_MS,
+      imageRepoFilter: '',
+      imageCleanupEnabled: false,
+      imageKeepCount: DEFAULT_IMAGE_KEEP_COUNT,
+      imageMaxAgeDays: DEFAULT_IMAGE_MAX_AGE_DAYS,
+      imageProtectedTags: DEFAULT_PROTECTED_IMAGE_TAGS,
+      imagePruneDangling: true,
+      imagePruneBuildCache: false,
     });
     setModalOpen(true);
   };
@@ -484,6 +510,13 @@ export function GitDeployPipelinesPage() {
       deployPrune: record.deployPrune,
       deployEnvText: record.deployEnvText ?? '',
       deployTimeoutMs: record.deployTimeoutMs,
+      imageRepoFilter: record.imageRepoFilter ?? '',
+      imageCleanupEnabled: record.imageCleanupEnabled,
+      imageKeepCount: record.imageKeepCount ?? DEFAULT_IMAGE_KEEP_COUNT,
+      imageMaxAgeDays: record.imageMaxAgeDays ?? DEFAULT_IMAGE_MAX_AGE_DAYS,
+      imageProtectedTags: record.imageProtectedTags ?? DEFAULT_PROTECTED_IMAGE_TAGS,
+      imagePruneDangling: record.imagePruneDangling !== false,
+      imagePruneBuildCache: Boolean(record.imagePruneBuildCache),
     });
     setModalOpen(true);
   };
@@ -777,6 +810,25 @@ export function GitDeployPipelinesPage() {
           </Popconfirm>
           <Button
             size="small"
+            icon={<AppstoreOutlined aria-hidden="true" />}
+            aria-label={`${t('Images')}: ${record.name}`}
+            onClick={() => setImagesPipeline(record)}
+          >
+            {t('Images')}
+          </Button>
+          {record.lastRunId ? (
+            <Button
+              size="small"
+              type={record.lastRunState === 'running' || record.lastRunState === 'queued' ? 'primary' : 'default'}
+              icon={<FileTextOutlined aria-hidden="true" />}
+              aria-label={`${t('Logs')}: ${record.name}`}
+              onClick={() => setLogsTarget({ runId: record.lastRunId as number, pipelineName: record.name })}
+            >
+              {record.lastRunState === 'running' || record.lastRunState === 'queued' ? t('Live Logs') : t('Logs')}
+            </Button>
+          ) : null}
+          <Button
+            size="small"
             icon={<HistoryOutlined aria-hidden="true" />}
             aria-label={`${t('History')}: ${record.name}`}
             onClick={() => {
@@ -892,6 +944,28 @@ export function GitDeployPipelinesPage() {
       key: 'durationMs',
       width: 100,
       render: (ms?: number | null) => (typeof ms === 'number' ? `${(ms / 1000).toFixed(1)}s` : '-'),
+    },
+    {
+      title: t('Actions'),
+      key: 'actions',
+      width: 115,
+      render: (_val, run) => (
+        <Button
+          size="small"
+          type={run.state === 'running' || run.state === 'queued' ? 'primary' : 'default'}
+          htmlType="button"
+          icon={<FileTextOutlined aria-hidden="true" />}
+          aria-label={`${t('Logs')} #${run.id}`}
+          onClick={() =>
+            setLogsTarget({
+              runId: run.id,
+              pipelineName: historyPipeline?.name ?? `#${run.pipelineId}`,
+            })
+          }
+        >
+          {run.state === 'running' || run.state === 'queued' ? t('Live Logs') : t('Logs')}
+        </Button>
+      ),
     },
   ];
 
@@ -1270,6 +1344,74 @@ export function GitDeployPipelinesPage() {
               </>
             )}
           </Card>
+          <Card
+            size="small"
+            style={{ marginTop: 16 }}
+            title={
+              <Flex justify="space-between" align="center">
+                <span>{t('4. Image Management & Auto-Cleanup Rule (Optional)')}</span>
+                <Form.Item name="imageCleanupEnabled" valuePropName="checked" noStyle>
+                  <Switch aria-label={t('Auto-delete unused old images after pipeline succeeds')} />
+                </Form.Item>
+              </Flex>
+            }
+          >
+            <Form.Item
+              name="imageRepoFilter"
+              label={t('Built image repository filter (optional)')}
+              extra={t(
+                'Auto-detected from Build/Runtime Compose files by default. Specify explicitly (e.g. registry.local/org/portal) when your builder script uses custom image names.',
+              )}
+              style={{ marginBottom: watchedImageCleanupEnabled ? 12 : 0 }}
+            >
+              <Input
+                placeholder="registry.local/org/portal"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+              />
+            </Form.Item>
+
+            {watchedImageCleanupEnabled ? (
+              <>
+                <Flex gap="middle" wrap="wrap">
+                  <Form.Item
+                    name="imageKeepCount"
+                    label={t('Keep latest N images per repository')}
+                    style={{ flex: '1 1 220px' }}
+                  >
+                    <InputNumber min={0} max={500} style={{ width: '100%' }} />
+                  </Form.Item>
+
+                  <Form.Item
+                    name="imageMaxAgeDays"
+                    label={t('Only delete images older than N days (0 = any age)')}
+                    style={{ flex: '1 1 240px' }}
+                  >
+                    <InputNumber min={0} max={3650} style={{ width: '100%' }} />
+                  </Form.Item>
+                </Flex>
+
+                <Form.Item name="imageProtectedTags" label={t('Protected tags (never delete, supports * wildcard)')}>
+                  <Input
+                    placeholder="latest,prod,production,stable,release-*"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                  />
+                </Form.Item>
+
+                <Space size="large" wrap>
+                  <Form.Item name="imagePruneDangling" valuePropName="checked" style={{ marginBottom: 0 }}>
+                    <Checkbox>{t('Remove unused dangling (<none>) images')}</Checkbox>
+                  </Form.Item>
+                  <Form.Item name="imagePruneBuildCache" valuePropName="checked" style={{ marginBottom: 0 }}>
+                    <Checkbox>{t('Prune unused Docker BuildKit build cache')}</Checkbox>
+                  </Form.Item>
+                </Space>
+              </>
+            ) : null}
+          </Card>
         </Form>
       </Modal>
 
@@ -1362,6 +1504,20 @@ export function GitDeployPipelinesPage() {
                     />
                   ) : null}
 
+                  {run.cleanupResult ? (
+                    <Alert
+                      type="info"
+                      message={t(
+                        'Executed cleanup: deleted {{del}} image(s), untagged {{untag}} tag(s), reclaimed {{size}}',
+                        {
+                          del: run.cleanupResult.deletedImagesCount,
+                          untag: run.cleanupResult.untaggedCount,
+                          size: formatBytes(run.cleanupResult.totalReclaimedBytes),
+                        },
+                      )}
+                    />
+                  ) : null}
+
                   {run.errorMessage ? (
                     <Alert
                       type="error"
@@ -1388,6 +1544,23 @@ export function GitDeployPipelinesPage() {
           />
         </div>
       </Drawer>
+
+      <Drawer
+        open={Boolean(imagesPipeline)}
+        width={980}
+        title={imagesPipeline ? `${t('Docker Images')} — ${imagesPipeline.name}` : t('Docker Images')}
+        onClose={() => setImagesPipeline(null)}
+        destroyOnClose
+      >
+        {imagesPipeline ? <PortainerImagesPanel fixedPipeline={imagesPipeline} /> : null}
+      </Drawer>
+
+      <PipelineRunLogsDrawer
+        open={Boolean(logsTarget)}
+        runId={logsTarget?.runId ?? null}
+        pipelineName={logsTarget?.pipelineName}
+        onClose={() => setLogsTarget(null)}
+      />
     </div>
   );
 }

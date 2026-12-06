@@ -31,3 +31,7 @@ export const MIN_POLL_INTERVAL_SEC = 30;
 export const MAX_POLL_INTERVAL_SEC = 86_400;
 export const MIN_TIMEOUT_MS = 1_000;
 export const MAX_TIMEOUT_MS = 3_600_000;
+
+export const DEFAULT_IMAGE_KEEP_COUNT = 5;
+export const DEFAULT_IMAGE_MAX_AGE_DAYS = 0;
+export const DEFAULT_PROTECTED_IMAGE_TAGS = 'latest,prod,production,stable';
