@@ -305,7 +305,10 @@ export const RunReviewButton: React.FC<{
             />
           </Form.Item>
           <Form.Item name="extraInstructions" label={t('Extra instructions (optional)')}>
-            <Input.TextArea rows={4} placeholder={t('e.g. Focus on security issues in authentication')} />
+            <Input.TextArea
+              rows={4}
+              placeholder={t('Describe the expected behavior, an edge case, and the caller or test to check.')}
+            />
           </Form.Item>
         </Form>
       </Modal>

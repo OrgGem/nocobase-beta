@@ -245,5 +245,6 @@
   "Full": "完整",
   "Quick runs correctness + synthesis; Full adds security and change impact passes.": "快速模板执行正确性与汇总；完整模板额外包含安全性与变更影响审查。",
   "Leave empty to default to the flow creator, or select specific approvers": "留空则默认使用流程创建人，或选择指定的审批人",
-  "Flow created. Check Git Review Workflows settings to complete workflow activation.": "流程已创建。请在 Git 审查工作流设置中检查并完成工作流启用。"
+  "Flow created. Check Git Review Workflows settings to complete workflow activation.": "流程已创建。请在 Git 审查工作流设置中检查并完成工作流启用。",
+  "Describe the expected behavior, an edge case, and the caller or test to check.": "描述预期行为、边界情况以及要检查的调用方或测试。"
 }

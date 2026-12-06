@@ -489,5 +489,6 @@
   "Full": "Full",
   "Quick runs correctness + synthesis; Full adds security and change impact passes.": "Quick runs correctness + synthesis; Full adds security and change impact passes.",
   "Leave empty to default to the flow creator, or select specific approvers": "Leave empty to default to the flow creator, or select specific approvers",
-  "Flow created. Check Git Review Workflows settings to complete workflow activation.": "Flow created. Check Git Review Workflows settings to complete workflow activation."
+  "Flow created. Check Git Review Workflows settings to complete workflow activation.": "Flow created. Check Git Review Workflows settings to complete workflow activation.",
+  "Describe the expected behavior, an edge case, and the caller or test to check.": "Describe the expected behavior, an edge case, and the caller or test to check."
 }

@@ -10,6 +10,7 @@ import {
   findPublishedReview,
   PinnedReviewSource,
   publishPinnedReview,
+  readMrReviewContext,
   readPinnedReviewSource,
   resolveReviewProjectKey,
   resolveReviewSource,
@@ -940,29 +941,71 @@ export class GitReviewService {
     });
   }
 
-  async prepareContext(requestId: Id, executionId: Id) {
+  async prepareContext(requestId: Id, executionId: Id, mode?: 'evidence' | 'saved') {
     const { request, payload } = await this.owned(requestId, executionId);
     await this.assertActor(payload);
+    const identity = {
+      requestId,
+      reviewId: value<Id>(request, 'reviewId'),
+      ...payload.source,
+      userId: payload.userId,
+      instructions: payload.instructions,
+      postMode: payload.postMode,
+    };
+    if (mode === 'saved') {
+      const job = await this.app.db
+        .getRepository('jobs')
+        .findOne({ filter: { executionId, nodeKey: 'gr_context', status: 1 } });
+      const saved = job?.result;
+      if (
+        !saved ||
+        String(saved.requestId) !== String(requestId) ||
+        saved.headSha !== payload.source.headSha ||
+        typeof saved.diff !== 'string' ||
+        !Array.isArray(saved.coverage?.limitations) ||
+        typeof saved.coverage.complete !== 'boolean'
+      ) {
+        throw new Error('Saved Git review context is unavailable');
+      }
+      return {
+        ...identity,
+        diff: saved.diff as string,
+        evidence: typeof saved.evidence === 'string' ? saved.evidence : '',
+        coverage: saved.coverage as { complete: boolean; limitations: string[] },
+      };
+    }
     const repo = await this.app.db
       .getRepository('gitRepositories')
       .findOne({ filterByTk: payload.source.repositoryId });
     if (!repo) throw new Error('Repository not found');
+    if (mode === 'evidence' && payload.source.targetType === 'mr') {
+      const allow = await hasRepositoryAccess({
+        acl: this.app.acl,
+        roles: payload.actorRoles,
+        repositoryId: payload.source.repositoryId,
+        action: 'fileContent',
+      });
+      const { diff, evidence, hasSourceEvidence, limitations } = await readMrReviewContext(
+        this.app.db,
+        repo,
+        payload.source,
+        allow,
+      );
+      return {
+        ...identity,
+        diff,
+        evidence,
+        hasSourceEvidence,
+        coverage: { complete: !limitations.length, limitations },
+      };
+    }
     const diff = await readPinnedReviewSource(this.app.db, repo, payload.source);
     const limitations: string[] = [];
     if (payload.source.targetType === 'mr')
       limitations.push('Provider comparison patches may omit binary content or truncate large files.');
     if (/Binary files .* differ|GIT binary patch/.test(diff))
       limitations.push('Binary file changes do not include readable source.');
-    return {
-      requestId,
-      reviewId: value<Id>(request, 'reviewId'),
-      ...payload.source,
-      userId: payload.userId,
-      diff,
-      coverage: { complete: limitations.length === 0, limitations },
-      instructions: payload.instructions,
-      postMode: payload.postMode,
-    };
+    return { ...identity, diff, coverage: { complete: limitations.length === 0, limitations } };
   }
 
   private async assertActor(payload: ReviewPayload): Promise<void> {

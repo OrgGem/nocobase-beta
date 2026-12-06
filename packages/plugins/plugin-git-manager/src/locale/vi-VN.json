@@ -477,5 +477,6 @@
   "Full": "Đầy đủ (Full)",
   "Quick runs correctness + synthesis; Full adds security and change impact passes.": "Quick chạy kiểm tra tính đúng đắn + tổng hợp; Full bổ sung bước kiểm tra bảo mật và đánh giá tác động thay đổi.",
   "Leave empty to default to the flow creator, or select specific approvers": "Để trống để mặc định là người tạo luồng, hoặc chọn người phê duyệt cụ thể",
-  "Flow created. Check Git Review Workflows settings to complete workflow activation.": "Đã tạo luồng. Vui lòng kiểm tra cấu hình Luồng đánh giá Git để hoàn tất kích hoạt workflow."
+  "Flow created. Check Git Review Workflows settings to complete workflow activation.": "Đã tạo luồng. Vui lòng kiểm tra cấu hình Luồng đánh giá Git để hoàn tất kích hoạt workflow.",
+  "Describe the expected behavior, an edge case, and the caller or test to check.": "Nêu hành vi mong đợi, trường hợp dễ lỗi và nơi gọi hoặc test cần kiểm tra."
 }
