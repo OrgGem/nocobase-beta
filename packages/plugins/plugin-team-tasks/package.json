@@ -1,0 +1,30 @@
+{
+  "name": "plugin-team-tasks",
+  "displayName": "Team task lifecycle",
+  "displayName.vi-VN": "Vòng đời công việc",
+  "displayName.zh-CN": "团队任务生命周期",
+  "description": "Project routing and manual workflow approvals for tasks held in external PostgreSQL.",
+  "version": "0.1.0",
+  "license": "AGPL-3.0",
+  "main": "dist/server/index.js",
+  "keywords": ["NocoBase", "workflow", "PostgreSQL"],
+  "files": ["dist", "client.js", "client-v2.js", "server.js", "README.md"],
+  "nocobase": { "supportedVersions": ["2.2.x"], "editionLevel": 0 },
+  "dependencies": { "uuid": "^11.1.0" },
+  "peerDependencies": {
+    "@nocobase/actions": "2.x",
+    "@nocobase/client": "2.x",
+    "@nocobase/client-v2": "2.x",
+    "@nocobase/data-source-manager": "2.x",
+    "@nocobase/database": "2.x",
+    "@nocobase/plugin-data-source-manager": "2.x",
+    "@nocobase/plugin-workflow": "2.x",
+    "@nocobase/plugin-workflow-manual": "2.x",
+    "@nocobase/server": "2.x",
+    "plugin-data-source-postgres": "^2.1.1",
+    "sequelize": "^6.0.0",
+    "antd": "5.x",
+    "react": ">=18",
+    "react-i18next": ">=11"
+  }
+}
