@@ -1,0 +1,22 @@
+{
+  "Select a child workflow.": "Select a child workflow.",
+  "Inputs must be an object with valid parameter names.": "Inputs must be an object with valid parameter names.",
+  "The current child workflow is missing or disabled.": "The current child workflow is missing or disabled.",
+  "The child must support synchronous on-demand execution.": "The child must support synchronous on-demand execution.",
+  "Invalid trigger inputs: {{fields}}.": "Invalid trigger inputs: {{fields}}.",
+  "Child workflow did not start: {{reason}}.": "Child workflow did not start: {{reason}}.",
+  "The child trigger did not start an execution.": "The child trigger did not start an execution.",
+  "The synchronous child returned while still pending.": "The synchronous child returned while still pending.",
+  "Child execution {{id}} ended with status {{status}}.": "Child execution {{id}} ended with status {{status}}.",
+  "Call workflow": "Call workflow",
+  "Run a synchronous workflow and use its Output in the next node.": "Run a synchronous workflow and use its Output in the next node.",
+  "Child workflow": "Child workflow",
+  "Unable to load workflows.": "Unable to load workflows.",
+  "Select an enabled synchronous workflow.": "Select an enabled synchronous workflow.",
+  "Parameter": "Parameter",
+  "Value": "Value",
+  "Remove {{name}}": "Remove {{name}}",
+  "Parameter name": "Parameter name",
+  "Add parameter": "Add parameter",
+  "Trigger inputs": "Trigger inputs"
+}

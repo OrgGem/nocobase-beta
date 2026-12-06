@@ -1,0 +1,22 @@
+{
+  "Select a child workflow.": "请选择子工作流。",
+  "Inputs must be an object with valid parameter names.": "输入必须是包含有效参数名的对象。",
+  "The current child workflow is missing or disabled.": "子工作流的当前版本不存在或已停用。",
+  "The child must support synchronous on-demand execution.": "子工作流必须支持按需同步执行。",
+  "Invalid trigger inputs: {{fields}}.": "触发器输入无效：{{fields}}。",
+  "Child workflow did not start: {{reason}}.": "子工作流未启动：{{reason}}。",
+  "The child trigger did not start an execution.": "子工作流的触发器未启动执行。",
+  "The synchronous child returned while still pending.": "同步子工作流返回时仍在等待，调用已停止。",
+  "Child execution {{id}} ended with status {{status}}.": "子执行 {{id}} 已结束，状态为 {{status}}。",
+  "Call workflow": "调用子工作流",
+  "Run a synchronous workflow and use its Output in the next node.": "运行同步工作流，并在后续节点使用其输出。",
+  "Child workflow": "子工作流",
+  "Unable to load workflows.": "无法加载工作流。",
+  "Select an enabled synchronous workflow.": "选择已启用的同步工作流。",
+  "Parameter": "参数",
+  "Value": "值",
+  "Remove {{name}}": "移除 {{name}}",
+  "Parameter name": "参数名",
+  "Add parameter": "添加参数",
+  "Trigger inputs": "触发器输入"
+}

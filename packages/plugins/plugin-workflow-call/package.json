@@ -1,0 +1,25 @@
+{
+  "name": "plugin-workflow-call",
+  "displayName": "Workflow: Call workflow",
+  "displayName.zh-CN": "工作流：调用工作流",
+  "displayName.vi-VN": "Workflow: Gọi workflow con",
+  "description": "Call an enabled synchronous workflow and use its output in subsequent nodes.",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "main": "dist/server/index.js",
+  "keywords": ["NocoBase", "Workflow"],
+  "files": ["dist", "src", "client.js", "client-v2.js", "server.js"],
+  "nocobase": { "supportedVersions": [">=2.2.52 <3.0.0"], "editionLevel": 0 },
+  "peerDependencies": {
+    "@ant-design/icons": "5.x",
+    "@nocobase/client": "2.x",
+    "@nocobase/client-v2": "2.x",
+    "@nocobase/flow-engine": "2.x",
+    "@nocobase/plugin-workflow": ">=2.2.52 <3.0.0",
+    "@nocobase/server": "2.x",
+    "ahooks": "3.x",
+    "antd": "5.x",
+    "react": "18.x",
+    "react-i18next": "11.x"
+  }
+}

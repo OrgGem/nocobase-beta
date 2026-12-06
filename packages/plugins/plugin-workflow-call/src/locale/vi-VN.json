@@ -1,0 +1,22 @@
+{
+  "Select a child workflow.": "Chọn workflow con.",
+  "Inputs must be an object with valid parameter names.": "Đầu vào phải là một object có tên tham số hợp lệ.",
+  "The current child workflow is missing or disabled.": "Phiên bản hiện hành của workflow con không tồn tại hoặc đã tắt.",
+  "The child must support synchronous on-demand execution.": "Workflow con phải hỗ trợ chạy đồng bộ theo yêu cầu.",
+  "Invalid trigger inputs: {{fields}}.": "Đầu vào trigger không hợp lệ: {{fields}}.",
+  "Child workflow did not start: {{reason}}.": "Workflow con không khởi chạy: {{reason}}.",
+  "The child trigger did not start an execution.": "Trigger của workflow con không khởi tạo lần thực thi.",
+  "The synchronous child returned while still pending.": "Workflow con đồng bộ vẫn còn bước đang chờ nên lời gọi đã dừng.",
+  "Child execution {{id}} ended with status {{status}}.": "Lần thực thi con {{id}} kết thúc với trạng thái {{status}}.",
+  "Call workflow": "Gọi workflow con",
+  "Run a synchronous workflow and use its Output in the next node.": "Chạy một workflow đồng bộ và dùng giá trị Output ở bước tiếp theo.",
+  "Child workflow": "Workflow con",
+  "Unable to load workflows.": "Không tải được danh sách workflow.",
+  "Select an enabled synchronous workflow.": "Chọn một workflow đồng bộ đang bật.",
+  "Parameter": "Tham số",
+  "Value": "Giá trị",
+  "Remove {{name}}": "Xóa {{name}}",
+  "Parameter name": "Tên tham số",
+  "Add parameter": "Thêm tham số",
+  "Trigger inputs": "Đầu vào của trigger"
+}
