@@ -1,4 +1,15 @@
 /**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { createCorrelationActions } from './correlations';
+import { buildContainsFilter, combineODataFilters, odataString, queueLookupFilter } from '../utils/odata';
+/**
  * Robot Logs actions
  *
  * - list:  GET /odata/RobotLogs
@@ -31,38 +42,8 @@ function uniqueStrings(values: Array<string | undefined | null>) {
   return Array.from(new Set(values.filter((value): value is string => Boolean(value))));
 }
 
-function extractJobKeysFromValue(value: any): string[] {
-  const found: string[] = [];
-
-  const visit = (current: any, keyName = '') => {
-    if (current == null) return;
-    if (typeof current === 'string') {
-      if (/job_?key|jobkey/i.test(keyName)) {
-        found.push(current);
-      }
-      return;
-    }
-    if (Array.isArray(current)) {
-      current.forEach((item) => visit(item, keyName));
-      return;
-    }
-    if (typeof current === 'object') {
-      for (const [key, val] of Object.entries(current)) {
-        visit(val, key);
-      }
-    }
-  };
-
-  visit(value);
-  return uniqueStrings(found);
-}
-
 function buildJobKeyFilter(jobKeys: string[]) {
   return jobKeys.map((key) => `JobKey eq '${escapeODataString(key)}'`).join(' or ');
-}
-
-function buildMessageContainsFilter(values: string[]) {
-  return values.map((value) => `contains(Message, '${escapeODataString(value)}')`).join(' or ');
 }
 
 function parseEsNodes(value: unknown): string[] {
@@ -85,19 +66,9 @@ function parseEsNodes(value: unknown): string[] {
     .filter(Boolean);
 }
 
-async function resolveEsConfig(plugin: PluginUiPathOrchestratorServer, instanceId: unknown): Promise<EsConfig | null> {
+async function resolveEsConfig(plugin: PluginUiPathOrchestratorServer, instanceId: number): Promise<EsConfig | null> {
   const repo = plugin.db.getRepository('uipathInstances');
-  let instance: any;
-
-  if (instanceId) {
-    instance = await repo.findOne({ filter: { id: Number(instanceId) } });
-  }
-  if (!instance) {
-    instance = await repo.findOne({ filter: { isDefault: true, enabled: true } });
-  }
-  if (!instance) {
-    instance = await repo.findOne({ filter: { enabled: true } });
-  }
+  const instance = await repo.findOne({ filter: { id: instanceId } });
   if (!instance?.get('esEnabled')) {
     return null;
   }
@@ -133,6 +104,7 @@ function buildEsSearchBody(params: Record<string, any>) {
   const must: unknown[] = [];
   const top = Number(params.top || 100);
 
+  addExactFieldFilter(filters, ['organizationUnitId', 'OrganizationUnitId'], params.folderId);
   addExactFieldFilter(filters, ['Level.keyword', 'level.keyword', 'Level', 'level'], params.level);
   addExactFieldFilter(filters, ['JobKey.keyword', 'jobKey.keyword', 'job_key.keyword', 'JobKey'], params.jobKey);
 
@@ -260,51 +232,66 @@ export function createRobotLogActions(plugin: PluginUiPathOrchestratorServer) {
     search: async (ctx: Context, next: Next) => {
       try {
         const { instanceId, jobKey, message, queueItem, queueItemId, level } = ctx.action.params;
-        const esConfig = await resolveEsConfig(plugin, instanceId);
-        if (esConfig && !ctx.action.params.filter) {
-          try {
-            ctx.body = await searchEsLogs(plugin, esConfig, ctx.action.params);
-            await next();
-            return;
-          } catch (error) {
-            plugin.app.logger.warn(`[plugin-uipath] Elasticsearch log search failed, falling back to OData: ${error}`);
-          }
-        }
-
         const client = await plugin.getApiClient(instanceId);
         const folder = extractFolderContext(ctx.action.params);
         const query = extractODataFilter(ctx.action.params);
-        const resolvedJobKeys: string[] = jobKey ? [String(jobKey).trim()] : [];
-        const queueTerms: string[] = [];
-
-        if (!query.$orderby) query.$orderby = 'TimeStamp desc';
-
-        const queueLookup = queueItemId || queueItem;
-        if (!resolvedJobKeys.length && queueLookup) {
-          const lookup = String(queueLookup).trim();
-          queueTerms.push(lookup);
-
-          try {
-            const queueData = /^\d+$/.test(lookup)
-              ? await client.get(`/odata/QueueItems(${lookup})`, { folder })
-              : await client.get('/odata/QueueItems', {
-                  query: {
-                    $top: 5,
-                    $filter: `Key eq '${escapeODataString(lookup)}' or Reference eq '${escapeODataString(lookup)}'`,
-                  },
-                  folder,
-                });
-            const queueItems = Array.isArray(queueData?.value) ? queueData.value : [queueData];
-            for (const item of queueItems) {
-              if (item?.Key) queueTerms.push(String(item.Key));
-              if (item?.Reference) queueTerms.push(String(item.Reference));
-              resolvedJobKeys.push(...extractJobKeysFromValue(item));
+        const lookup = String(queueItemId || queueItem || '').trim();
+        if (lookup) {
+          let id = lookup;
+          if (!/^\d+$/.test(id)) {
+            const result = await client.get('/odata/QueueItems', {
+              query: { $top: 2, $filter: queueLookupFilter(lookup) },
+              folder,
+            });
+            const items = Array.isArray(result.value) ? result.value : [];
+            if (items.length !== 1) {
+              ctx.body = {
+                data: [],
+                count: 0,
+                diagnostics: items.length ? ['Multiple queue items match. Search by item ID.'] : [],
+              };
+              await next();
+              return;
             }
-          } catch {
-            // Queue lookup is best-effort; the message fallback below can still find logs.
+            id = String(items[0].Id);
+          }
+          const filters = [query.$filter];
+          if (level) filters.push('Level eq ' + odataString(String(level)));
+          if (jobKey) filters.push('JobKey eq ' + odataString(String(jobKey)));
+          if (message) filters.push(buildContainsFilter('Message', String(message)));
+          const result = await new UiPathCorrelationService(client, plugin.app.logger).fromQueueItem({
+            queueItemId: id,
+            folder,
+            logFilter: combineODataFilters(filters),
+          });
+          const rows = result.logs;
+          if (query.$orderby !== 'TimeStamp asc') rows.reverse();
+          const diagnostics = [...result.diagnostics];
+          if (Object.values(result.limits).some((status) => status.failed || status.truncated))
+            diagnostics.push('Trace results are incomplete.');
+          ctx.body = {
+            data: rows.slice(query.$skip || 0, (query.$skip || 0) + query.$top),
+            count: rows.length,
+            jobKeys: uniqueStrings(rows.map((row) => String(row.JobKey || ''))),
+            diagnostics,
+          };
+          await next();
+          return;
+        }
+        const esFolderId = folder ? folder.folderId : client.getConfig().defaultFolderId;
+        const esConfig =
+          esFolderId && !ctx.action.params.filter ? await resolveEsConfig(plugin, client.getConfig().id) : null;
+        if (esConfig) {
+          try {
+            ctx.body = await searchEsLogs(plugin, esConfig, { ...ctx.action.params, folderId: esFolderId });
+            await next();
+            return;
+          } catch (error) {
+            plugin.app.logger.warn('Elasticsearch search failed. Using Orchestrator logs. ' + String(error));
           }
         }
-
+        const resolvedJobKeys: string[] = jobKey ? [String(jobKey).trim()] : [];
+        if (!query.$orderby) query.$orderby = 'TimeStamp desc';
         if (!resolvedJobKeys.length && message) {
           const messageLogs = await client.get('/odata/RobotLogs', {
             query: {
@@ -318,18 +305,6 @@ export function createRobotLogActions(plugin: PluginUiPathOrchestratorServer) {
           resolvedJobKeys.push(...uniqueStrings(logs.map((log: any) => log?.JobKey)));
         }
 
-        if (!resolvedJobKeys.length && queueTerms.length) {
-          const queueLogFilter = buildMessageContainsFilter(uniqueStrings(queueTerms));
-          if (queueLogFilter) {
-            const queueLogs = await client.get('/odata/RobotLogs', {
-              query: { $top: 100, $filter: queueLogFilter, $orderby: 'TimeStamp desc' },
-              folder,
-            });
-            const logs = Array.isArray(queueLogs?.value) ? queueLogs.value : [];
-            resolvedJobKeys.push(...uniqueStrings(logs.map((log: any) => log?.JobKey)));
-          }
-        }
-
         const filterParts: string[] = [];
         if (level) filterParts.push(`Level eq '${escapeODataString(String(level))}'`);
 
@@ -338,9 +313,6 @@ export function createRobotLogActions(plugin: PluginUiPathOrchestratorServer) {
           filterParts.push(`(${buildJobKeyFilter(limitedJobKeys)})`);
         } else if (message) {
           filterParts.push(`contains(Message, '${escapeODataString(String(message).trim())}')`);
-        } else if (queueTerms.length) {
-          const queueLogFilter = buildMessageContainsFilter(uniqueStrings(queueTerms));
-          if (queueLogFilter) filterParts.push(`(${queueLogFilter})`);
         }
 
         if (ctx.action.params.filter) filterParts.push(`(${ctx.action.params.filter})`);
@@ -377,17 +349,6 @@ export function createRobotLogActions(plugin: PluginUiPathOrchestratorServer) {
       await next();
     },
 
-    traceQueueItem: async (ctx: Context, next: Next) => {
-      try {
-        const { instanceId, logId, timeStamp, jobKey } = ctx.action.params;
-        const client = await plugin.getApiClient(instanceId);
-        const folder = extractFolderContext(ctx.action.params);
-        const service = new UiPathCorrelationService(client, plugin.app.logger);
-        ctx.body = await service.fromLog({ logId, timeStamp, jobKey, folder });
-      } catch (error) {
-        handleError(ctx, error);
-      }
-      await next();
-    },
+    traceQueueItem: createCorrelationActions(plugin).fromLog,
   };
 }

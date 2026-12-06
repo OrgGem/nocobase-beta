@@ -1,3 +1,13 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { traceLogFields } from '../shared/traceLogFields';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Collapse, Descriptions, Empty, Space, Spin, Table, Tag, Typography } from 'antd';
 import { useApp } from '@nocobase/client-v2';
@@ -35,7 +45,7 @@ type TraceData = {
   }>;
   processingWindow?: { start: string; end: string; bufferSeconds?: number } | null;
   runtimeWindow?: { start: string; end: string } | null;
-  limits?: Record<string, { returned: number; limit: number; truncated: boolean }>;
+  limits?: Record<string, { returned: number; limit: number; truncated: boolean; failed?: boolean }>;
   diagnostics?: string[];
 };
 
@@ -101,10 +111,7 @@ function targetParams(target: TraceTarget): { action: string; params: UiPathReco
       logId: getId(log),
       timeStamp: typeof log.TimeStamp === 'string' ? log.TimeStamp : undefined,
       jobKey: typeof log.JobKey === 'string' ? log.JobKey : undefined,
-      queueItemId: log.QueueItemId ?? log.queueItemId,
-      queueItemKey:
-        typeof (log.QueueItemKey ?? log.queueItemKey) === 'string' ? log.QueueItemKey ?? log.queueItemKey : undefined,
-      queueReference: typeof (log.Reference ?? log.reference) === 'string' ? log.Reference ?? log.reference : undefined,
+      ...traceLogFields(log),
     },
   };
 }
@@ -146,7 +153,7 @@ export const CorrelationTracePanel: React.FC<CorrelationTracePanelProps> = ({
         url: `uipathCorrelations:${request.action}`,
         params: { instanceId, folderId, folderKey, folderPath, ...request.params },
       })
-      .then((response) => {
+      .then((response: unknown) => {
         if (active) setData(unwrapActionResponse(response));
       })
       .catch((nextError: unknown) => {
@@ -196,15 +203,15 @@ export const CorrelationTracePanel: React.FC<CorrelationTracePanelProps> = ({
       title: kind === 'job' ? t('Job') : t('Queue Item'),
       render: (_: unknown, candidate: Candidate) => {
         const record = candidate.record;
-        return kind === 'job'
-          ? record.ReleaseName || record.Key || record.Id
-          : record.Reference || record.Key || record.Id;
+        return String(
+          kind === 'job' ? record.ReleaseName || record.Key || record.Id : record.Reference || record.Key || record.Id,
+        );
       },
     },
     {
       title: t('Reason'),
       dataIndex: 'reason',
-      render: (reason: string) => <Typography.Text type="secondary">{reason}</Typography.Text>,
+      render: (reason: string) => <Typography.Text type="secondary">{t(reason)}</Typography.Text>,
     },
     {
       title: t('Actions'),
@@ -265,7 +272,12 @@ export const CorrelationTracePanel: React.FC<CorrelationTracePanelProps> = ({
           <Descriptions.Item label={t('End')}>{formatTime(traceWindow.end)}</Descriptions.Item>
         </Descriptions>
       ) : null}
-      {data.diagnostics?.map((diagnostic) => <Alert key={diagnostic} type="warning" showIcon message={diagnostic} />)}
+      {data.diagnostics?.map((diagnostic) => (
+        <Alert key={diagnostic} type="warning" showIcon message={t(diagnostic)} />
+      ))}
+      {Object.values(data.limits || {}).some((status) => status.failed) && (
+        <Alert type="warning" showIcon message={t('Some trace queries failed. Results may be incomplete.')} />
+      )}
       {limits.length ? (
         <Alert
           type="warning"
@@ -307,21 +319,28 @@ export const CorrelationTracePanel: React.FC<CorrelationTracePanelProps> = ({
           pagination={false}
         />
       ) : null}
-      <div>
-        <Typography.Title level={5}>{t('Strict Execution Logs')}</Typography.Title>
-        {logs.length ? (
-          <Table
-            size="small"
-            rowKey={(record) => String(getId(record) || `${record.TimeStamp}-${record.Message}`)}
-            columns={logColumns}
-            dataSource={logs}
-            pagination={{ pageSize: 20 }}
-            scroll={{ y: 300 }}
-          />
-        ) : (
-          <Empty description={t('No logs found for this transaction window')} />
-        )}
-      </div>
+      {currentTarget.kind === 'log' ? (
+        <Descriptions bordered size="small" column={1}>
+          <Descriptions.Item label={t('Time')}>{formatTime(currentTarget.log.TimeStamp)}</Descriptions.Item>
+          <Descriptions.Item label={t('Message')}>{String(currentTarget.log.Message || '-')}</Descriptions.Item>
+        </Descriptions>
+      ) : (
+        <div>
+          <Typography.Title level={5}>{t('Strict Execution Logs')}</Typography.Title>
+          {logs.length ? (
+            <Table
+              size="small"
+              rowKey={(record) => String(getId(record) || `${record.TimeStamp}-${record.Message}`)}
+              columns={logColumns}
+              dataSource={logs}
+              pagination={{ pageSize: 20 }}
+              scroll={{ y: 300 }}
+            />
+          ) : (
+            <Empty description={t('No logs found for this transaction window')} />
+          )}
+        </div>
+      )}
       {contextLogs.length ? (
         <Collapse
           items={[

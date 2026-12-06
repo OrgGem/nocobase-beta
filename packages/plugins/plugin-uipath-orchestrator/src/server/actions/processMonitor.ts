@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Context, Next } from '@nocobase/actions';
 import type { PluginUiPathOrchestratorServer } from '../plugin';
 import type { FolderContext } from '../services/types';
@@ -60,9 +69,9 @@ function countBy(rows: Row[], field: string): Record<string, number> {
 }
 
 function buildStepFolder(step: Row, fallback?: FolderContext): FolderContext | undefined {
-  const folderId = asNumber(step.folderId) ?? fallback?.folderId;
-  const folderKey = asString(step.folderKey) || fallback?.folderKey;
-  const folderPath = asString(step.folderPath) || fallback?.folderPath;
+  const folderId = asNumber(step.folderId);
+  const folderKey = asString(step.folderKey);
+  const folderPath = asString(step.folderPath);
   return folderId || folderKey || folderPath ? { folderId, folderKey, folderPath } : fallback;
 }
 

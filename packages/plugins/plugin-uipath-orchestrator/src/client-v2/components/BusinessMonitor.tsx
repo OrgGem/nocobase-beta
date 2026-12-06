@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -85,6 +94,7 @@ export const BusinessMonitor: React.FC = () => {
   const [editingStep, setEditingStep] = useState<RowData | null>(null);
   const [snapshot, setSnapshot] = useState<RowData | null>(null);
   const [snapshotLoading, setSnapshotLoading] = useState(false);
+  const [traceFolder, setTraceFolder] = useState<RowData>({});
   const [tracingTarget, setTracingTarget] = useState<
     | { kind: 'job'; id?: string | number; jobKey?: string }
     | { kind: 'queueItem'; id: string | number }
@@ -357,7 +367,8 @@ export const BusinessMonitor: React.FC = () => {
     stepForm.setFieldsValue(updates);
   };
 
-  const openTrace = (kind: 'job' | 'queue' | 'log', record: RowData) => {
+  const openTrace = (kind: 'job' | 'queue' | 'log', record: RowData, folder: RowData) => {
+    setTraceFolder(folder || { folderId, folderKey, folderPath });
     const id = record.Id ?? record.id;
     if (kind === 'job') {
       setTracingTarget({
@@ -607,7 +618,10 @@ export const BusinessMonitor: React.FC = () => {
                                         title: t('Actions'),
                                         width: 100,
                                         render: (_: unknown, row: RowData) => (
-                                          <Button size="small" onClick={() => openTrace('job', row)}>
+                                          <Button
+                                            size="small"
+                                            onClick={() => openTrace('job', row, record.folder as RowData)}
+                                          >
                                             {t('Trace')}
                                           </Button>
                                         ),
@@ -633,7 +647,10 @@ export const BusinessMonitor: React.FC = () => {
                                         title: t('Actions'),
                                         width: 100,
                                         render: (_: unknown, row: RowData) => (
-                                          <Button size="small" onClick={() => openTrace('queue', row)}>
+                                          <Button
+                                            size="small"
+                                            onClick={() => openTrace('queue', row, record.folder as RowData)}
+                                          >
                                             {t('Trace')}
                                           </Button>
                                         ),
@@ -659,7 +676,10 @@ export const BusinessMonitor: React.FC = () => {
                                         title: t('Actions'),
                                         width: 100,
                                         render: (_: unknown, row: RowData) => (
-                                          <Button size="small" onClick={() => openTrace('log', row)}>
+                                          <Button
+                                            size="small"
+                                            onClick={() => openTrace('log', row, record.folder as RowData)}
+                                          >
                                             {t('Trace')}
                                           </Button>
                                         ),
@@ -835,9 +855,9 @@ export const BusinessMonitor: React.FC = () => {
           <CorrelationTracePanel
             target={tracingTarget}
             instanceId={instanceId}
-            folderId={folderId}
-            folderKey={folderKey}
-            folderPath={folderPath}
+            folderId={numericValue(traceFolder.folderId)}
+            folderKey={textValue(traceFolder.folderKey)}
+            folderPath={textValue(traceFolder.folderPath)}
             folderReady={folderReady}
           />
         ) : null}

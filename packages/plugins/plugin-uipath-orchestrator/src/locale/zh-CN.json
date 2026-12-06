@@ -3,8 +3,8 @@
   "Elasticsearch nodes": "Elasticsearch 节点",
   "Elasticsearch index": "Elasticsearch 索引",
   "Elasticsearch username": "Elasticsearch 用户名",
-  "Elasticsearch password": "Elasticsearch 密码"
-  ,"UiPath Orchestrator": "UiPath Orchestrator",
+  "Elasticsearch password": "Elasticsearch 密码",
+  "UiPath Orchestrator": "UiPath Orchestrator",
   "Instance": "Instance",
   "Folder": "Folder",
   "All Folders": "All Folders",
@@ -118,5 +118,14 @@
   "Name": "名称",
   "Description": "描述",
   "Max Retries": "最大重试次数",
-  "Auto Retry": "自动重试"
+  "Auto Retry": "自动重试",
+  "No processing window is available for this item.": "此队列项没有可用的处理时间段。",
+  "Executor job details are unavailable.": "无法获取执行作业的详细信息。",
+  "Matched executor Job Key.": "执行作业键匹配。",
+  "Job execution overlaps the queue processing window.": "作业运行时间与队列项处理时间重叠。",
+  "Multiple queue items may match this log.": "多条队列项可能与此日志匹配。",
+  "Matched executor job and processing window.": "执行作业和处理时间段匹配。",
+  "Some trace queries failed. Results may be incomplete.": "部分追踪查询失败，结果可能不完整。",
+  "Multiple queue items match. Search by item ID.": "多个队列项匹配，请按队列项 ID 搜索。",
+  "Trace results are incomplete.": "追踪结果不完整。"
 }

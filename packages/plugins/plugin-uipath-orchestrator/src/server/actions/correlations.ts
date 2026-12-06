@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Context, Next } from '@nocobase/actions';
 import type { PluginUiPathOrchestratorServer } from '../plugin';
 import { UiPathCorrelationService } from '../services/UiPathCorrelationService';
@@ -20,6 +29,10 @@ export function createCorrelationActions(plugin: PluginUiPathOrchestratorServer)
           queueItemId,
           queueItemKey,
           queueReference,
+          robotId: ctx.action.params.robotId,
+          robotName: ctx.action.params.robotName,
+          processName: ctx.action.params.processName,
+          machineName: ctx.action.params.machineName,
           bufferSeconds: Number(bufferSeconds) || undefined,
           folder,
         });

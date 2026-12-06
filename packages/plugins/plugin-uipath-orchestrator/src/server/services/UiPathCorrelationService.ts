@@ -1,16 +1,26 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { logFields, traceLogFields } from '../../shared/traceLogFields';
 import type { FolderContext } from './types';
 import {
-  buildContainsFilter,
   buildDateRangeFilter,
   combineODataFilters,
   odataString,
   uniqueStrings,
+  queueLookupFilter,
 } from '../utils/odata';
 
 type UiPathRecord = Record<string, unknown>;
 
 type UiPathClientLike = {
-  get<T = UiPathRecord>(endpoint: string, options?: Record<string, unknown>): Promise<T>;
+  get(endpoint: string, options?: Record<string, unknown>): Promise<unknown>;
 };
 
 type LoggerLike = {
@@ -32,6 +42,10 @@ interface CorrelationInput {
 }
 
 interface FromLogInput extends CorrelationInput {
+  robotId?: string;
+  processName?: string;
+  robotName?: string;
+  machineName?: string;
   logId?: string | number;
   jobKey?: string;
   timeStamp?: string;
@@ -42,6 +56,7 @@ interface FromLogInput extends CorrelationInput {
 
 interface FromQueueItemInput extends CorrelationInput {
   queueItemId: string | number;
+  logFilter?: string;
 }
 
 interface FromJobInput extends CorrelationInput {
@@ -67,6 +82,7 @@ interface LimitStatus {
   returned: number;
   limit: number;
   truncated: boolean;
+  failed?: boolean;
 }
 
 interface TraceLimits {
@@ -170,35 +186,23 @@ function buildJobKeyFilter(jobKeys: string[]): string | undefined {
   return filters.length ? filters.join(' or ') : undefined;
 }
 
-function extractJobKeys(value: unknown): string[] {
-  const found: string[] = [];
-  const visit = (current: unknown, keyName = '') => {
-    if (current == null) return;
-    if (typeof current === 'string') {
-      if (/job_?key|jobkey/i.test(keyName)) found.push(current);
-      return;
-    }
-    if (Array.isArray(current)) {
-      current.forEach((item) => visit(item, keyName));
-      return;
-    }
-    if (typeof current === 'object') {
-      Object.entries(current).forEach(([key, nested]) => visit(nested, key));
-    }
-  };
-  visit(value);
-  return uniqueStrings(found);
+function compatibleExecution(left: UiPathRecord, right: UiPathRecord): boolean {
+  const fields = [
+    ['RobotId', 'Robot.Id'],
+    ['RobotName', 'Robot.Name'],
+    ['ProcessName', 'Release.ProcessKey', 'ReleaseName'],
+    ['HostMachineName', 'MachineName', 'Robot.MachineName'],
+  ];
+  return fields.every((keys) => {
+    const a = stringValueFor(left, keys);
+    const b = stringValueFor(right, keys);
+    return !a || !b || a.toLowerCase() === b.toLowerCase();
+  });
 }
 
 function extractQueueTermsFromLog(log: UiPathRecord): string[] {
-  const directTerms = ['QueueItemKey', 'queueItemKey', 'QueueItemId', 'queueItemId', 'Reference', 'reference'].map(
-    (field) => stringValue(log, field),
-  );
-  const message = stringValue(log, 'Message') || '';
-  const messageTerms = Array.from(
-    message.matchAll(/\b(?:QueueItemKey|QueueItemId|Reference)\s*[:=]\s*["']?([^\s,"']+)/gi),
-  ).map((match) => match[1]);
-  return uniqueStrings([...directTerms, ...messageTerms]);
+  const fields = traceLogFields(log);
+  return uniqueStrings([fields.queueItemKey, fields.queueReference]);
 }
 
 function windowFromRecord(record: UiPathRecord, startKeys: string[], endKeys: string[]): TimeWindow | undefined {
@@ -268,7 +272,9 @@ function queueItemRobotId(record: UiPathRecord): number | undefined {
 }
 
 function recordMachine(record: UiPathRecord): string | undefined {
-  return normalizeMachine(stringValueFor(record, ['HostMachineName', 'MachineName', 'Machine', 'HostName']));
+  return normalizeMachine(
+    stringValueFor(record, ['HostMachineName', 'MachineName', 'Robot.MachineName', 'Machine', 'HostName']),
+  );
 }
 
 function recordRobotId(record: UiPathRecord): number | undefined {
@@ -279,8 +285,13 @@ function queueOverlapEvidence(
   queueItem: UiPathRecord,
   robotId?: number,
   machine?: string,
+  robotName?: string,
 ): { confidence: CorrelationConfidence; reason: string } {
-  const robotMatches = robotId !== undefined && robotId === queueItemRobotId(queueItem);
+  const robotMatches =
+    (robotId !== undefined && robotId === queueItemRobotId(queueItem)) ||
+    Boolean(
+      robotName && robotName.toLowerCase() === stringValueFor(queueItem, ['RobotName', 'Robot.Name'])?.toLowerCase(),
+    );
   const queueMachine = recordMachine(queueItem);
   const machineMatches = Boolean(machine && queueMachine && machine === queueMachine);
   if (robotMatches && machineMatches) {
@@ -316,115 +327,155 @@ export class UiPathCorrelationService {
     );
     if (!Object.keys(queueItem).length) throw new Error('Queue item not found');
 
-    const queueWindow = windowFromRecord(queueItem, ['StartProcessing', 'CreationTime'], ['EndProcessing']);
-    const queueTerms = uniqueStrings([stringValue(queueItem, 'Key'), stringValue(queueItem, 'Reference')]);
-    const fallbackJobKeys = extractJobKeys(queueItem);
+    const current = this.parseProcessingAttempt(queueItem);
+    const queueWindow = current.window;
     const historyResult = await this.getProcessingHistory(input.queueItemId, input.folder);
     if (historyResult.error) diagnostics.push(historyResult.error);
     const attempts = historyResult.records
-      .map((record) => this.parseProcessingAttempt(record))
-      .slice(0, MAX_PROCESSING_ATTEMPTS);
-    updateLimit(
-      limits.processingAttempts,
-      attempts.map((attempt) => attempt.record),
+      .slice(0, MAX_PROCESSING_ATTEMPTS)
+      .map((row) => this.parseProcessingAttempt(row));
+    updateLimit(limits.processingAttempts, historyResult.records);
+    const windows = attempts.filter((attempt) => attempt.window);
+    const identityOnly = attempts.filter(
+      (attempt) =>
+        !attempt.window &&
+        (attempt.jobId || attempt.jobKey) &&
+        (attempt.record.Id === queueItem.Id || (attempts.length === 1 && !attempt.record.Id)),
     );
-
+    if (identityOnly.length === 1) {
+      current.jobKey ??= identityOnly[0].jobKey;
+      current.jobId ??= identityOnly[0].jobId;
+    }
+    if (
+      queueWindow &&
+      !windows.some(
+        ({ record, window }) =>
+          (!record.Id || record.Id === queueItem.Id) &&
+          window?.start === queueWindow.start &&
+          window.end === queueWindow.end,
+      )
+    )
+      windows.push(current);
+    if (!windows.length) diagnostics.push('No processing window is available for this item.');
     const candidates: CorrelatedRecord[] = [];
-    const attemptedJobIds = uniqueStrings(
-      attempts.map((attempt) => (attempt.jobId === undefined ? undefined : String(attempt.jobId))),
-    );
-    const attemptedJobKeys = uniqueStrings(attempts.map((attempt) => attempt.jobKey));
-    const resolvedById = await Promise.all(
-      attemptedJobIds.map(async (jobId) => {
-        const job = await this.getRecord(`/odata/Jobs(${jobId})`, input.folder);
-        return job ? { job, reason: 'Matched Queue Item processing-history Job ID.' } : undefined;
-      }),
-    );
-    resolvedById.filter(Boolean).forEach((match) => {
-      if (match) candidates.push({ record: match.job, confidence: 'high', reason: match.reason });
-    });
-
-    const historyJobs = await Promise.all(
-      attemptedJobKeys.map((jobKey) => this.findJobsByKey(jobKey, input.folder, limits)),
-    );
-    historyJobs
-      .flat()
-      .forEach((job) =>
-        candidates.push({ record: job, confidence: 'high', reason: 'Matched Queue Item processing-history Job Key.' }),
-      );
-
-    const fallbackJobs = await Promise.all(
-      fallbackJobKeys.map((jobKey) => this.findJobsByKey(jobKey, input.folder, limits)),
-    );
-    fallbackJobs
-      .flat()
-      .forEach((job) =>
-        candidates.push({ record: job, confidence: 'high', reason: 'Matched Job Key embedded in the Queue Item.' }),
-      );
-
-    const windows = attempts.map((attempt) => attempt.window).filter((window): window is TimeWindow => Boolean(window));
-    const fallbackWindows = windows.length ? windows : queueWindow ? [queueWindow] : [];
-    const robotId = queueItemRobotId(queueItem);
-    const machine = recordMachine(queueItem);
-    const overlapJobs = await Promise.all(
-      fallbackWindows
-        .slice(0, MAX_ATTEMPT_WINDOWS)
-        .map((window) =>
-          this.findJobsForWindow({ from: window.start, to: window.end, robotId, folder: input.folder, limits }),
-        ),
-    );
-    overlapJobs.flat().forEach((job) => {
-      const jobRobotId = numberValue(job, 'RobotId') || numberValue(asRecord(job.Robot), 'Id');
-      const jobMachine = recordMachine(job);
-      const robotMatches = robotId !== undefined && robotId === jobRobotId;
-      const machineMatches = Boolean(machine && jobMachine && machine === jobMachine);
-      candidates.push({
-        record: job,
-        confidence: robotMatches || machineMatches ? 'medium' : 'low',
-        reason:
-          robotMatches && machineMatches
-            ? 'Queue processing window overlaps this job on the same Robot and Machine.'
-            : robotMatches
-              ? 'Queue processing window overlaps this job on the same Robot.'
-              : machineMatches
-                ? 'Queue processing window overlaps this job on the same Machine.'
-                : 'Queue processing window overlaps this job.',
-      });
-    });
-
+    const strict: UiPathRecord[] = [];
+    const context: UiPathRecord[] = [];
+    for (const attempt of windows) {
+      const window = attempt.window;
+      if (!window) continue;
+      const sameItem =
+        attempt === current ||
+        attempt.record.Id === queueItem.Id ||
+        (!attempt.record.Id && window.start === queueWindow?.start && window.end === queueWindow?.end);
+      const item = sameItem ? { ...queueItem, ...attempt.record } : attempt.record;
+      const jobId = attempt.jobId ?? (sameItem ? current.jobId : undefined);
+      let strictKey = attempt.jobKey ?? (sameItem ? current.jobKey : undefined);
+      const robotId = queueItemRobotId(item);
+      let matches: UiPathRecord[] = [];
+      if (strictKey || jobId !== undefined) {
+        if (strictKey) matches = await this.findJobsByKey(strictKey, input.folder, limits);
+        else {
+          const job = await this.getRecord('/odata/Jobs(' + jobId + ')', input.folder);
+          if (job) matches = [job];
+          else diagnostics.push('Executor job details are unavailable.');
+        }
+        strictKey ||= stringValue(matches[0] || {}, 'Key');
+        for (const record of matches)
+          candidates.push({
+            record,
+            confidence: 'high',
+            reason: jobId !== undefined ? 'Matched Queue Item processing-history Job ID.' : 'Matched executor Job Key.',
+          });
+      } else {
+        matches = (
+          await this.findJobsForWindow({ from: window.start, to: window.end, robotId, folder: input.folder, limits })
+        ).filter((job) => compatibleExecution(item, job));
+        for (const record of matches) {
+          const identityMatch =
+            robotId !== undefined ||
+            Boolean(recordMachine(record) && recordMachine(record) === recordMachine(item)) ||
+            Boolean(
+              stringValueFor(item, ['RobotName', 'Robot.Name']) && stringValueFor(record, ['RobotName', 'Robot.Name']),
+            );
+          const likely = identityMatch && matches.length === 1 && !limits.jobs.truncated;
+          candidates.push({
+            record,
+            confidence: likely ? 'medium' : 'low',
+            reason: 'Job execution overlaps the queue processing window.',
+          });
+          if (likely) strictKey = stringValue(record, 'Key');
+        }
+      }
+      const itemId = stringValue(item, 'Id');
+      const itemKey = stringValue(item, 'Key')?.toLowerCase();
+      if (strictKey || itemKey || itemId) {
+        const rows = await this.findLogs({
+          jobKeys: strictKey ? [strictKey] : [],
+          range: window,
+          folder: input.folder,
+          extraFilter: input.logFilter,
+          limit: MAX_STRICT_LOGS,
+          limitStatus: limits.strictLogs,
+          orderby: 'TimeStamp asc',
+        });
+        const inferred: UiPathRecord[] = [];
+        for (const row of rows) {
+          const { queueItemKey: key, queueItemId: id, queueReference } = traceLogFields(row);
+          if ((key && key.toLowerCase() !== itemKey) || (id && id !== itemId)) continue;
+          if (key || id) {
+            strict.push(row);
+            continue;
+          }
+          if (queueReference && item.Reference && queueReference !== item.Reference) continue;
+          if (strictKey && Date.parse(String(row.TimeStamp)) < Date.parse(window.end)) inferred.push(row);
+        }
+        if (inferred.length) {
+          const peers = await this.findQueueItemsForWindow(window.start, window.end, input.folder, limits);
+          const conflicts = peers
+            .filter((peer) => String(peer.Id) !== itemId && compatibleExecution(item, peer))
+            .map((peer) => this.parseProcessingAttempt(peer))
+            .filter(
+              (peer) =>
+                peer.window &&
+                !(peer.jobId && jobId && peer.jobId !== jobId) &&
+                !(peer.jobKey && strictKey && peer.jobKey !== strictKey),
+            );
+          if (!limits.queueItems.failed && !limits.queueItems.truncated) {
+            strict.push(
+              ...inferred.filter((row) => {
+                const time = Date.parse(String(row.TimeStamp));
+                return !conflicts.some(
+                  ({ window: other }) => other && Date.parse(other.start) <= time && time < Date.parse(other.end),
+                );
+              }),
+            );
+          }
+        }
+      }
+      const keys = strictKey ? [strictKey] : uniqueStrings(matches.map((job) => stringValue(job, 'Key')));
+      if (keys.length && input.logFilter === undefined)
+        context.push(
+          ...(await this.findLogs({
+            jobKeys: keys,
+            range: { start: addSeconds(window.start, -bufferSeconds), end: addSeconds(window.end, bufferSeconds) },
+            folder: input.folder,
+            limit: MAX_CONTEXT_LOGS,
+            limitStatus: limits.contextLogs,
+            orderby: 'TimeStamp asc',
+          })),
+        );
+    }
     const jobs = mergeCandidates(candidates);
-    const jobKeys = uniqueStrings([
-      ...fallbackJobKeys,
-      ...attemptedJobKeys,
-      ...jobs.map((candidate) => stringValue(candidate.record, 'Key')),
-    ]);
-    const strictWindows = fallbackWindows;
-    const strictLogs = await this.findLogsForWindows({
-      jobKeys,
-      queueTerms,
-      windows: strictWindows,
-      folder: input.folder,
-      limit: MAX_STRICT_LOGS,
-      limitStatus: limits.strictLogs,
-    });
-    const contextLogs = await this.findLogsForWindows({
-      jobKeys,
-      queueTerms,
-      windows: strictWindows.map((window) => ({
-        start: addSeconds(window.start, -bufferSeconds),
-        end: addSeconds(window.end, bufferSeconds),
-      })),
-      folder: input.folder,
-      limit: MAX_CONTEXT_LOGS,
-      limitStatus: limits.contextLogs,
-    });
-
+    const strictLogs = sortByTime(dedupeRecords(strict));
+    const contextLogs = sortByTime(dedupeRecords(context));
+    updateLimit(limits.strictLogs, strictLogs);
+    updateLimit(limits.contextLogs, contextLogs);
     return {
       queueItem,
-      job: jobs[0]?.record || null,
+      job: jobs.length === 1 ? jobs[0].record : null,
       jobs,
-      logs: strictLogs,
-      contextLogs,
+      logs: strictLogs.slice(0, MAX_STRICT_LOGS),
+      contextLogs: contextLogs.slice(0, MAX_CONTEXT_LOGS),
       processingAttempts: attempts,
       processingWindow: queueWindow ? { start: queueWindow.start, end: queueWindow.end, bufferSeconds } : null,
       limits,
@@ -436,68 +487,123 @@ export class UiPathCorrelationService {
     const limits = createLimits();
     const diagnostics: string[] = [];
     const bufferSeconds = input.bufferSeconds ?? DEFAULT_BUFFER_SECONDS;
-    let log: UiPathRecord = { Id: input.logId, TimeStamp: input.timeStamp, JobKey: input.jobKey };
-    if (input.logId && (!input.timeStamp || !input.jobKey)) {
-      const resolved = await this.getRecord(`/odata/RobotLogs(${input.logId})`, input.folder);
-      if (resolved) log = resolved;
+    let log: UiPathRecord = {
+      Id: input.logId,
+      JobKey: input.jobKey,
+      TimeStamp: input.timeStamp,
+      RobotId: input.robotId,
+      ProcessName: input.processName,
+      RobotName: input.robotName,
+      MachineName: input.machineName,
+    };
+    if (
+      input.logId &&
+      /^\d+$/.test(String(input.logId)) &&
+      (!input.timeStamp ||
+        !input.jobKey ||
+        !(
+          input.queueItemId ||
+          input.queueItemKey ||
+          input.queueReference ||
+          input.robotName ||
+          input.robotId ||
+          input.processName
+        ))
+    ) {
+      const resolved = await this.getRecord('/odata/RobotLogs(' + input.logId + ')', input.folder);
+      if (resolved) log = { ...log, ...logFields(resolved) };
     }
-
     const timeStamp = stringValue(log, 'TimeStamp') || input.timeStamp;
     const jobKey = stringValue(log, 'JobKey') || input.jobKey;
-    if (!timeStamp && !jobKey) throw new Error('logId or jobKey/timeStamp is required for correlation');
+    if (!validDate(timeStamp) && !jobKey) throw new Error('logId or jobKey/timeStamp is required for correlation');
     const jobs = jobKey
       ? await this.findJobsByKey(jobKey, input.folder, limits)
-      : await this.findJobsForWindow({ from: timeStamp, to: timeStamp, folder: input.folder, limits });
-    const primaryJob = jobs[0];
-    const runtime = primaryJob ? windowFromRecord(primaryJob, ['StartTime', 'CreationTime'], ['EndTime']) : undefined;
-    let queueTerms = uniqueStrings([input.queueItemKey, input.queueReference, ...extractQueueTermsFromLog(log)]);
-    if (!queueTerms.length && jobKey && runtime) {
-      const jobLogs = await this.findLogsForWindows({
-        jobKeys: [jobKey],
-        windows: [runtime],
-        folder: input.folder,
-        limit: MAX_STRICT_LOGS,
-        limitStatus: limits.strictLogs,
-      });
-      queueTerms = uniqueStrings(jobLogs.flatMap(extractQueueTermsFromLog));
-    }
-
-    const exactQueueItems = await this.findQueueItemsByIdentity(input.queueItemId, queueTerms, input.folder, limits);
-    const fallbackQueueItems = exactQueueItems.length
-      ? []
-      : runtime
-        ? await this.findQueueItemsForWindow(runtime.start, runtime.end, [], input.folder, limits)
-        : timeStamp
-          ? await this.findQueueItemsForTimestamp(timeStamp, input.folder, limits)
-          : [];
-    const executionRobotId = primaryJob ? recordRobotId(primaryJob) : recordRobotId(log);
-    const executionMachine = primaryJob ? recordMachine(primaryJob) : recordMachine(log);
-    const queueItems = (exactQueueItems.length ? exactQueueItems : fallbackQueueItems).map((record) => {
-      if (exactQueueItems.length) {
+      : (
+          await this.findJobsForWindow({
+            from: timeStamp,
+            to: timeStamp,
+            robotId: recordRobotId(log),
+            folder: input.folder,
+            limits,
+          })
+        ).filter((job) => compatibleExecution(log, job));
+    const primaryJob = jobs.length === 1 && !limits.jobs.truncated ? jobs[0] : undefined;
+    const identity = traceLogFields(log);
+    const id = input.queueItemId ?? identity.queueItemId;
+    const key = input.queueItemKey || identity.queueItemKey;
+    const reference = input.queueReference || identity.queueReference;
+    const hasIdentity = Boolean(id || key || reference);
+    const records = hasIdentity
+      ? await this.findQueueItemsByIdentity(id, uniqueStrings([key || reference]), input.folder, limits)
+      : validDate(timeStamp)
+        ? await this.findQueueItemsForTimestamp(
+            timeStamp,
+            input.folder,
+            limits,
+            recordRobotId(log) ?? recordRobotId(primaryJob || {}),
+          )
+        : [];
+    const possible = records.filter((item) => {
+      if (id) return String(item.Id) === String(id);
+      if (key) return stringValue(item, 'Key')?.toLowerCase() === key.toLowerCase();
+      if (reference && item.Reference !== reference) return false;
+      const executor = this.parseProcessingAttempt(item);
+      if (executor.jobId && primaryJob?.Id && String(executor.jobId) !== String(primaryJob.Id)) return false;
+      if (executor.jobKey && jobKey && executor.jobKey !== jobKey) return false;
+      if (!compatibleExecution(log, item) || (primaryJob && !compatibleExecution(primaryJob, item))) return false;
+      if (!validDate(timeStamp) || !executor.window) return true;
+      const t = Date.parse(timeStamp);
+      return Date.parse(executor.window.start) <= t && t < Date.parse(executor.window.end);
+    });
+    const queueItems = possible.map((record) => {
+      if (possible.length > 1 || limits.queueItems.truncated)
+        return {
+          record,
+          confidence: 'low' as const,
+          reason: 'Multiple queue items may match this log.',
+        };
+      if (hasIdentity)
         return {
           record,
           confidence: 'high' as const,
           reason: 'Matched a Queue Item ID, Key, or Reference found in the log.',
         };
-      }
-      return { record, ...queueOverlapEvidence(record, executionRobotId, executionMachine) };
+      const attempt = this.parseProcessingAttempt(record);
+      if ((jobKey && attempt.jobKey === jobKey) || (attempt.jobId && attempt.jobId === primaryJob?.Id))
+        return {
+          record,
+          confidence: 'medium' as const,
+          reason: 'Matched executor job and processing window.',
+        };
+      return {
+        record,
+        ...queueOverlapEvidence(
+          record,
+          recordRobotId(log) ?? recordRobotId(primaryJob || {}),
+          recordMachine(log) ?? recordMachine(primaryJob || {}),
+          stringValueFor(log, ['RobotName', 'Robot.Name']) ??
+            stringValueFor(primaryJob || {}, ['RobotName', 'Robot.Name']),
+        ),
+      };
     });
-    const nearbyLogs = timeStamp
-      ? await this.findLogsForWindows({
-          jobKeys: jobKey ? [jobKey] : [],
-          windows: [{ start: addSeconds(timeStamp, -bufferSeconds), end: addSeconds(timeStamp, bufferSeconds) }],
-          folder: input.folder,
-          limit: MAX_CONTEXT_LOGS,
-          limitStatus: limits.contextLogs,
-        })
-      : [];
+    const nearbyKeys = jobKey ? [jobKey] : uniqueStrings(jobs.map((job) => stringValue(job, 'Key')));
+    const nearbyLogs =
+      validDate(timeStamp) && nearbyKeys.length
+        ? await this.findLogsForWindows({
+            jobKeys: nearbyKeys,
+            windows: [{ start: addSeconds(timeStamp, -bufferSeconds), end: addSeconds(timeStamp, bufferSeconds) }],
+            folder: input.folder,
+            limit: MAX_CONTEXT_LOGS,
+            limitStatus: limits.contextLogs,
+          })
+        : [];
 
     return {
       log,
       job: primaryJob || null,
       jobs: jobs.map((record) => ({
         record,
-        confidence: jobKey ? 'high' : 'medium',
+        confidence: jobKey ? 'high' : primaryJob ? 'medium' : 'low',
         reason: jobKey ? 'Matched by JobKey.' : 'Matched by time overlap.',
       })),
       queueItems,
@@ -513,19 +619,20 @@ export class UiPathCorrelationService {
     const job = await this.resolveJob(input, limits);
     const jobKey = stringValue(job, 'Key') || input.jobKey;
     const runtime = windowFromRecord(job, ['StartTime', 'CreationTime'], ['EndTime']);
-    const logs = runtime
-      ? await this.findLogsForWindows({
-          jobKeys: jobKey ? [jobKey] : [],
-          windows: [runtime],
-          folder: input.folder,
-          limit: MAX_STRICT_LOGS,
-          limitStatus: limits.strictLogs,
-        })
-      : [];
+    const logs =
+      runtime && jobKey
+        ? await this.findLogsForWindows({
+            jobKeys: [jobKey],
+            windows: [runtime],
+            folder: input.folder,
+            limit: MAX_STRICT_LOGS,
+            limitStatus: limits.strictLogs,
+          })
+        : [];
     const queueTerms = uniqueStrings(logs.flatMap(extractQueueTermsFromLog));
     const exactQueueItems = await this.findQueueItemsByIdentity(undefined, queueTerms, input.folder, limits);
     const overlapQueueItems = runtime
-      ? await this.findQueueItemsForWindow(runtime.start, runtime.end, [], input.folder, limits)
+      ? await this.findQueueItemsForWindow(runtime.start, runtime.end, input.folder, limits)
       : [];
     const jobRobotId = recordRobotId(job);
     const jobMachine = recordMachine(job);
@@ -572,15 +679,27 @@ export class UiPathCorrelationService {
   private parseProcessingAttempt(record: UiPathRecord): ProcessingAttempt {
     return {
       record,
-      jobId: numberValueFor(record, ['JobId', 'Job.Id', 'JobExecutionId', 'ExecutionId']),
-      jobKey: stringValueFor(record, ['JobKey', 'Job.Key', 'ExecutionKey']),
+      jobId: numberValueFor(record, [
+        'ExecutorJobId',
+        'ExecutorJob.Id',
+        'JobId',
+        'Job.Id',
+        'JobExecutionId',
+        'ExecutionId',
+      ]),
+      jobKey: stringValueFor(record, ['ExecutorJobKey', 'ExecutorJob.Key', 'JobKey', 'Job.Key', 'ExecutionKey']),
       robotId: numberValueFor(record, ['RobotId', 'Robot.Id']),
       machine: normalizeMachine(stringValueFor(record, ['MachineName', 'HostMachineName', 'Machine', 'HostName'])),
-      window: windowFromRecord(
-        record,
-        ['StartProcessing', 'StartTime', 'ProcessingStartTime', 'Start'],
-        ['EndProcessing', 'EndTime', 'ProcessingEndTime', 'End'],
-      ),
+      window:
+        record.Status !== 'New' &&
+        (validDate(stringValueFor(record, ['EndProcessing', 'EndTime', 'ProcessingEndTime', 'End'])) ||
+          record.Status === 'InProgress')
+          ? windowFromRecord(
+              record,
+              ['StartProcessing', 'StartTime', 'ProcessingStartTime', 'Start'],
+              ['EndProcessing', 'EndTime', 'ProcessingEndTime', 'End'],
+            )
+          : undefined,
     };
   }
 
@@ -632,7 +751,12 @@ export class UiPathCorrelationService {
     return this.safeList(
       '/odata/Jobs',
       {
-        query: { $top: MAX_JOB_CANDIDATES, $filter: `Key eq ${odataString(jobKey)}`, $orderby: 'CreationTime desc' },
+        query: {
+          $top: MAX_JOB_CANDIDATES,
+          $filter: `Key eq ${odataString(jobKey)}`,
+          $orderby: 'CreationTime desc',
+          $expand: 'Robot',
+        },
         folder,
       },
       limits.jobs,
@@ -655,7 +779,10 @@ export class UiPathCorrelationService {
     if (!filter) return [];
     return this.safeList(
       '/odata/Jobs',
-      { query: { $top: MAX_JOB_CANDIDATES, $filter: filter, $orderby: 'StartTime desc' }, folder: params.folder },
+      {
+        query: { $top: MAX_JOB_CANDIDATES, $filter: filter, $orderby: 'StartTime desc', $expand: 'Robot' },
+        folder: params.folder,
+      },
       params.limits.jobs,
     );
   }
@@ -664,6 +791,7 @@ export class UiPathCorrelationService {
     timeStamp: string,
     folder: FolderContext | undefined,
     limits: TraceLimits,
+    robotId?: number,
   ): Promise<UiPathRecord[]> {
     if (!validDate(timeStamp)) return [];
     return this.safeList(
@@ -671,7 +799,10 @@ export class UiPathCorrelationService {
       {
         query: {
           $top: MAX_QUEUE_CANDIDATES,
-          $filter: `StartProcessing le ${timeStamp} and (EndProcessing ge ${timeStamp} or EndProcessing eq null)`,
+          $filter: combineODataFilters([
+            `StartProcessing le ${timeStamp} and (EndProcessing gt ${timeStamp} or (EndProcessing eq null and Status eq 'InProgress'))`,
+            robotId ? 'Robot/Id eq ' + robotId : undefined,
+          ]),
           $expand: 'Robot',
           $orderby: 'StartProcessing desc',
         },
@@ -687,13 +818,16 @@ export class UiPathCorrelationService {
     folder: FolderContext | undefined,
     limits: TraceLimits,
   ): Promise<UiPathRecord[]> {
-    if (queueItemId !== undefined && queueItemId !== null && String(queueItemId).trim()) {
-      const item = await this.getRecord(`/odata/QueueItems(${queueItemId})`, folder);
-      if (item) return [item];
+    if (queueItemId !== undefined && /^\d+$/.test(String(queueItemId))) {
+      try {
+        const item = asRecord(await this.client.get('/odata/QueueItems(' + queueItemId + ')', { folder }));
+        return item.Id === undefined ? [] : [item];
+      } catch (error) {
+        if (asRecord(error).statusCode !== 404) limits.queueItems.failed = true;
+        return [];
+      }
     }
-    const identityFilter = uniqueStrings(queueTerms)
-      .map((term) => `(Key eq ${odataString(term)} or Reference eq ${odataString(term)})`)
-      .join(' or ');
+    const identityFilter = uniqueStrings(queueTerms).map(queueLookupFilter).join(' or ');
     if (!identityFilter) return [];
     return this.safeList(
       '/odata/QueueItems',
@@ -708,21 +842,17 @@ export class UiPathCorrelationService {
   private async findQueueItemsForWindow(
     from: string,
     to: string,
-    queueTerms: string[],
     folder: FolderContext | undefined,
     limits: TraceLimits,
   ): Promise<UiPathRecord[]> {
     if (!validDate(from) || !validDate(to)) return [];
     const overlapFilter = `StartProcessing le ${to} and (EndProcessing ge ${from} or EndProcessing eq null)`;
-    const termFilter = queueTerms.length
-      ? queueTerms.map((term) => `(Key eq ${odataString(term)} or Reference eq ${odataString(term)})`).join(' or ')
-      : undefined;
     return this.safeList(
       '/odata/QueueItems',
       {
         query: {
           $top: MAX_QUEUE_CANDIDATES,
-          $filter: combineODataFilters([overlapFilter, termFilter ? `(${termFilter})` : undefined]),
+          $filter: overlapFilter,
           $expand: 'Robot',
           $orderby: 'StartProcessing desc',
         },
@@ -734,7 +864,6 @@ export class UiPathCorrelationService {
 
   private async findLogsForWindows(params: {
     jobKeys?: string[];
-    queueTerms?: string[];
     windows: TimeWindow[];
     folder?: FolderContext;
     limit: number;
@@ -756,22 +885,17 @@ export class UiPathCorrelationService {
 
   private async findLogs(params: {
     jobKeys?: string[];
-    queueTerms?: string[];
     range: TimeWindow;
     folder?: FolderContext;
     limit: number;
     limitStatus: LimitStatus;
     orderby: string;
+    extraFilter?: string;
   }): Promise<UiPathRecord[]> {
     const keyFilter = params.jobKeys?.length ? buildJobKeyFilter(params.jobKeys) : undefined;
-    const messageFilter = params.queueTerms?.length
-      ? params.queueTerms
-          .map((term) => buildContainsFilter('Message', term))
-          .filter((filter): filter is string => Boolean(filter))
-          .join(' or ')
-      : undefined;
     const filter = combineODataFilters([
-      keyFilter || messageFilter ? combineODataFilters([keyFilter, messageFilter], 'or') : undefined,
+      keyFilter,
+      params.extraFilter,
       buildDateRangeFilter('TimeStamp', { from: params.range.start, to: params.range.end }),
     ]);
     if (!filter) return [];
@@ -788,10 +912,13 @@ export class UiPathCorrelationService {
     status: LimitStatus,
   ): Promise<UiPathRecord[]> {
     try {
-      const records = asArray(await this.client.get(endpoint, options));
+      const response = await this.client.get(endpoint, options);
+      const records = asArray(response);
+      status.truncated ||= Boolean(asRecord(response)['@odata.nextLink']);
       updateLimit(status, records);
       return records;
     } catch (error) {
+      status.failed = true;
       this.logger.warn?.(`[plugin-uipath] Correlation query failed for ${endpoint}: ${String(error)}`);
       return [];
     }

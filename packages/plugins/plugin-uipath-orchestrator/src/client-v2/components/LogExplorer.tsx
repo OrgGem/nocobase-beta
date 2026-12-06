@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useState } from 'react';
 import { Alert, Table, Tag, Space, Input, Select, Button, Drawer } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
@@ -116,6 +125,11 @@ export const LogExplorer: React.FC = () => {
           ))}
         </Space>
       ) : null}
+      {meta && Array.isArray((meta as { diagnostics?: string[] }).diagnostics)
+        ? (meta as { diagnostics: string[] }).diagnostics.map((reason) => (
+            <Alert key={reason} type="warning" message={t(reason)} />
+          ))
+        : null}
       <Table
         dataSource={logs}
         columns={columns}

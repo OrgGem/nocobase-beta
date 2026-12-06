@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 export function escapeODataString(value: string): string {
   return value.replace(/'/g, "''");
 }
@@ -51,4 +60,11 @@ export function buildDateRangeFilter(
 
 export function uniqueStrings(values: Array<string | undefined | null>): string[] {
   return Array.from(new Set(values.filter((value): value is string => Boolean(value))));
+}
+
+export function queueLookupFilter(term: string): string {
+  const reference = 'Reference eq ' + odataString(term);
+  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(term)
+    ? '(Key eq ' + term + ' or ' + reference + ')'
+    : reference;
 }

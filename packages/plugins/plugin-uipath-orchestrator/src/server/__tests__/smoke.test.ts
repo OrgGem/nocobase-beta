@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { createMockServer } from '@nocobase/test';
 import { createHmac } from 'crypto';
 import { createServer } from 'http';
@@ -6,6 +15,7 @@ import type { Context, Next } from '@nocobase/actions';
 import { UiPathWebhookVerifier } from '../services/UiPathWebhookVerifier';
 import { DEFAULT_UIPATH_SCOPES, UiPathApiClient } from '../services/UiPathApiClient';
 import { createProcessActions } from '../actions/processes';
+import { createRobotLogActions } from '../actions/robotLogs';
 import { createJobActions } from '../actions/jobs';
 import { createQueueActions } from '../actions/queues';
 import { createAssetActions } from '../actions/assets';
@@ -23,10 +33,10 @@ describe('UiPath Orchestrator plugin', () => {
 
   it('loads with mock server', async () => {
     app = await createMockServer({
-      plugins: ['nocobase', 'uipath-orchestrator'],
+      plugins: ['nocobase', PluginUiPathOrchestratorServer],
     });
 
-    expect(app).toBeTruthy();
+    expect(app.resourceManager.getResource('uipathCorrelations')).toBeTruthy();
   });
 });
 
@@ -145,7 +155,7 @@ describe('UiPath read-only action surface', () => {
 });
 
 describe('UiPathApiClient on-premise configuration', () => {
-  it('builds standard on-prem Orchestrator and Identity URLs from server URL', () => {
+  it('uses the configured on-prem API root and derives its Identity URL', () => {
     const client = new UiPathApiClient({
       id: 1,
       name: 'on-prem',
@@ -158,7 +168,7 @@ describe('UiPathApiClient on-premise configuration', () => {
       scopes: 'OR.Default',
     });
 
-    expect(client.getConfig().apiBaseUrl).toBe('https://orchestrator.company.com/orchestrator');
+    expect(client.getConfig().apiBaseUrl).toBe('https://orchestrator.company.com');
     expect(client.getConfig().tokenUrl).toBe('https://orchestrator.company.com/identity/connect/token');
     expect(client.getConfig().scopes).toBe(DEFAULT_UIPATH_SCOPES);
   });
@@ -181,8 +191,11 @@ describe('UiPathApiClient on-premise configuration', () => {
   });
 
   it('requests on-prem API through /orchestrator and does not send cloud tenant header', async () => {
-    const requests: Array<{ url?: string; method?: string; headers: Record<string, string | string[] | undefined> }> =
-      [];
+    const requests: Array<{
+      url?: string;
+      method?: string;
+      headers: Record<string, string | string[] | undefined>;
+    }> = [];
     const server = createServer((req, res) => {
       requests.push({ url: req.url, method: req.method, headers: req.headers });
 
@@ -216,7 +229,7 @@ describe('UiPathApiClient on-premise configuration', () => {
         id: 1,
         name: 'on-prem',
         deploymentType: 'onPrem',
-        baseUrl: `http://127.0.0.1:${port}`,
+        baseUrl: `http://127.0.0.1:${port}/orchestrator`,
         apiBaseUrl: '',
         tokenUrl: '',
         clientId: 'client-id',
@@ -239,8 +252,8 @@ describe('UiPathApiClient on-premise configuration', () => {
       const jobsRequest = requests.find((request) => request.url?.startsWith('/orchestrator/odata/Jobs'));
       expect(jobsRequest).toBeTruthy();
       expect(jobsRequest?.headers['x-uipath-tenantname']).toBeUndefined();
-      expect(jobsRequest?.headers['x-uipath-organizationunitid']).toBe('42');
-      expect(jobsRequest?.headers['x-uipath-folderkey']).toBeUndefined();
+      expect(jobsRequest?.headers['x-uipath-organizationunitid']).toBeUndefined();
+      expect(jobsRequest?.headers['x-uipath-folderkey']).toBe('folder-key-42');
       expect(jobsRequest?.headers.authorization).toBe('Bearer test-token');
 
       const usersRequest = requests.find((request) => request.url?.startsWith('/orchestrator/odata/Users'));
@@ -274,6 +287,158 @@ describe('PluginUiPathOrchestratorServer instance lookup', () => {
 });
 
 describe('UiPathCorrelationService', () => {
+  const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 10, minute)).toISOString();
+  it('uses only the selected log timestamp when a later item is mentioned in job logs', async () => {
+    const get = vi.fn(async (endpoint: string, options?: { query?: { $filter?: string } }) => {
+      if (endpoint === '/odata/Jobs') return { value: [{ Key: 'J1', RobotId: 7, StartTime: at(0), EndTime: at(30) }] };
+      if (endpoint === '/odata/RobotLogs') return { value: [{ Message: 'Reference: INV-B', TimeStamp: at(12) }] };
+      if (endpoint === '/odata/QueueItems') {
+        expect(options?.query?.$filter).toContain('StartProcessing le ' + at(3));
+        return {
+          value: [
+            { Id: 101, RobotId: 7, StartProcessing: at(1), EndProcessing: at(5) },
+            { Id: 102, RobotId: 7, StartProcessing: at(10), EndProcessing: at(15) },
+          ],
+        };
+      }
+      throw Error(endpoint);
+    });
+    const result = await new UiPathCorrelationService({ get }).fromLog({ jobKey: 'J1', timeStamp: at(3) });
+    expect(result.queueItems).toMatchObject([{ record: { Id: 101 }, confidence: 'medium' }]);
+    expect(result.limits.queueItems.failed).toBeUndefined();
+  });
+
+  it('keeps the executor paired with each retry window and excludes the shared end boundary', async () => {
+    const calls: string[] = [];
+    const attempts = [
+      { Id: 1, ExecutorJobKey: 'J1', StartProcessing: at(1), EndProcessing: at(5) },
+      { Id: 2, ExecutorJobKey: 'J2', StartProcessing: at(5), EndProcessing: at(10) },
+    ];
+    const get = vi.fn(async (endpoint: string, options?: { query?: { $filter?: string } }) => {
+      if (endpoint === '/odata/QueueItems(2)') return attempts[1];
+      if (endpoint.includes('ProcessingHistory')) return { value: attempts };
+      const filter = options?.query?.$filter || '';
+      if (endpoint === '/odata/Jobs') return { value: [{ Key: filter.includes('J1') ? 'J1' : 'J2' }] };
+      if (endpoint === '/odata/QueueItems') return { value: [] };
+      if (endpoint === '/odata/RobotLogs') {
+        calls.push(filter);
+        return { value: [{ Id: 9, JobKey: filter.includes('J1') ? 'J1' : 'J2', TimeStamp: at(5) }] };
+      }
+      throw Error(endpoint);
+    });
+    const result = await new UiPathCorrelationService({ get }).fromQueueItem({ queueItemId: 2, logFilter: '' });
+    expect(result.logs).toMatchObject([{ Id: 9, JobKey: 'J2' }]);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toContain("JobKey eq 'J1'");
+    expect(calls[0]).not.toContain('J2');
+    expect(calls[1]).toContain('TimeStamp ge ' + at(5));
+  });
+
+  it('keeps unmarked overlapping logs as context while matching a transaction marker directly', async () => {
+    const key = 'cf8a72ed-3587-447e-bbe5-86569a888497';
+    const item = { Id: 1, Key: key, ExecutorJobKey: 'J', StartProcessing: at(1), EndProcessing: at(5) };
+    const get = vi.fn(async (endpoint: string) => {
+      if (endpoint === '/odata/QueueItems(1)') return item;
+      if (endpoint.includes('History')) return { value: [] };
+      if (endpoint === '/odata/QueueItems') return { value: [item, { ...item, Id: 2, Key: 'other' }] };
+      if (endpoint === '/odata/Jobs') return { value: [{ Key: 'J' }] };
+      if (endpoint === '/odata/RobotLogs')
+        return {
+          value: [
+            { Id: 10, JobKey: 'J', TimeStamp: at(3), RawMessage: JSON.stringify({ transactionID: key }) },
+            { Id: 11, JobKey: 'J', TimeStamp: at(3), Message: 'Running' },
+          ],
+        };
+      throw Error(endpoint);
+    });
+    const result = await new UiPathCorrelationService({ get }).fromQueueItem({ queueItemId: 1 });
+    expect(result.logs.map((row) => row.Id)).toEqual([10]);
+    expect(result.contextLogs.map((row) => row.Id)).toContain(11);
+  });
+
+  it('keeps competing queue items ambiguous and reports failed searches', async () => {
+    const get = vi.fn(async (endpoint: string) => {
+      if (endpoint === '/odata/Jobs') return { value: [{ Key: 'J', RobotId: 7 }] };
+      if (endpoint === '/odata/QueueItems')
+        return {
+          value: [1, 2].map((Id) => ({
+            Id,
+            RobotId: 7,
+            StartProcessing: at(0),
+            EndProcessing: at(5),
+          })),
+        };
+      throw Error('Unavailable');
+    });
+    const result = await new UiPathCorrelationService({ get }).fromLog({ jobKey: 'J', timeStamp: at(2) });
+    expect(result.queueItems.map((row) => row.confidence)).toEqual(['low', 'low']);
+    expect(result.limits.contextLogs.failed).toBe(true);
+  });
+  it('uses the same cutoff and folder when searching logs by queue reference', async () => {
+    const get = vi.fn(
+      async (endpoint: string, options: { folder?: { folderId: number }; query?: { $filter?: string } }) => {
+        expect(options.folder?.folderId).toBe(42);
+        if (endpoint === '/odata/QueueItems') return { value: [{ Id: 101 }] };
+        if (endpoint === '/odata/QueueItems(101)')
+          return { Id: 101, ExecutorJobKey: 'J1', StartProcessing: at(1), EndProcessing: at(5) };
+        if (endpoint.includes('History')) return { value: [] };
+        if (endpoint === '/odata/Jobs') return { value: [{ Key: 'J1' }] };
+        if (endpoint === '/odata/RobotLogs') {
+          const filter = options.query?.$filter;
+          expect(filter).toContain("JobKey eq 'J1'");
+          expect(filter).toContain('TimeStamp ge ' + at(1));
+          expect(filter).toContain('TimeStamp le ' + at(5));
+          expect(filter).toContain("Level eq 'Error'");
+          return { value: [{ Id: 4, JobKey: 'J1', TimeStamp: at(3) }] };
+        }
+        throw Error(endpoint);
+      },
+    );
+    const plugin = {
+      getApiClient: async () => ({ get }),
+      app: { logger: {} },
+    } as unknown as PluginUiPathOrchestratorServer;
+    const ctx = { action: { params: { folderId: 42, queueItem: 'INV-A', level: 'Error' } } } as unknown as Context;
+    await createRobotLogActions(plugin).search(ctx, vi.fn());
+    expect(ctx.body).toMatchObject({ data: [{ Id: 4 }], count: 1 });
+  });
+
+  it('selects the robot and process at the timestamp when the log has no job key', async () => {
+    const get = vi.fn(async (endpoint: string) => {
+      if (endpoint === '/odata/Jobs')
+        return {
+          value: [
+            { Id: 1, Key: 'wrong', Robot: { Name: 'R' }, ReleaseName: 'Other' },
+            { Id: 2, Key: 'right', Robot: { Name: 'R' }, ReleaseName: 'Invoice' },
+          ],
+        };
+      if (endpoint === '/odata/QueueItems')
+        return {
+          value: [
+            { Id: 101, Robot: { Name: 'R' }, ExecutorJobId: 2, StartProcessing: at(1), EndProcessing: at(5) },
+            { Id: 102, Robot: { Name: 'R' }, ExecutorJobId: 1, StartProcessing: at(1), EndProcessing: at(5) },
+          ],
+        };
+      return { value: [] };
+    });
+    const result = await new UiPathCorrelationService({ get }).fromLog({
+      timeStamp: at(3),
+      processName: 'Invoice',
+      robotName: 'R',
+    });
+    expect(result.job?.Id).toBe(2);
+    expect(result.queueItems).toMatchObject([{ record: { Id: 101 }, confidence: 'medium' }]);
+  });
+  it('keeps unstarted items out of log queries', async () => {
+    const get = vi.fn(async (endpoint: string) =>
+      endpoint.includes('History') ? { value: [] } : { Id: 100, Status: 'New', CreationTime: at(0) },
+    );
+    const result = await new UiPathCorrelationService({ get }).fromQueueItem({ queueItemId: 100 });
+    expect(result.processingWindow).toBeNull();
+    expect(result.logs).toEqual([]);
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
   it('traces a queue item to overlapping jobs and logs cut off by processing window', async () => {
     const calls: Array<{ endpoint: string; options?: any }> = [];
     const client = {
@@ -292,6 +457,7 @@ describe('UiPathCorrelationService', () => {
         if (endpoint === '/odata/Jobs') {
           return { value: [{ Id: 10, Key: 'job-key', ReleaseName: 'Process A', State: 'Successful' }] };
         }
+        if (endpoint === '/odata/QueueItems') return { value: [] };
         if (endpoint === '/odata/RobotLogs') {
           return { value: [{ Id: 1, JobKey: 'job-key', TimeStamp: '2026-01-01T10:02:00.000Z' }] };
         }
@@ -372,7 +538,7 @@ describe('UiPathCorrelationService', () => {
       queueReference: 'INV-42',
     });
 
-    expect(filters).toEqual(["(Key eq 'INV-42' or Reference eq 'INV-42')"]);
+    expect(filters).toEqual(["Reference eq 'INV-42'"]);
     expect(result.queueItems).toHaveLength(1);
     expect(result.queueItems[0].record.Id).toBe(101);
     expect(result.queueItems[0].confidence).toBe('high');

@@ -167,5 +167,14 @@
   "Name": "Name",
   "Description": "Description",
   "Max Retries": "Max Retries",
-  "Auto Retry": "Auto Retry"
+  "Auto Retry": "Auto Retry",
+  "No processing window is available for this item.": "No processing window is available for this item.",
+  "Executor job details are unavailable.": "Executor job details are unavailable.",
+  "Matched executor Job Key.": "Matched executor Job Key.",
+  "Job execution overlaps the queue processing window.": "Job execution overlaps the queue processing window.",
+  "Multiple queue items may match this log.": "Multiple queue items may match this log.",
+  "Matched executor job and processing window.": "Matched executor job and processing window.",
+  "Some trace queries failed. Results may be incomplete.": "Some trace queries failed. Results may be incomplete.",
+  "Multiple queue items match. Search by item ID.": "Multiple queue items match. Search by item ID.",
+  "Trace results are incomplete.": "Trace results are incomplete."
 }

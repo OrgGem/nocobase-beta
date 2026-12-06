@@ -42,8 +42,8 @@
   "Elasticsearch username": "Elasticsearch username",
   "Elasticsearch password": "Elasticsearch password",
   "Queue item ID/key/reference": "ID/key/reference queue item",
-  "Resolved job keys": "Job key đã tìm"
-  ,"Date Range": "Date Range",
+  "Resolved job keys": "Job key đã tìm",
+  "Date Range": "Date Range",
   "Process / release": "Process / release",
   "Queue / reference": "Queue / reference",
   "Business Monitor": "Business Monitor",
@@ -137,5 +137,14 @@
   "Name": "Tên",
   "Description": "Mô tả",
   "Max Retries": "Số lần thử lại tối đa",
-  "Auto Retry": "Tự động thử lại"
+  "Auto Retry": "Tự động thử lại",
+  "No processing window is available for this item.": "Item này chưa có khoảng thời gian xử lý.",
+  "Executor job details are unavailable.": "Không lấy được thông tin job thực thi.",
+  "Matched executor Job Key.": "Khớp khóa của job thực thi.",
+  "Job execution overlaps the queue processing window.": "Job chạy trong khoảng xử lý item.",
+  "Multiple queue items may match this log.": "Có nhiều queue item có thể khớp dòng log này.",
+  "Matched executor job and processing window.": "Khớp job thực thi và khoảng xử lý.",
+  "Some trace queries failed. Results may be incomplete.": "Một số truy vấn trace thất bại. Kết quả có thể thiếu.",
+  "Multiple queue items match. Search by item ID.": "Có nhiều item khớp. Hãy tìm bằng ID của item.",
+  "Trace results are incomplete.": "Kết quả trace chưa đầy đủ."
 }
