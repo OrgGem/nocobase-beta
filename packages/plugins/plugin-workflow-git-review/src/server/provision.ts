@@ -355,7 +355,7 @@ export async function activeWorkflowNeedsSync(app: Application, flowId: ID): Pro
       isRecord(expectedMessages[0]) && typeof expectedMessages[0].message === 'string'
         ? expectedMessages[0].message
         : '';
-    const suffixIndex = expectedSystem.indexOf('\n\nReview only the supplied diff.');
+    const suffixIndex = expectedSystem.indexOf('\n\nReview ', bindings.persona.length);
     const suffix = suffixIndex >= 0 ? expectedSystem.slice(suffixIndex) : '';
     const actualSystem = typeof config.messages[0].message === 'string' ? config.messages[0].message : '';
     if (suffix && actualSystem.endsWith(suffix) && actualSystem !== expectedSystem) {
@@ -493,6 +493,7 @@ async function provisionLocked(
           gitReview: {
             flowId: flow.id,
             template: bindings.template,
+            mrEvidence: bindings.template === 'quick',
             approverIds: bindings.approverIds,
             postMode: bindings.postMode,
             aiEmployeeUsername: bindings.username,

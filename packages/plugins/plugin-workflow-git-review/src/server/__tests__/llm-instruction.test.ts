@@ -7,6 +7,7 @@ import { ChatOpenAI } from '@langchain/openai';
 import { LLMProvider } from '@nocobase/plugin-ai';
 import type { Application } from '@nocobase/server';
 import { describe, expect, it } from 'vitest';
+import { appendVerifiedCiToMessages, lookupVerifiedCiSummary, mergeVerifiedCiInstructions } from '../ci-context';
 import {
   configureProviderStructuredOutput,
   extractStructuredResult,
@@ -234,5 +235,66 @@ describe('Git review LLM instruction helpers', () => {
     expect(formatted).not.toContain('secret-token-123');
     expect(formatted).not.toContain('user:pass');
     expect(formatted).not.toContain('sk-1234567890');
+  });
+
+  it('injects verified CI summary only when repositoryId and headSha match and avoids duplicate injection', async () => {
+    const shaA = 'aaaa111122223333444455556666777788889999';
+    const shaB = 'bbbb222233334444555566667777888899990000';
+    const rows = [
+      {
+        id: 12,
+        gitRepositoryId: 7,
+        commitSha: shaA,
+        testVerdict: 'diff_mismatch',
+        verdictReasonCode: 'DIFF_MISMATCH_ONLY',
+        approvalState: 'pending',
+        deployOutcome: 'pending',
+        triageResult: { classification: 'baseline_change', rootCause: 'Updated Order total field' },
+      },
+      {
+        id: 15,
+        gitRepositoryId: 7,
+        commitSha: shaB,
+        testVerdict: 'failed',
+        verdictReasonCode: 'CASE_FAILED',
+        approvalState: 'not_required',
+        deployOutcome: 'blocked',
+      },
+    ];
+
+    const fakeDb = {
+      getCollection: (name: string) => (name === 'ciGateRuns' ? ({} as never) : undefined),
+      getRepository: () =>
+        ({
+          find: async ({ filter }: { filter: { gitRepositoryId?: unknown; commitSha?: string } }) =>
+            rows
+              .filter(
+                (r) => String(r.gitRepositoryId) === String(filter.gitRepositoryId) && r.commitSha === filter.commitSha,
+              )
+              .map((r) => ({ get: (k: keyof typeof r) => r[k] })),
+        }) as never,
+    };
+
+    const matchedA = await lookupVerifiedCiSummary(fakeDb, 7, shaA);
+    expect(matchedA).toContain(`[NocoBase CI Verdict on aaaa1111] (commit=${shaA}, gateRunId=12)`);
+    expect(matchedA).toContain('testVerdict=diff_mismatch [DIFF_MISMATCH_ONLY]');
+    expect(matchedA).toContain('approvalState=pending, deployOutcome=pending');
+    expect(matchedA).toContain('triage=baseline_change');
+
+    // Mismatched SHA or mismatched repositoryId MUST return empty string
+    expect(await lookupVerifiedCiSummary(fakeDb, 7, 'cccc333344445555666677778888999900001111')).toBe('');
+    expect(await lookupVerifiedCiSummary(fakeDb, 99, shaA)).toBe('');
+
+    const mergedOnce = mergeVerifiedCiInstructions('Check SQL safety.', matchedA, shaA);
+    expect(mergedOnce).toContain('Check SQL safety.');
+    expect(mergedOnce).toContain('gateRunId=12');
+    expect(mergeVerifiedCiInstructions(mergedOnce, matchedA, shaA)).toBe(mergedOnce);
+
+    const baseMessages = [new SystemMessage('sys'), new HumanMessage('Pinned diff:\n@@ -1 +1 @@')];
+    const withCi = appendVerifiedCiToMessages(baseMessages, matchedA, shaA);
+    expect(withCi[1].content).toContain('gateRunId=12');
+    // Calling appendVerifiedCiToMessages again when already present in messages does NOT duplicate
+    const deduplicated = appendVerifiedCiToMessages(withCi, matchedA, shaA);
+    expect(deduplicated[1].content).toBe(withCi[1].content);
   });
 });

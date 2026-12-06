@@ -3,6 +3,7 @@
 import React from 'react';
 import { Form, Input } from 'antd';
 import { useCurrentWorkflowContext, type TriggerLoaderOf } from '@nocobase/plugin-workflow/client-v2';
+import { REVIEW_TEST_DIFF_LIMIT, REVIEW_TEST_EVIDENCE_LIMIT } from '../common/review-test-limits';
 import { useT } from './locale';
 
 const sample = [
@@ -24,15 +25,24 @@ export function installReviewTestFieldset(trigger?: { TriggerFieldsetLoader?: Tr
       const t = useT();
       if (workflow.config?.collection !== 'gitReviewRequests') return <CollectionFieldset />;
       return (
-        <Form.Item
-          name="reviewTestDiff"
-          label={t('Test diff')}
-          extra={t('Review test description')}
-          initialValue={sample}
-          rules={[{ required: true, whitespace: true, max: 100000, message: t('Invalid review test diff') }]}
-        >
-          <Input.TextArea rows={7} maxLength={100000} />
-        </Form.Item>
+        <>
+          <Form.Item
+            name="reviewTestDiff"
+            label={t('Test diff')}
+            extra={t('Review test description')}
+            initialValue={sample}
+            rules={[
+              { required: true, whitespace: true, max: REVIEW_TEST_DIFF_LIMIT, message: t('Invalid review test diff') },
+            ]}
+          >
+            <Input.TextArea rows={7} maxLength={REVIEW_TEST_DIFF_LIMIT} />
+          </Form.Item>
+          {workflow.options?.gitReview?.mrEvidence && (
+            <Form.Item name="reviewTestEvidence" label={t('Supporting evidence (optional)')}>
+              <Input.TextArea rows={4} maxLength={REVIEW_TEST_EVIDENCE_LIMIT} />
+            </Form.Item>
+          )}
+        </>
       );
     }
     return { default: ReviewTestFieldset };

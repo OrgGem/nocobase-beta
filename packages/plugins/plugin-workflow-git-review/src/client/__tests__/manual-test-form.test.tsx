@@ -8,7 +8,10 @@ import type { TriggerLoaderOf } from '@nocobase/plugin-workflow/client-v2';
 
 const state = vi.hoisted(() => ({ collection: 'gitReviewRequests' }));
 vi.mock('@nocobase/plugin-workflow/client-v2', () => ({
-  useCurrentWorkflowContext: () => ({ config: { collection: state.collection } }),
+  useCurrentWorkflowContext: () => ({
+    config: { collection: state.collection },
+    options: { gitReview: { mrEvidence: true } },
+  }),
 }));
 vi.mock('../../client-v2/locale', () => ({ useT: () => (key: string) => key }));
 
@@ -28,8 +31,11 @@ it('submits an editable test diff from the canvas and keeps the native picker fo
   const input = screen.getByLabelText('Test diff');
   expect(screen.getByDisplayValue(/diff --git/)).toBe(input);
   fireEvent.change(input, { target: { value: '+updated line' } });
+  fireEvent.change(screen.getByLabelText('Supporting evidence (optional)'), { target: { value: 'Expected behavior' } });
   fireEvent.click(screen.getByText('Run'));
-  await vi.waitFor(() => expect(onFinish).toHaveBeenCalledWith({ reviewTestDiff: '+updated line' }));
+  await vi.waitFor(() =>
+    expect(onFinish).toHaveBeenCalledWith({ reviewTestDiff: '+updated line', reviewTestEvidence: 'Expected behavior' }),
+  );
   state.collection = 'users';
   view.rerender(
     <Form>

@@ -258,6 +258,57 @@ export function enforceFindingLocations(
   };
 }
 
+/** Resolve citations against the excerpts collected for this execution before rendering the public review. */
+export function verifyReviewEvidence(review: StructuredReview, evidence?: string): StructuredReview {
+  if (!evidence) return review;
+  let bundle: unknown;
+  try {
+    bundle = JSON.parse(evidence);
+  } catch {
+    // The manual test form also accepts plain-text context.
+    return review;
+  }
+  if (!isRecord(bundle) || !Array.isArray(bundle.snippets)) return review;
+  const locations = new Map<string, string>();
+  for (const snippet of bundle.snippets) {
+    if (
+      isRecord(snippet) &&
+      typeof snippet.id === 'string' &&
+      typeof snippet.path === 'string' &&
+      typeof snippet.sha === 'string'
+    ) {
+      locations.set(snippet.id, `${snippet.path}:${snippet.start}-${snippet.end} @ ${snippet.sha.slice(0, 10)}`);
+    }
+  }
+  const limitations = [...review.coverage.limitations];
+  const findings = review.findings.flatMap((finding) => {
+    let missing: string | undefined;
+    function resolve(text: string) {
+      return text.replace(/\[(E\d+)\]/g, (match, id: string) => {
+        const location = locations.get(id);
+        if (!location) missing = id;
+        return location ? `(${location})` : match;
+      });
+    }
+    const candidate = {
+      ...finding,
+      title: resolve(finding.title),
+      description: resolve(finding.description),
+      recommendation: resolve(finding.recommendation),
+    };
+    if (!missing) return [candidate];
+    limitations.push(
+      `Omitted finding at ${finding.file}:${finding.line}: supporting excerpt ${missing} was not supplied.`,
+    );
+    return [];
+  });
+  return {
+    verdict: findings.length ? 'findings' : 'no_findings',
+    findings,
+    coverage: { ...review.coverage, limitations },
+  };
+}
+
 export function renderReview(review: StructuredReview, headSha: string): string {
   const lines = [`# Code review`, ``, `Reviewed commit: \`${headSha}\``, ``, `## Findings`];
   if (!review.findings.length) lines.push('', 'No findings reported.');

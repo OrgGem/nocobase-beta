@@ -1,7 +1,7 @@
 {
   "Test diff": "Diff thử nghiệm",
   "Review test description": "Mô hình đã cấu hình sẽ review diff này. Kết quả được lưu trong lịch sử thực thi. Lần thử bỏ qua phê duyệt và đăng lên MR.",
-  "Invalid review test diff": "Nhập diff dài tối đa 100.000 ký tự.",
+  "Invalid review test diff": "Nhập diff dài tối đa 200.000 ký tự.",
   "Invalid review test": "Không thể chạy thử revision này.",
   "Revision saved as draft": "Đã lưu revision nháp. Kiểm tra cảnh báo cấu hình trước khi kích hoạt.",
   "Open draft revision": "Mở revision nháp",
@@ -186,5 +186,7 @@
   "Trigger: gitReviewRequests": "Trigger: gitReviewRequests",
   "Diff & schema validation": "Kiểm tra dòng diff & schema",
   "Approval": "Phê duyệt",
-  "Auto / Save publish": "Tự động / Chỉ lưu"
+  "Auto / Save publish": "Tự động / Chỉ lưu",
+  "Invalid test evidence": "Ngữ cảnh kiểm thử không hợp lệ",
+  "Supporting evidence (optional)": "Bằng chứng bổ trợ (tùy chọn)"
 }

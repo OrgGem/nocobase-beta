@@ -1,7 +1,7 @@
 {
   "Test diff": "测试差异",
   "Review test description": "已配置的模型将审查此差异。结果保存在执行历史中，并跳过审批和发布到合并请求。",
-  "Invalid review test diff": "请输入不超过 100,000 个字符的差异。",
+  "Invalid review test diff": "请输入不超过 200,000 个字符的差异。",
   "Invalid review test": "无法测试此版本。",
   "Revision saved as draft": "版本已保存为草稿。启用前请检查配置警告。",
   "Open draft revision": "打开草稿版本",
@@ -186,5 +186,7 @@
   "Trigger: gitReviewRequests": "触发源：gitReviewRequests",
   "Diff & schema validation": "差异行号与结构校验",
   "Approval": "审批节点",
-  "Auto / Save publish": "自动或仅保存发布"
+  "Auto / Save publish": "自动或仅保存发布",
+  "Invalid test evidence": "测试上下文无效",
+  "Supporting evidence (optional)": "补充依据（可选）"
 }

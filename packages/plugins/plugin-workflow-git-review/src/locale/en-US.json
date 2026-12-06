@@ -1,7 +1,7 @@
 {
   "Test diff": "Test diff",
   "Review test description": "The configured model reviews this diff. Results are saved in the execution history. Approval and MR publication are skipped.",
-  "Invalid review test diff": "Enter a diff of up to 100,000 characters.",
+  "Invalid review test diff": "Enter a diff of up to 200,000 characters.",
   "Invalid review test": "This revision could not be tested.",
   "Revision saved as draft": "Revision saved as a draft. Check the setup warnings before activation.",
   "Open draft revision": "Open draft revision",
@@ -186,5 +186,7 @@
   "Trigger: gitReviewRequests": "Trigger: gitReviewRequests",
   "Diff & schema validation": "Diff & schema validation",
   "Approval": "Approval",
-  "Auto / Save publish": "Auto / Save publish"
+  "Auto / Save publish": "Auto / Save publish",
+  "Invalid test evidence": "Invalid test evidence",
+  "Supporting evidence (optional)": "Supporting evidence (optional)"
 }

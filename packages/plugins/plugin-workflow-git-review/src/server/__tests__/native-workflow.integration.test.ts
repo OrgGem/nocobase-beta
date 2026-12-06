@@ -122,7 +122,7 @@ function jsonResponse(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 }
 
-function stubGitLab(): { fetchMock: typeof fetch; postedBodies: string[] } {
+function stubGitLab(includeSource = false): { fetchMock: typeof fetch; postedBodies: string[] } {
   const postedBodies: string[] = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -140,14 +140,32 @@ function stubGitLab(): { fetchMock: typeof fetch; postedBodies: string[] } {
     if (url.pathname.includes('/merge_requests/')) {
       return jsonResponse({
         iid: Number(url.pathname.split('/').at(-1)),
+        title: 'Keep active revision accepting requests',
         sha: 'b'.repeat(40),
         diff_refs: { head_sha: 'b'.repeat(40), base_sha: 'a'.repeat(40) },
         source_branch: 'main',
       });
     }
+    if (url.pathname.includes('/repository/files/')) {
+      if (url.pathname.endsWith('entry.ts'))
+        return jsonResponse({
+          encoding: 'base64',
+          content: Buffer.from('export function acceptRevision() {}').toString('base64'),
+        });
+      return jsonResponse({}, 404);
+    }
     if (url.pathname.includes('/repository/compare')) {
       return jsonResponse({
         diffs: [
+          ...(includeSource
+            ? [
+                {
+                  old_path: 'entry.ts',
+                  new_path: 'entry.ts',
+                  diff: '@@ -1 +1 @@\n-old()\n+export function acceptRevision() {}',
+                },
+              ]
+            : []),
           { old_path: 'review-fixture.txt', new_path: 'review-fixture.txt', diff: '@@ -1 +1 @@\n-before\n+after' },
         ],
       });
@@ -450,6 +468,11 @@ describe('Git review native Workflow execution', () => {
       (request) => Boolean(request?.executionId != null && request?.aiSettled && request?.resultFingerprint),
       'Full review result',
     );
+    const quickCalls = llmInvocations.filter(
+      (call) => call.sessionId?.startsWith(`workflow-${firstRequest.executionId}-`),
+    );
+    expect(quickCalls).toHaveLength(2);
+    expect(quickCalls.every((call) => call.messages.includes('Keep active revision accepting requests'))).toBe(true);
     const secondQuickInbox = await app.db
       .getRepository('gitReviewInbox')
       .findOne({ filter: { reviewId: quickRerunId } });
@@ -589,7 +612,7 @@ describe('Git review native Workflow execution', () => {
 
   it('scopes native workflow job history and cross-target reads to Git repository access', async () => {
     const manager = app.pm.get('git-manager') as PluginGitManagerServer;
-    const { postedBodies: outboundBodies } = stubGitLab();
+    const { postedBodies: outboundBodies } = stubGitLab(true);
     postedBodies = outboundBodies;
     const setup = await provision(app, { flowId: quick.flowId, template: 'quick', approverIds: [actorId] });
     quick.workflowId = Number(setup.workflowId);
@@ -637,10 +660,11 @@ describe('Git review native Workflow execution', () => {
         'jobs:list',
         'workflowReviewJobReferences:get',
       ];
-      const defineReader = async (roleName: string, repositoryScope?: number) => {
+      const defineReader = async (roleName: string, repositoryScope?: number, readFiles = false) => {
         const role = app.acl.define({ role: roleName });
         for (const action of actionNames) role.grantAction(action);
         if (repositoryScope != null) {
+          if (readFiles) role.grantAction('gitManager:fileContent', { filter: { id: { $in: [repositoryScope] } } });
           role.grantAction('gitManager:mergeRequestDetail', { filter: { id: { $in: [repositoryScope] } } });
         }
         const user = await app.db.getRepository('users').create({
@@ -649,7 +673,10 @@ describe('Git review native Workflow execution', () => {
         return app.agent().login(user, roleName);
       };
       const workflowOnlyReader = await defineReader(`review-workflow-reader-${reviewId}`);
-      const repositoryReader = await defineReader(`review-repository-reader-${reviewId}`, quick.repositoryId);
+      const repositoryReader = await defineReader(`review-repository-reader-${reviewId}`, quick.repositoryId, true);
+      const diffOnlyReader = await defineReader(`review-diff-reader-${reviewId}`, quick.repositoryId);
+      expect(contextJob.get('result')).toMatchObject({ hasSourceEvidence: true });
+      expect((await diffOnlyReader.resource('jobs').get({ filterByTk: contextJobId })).status).toBe(403);
       const containsDiff = (body: unknown) => JSON.stringify(body ?? null)?.includes('@@ -1 +1 @@') ?? false;
 
       const authorizedJob = await repositoryReader.resource('jobs').get({
@@ -1657,7 +1684,12 @@ describe('Git review native Workflow execution', () => {
       } finally {
         trigger.mockRestore();
       }
-      const response = await execute({ reviewTestDiff: diff });
+      const evidence = JSON.stringify({
+        intent: { title: 'Historical review' },
+        snippets: [],
+        limitations: ['x'.repeat(25000)],
+      });
+      const response = await execute({ reviewTestDiff: diff, reviewTestEvidence: evidence });
       expect(response.status).toBe(200);
       const { execution, newVersionId } = response.body.data;
       expect((await workflows.findOne({ filterByTk: newVersionId })).enabled).toBe(false);
@@ -1668,6 +1700,7 @@ describe('Git review native Workflow execution', () => {
       );
       expect(finished.status).toBe(EXECUTION_STATUS.RESOLVED);
       const jobs = await app.db.getRepository('jobs').find({ filter: { executionId: execution.id } });
+      expect(jobs.find((job) => job.nodeKey === 'gr_context')?.result.evidence).toBe(evidence);
       expect(jobs.find((job) => job.nodeKey === 'gr_result')?.result.markdown).toContain('manual-test');
       expect(jobs.find((job) => job.nodeKey === 'gr_publish')?.result.status).toBe('skipped');
       expect(llmInvocations.filter((item) => item.sessionId?.startsWith(`workflow-${execution.id}-`))).toHaveLength(2);

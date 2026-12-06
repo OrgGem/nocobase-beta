@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { enforceFindingLocations, numberDiff, parseReview, renderReview } from '../review-result';
+import { enforceFindingLocations, numberDiff, parseReview, renderReview, verifyReviewEvidence } from '../review-result';
 import { buildTemplate } from '../templates';
 import { assertSafeNodes, type SafeNode } from '../safe-graph';
 
@@ -33,6 +33,21 @@ const validReview = {
 };
 
 describe('Git review output validation', () => {
+  it('resolves supplied evidence IDs and excludes findings with an invented reference', () => {
+    const review = parseReview(validReview);
+    review.findings[0].description += ' See [E1].';
+    const evidence = JSON.stringify({
+      snippets: [{ id: 'E1', path: 'src/service.ts', sha: 'a'.repeat(40), start: 7, end: 11 }],
+    });
+    expect(verifyReviewEvidence(review, evidence).findings[0].description).toContain(
+      'src/service.ts:7-11 @ aaaaaaaaaa',
+    );
+    review.findings[0].recommendation += ' See [E2].';
+    const result = verifyReviewEvidence(review, evidence);
+    expect(result.verdict).toBe('no_findings');
+    expect(result.coverage.limitations.join(' ')).toContain('E2 was not supplied');
+  });
+
   it('accepts structured findings and renders the pinned commit with coverage limits', () => {
     const review = parseReview(validReview);
     const markdown = renderReview(review, 'a'.repeat(40));

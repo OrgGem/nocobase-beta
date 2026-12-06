@@ -3,9 +3,10 @@
 import { createHash } from 'crypto';
 import { Instruction, JOB_STATUS, type FlowNodeModel, type IJob, type Processor } from '@nocobase/plugin-workflow';
 import { isRecord, reviewService, type ID } from './contracts';
-import { enforceFindingLocations, numberDiff, parseReview, renderReview } from './review-result';
+import { enforceFindingLocations, numberDiff, parseReview, renderReview, verifyReviewEvidence } from './review-result';
 import { assertSafeWorkflow, assertSafeNodes, verifyManualDecision, type SafeNode } from './safe-graph';
 import { claimPublishStep, claimReviewResultStep } from './checkpoint';
+import { lookupVerifiedCiSummary, mergeVerifiedCiInstructions } from './ci-context';
 import { reviewTestContext } from './manual-test';
 
 function requestId(processor: Processor): ID {
@@ -110,7 +111,7 @@ export class ReviewContextInstruction extends Instruction {
             numberedDiff: numberDiff(test.diff),
             _input: { mode: 'manual-test', workflowId: processor.execution.workflowId },
             _outputSummary: {
-              targetType: test.targetType,
+              targetType: 'manual-test',
               postMode: test.postMode,
               headSha: test.headSha,
               coverageComplete: test.coverage.complete,
@@ -135,13 +136,17 @@ export class ReviewContextInstruction extends Instruction {
       const service = reviewService(this.workflow.app);
       if (!(await service.claim(id, processor.execution.id))) throw new Error('Review request is already owned');
       stage = 'prepare_context';
-      const context = await service.prepareContext(id, processor.execution.id);
-      stage = 'validate_workflow';
-      await assertSafeWorkflow(this.workflow.app, processor.execution.workflowId, context.postMode);
-      assertSafeNodes(processor.nodes as unknown as SafeNode[], context.postMode);
       const workflow = await this.workflow.db
         .getRepository('workflows')
         .findOne({ filterByTk: processor.execution.workflowId });
+      const context = await service.prepareContext(
+        id,
+        processor.execution.id,
+        workflow?.options?.gitReview?.mrEvidence ? 'evidence' : undefined,
+      );
+      stage = 'validate_workflow';
+      await assertSafeWorkflow(this.workflow.app, processor.execution.workflowId, context.postMode);
+      assertSafeNodes(processor.nodes as unknown as SafeNode[], context.postMode);
       const approvers: unknown = workflow?.options?.gitReview?.approverIds;
       stage = 'validate_context';
       const missingIssues: string[] = [];
@@ -165,6 +170,8 @@ export class ReviewContextInstruction extends Instruction {
       }
       const resolvedApprovers =
         context.targetType === 'mr' && context.postMode === 'manual' && Array.isArray(approvers) ? approvers : [];
+      const ciSummary = await lookupVerifiedCiSummary(this.workflow.db, context.repositoryId, context.headSha);
+      const mergedInstructions = mergeVerifiedCiInstructions(context.instructions, ciSummary, context.headSha);
       const diffStats = summarizeDiff(context.diff);
       const finishedAt = new Date();
       logs.push(
@@ -177,8 +184,9 @@ export class ReviewContextInstruction extends Instruction {
         status: JOB_STATUS.RESOLVED,
         result: {
           ...context,
+          evidence: context.evidence || '',
           numberedDiff: numberDiff(context.diff),
-          instructions: context.instructions ?? '',
+          instructions: mergedInstructions,
           approverIds: resolvedApprovers,
           _input: {
             requestId: id,
@@ -245,7 +253,7 @@ export class ReviewResultInstruction extends Instruction {
       if (!test) {
         resolvedRequestId = requestId(processor);
       }
-      const context = test ?? (await service.prepareContext(resolvedRequestId as ID, processor.execution.id));
+      const context = test ?? (await service.prepareContext(resolvedRequestId as ID, processor.execution.id, 'saved'));
       stage = 'validate_workflow';
       const nodes = await assertSafeWorkflow(
         this.workflow.app,
@@ -257,7 +265,7 @@ export class ReviewResultInstruction extends Instruction {
       stage = 'parse_synthesis';
       activePassKey = 'configured_value';
       const value: unknown = processor.getParsedValue(node.config.value, node.id);
-      const synthesis = parseReview(value);
+      const synthesis = verifyReviewEvidence(parseReview(value), context.evidence);
       stage = 'validate_synthesis_locations';
       const { review, omitted } = enforceFindingLocations(synthesis, context.diff);
       logs.push(
@@ -474,7 +482,7 @@ export class ReviewPublishInstruction extends Instruction {
       const id = requestId(processor);
       resolvedRequestId = id;
       const service = reviewService(this.workflow.app);
-      const context = await service.prepareContext(id, processor.execution.id);
+      const context = await service.prepareContext(id, processor.execution.id, 'saved');
       stage = 'validate_workflow';
       await assertSafeWorkflow(this.workflow.app, processor.execution.workflowId, context.postMode);
       stage = 'validate_result';

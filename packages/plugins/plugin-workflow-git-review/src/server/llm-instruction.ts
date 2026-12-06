@@ -15,6 +15,7 @@ import {
   type Processor,
 } from '@nocobase/plugin-workflow';
 import { isRecord, type ID } from './contracts';
+import { appendVerifiedCiToMessages, lookupVerifiedCiSummary, resolveExecutionReviewTarget } from './ci-context';
 import { withOwnedRequest, type LockedRequest } from './ownership';
 import { reviewTestContext } from './manual-test';
 
@@ -262,7 +263,20 @@ export class GitReviewLLMInstruction extends Instruction {
       throw new Error('Review LLM service and structured output are required');
     }
     const { llmService, messages, structuredOutput, ...modelOptions } = config;
-    const parsedMessages = parseTextMessages(messages, structuredOutput.schema);
+    let parsedMessages = parseTextMessages(messages, structuredOutput.schema);
+    if (requestId !== null) {
+      const reviewTarget = await resolveExecutionReviewTarget(this.workflow.db, processor.execution.id, requestId);
+      if (reviewTarget) {
+        const ciSummary = await lookupVerifiedCiSummary(
+          this.workflow.db,
+          reviewTarget.repositoryId,
+          reviewTarget.headSha,
+        );
+        if (ciSummary) {
+          parsedMessages = appendVerifiedCiToMessages(parsedMessages, ciSummary, reviewTarget.headSha);
+        }
+      }
+    }
     const promptChars = countMessagesChars(parsedMessages);
     const schemaName =
       typeof structuredOutput.name === 'string' && structuredOutput.name ? structuredOutput.name : 'review';
@@ -380,6 +394,7 @@ export class GitReviewLLMInstruction extends Instruction {
             structuredRecord && typeof structuredRecord.verdict === 'string' ? structuredRecord.verdict : null;
           result = {
             ...extracted,
+            reviewJson: JSON.stringify(extracted.structuredContent),
             _input: inputSummary,
             _outputSummary: {
               parsedVia,

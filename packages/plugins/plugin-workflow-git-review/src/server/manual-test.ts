@@ -4,6 +4,7 @@ import type { Context, Next } from '@nocobase/actions';
 import type WorkflowPlugin from '@nocobase/plugin-workflow';
 import type { WorkflowModel } from '@nocobase/plugin-workflow';
 import type { Repository } from '@nocobase/database';
+import { REVIEW_TEST_DIFF_LIMIT, REVIEW_TEST_EVIDENCE_LIMIT } from '../common/review-test-limits';
 import { isRecord, type ID } from './contracts';
 import { assertSafeWorkflow } from './safe-graph';
 import { targetsReviewCollection } from './review-schema';
@@ -15,6 +16,7 @@ export function reviewTestContext(execution: { manually?: boolean | null; contex
   if (typeof diff !== 'string' || (typeof userId !== 'number' && typeof userId !== 'string')) return null;
   return {
     diff,
+    evidence: typeof context.gitReviewTest.evidence === 'string' ? context.gitReviewTest.evidence : '',
     userId,
     headSha: 'manual-test',
     postMode: 'disabled' as const,
@@ -54,8 +56,11 @@ export async function executeReviewTest(ctx: Context, next: Next, canTest: (repo
   if (!flow || !userId || String(flow.id) !== String(marker?.flowId) || !canTest(flow.repositoryId))
     ctx.throw(403, ctx.t('Permission denied', { ns }));
   const diff = values.reviewTestDiff;
-  if (typeof diff !== 'string' || !diff.trim() || diff.length > 100000)
+  if (typeof diff !== 'string' || !diff.trim() || diff.length > REVIEW_TEST_DIFF_LIMIT)
     ctx.throw(400, ctx.t('Invalid review test diff', { ns }));
+  const evidence = values.reviewTestEvidence ?? '';
+  if (typeof evidence !== 'string' || evidence.length > REVIEW_TEST_EVIDENCE_LIMIT)
+    ctx.throw(400, ctx.t('Invalid test evidence', { ns }));
   await assertSafeWorkflow(ctx.app, workflow.id, marker.postMode, false);
   const stats: unknown = workflow.get('versionStats');
   const firstRun = isRecord(stats) && Number(stats.executed) === 0;
@@ -71,7 +76,11 @@ export async function executeReviewTest(ctx: Context, next: Next, canTest: (repo
         })
       : null;
   try {
-    const processor = await runtime.trigger(workflow, { gitReviewTest: { userId, diff } }, { manually: true });
+    const processor = await runtime.trigger(
+      workflow,
+      { gitReviewTest: { userId, diff, evidence } },
+      { manually: true },
+    );
     if (!processor) ctx.throw(400, ctx.t('Invalid review test', { ns }));
     ctx.body = {
       execution: { id: processor.execution.id, status: processor.execution.status },

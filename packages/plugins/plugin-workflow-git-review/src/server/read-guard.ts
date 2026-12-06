@@ -124,15 +124,21 @@ export async function guardReviewReads(ctx: Context, next: Next) {
       const review = await ctx.db.getRepository('gitCodeReviews').findOne({ filterByTk: request.reviewId });
       if (review && String(review.repositoryId) === String(request.repositoryId)) {
         const gitAction = review.targetType === 'mr' ? 'mergeRequestDetail' : 'fileContent';
-        if (
-          await hasRepositoryAccess({
-            acl: ctx.app.acl,
-            roles: currentRoles,
-            repositoryId: request.repositoryId,
-            action: gitAction,
-          })
-        ) {
+        const scope = { acl: ctx.app.acl, roles: currentRoles, repositoryId: request.repositoryId };
+        if (await hasRepositoryAccess({ ...scope, action: gitAction })) {
           result = 'allowed';
+          const marker = workflow.options?.gitReview;
+          if (
+            gitAction === 'mergeRequestDetail' &&
+            isRecord(marker) &&
+            marker.mrEvidence === true &&
+            !(await hasRepositoryAccess({ ...scope, action: 'fileContent' }))
+          ) {
+            const job = await ctx.db
+              .getRepository('jobs')
+              .findOne({ filter: { executionId, nodeKey: 'gr_context', status: 1 } });
+            if (job?.result?.hasSourceEvidence !== false) result = 'denied';
+          }
         }
       }
     }

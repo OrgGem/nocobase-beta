@@ -15,6 +15,7 @@ export type ReviewContext = {
   branch?: string;
   folderPath?: string;
   diff: string;
+  evidence?: string;
   coverage: { complete: boolean; limitations: string[] };
   instructions?: string;
   postMode: PostMode;
@@ -22,7 +23,7 @@ export type ReviewContext = {
 
 export interface ReviewService {
   claim(requestId: ID, executionId: ID): Promise<boolean>;
-  prepareContext(requestId: ID, executionId: ID): Promise<ReviewContext>;
+  prepareContext(requestId: ID, executionId: ID, mode?: 'evidence' | 'saved'): Promise<ReviewContext>;
   saveResult(requestId: ID, executionId: ID, markdown: string): Promise<string>;
   markAISettled(requestId: ID, executionId: ID): Promise<void>;
   publish(
