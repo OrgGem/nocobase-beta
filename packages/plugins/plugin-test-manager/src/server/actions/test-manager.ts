@@ -637,7 +637,7 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
         const owner = await wfService.metadataStore.findTenantOwningRecord(TEST_CASE_RESULTS_COLLECTION, resultId);
         if (owner) {
           tenant = await resolveAuthorizedTenant(app, ctx, { tenantId: owner.tenant.id });
-          const resRunId = Number(owner.record.get('runId') || 0);
+          const resRunId = Number(owner.model.get('runId') || 0);
           if (resRunId > 0) resolvedRunId = resRunId;
         }
       }
