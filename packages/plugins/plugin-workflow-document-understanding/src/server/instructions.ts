@@ -21,7 +21,7 @@ import type {
 } from './domain-types';
 import { ensureHitlTasksForOperation } from './hitl-tasks';
 import { assertSafeOperationWorkflow, assertSafePipelineWorkflow, type ID } from './provision';
-import { WORKFLOW_OP_KEY, WORKFLOW_PIPE_KEY } from './templates';
+import { isManagedDuWorkflowKey } from './templates';
 
 const CHECKPOINTS_COLLECTION = 'doc_understanding_checkpoints';
 const TERMINAL_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'TIMED_OUT']);
@@ -237,7 +237,7 @@ function parseOperationTriggerContext(processor: Processor): { operationId: stri
     throw new Error('DU_WORKFLOW_CONTEXT_INVALID');
   }
   if (
-    ctx.data.workflowKey !== WORKFLOW_OP_KEY ||
+    !isManagedDuWorkflowKey(ctx.data.workflowKey) ||
     String(ctx.data.workflowRevisionId) !== String(processor.execution.workflowId)
   ) {
     throw new Error('DU_WORKFLOW_REVISION_MISMATCH');
@@ -254,7 +254,7 @@ function parsePipelineTriggerContext(processor: Processor): { jobId: number; wor
     throw new Error('DU_PIPELINE_CONTEXT_INVALID');
   }
   if (
-    ctx.data.workflowKey !== WORKFLOW_PIPE_KEY ||
+    !isManagedDuWorkflowKey(ctx.data.workflowKey) ||
     String(ctx.data.workflowRevisionId) !== String(processor.execution.workflowId)
   ) {
     throw new Error('DU_PIPELINE_REVISION_MISMATCH');

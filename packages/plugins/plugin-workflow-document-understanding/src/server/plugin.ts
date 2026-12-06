@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import type { Context } from '@nocobase/actions';
@@ -22,10 +23,12 @@ import type {
   DuOperationState,
   ManagedWorkflowRevisionInfo,
   WaitState,
+  WorkflowDispatchResult,
   WorkflowQueueAdapter,
   WorkflowQueueStatus,
+  WorkflowTypeRuntimeSummary,
 } from './domain-types';
-import { guardManagedDuWorkflowActions } from './guards';
+import { guardManagedDuWorkflowActions, isManagedDuWorkflowRecord } from './guards';
 import {
   abortHitlTasksByExecution,
   collectHitlTaskStats,
@@ -56,8 +59,26 @@ import {
   upsertCheckpoint,
   type BackgroundWorkTracker,
 } from './instructions';
-import { assertSafeOperationWorkflow, assertSafePipelineWorkflow, setupWorkflows, type ID } from './provision';
-import { WORKFLOW_OP_KEY, WORKFLOW_PIPE_KEY } from './templates';
+import {
+  assertSafeOperationWorkflow,
+  assertSafePipelineWorkflow,
+  listWorkflowKeysForType,
+  provisionDedicatedWorkflow as provisionDedicatedWorkflowInDb,
+  setupWorkflows,
+  type ID,
+} from './provision';
+import {
+  DU_WORKFLOW_TYPE_IDS,
+  DU_WORKFLOW_TYPE_SPECS,
+  getDefaultWorkflowKeyForType,
+  isDuWorkflowType,
+  resolveEffectiveWorkflowTypeLimits,
+  WORKFLOW_MARKER,
+  WORKFLOW_OP_KEY,
+  WORKFLOW_PIPE_KEY,
+  type DuWorkflowType,
+  type WorkflowTypeLimit,
+} from './templates';
 
 const CHECKPOINTS_COLLECTION = 'doc_understanding_checkpoints';
 
@@ -84,6 +105,7 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
   private reconciliation?: Promise<void>;
   private stopping = false;
   private activeWork = new Map<string, { controller: AbortController; promise: Promise<void> }>();
+  private admissionLockStore = new AsyncLocalStorage<Set<string>>();
 
   async beforeLoad() {
     await this.db.import({
@@ -125,7 +147,13 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
     parentSignal?.addEventListener('abort', onParentAbort, { once: true });
     if (parentSignal?.aborted) controller.abort();
 
-    const promise = work(controller.signal)
+    const promise = new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    })
+      .then(() => {
+        if (controller.signal.aborted || this.stopping) return;
+        return work(controller.signal);
+      })
       .catch((err: unknown) => {
         this.app.logger.error(`Document Understanding background work "${key}" failed`, err);
       })
@@ -165,6 +193,135 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
     };
   }
 
+  private async getEffectiveLimits(): Promise<Record<DuWorkflowType, WorkflowTypeLimit>> {
+    try {
+      const svc = this.tryGetDomainService();
+      if (svc) {
+        const cfg = await svc.getConfig();
+        return resolveEffectiveWorkflowTypeLimits(cfg.workflowTypeLimits);
+      }
+      if (this.db.getCollection('doc_understanding_config')) {
+        const row = await this.db.getRepository('doc_understanding_config').findOne();
+        const plain = row ? toPlain<{ workflowTypeLimits?: unknown }>(row) : null;
+        return resolveEffectiveWorkflowTypeLimits(plain?.workflowTypeLimits);
+      }
+    } catch {
+      // Fall back to canonical defaults
+    }
+    return resolveEffectiveWorkflowTypeLimits();
+  }
+
+  private async collectManagedWorkflowKeys(): Promise<{
+    allKeys: string[];
+    operationKeys: Set<string>;
+    pipelineKeys: Set<string>;
+  }> {
+    const operationKeys = new Set<string>([WORKFLOW_OP_KEY]);
+    const pipelineKeys = new Set<string>([WORKFLOW_PIPE_KEY]);
+    if (!this.db.getCollection('workflows')) {
+      return { allKeys: [WORKFLOW_OP_KEY, WORKFLOW_PIPE_KEY], operationKeys, pipelineKeys };
+    }
+    const rows = await this.db.getRepository('workflows').find({
+      fields: ['id', 'key', 'options'],
+      appends: [],
+    });
+    for (const row of rows) {
+      if (!isManagedDuWorkflowRecord(row)) continue;
+      const key = String(row.key || '');
+      if (!key) continue;
+      const options: unknown = row.options;
+      const marker = isRecord(options) ? options[WORKFLOW_MARKER] : null;
+      if (key === WORKFLOW_PIPE_KEY || (isRecord(marker) && marker.kind === 'pipeline')) {
+        pipelineKeys.add(key);
+      } else {
+        operationKeys.add(key);
+      }
+    }
+    return {
+      allKeys: Array.from(new Set([...operationKeys, ...pipelineKeys])),
+      operationKeys,
+      pipelineKeys,
+    };
+  }
+
+  private async countRuntimeByWorkflowType(
+    workflowType: DuWorkflowType,
+    pipelineKeys?: Set<string>,
+  ): Promise<{ activeRuns: number; queuedRuns: number }> {
+    if (!this.domainCollectionsReady()) return { activeRuns: 0, queuedRuns: 0 };
+    const pipeKeySet = pipelineKeys ?? (await this.collectManagedWorkflowKeys()).pipelineKeys;
+
+    const [opRows, jobRows] = await Promise.all([
+      this.db.getRepository('doc_understanding_operations').find({
+        filter: {
+          workflowType,
+          state: { $in: ['ACCEPTED', 'QUEUED', 'RUNNING'] },
+        },
+        fields: ['id', 'state', 'executionId', 'submission'],
+      }),
+      this.db.getRepository('doc_understanding_jobs').find({
+        filter: {
+          workflowType,
+          status: { $in: ['queued', 'pending', 'running', 'polling'] },
+        },
+        fields: ['id', 'status', 'executionId', 'workflowKey'],
+      }),
+    ]);
+
+    let activeRuns = 0;
+    let queuedRuns = 0;
+
+    for (const row of opRows) {
+      const plain = toPlain<{ state?: string; executionId?: string | null; submission?: Record<string, unknown> }>(row);
+      if (plain.submission && plain.submission._parentJobId != null) continue;
+      if (
+        plain.state === 'ACCEPTED' ||
+        plain.state === 'RUNNING' ||
+        (plain.state === 'QUEUED' && plain.executionId != null)
+      ) {
+        activeRuns += 1;
+      } else if (plain.state === 'QUEUED' && plain.executionId == null) {
+        queuedRuns += 1;
+      }
+    }
+
+    for (const row of jobRows) {
+      const plain = toPlain<{ status?: string; executionId?: string | null; workflowKey?: string | null }>(row);
+      if (!plain.workflowKey || !pipeKeySet.has(plain.workflowKey)) continue;
+      if (plain.status === 'pending' || plain.status === 'running' || plain.status === 'polling') {
+        activeRuns += 1;
+      } else if (plain.status === 'queued' && plain.executionId == null) {
+        queuedRuns += 1;
+      }
+    }
+
+    return { activeRuns, queuedRuns };
+  }
+
+  async runWithAdmissionLock<T>(workflowType: DuWorkflowType, fn: () => Promise<T>): Promise<T> {
+    const held = this.admissionLockStore.getStore();
+    if (held?.has(workflowType)) {
+      return fn();
+    }
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      try {
+        const lock = await this.app.lockManager.tryAcquire(`du-admission:${workflowType}`, 30_000);
+        return await lock.runExclusive(() => {
+          const nextHeld = new Set(held || []);
+          nextHeld.add(workflowType);
+          return this.admissionLockStore.run(nextHeld, fn);
+        }, 30_000);
+      } catch (err) {
+        if (isLockAcquireError(err) && attempt < 49) {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error(`Failed to acquire admission lock for workflow type "${workflowType}"`);
+  }
+
   /* ─── WorkflowQueueAdapter Implementation ───────────────────────── */
 
   async getStatus(): Promise<WorkflowQueueStatus> {
@@ -175,20 +332,52 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
         pluginEnabled: true,
         operationWorkflow: null,
         pipelineWorkflow: null,
+        typeWorkflows: [],
       };
     }
-    const [operationWorkflow, pipelineWorkflow] = await Promise.all([
+    const [operationWorkflow, pipelineWorkflow, limits, managedSets] = await Promise.all([
       this.getRevisionInfo(WORKFLOW_OP_KEY, assertSafeOperationWorkflow),
       this.getRevisionInfo(WORKFLOW_PIPE_KEY, assertSafePipelineWorkflow),
+      this.getEffectiveLimits(),
+      this.collectManagedWorkflowKeys(),
     ]);
     const available = Boolean(
       operationWorkflow?.enabled && operationWorkflow.safe && pipelineWorkflow?.enabled && pipelineWorkflow.safe,
     );
+
+    const typeWorkflows: WorkflowTypeRuntimeSummary[] = await Promise.all(
+      DU_WORKFLOW_TYPE_SPECS.map(async (spec) => {
+        const assertFn = spec.kind === 'pipeline' ? assertSafePipelineWorkflow : assertSafeOperationWorkflow;
+        const [rev, workflowKeys, counts] = await Promise.all([
+          this.getRevisionInfo(spec.defaultWorkflowKey, assertFn),
+          listWorkflowKeysForType(this.app, spec.workflowType),
+          this.countRuntimeByWorkflowType(spec.workflowType, managedSets.pipelineKeys),
+        ]);
+        const limit = limits[spec.workflowType];
+        return {
+          workflowType: spec.workflowType,
+          kind: spec.kind,
+          title: spec.title,
+          defaultWorkflowKey: spec.defaultWorkflowKey,
+          workflowId: rev?.id ?? null,
+          enabled: Boolean(rev?.enabled),
+          safe: Boolean(rev?.safe),
+          workflowCount: workflowKeys.length,
+          workflowKeys,
+          activeRuns: counts.activeRuns,
+          queuedRuns: counts.queuedRuns,
+          maxConcurrency: limit.maxConcurrency,
+          maxWorkflows: limit.maxWorkflows,
+        };
+      }),
+    );
+
     return {
       available,
       pluginEnabled: true,
       operationWorkflow,
       pipelineWorkflow,
+      typeWorkflows,
     };
   }
 
@@ -201,34 +390,335 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
     return this.getStatus();
   }
 
-  async prepareOperationDispatch(): Promise<{ workflowKey: string; workflowRevisionId: string }> {
-    let opRev = await this.getRevisionInfo(WORKFLOW_OP_KEY, assertSafeOperationWorkflow);
+  async prepareOperationDispatch(options?: {
+    workflowType?: DuWorkflowType;
+    workflowKey?: string | null;
+    bypassConcurrencyGate?: boolean;
+  }): Promise<WorkflowDispatchResult> {
+    const workflowType: DuWorkflowType = isDuWorkflowType(options?.workflowType)
+      ? options.workflowType
+      : 'custom-pipeline';
+    const defaultKey =
+      workflowType === 'custom-pipeline' ? WORKFLOW_OP_KEY : getDefaultWorkflowKeyForType(workflowType);
+    const requestedKey = options?.workflowKey?.trim() || defaultKey;
+
+    let opRev = await this.getRevisionInfo(requestedKey, assertSafeOperationWorkflow);
+    if ((!opRev || !opRev.safe || !opRev.enabled) && requestedKey !== defaultKey) {
+      opRev = await this.getRevisionInfo(defaultKey, assertSafeOperationWorkflow);
+    }
     if (!opRev || !opRev.safe || !opRev.enabled) {
       await this.setup();
-      opRev = await this.getRevisionInfo(WORKFLOW_OP_KEY, assertSafeOperationWorkflow);
+      opRev =
+        (await this.getRevisionInfo(requestedKey, assertSafeOperationWorkflow)) ||
+        (await this.getRevisionInfo(defaultKey, assertSafeOperationWorkflow)) ||
+        (await this.getRevisionInfo(WORKFLOW_OP_KEY, assertSafeOperationWorkflow));
     }
     if (!opRev || !opRev.safe || !opRev.enabled) {
       throw new Error('Managed Document Understanding operation workflow is not available');
     }
+
+    const limits = await this.getEffectiveLimits();
+    const maxConcurrency = limits[workflowType].maxConcurrency;
+    if (options?.bypassConcurrencyGate) {
+      return {
+        workflowKey: opRev.key,
+        workflowRevisionId: String(opRev.id),
+        workflowType,
+        queuedForSlot: false,
+        maxConcurrency,
+      };
+    }
+
+    const { activeRuns } = await this.countRuntimeByWorkflowType(workflowType);
     return {
-      workflowKey: WORKFLOW_OP_KEY,
+      workflowKey: opRev.key,
       workflowRevisionId: String(opRev.id),
+      workflowType,
+      queuedForSlot: activeRuns >= maxConcurrency,
+      activeCount: activeRuns,
+      maxConcurrency,
     };
   }
 
-  async preparePipelineDispatch(): Promise<{ workflowKey: string; workflowRevisionId: string }> {
-    let pipeRev = await this.getRevisionInfo(WORKFLOW_PIPE_KEY, assertSafePipelineWorkflow);
+  async preparePipelineDispatch(options?: {
+    workflowType?: DuWorkflowType;
+    workflowKey?: string | null;
+    bypassConcurrencyGate?: boolean;
+  }): Promise<WorkflowDispatchResult> {
+    const workflowType: DuWorkflowType = isDuWorkflowType(options?.workflowType)
+      ? options.workflowType
+      : 'custom-pipeline';
+    const requestedKey = options?.workflowKey?.trim() || WORKFLOW_PIPE_KEY;
+
+    let pipeRev = await this.getRevisionInfo(requestedKey, assertSafePipelineWorkflow);
+    if ((!pipeRev || !pipeRev.safe || !pipeRev.enabled) && requestedKey !== WORKFLOW_PIPE_KEY) {
+      pipeRev = await this.getRevisionInfo(WORKFLOW_PIPE_KEY, assertSafePipelineWorkflow);
+    }
     if (!pipeRev || !pipeRev.safe || !pipeRev.enabled) {
       await this.setup();
-      pipeRev = await this.getRevisionInfo(WORKFLOW_PIPE_KEY, assertSafePipelineWorkflow);
+      pipeRev =
+        (await this.getRevisionInfo(requestedKey, assertSafePipelineWorkflow)) ||
+        (await this.getRevisionInfo(WORKFLOW_PIPE_KEY, assertSafePipelineWorkflow));
     }
     if (!pipeRev || !pipeRev.safe || !pipeRev.enabled) {
       throw new Error('Managed Document Understanding pipeline workflow is not available');
     }
+
+    const limits = await this.getEffectiveLimits();
+    const maxConcurrency = limits[workflowType].maxConcurrency;
+    if (options?.bypassConcurrencyGate) {
+      return {
+        workflowKey: pipeRev.key,
+        workflowRevisionId: String(pipeRev.id),
+        workflowType,
+        queuedForSlot: false,
+        maxConcurrency,
+      };
+    }
+
+    const { activeRuns } = await this.countRuntimeByWorkflowType(workflowType);
     return {
-      workflowKey: WORKFLOW_PIPE_KEY,
+      workflowKey: pipeRev.key,
       workflowRevisionId: String(pipeRev.id),
+      workflowType,
+      queuedForSlot: activeRuns >= maxConcurrency,
+      activeCount: activeRuns,
+      maxConcurrency,
     };
+  }
+
+  async dispatchOperationExecution(params: {
+    workflowRevisionId: string;
+    rowId: number | string;
+    operationId: string;
+  }): Promise<void> {
+    const workflow = this.workflowPlugin();
+    if (!workflow) return;
+    const wfRev = (await this.db
+      .getRepository('workflows')
+      .findOne({ filterByTk: params.workflowRevisionId })) as WorkflowModel | null;
+    if (wfRev?.enabled) {
+      await workflow
+        .execute(wfRev, { data: params.rowId }, { force: true, eventKey: `du-op:${params.operationId}` })
+        .catch((err: unknown) => {
+          this.app.logger.warn(`Failed to dispatch DU operation workflow for ${params.operationId}:`, err);
+        });
+    }
+  }
+
+  async dispatchPipelineExecution(params: { workflowRevisionId: string; jobId: number }): Promise<void> {
+    const workflow = this.workflowPlugin();
+    if (!workflow) return;
+    const wfRev = (await this.db
+      .getRepository('workflows')
+      .findOne({ filterByTk: params.workflowRevisionId })) as WorkflowModel | null;
+    if (wfRev?.enabled) {
+      await workflow
+        .execute(wfRev, { data: params.jobId }, { force: true, eventKey: `du-pipe:${params.jobId}` })
+        .catch((err: unknown) => {
+          this.app.logger.warn(`Failed to dispatch DU pipeline workflow for job #${params.jobId}:`, err);
+        });
+    }
+  }
+
+  async provisionDedicatedWorkflow(params: {
+    workflowType: DuWorkflowType;
+    kind: 'operation' | 'pipeline';
+    workflowKey?: string;
+    title: string;
+  }): Promise<{ workflowId: ID; workflowKey: string; workflowType: DuWorkflowType }> {
+    const wf = this.workflowPlugin();
+    if (!wf || !this.domainCollectionsReady()) {
+      throw new Error('Workflow plugin or Document Understanding collections are not ready');
+    }
+    await setupWorkflows(this.app, wf);
+    const limits = await this.getEffectiveLimits();
+    return provisionDedicatedWorkflowInDb(this.app, {
+      workflowType: params.workflowType,
+      kind: params.kind,
+      workflowKey: params.workflowKey,
+      title: params.title,
+      maxWorkflows: limits[params.workflowType].maxWorkflows,
+    });
+  }
+
+  async drainConcurrencyQueue(workflowType?: DuWorkflowType): Promise<number> {
+    if (this.stopping || !this.domainCollectionsReady()) return 0;
+    const workflow = this.workflowPlugin();
+    if (!workflow) return 0;
+
+    // Fast path: skip lock acquisition & metadata queries when no concurrency-gated items are waiting.
+    const fastFilter = workflowType ? { workflowType } : {};
+    const [waitingOpCount, waitingJobCount] = await Promise.all([
+      this.db.getRepository('doc_understanding_operations').count({
+        filter: { ...fastFilter, state: 'QUEUED', executionId: null },
+      }),
+      this.db.getRepository('doc_understanding_jobs').count({
+        filter: { ...fastFilter, status: 'queued', executionId: null },
+      }),
+    ]);
+    if (waitingOpCount === 0 && waitingJobCount === 0) {
+      return 0;
+    }
+
+    const targetTypes: readonly DuWorkflowType[] = workflowType ? [workflowType] : DU_WORKFLOW_TYPE_IDS;
+    const limits = await this.getEffectiveLimits();
+    const managedSets = await this.collectManagedWorkflowKeys();
+    let promotedTotal = 0;
+
+    for (const wfType of targetTypes) {
+      if (this.stopping) break;
+      const maxConcurrency = limits[wfType].maxConcurrency;
+
+      const promotedForType = await this.runWithAdmissionLock(wfType, async () => {
+        const { activeRuns } = await this.countRuntimeByWorkflowType(wfType, managedSets.pipelineKeys);
+        let availableSlots = Math.max(0, maxConcurrency - activeRuns);
+        let promoted = 0;
+
+        while (availableSlots > 0) {
+          const [queuedOpRows, queuedPipeRows] = await Promise.all([
+            this.db.getRepository('doc_understanding_operations').find({
+              filter: {
+                workflowType: wfType,
+                state: 'QUEUED',
+                executionId: null,
+              },
+              sort: ['id'],
+              limit: 5,
+            }),
+            this.db.getRepository('doc_understanding_jobs').find({
+              filter: {
+                workflowType: wfType,
+                status: 'queued',
+                executionId: null,
+              },
+              sort: ['id'],
+              limit: 5,
+            }),
+          ]);
+
+          const nextOp = queuedOpRows
+            .map((r) =>
+              toPlain<{
+                id: ID;
+                operationId: string;
+                workflowRevisionId?: string | null;
+                createdAt?: Date | string;
+                submission?: Record<string, unknown>;
+              }>(r),
+            )
+            .find((r) => !r.submission || r.submission._parentJobId == null);
+
+          const nextPipe = queuedPipeRows
+            .map((r) =>
+              toPlain<{
+                id: number;
+                workflowKey?: string | null;
+                workflowRevisionId?: string | null;
+                createdAt?: Date | string;
+                timeline?: Array<Record<string, unknown>> | null;
+              }>(r),
+            )
+            .find((r) => Boolean(r.workflowKey && managedSets.pipelineKeys.has(r.workflowKey)));
+
+          if (!nextOp && !nextPipe) break;
+
+          const opTime = nextOp?.createdAt ? new Date(nextOp.createdAt).getTime() : Number.POSITIVE_INFINITY;
+          const pipeTime = nextPipe?.createdAt ? new Date(nextPipe.createdAt).getTime() : Number.POSITIVE_INFINITY;
+
+          if (nextOp && opTime <= pipeTime) {
+            const [updated] = await this.db.getCollection('doc_understanding_operations').model.update(
+              {
+                state: 'ACCEPTED',
+                progress: { percent: 5, message: 'ACCEPTED' },
+                leaseExpiresAt: new Date(Date.now() + 10 * 60 * 1000),
+              },
+              {
+                where: { id: nextOp.id, state: 'QUEUED', executionId: null },
+              },
+            );
+            if (!updated) continue;
+
+            const mirrorJob = await this.db.getRepository('doc_understanding_jobs').findOne({
+              filter: { operationId: nextOp.operationId },
+              sort: ['-id'],
+            });
+            if (mirrorJob) {
+              const mirrorPlain = toPlain<{ id: number; timeline?: Array<Record<string, unknown>> | null }>(mirrorJob);
+              const existingTl = Array.isArray(mirrorPlain.timeline) ? mirrorPlain.timeline : [];
+              await this.db.getRepository('doc_understanding_jobs').update({
+                filterByTk: mirrorPlain.id,
+                values: {
+                  status: 'pending',
+                  leaseExpiresAt: new Date(Date.now() + 10 * 60 * 1000),
+                  timeline: [
+                    ...existingTl,
+                    {
+                      at: new Date().toISOString(),
+                      stage: 'workflow_queue',
+                      status: 'info',
+                      message: `Concurrency slot freed for "${wfType}" — dispatched to NocoBase Workflow`,
+                    },
+                  ],
+                },
+              });
+            }
+
+            if (nextOp.workflowRevisionId) {
+              const wfRev = (await this.db
+                .getRepository('workflows')
+                .findOne({ filterByTk: nextOp.workflowRevisionId })) as WorkflowModel | null;
+              if (wfRev?.enabled) {
+                await workflow
+                  .execute(wfRev, { data: nextOp.id }, { force: true, eventKey: `du-op:${nextOp.operationId}` })
+                  .catch(() => undefined);
+              }
+            }
+            availableSlots -= 1;
+            promoted += 1;
+          } else if (nextPipe) {
+            const existingTl = Array.isArray(nextPipe.timeline) ? nextPipe.timeline : [];
+            const [updated] = await this.db.getCollection('doc_understanding_jobs').model.update(
+              {
+                status: 'pending',
+                leaseExpiresAt: new Date(Date.now() + 10 * 60 * 1000),
+                timeline: [
+                  ...existingTl,
+                  {
+                    at: new Date().toISOString(),
+                    stage: 'workflow_queue',
+                    status: 'info',
+                    message: `Concurrency slot freed for "${wfType}" — dispatched to NocoBase Workflow`,
+                  },
+                ],
+              },
+              {
+                where: { id: nextPipe.id, status: 'queued', executionId: null },
+              },
+            );
+            if (!updated) continue;
+
+            if (nextPipe.workflowRevisionId) {
+              const wfRev = (await this.db
+                .getRepository('workflows')
+                .findOne({ filterByTk: nextPipe.workflowRevisionId })) as WorkflowModel | null;
+              if (wfRev?.enabled) {
+                await workflow
+                  .execute(wfRev, { data: nextPipe.id }, { force: true, eventKey: `du-pipe:${nextPipe.id}` })
+                  .catch(() => undefined);
+              }
+            }
+            availableSlots -= 1;
+            promoted += 1;
+          }
+        }
+        return promoted;
+      });
+
+      promotedTotal += promotedForType;
+    }
+
+    return promotedTotal;
   }
 
   private async abortExecutionById(executionId?: string | null): Promise<void> {
@@ -350,6 +840,7 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
     operationId: string;
     parentJobId?: number;
     state: DuOperationState;
+    workflowType?: DuWorkflowType | null;
   }): Promise<void> {
     const workflow = this.workflowPlugin();
     if (workflow && ['SUCCEEDED', 'FAILED', 'CANCELLED', 'TIMED_OUT'].includes(params.state)) {
@@ -364,10 +855,25 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
         status: terminalTaskStatus,
       }).catch(() => undefined);
     }
-    if (!params.parentJobId) return;
+
+    if (!params.parentJobId) {
+      const targetType = isDuWorkflowType(params.workflowType) ? params.workflowType : undefined;
+      setImmediate(() => {
+        this.drainConcurrencyQueue(targetType).catch(() => undefined);
+      });
+      return;
+    }
+
     const service = this.tryGetDomainService();
     if (!workflow || !service) return;
     await settleParentPipelineStepsForChildOperation(workflow, service, params.operationId);
+  }
+
+  async onPipelineJobSettled(params: { jobId: number; workflowType?: DuWorkflowType | null }): Promise<void> {
+    const targetType = isDuWorkflowType(params.workflowType) ? params.workflowType : undefined;
+    setImmediate(() => {
+      this.drainConcurrencyQueue(targetType).catch(() => undefined);
+    });
   }
 
   async resumeExternalWebhook(params: { taskId: string; payload: Record<string, unknown> }): Promise<boolean> {
@@ -376,11 +882,32 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
     if (!workflow || !service) return false;
 
     const cpRepo = this.db.getRepository(CHECKPOINTS_COLLECTION);
-    const waitingRows = await cpRepo.find({
-      filter: { scopeType: 'pipeline_job', status: 'waiting_webhook' },
-    });
+    let matchedRow: unknown = null;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const waitingRows = await cpRepo.find({
+        filter: { scopeType: 'pipeline_job', status: 'waiting_webhook' },
+      });
+      matchedRow = waitingRows.find((r) => {
+        const plain = toPlain<{ payload?: Record<string, unknown>; jobId?: string | null }>(r);
+        return Boolean(plain.payload && plain.payload.taskId === params.taskId && plain.jobId);
+      });
+      if (matchedRow) break;
 
-    for (const row of waitingRows) {
+      // If `PipelineExecutor` just updated `status = 'polling'` milliseconds before `upsertCheckpoint` committed,
+      // wait briefly instead of rejecting an immediate webhook callback.
+      const pollingJobs = await this.db.getRepository('doc_understanding_jobs').find({
+        filter: { status: 'polling' },
+        fields: ['id', 'externalTaskIds'],
+      });
+      const hasInFlightPollingJob = pollingJobs.some((j) => {
+        const ext = toPlain<{ externalTaskIds?: Record<string, string> }>(j).externalTaskIds;
+        return Boolean(ext && Object.values(ext).includes(params.taskId));
+      });
+      if (!hasInFlightPollingJob || attempt === 11) break;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+
+    if (matchedRow) {
       const cp = toPlain<{
         id: number;
         scopeId: string;
@@ -388,9 +915,9 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
         executionId?: string | null;
         jobId?: string | null;
         payload?: Record<string, unknown>;
-      }>(row);
+      }>(matchedRow);
 
-      if (!cp.payload || cp.payload.taskId !== params.taskId || !cp.jobId) continue;
+      if (!cp.payload || cp.payload.taskId !== params.taskId || !cp.jobId) return false;
 
       const parentJobId = Number(cp.scopeId);
       const outputAlias = typeof cp.payload.outputAlias === 'string' ? cp.payload.outputAlias : cp.stepKey;
@@ -475,11 +1002,17 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
   ): Promise<void> {
     const now = Date.now();
     const dispatchCutoff = new Date(now - 20_000);
+    const managedSets = await this.collectManagedWorkflowKeys();
+    const opKeyList = Array.from(managedSets.operationKeys);
+    const pipeKeyList = Array.from(managedSets.pipelineKeys);
+
+    // 0. Drain any waiting concurrency-gated items when slots are open.
+    await this.drainConcurrencyQueue().catch(() => undefined);
 
     // 1. Re-enqueue executions stuck in QUEUEING.
     const stuckQueued = await this.db.getRepository('executions').find({
       filter: {
-        key: { $in: [WORKFLOW_OP_KEY, WORKFLOW_PIPE_KEY] },
+        key: { $in: managedSets.allKeys },
         status: null,
         dispatched: { $ne: true },
         createdAt: { $lt: dispatchCutoff },
@@ -493,7 +1026,7 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
     // 2. Re-dispatch orphaned trigger rows (`executionId: null`) whose CollectionTrigger missed firing.
     const orphanOps = await this.db.getRepository('doc_understanding_operations').find({
       filter: {
-        workflowKey: WORKFLOW_OP_KEY,
+        workflowKey: { $in: opKeyList },
         state: 'ACCEPTED',
         executionId: null,
         createdAt: { $lt: dispatchCutoff },
@@ -515,7 +1048,7 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
 
     const orphanPipeJobs = await this.db.getRepository('doc_understanding_jobs').find({
       filter: {
-        workflowKey: WORKFLOW_PIPE_KEY,
+        workflowKey: { $in: pipeKeyList },
         status: 'pending',
         executionId: null,
         createdAt: { $lt: dispatchCutoff },
@@ -630,7 +1163,7 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
 
     const activeJobs = await this.db.getRepository('doc_understanding_jobs').find({
       filter: {
-        workflowKey: WORKFLOW_PIPE_KEY,
+        workflowKey: { $in: pipeKeyList },
         status: { $in: ['pending', 'running', 'polling', 'waiting_input'] },
         executionId: { $ne: null },
       },
@@ -984,6 +1517,9 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
 
   private start = async () => {
     this.stopping = false;
+    if (this.db.inDialect('sqlite')) {
+      await this.db.sequelize.query('PRAGMA busy_timeout = 15000;').catch(() => undefined);
+    }
     const domainService = this.tryGetDomainService();
     domainService?.registerWorkflowAdapter(this);
 

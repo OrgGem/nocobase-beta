@@ -138,6 +138,8 @@ describe('Document Understanding managed native NocoBase Workflow Queue', () => 
     expect(status.available).toBe(true);
     expect(status.operationWorkflow?.key).toBe(WORKFLOW_OP_KEY);
     expect(status.pipelineWorkflow?.key).toBe(WORKFLOW_PIPE_KEY);
+    expect(status.typeWorkflows).toHaveLength(11);
+    expect(status.typeWorkflows?.every((item) => item.enabled && item.safe)).toBe(true);
 
     const opId = status.operationWorkflow?.id;
     const pipeId = status.pipelineWorkflow?.id;
@@ -187,7 +189,9 @@ describe('Document Understanding managed native NocoBase Workflow Queue', () => 
       'operation SUCCEEDED on workflow queue',
     );
 
-    expect(opView.workflowKey).toBe(WORKFLOW_OP_KEY);
+    expect(opView.workflowType).toBe('extract');
+    expect(opView.workflowKey).toBe('workflow-du-type-extract');
+    expect(opView.pipelineId).toBeGreaterThan(0);
     expect(opView.executionId).toBeTruthy();
 
     // Verify NocoBase `executions` row resolved cleanly AND never leaked raw secrets in context.data!
@@ -817,5 +821,158 @@ describe('Document Understanding managed native NocoBase Workflow Queue', () => 
       'crashed managed workflow execution RESOLVED',
     );
     expect(recoveredWfExec?.status).toBe(EXECUTION_STATUS.RESOLVED);
+  });
+
+  it('routes Endpoint submissions through configured Pipeline and blocks disabled Pipelines with 503', async () => {
+    const pipelines = await duPlugin.service.listPipelines();
+    const sentimentPipeline = pipelines.find((p) => p.name === 'Analyze Sentiment');
+    expect(sentimentPipeline).toBeTruthy();
+    if (!sentimentPipeline) return;
+
+    await duPlugin.service.updatePipeline(sentimentPipeline.id, { enabled: false });
+    try {
+      const blockedRes = await anonAgent
+        .post('/api/du/v1/businesses/document-core/actions/analyze')
+        .set('Authorization', `Bearer ${apiKey}`)
+        .send({ input: { task: 'sentiment', text: 'Great quarterly performance!' } });
+      expect(blockedRes.status).toBe(503);
+      expect(blockedRes.body.code).toBe('PIPELINE_DISABLED');
+    } finally {
+      await duPlugin.service.updatePipeline(sentimentPipeline.id, {
+        enabled: true,
+        outputMapping: {
+          ...(sentimentPipeline.outputMapping || {}),
+          routedViaPipeline: 'Analyze Sentiment',
+        },
+      });
+    }
+
+    mockLlmInvoke.mockResolvedValue({
+      content: JSON.stringify({ sentiment: 'positive', confidence: 0.95, keyPhrases: ['quarterly performance'] }),
+      usage_metadata: { input_tokens: 18, output_tokens: 12 },
+    });
+
+    const okRes = await anonAgent
+      .post('/api/du/v1/businesses/document-core/actions/analyze?sync=true')
+      .set('Authorization', `Bearer ${apiKey}`)
+      .send({ input: { task: 'sentiment', text: 'Great quarterly performance!' } });
+    expect([200, 202]).toContain(okRes.status);
+
+    const opRecord = await waitForCondition(
+      () => duPlugin.service.orchestrator.getOperationRecordOrThrow('tenant-wf', String(okRes.body.operationId)),
+      (op) => op.state === 'SUCCEEDED',
+      'analyze sentiment operation SUCCEEDED via pipeline',
+    );
+    expect(opRecord.pipelineId).toBe(sentimentPipeline.id);
+    expect(opRecord.workflowType).toBe('analyze');
+    expect(opRecord.workflowKey).toBe('workflow-du-type-analyze');
+    expect(opRecord.outputPayload?.routedViaPipeline).toBe('Analyze Sentiment');
+  });
+
+  it('enforces per-type maxConcurrency by queueing excess runs in QUEUED and draining automatically on completion', async () => {
+    await duPlugin.service.updateConfig({
+      workflowTypeLimits: {
+        generate: { maxConcurrency: 1, maxWorkflows: 3 },
+      },
+    });
+
+    let releaseFirstCall!: () => void;
+    let markFirstCallStarted!: () => void;
+    const firstCallStarted = new Promise<void>((resolve) => {
+      markFirstCallStarted = resolve;
+    });
+    let callCount = 0;
+    mockLlmInvoke.mockImplementation(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        markFirstCallStarted();
+        await new Promise<void>((resolve) => {
+          releaseFirstCall = resolve;
+        });
+      }
+      return {
+        content: JSON.stringify({ summary: `Summary #${callCount}`, keyPoints: [] }),
+        usage_metadata: { input_tokens: 10, output_tokens: 10 },
+      };
+    });
+
+    try {
+      const sub1 = await anonAgent
+        .post('/api/du/v1/businesses/document-core/actions/generate')
+        .set('Authorization', `Bearer ${apiKey}`)
+        .send({ input: { task: 'summary', text: 'Quarterly revenue grew 28% YoY across ASEAN markets.' } });
+      expect(sub1.status).toBe(202);
+      const op1Id = String(sub1.body.operationId);
+
+      await firstCallStarted;
+
+      const sub2 = await anonAgent
+        .post('/api/du/v1/businesses/document-core/actions/generate')
+        .set('Authorization', `Bearer ${apiKey}`)
+        .send({ input: { task: 'summary', text: 'Operating margin improved by 320 bps in Q4.' } });
+      expect(sub2.status).toBe(202);
+      expect(sub2.body.state).toBe('QUEUED');
+      const op2Id = String(sub2.body.operationId);
+
+      const op2WhileBlocked = await duPlugin.service.orchestrator.getOperationRecordOrThrow('tenant-wf', op2Id);
+      expect(op2WhileBlocked.state).toBe('QUEUED');
+      expect(op2WhileBlocked.executionId).toBeFalsy();
+
+      const mirrorJobsBefore = await duPlugin.service.listJobs({ operationId: op2Id });
+      expect(mirrorJobsBefore[0]?.status).toBe('queued');
+
+      releaseFirstCall();
+
+      const [settled1, settled2] = await Promise.all([
+        waitForCondition(
+          () => duPlugin.service.orchestrator.getOperationRecordOrThrow('tenant-wf', op1Id),
+          (op) => op.state === 'SUCCEEDED',
+          'op1 SUCCEEDED',
+        ),
+        waitForCondition(
+          () => duPlugin.service.orchestrator.getOperationRecordOrThrow('tenant-wf', op2Id),
+          (op) => op.state === 'SUCCEEDED',
+          'queued op2 drained and SUCCEEDED',
+        ),
+      ]);
+
+      expect(settled1.workflowKey).toBe('workflow-du-type-generate');
+      expect(settled2.workflowKey).toBe('workflow-du-type-generate');
+      expect(settled2.executionId).toBeTruthy();
+      expect(settled2.executionId).not.toBe(settled1.executionId);
+    } finally {
+      await duPlugin.service.updateConfig({
+        workflowTypeLimits: {},
+      });
+    }
+  });
+
+  it('enforces per-type maxWorkflows limit when provisioning dedicated pipeline workflows', async () => {
+    await duPlugin.service.updateConfig({
+      workflowTypeLimits: {
+        transform: { maxConcurrency: 4, maxWorkflows: 2 },
+      },
+    });
+
+    try {
+      // `workflow-du-type-transform` already counts as 1; creating a 2nd dedicated workflow succeeds.
+      const created = await duPlugin.service.provisionPipelineWorkflow({
+        workflowType: 'transform',
+        title: 'Priority Translate Queue',
+      });
+      expect(created.workflowKey).toContain('workflow-du-transform-priority-translate-queue');
+
+      // Attempting a 3rd workflow for `transform` exceeds `maxWorkflows: 2` and fails with 409.
+      await expect(
+        duPlugin.service.provisionPipelineWorkflow({
+          workflowType: 'transform',
+          title: 'Overflow Translate Queue',
+        }),
+      ).rejects.toThrow(/Maximum workflows \(2\) reached for type "transform"/);
+    } finally {
+      await duPlugin.service.updateConfig({
+        workflowTypeLimits: {},
+      });
+    }
   });
 });

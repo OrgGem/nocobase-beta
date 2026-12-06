@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import type { DuWorkflowType, WorkflowTypeLimitsMap } from './templates';
+
 export type DuOperationState =
   | 'PENDING_INGESTION'
   | 'ACCEPTED'
@@ -89,18 +91,67 @@ export interface ManagedWorkflowRevisionInfo {
   safe: boolean;
 }
 
+export interface WorkflowTypeRuntimeSummary {
+  workflowType: DuWorkflowType;
+  kind: 'operation' | 'pipeline';
+  title: string;
+  defaultWorkflowKey: string;
+  workflowId: number | string | null;
+  enabled: boolean;
+  safe: boolean;
+  workflowCount: number;
+  workflowKeys: string[];
+  activeRuns: number;
+  queuedRuns: number;
+  maxConcurrency: number;
+  maxWorkflows: number;
+}
+
+export interface WorkflowDispatchResult {
+  workflowKey: string;
+  workflowRevisionId: string;
+  workflowType: DuWorkflowType;
+  queuedForSlot?: boolean;
+  activeCount?: number;
+  maxConcurrency?: number;
+}
+
 export interface WorkflowQueueStatus {
   available: boolean;
   pluginEnabled: boolean;
   operationWorkflow: ManagedWorkflowRevisionInfo | null;
   pipelineWorkflow: ManagedWorkflowRevisionInfo | null;
+  typeWorkflows?: WorkflowTypeRuntimeSummary[];
 }
 
 export interface WorkflowQueueAdapter {
   getStatus(): Promise<WorkflowQueueStatus>;
   setup(): Promise<WorkflowQueueStatus>;
-  prepareOperationDispatch(): Promise<{ workflowKey: string; workflowRevisionId: string }>;
-  preparePipelineDispatch(): Promise<{ workflowKey: string; workflowRevisionId: string }>;
+  prepareOperationDispatch(options?: {
+    workflowType?: DuWorkflowType;
+    workflowKey?: string | null;
+    bypassConcurrencyGate?: boolean;
+  }): Promise<WorkflowDispatchResult>;
+  preparePipelineDispatch(options?: {
+    workflowType?: DuWorkflowType;
+    workflowKey?: string | null;
+    bypassConcurrencyGate?: boolean;
+  }): Promise<WorkflowDispatchResult>;
+  provisionDedicatedWorkflow?(params: {
+    workflowType: DuWorkflowType;
+    kind: 'operation' | 'pipeline';
+    workflowKey?: string;
+    title: string;
+  }): Promise<{ workflowId: number | string; workflowKey: string; workflowType: DuWorkflowType }>;
+  runWithAdmissionLock?<T>(workflowType: DuWorkflowType, fn: () => Promise<T>): Promise<T>;
+  dispatchOperationExecution?(params: {
+    workflowRevisionId: string;
+    rowId: number | string;
+    operationId: string;
+  }): Promise<void>;
+  dispatchPipelineExecution?(params: { workflowRevisionId: string; jobId: number }): Promise<void>;
+  drainConcurrencyQueue?(workflowType?: DuWorkflowType): Promise<number>;
+  onPipelineJobSettled?(params: { jobId: number; workflowType?: DuWorkflowType | null }): Promise<void>;
   cancelOperationExecution(operationId: string, executionId?: string | null): Promise<void>;
   cancelPipelineExecution(jobId: number, executionId?: string | null): Promise<void>;
   resumeOperationHitl(params: {
@@ -110,13 +161,19 @@ export interface WorkflowQueueAdapter {
     resumedBy?: string;
     urlPrefix?: string;
   }): Promise<void>;
-  onOperationSettled(params: { operationId: string; parentJobId?: number; state: DuOperationState }): Promise<void>;
+  onOperationSettled(params: {
+    operationId: string;
+    parentJobId?: number;
+    state: DuOperationState;
+    workflowType?: DuWorkflowType | null;
+  }): Promise<void>;
   resumeExternalWebhook(params: { taskId: string; payload: Record<string, unknown> }): Promise<boolean>;
 }
 
 export interface DomainOperationRecord {
   operationId: string;
   state: DuOperationState;
+  workflowType?: DuWorkflowType | null;
   waitState?: WaitState | null;
   usage?: UsageMetrics | null;
   outputPayload?: Record<string, unknown> | null;
@@ -133,6 +190,7 @@ export interface DomainPrincipalLike {
 export interface DocumentUnderstandingDomainService {
   ensureInitialized(): Promise<void>;
   registerWorkflowAdapter(adapter?: WorkflowQueueAdapter): void;
+  getConfig(): Promise<{ workflowTypeLimits?: WorkflowTypeLimitsMap }>;
   access: {
     forIdentity(userId: number, roleName: unknown, kind: 'nocobase_user'): Promise<DomainPrincipalLike>;
     applyDefaults(principal: DomainPrincipalLike, input: Record<string, unknown>): Record<string, unknown>;

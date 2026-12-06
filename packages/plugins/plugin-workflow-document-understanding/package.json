@@ -4,7 +4,7 @@
   "displayName.vi-VN": "Luồng xử lý tài liệu (Workflow Queue)",
   "displayName.zh-CN": "文档理解工作流队列",
   "description": "Managed native NocoBase Workflow Queue orchestration for Document Understanding operations and multi-step pipelines.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [

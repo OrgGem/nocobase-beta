@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Context, Next } from '@nocobase/actions';
-import { WORKFLOW_MARKER, WORKFLOW_OP_KEY, WORKFLOW_PIPE_KEY } from './templates';
+import { isManagedDuWorkflowKey, WORKFLOW_MARKER, WORKFLOW_OP_KEY, WORKFLOW_PIPE_KEY } from './templates';
 
 const WORKFLOW_MUTATIONS = new Set([
   'create',
@@ -43,7 +43,17 @@ const EXECUTION_JOB_MUTATIONS = new Set([
   'updateOrCreate',
 ]);
 
-const MANAGED_KEYS = new Set<string>([WORKFLOW_OP_KEY, WORKFLOW_PIPE_KEY]);
+const SYSTEM_LOCKED_KEYS = new Set<string>([WORKFLOW_OP_KEY, WORKFLOW_PIPE_KEY]);
+const CORE_DU_NODE_KEYS = new Set<string>([
+  'du_op_prepare',
+  'du_op_execute',
+  'du_op_hitl',
+  'du_op_finalize',
+  'du_pipe_prepare',
+  'du_pipe_loop',
+  'du_pipe_step',
+  'du_pipe_finalize',
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -62,17 +72,34 @@ function normalizeCollectionName(value: unknown): string | null {
 
 export function isManagedDuWorkflowRecord(workflow: unknown): boolean {
   const key = valueOf(workflow, 'key');
-  if (typeof key === 'string' && MANAGED_KEYS.has(key)) return true;
+  if (isManagedDuWorkflowKey(key)) return true;
   const options: unknown = valueOf(workflow, 'options');
   const marker = isRecord(options) ? options[WORKFLOW_MARKER] : undefined;
   return isRecord(marker) && marker.managed === true;
 }
 
+function isEditableManagedDuWorkflow(workflow: unknown): boolean {
+  const key = valueOf(workflow, 'key');
+  if (typeof key === 'string' && SYSTEM_LOCKED_KEYS.has(key)) return false;
+  const options: unknown = valueOf(workflow, 'options');
+  const marker = isRecord(options) ? options[WORKFLOW_MARKER] : undefined;
+  return isRecord(marker) && marker.managed === true && marker.editable === true;
+}
+
 function targetsManagedDuWorkflow(values: unknown): boolean {
   if (!isRecord(values)) return false;
-  if (typeof values.key === 'string' && MANAGED_KEYS.has(values.key)) return true;
+  if (isManagedDuWorkflowKey(values.key)) return true;
   const options = isRecord(values.options) ? values.options : {};
   return isRecord(options[WORKFLOW_MARKER]) && options[WORKFLOW_MARKER].managed === true;
+}
+
+function isProtectedCoreNode(node: unknown): boolean {
+  const key = valueOf(node, 'key');
+  const type = valueOf(node, 'type');
+  return (
+    (typeof key === 'string' && CORE_DU_NODE_KEYS.has(key)) ||
+    (typeof type === 'string' && type.startsWith('du-managed-'))
+  );
 }
 
 function rejectManagedMutation(ctx: Context): never {
@@ -116,29 +143,71 @@ export async function guardManagedDuWorkflowActions(ctx: Context, next: Next) {
         fields: ['id', 'key', 'options'],
         appends: [],
       });
-      if (rows.some(isManagedDuWorkflowRecord)) {
-        rejectManagedMutation(ctx);
+      for (const wf of rows) {
+        if (!isManagedDuWorkflowRecord(wf)) continue;
+        // Allow harmless metadata updates (`title`, `description`) on editable per-type/custom workflows,
+        // while keeping trigger config, key, sync, revision, and system fallback queues protected.
+        const safeMetadataOnlyUpdate =
+          action === 'update' &&
+          isEditableManagedDuWorkflow(wf) &&
+          isRecord(values) &&
+          !('config' in values) &&
+          !('key' in values) &&
+          !('type' in values) &&
+          !('sync' in values) &&
+          !('options' in values);
+        if (!safeMetadataOnlyUpdate) {
+          rejectManagedMutation(ctx);
+        }
       }
     }
   }
 
   if ((resource === 'flow_nodes' || resource?.startsWith('workflows.nodes')) && NODE_MUTATIONS.has(action)) {
-    if (resource?.startsWith('workflows.nodes') && (await getManagedWorkflowById(ctx, ctx.action.sourceId))) {
-      rejectManagedMutation(ctx);
+    if (resource?.startsWith('workflows.nodes')) {
+      const wf = await getManagedWorkflowById(ctx, ctx.action.sourceId);
+      if (wf && !isEditableManagedDuWorkflow(wf)) {
+        rejectManagedMutation(ctx);
+      }
+      if (wf && isRecord(values) && isProtectedCoreNode(values)) {
+        rejectManagedMutation(ctx);
+      }
     }
-    if (isRecord(values) && (await getManagedWorkflowById(ctx, values.workflowId))) {
-      rejectManagedMutation(ctx);
+    if (isRecord(values)) {
+      const wf = await getManagedWorkflowById(ctx, values.workflowId);
+      if (wf && !isEditableManagedDuWorkflow(wf)) {
+        rejectManagedMutation(ctx);
+      }
+      if (wf && isProtectedCoreNode(values)) {
+        rejectManagedMutation(ctx);
+      }
     }
-    if (resource === 'flow_nodes' && (params.filterByTk != null || params.filter != null)) {
+    if (params.filterByTk != null || params.filter != null) {
       const nodes = await ctx.db.getRepository('flow_nodes').find({
         filterByTk: params.filterByTk as string | number | undefined,
         filter: isRecord(params.filter) ? params.filter : undefined,
-        fields: ['id', 'workflowId'],
+        fields: ['id', 'key', 'type', 'workflowId'],
         appends: [],
       });
       for (const node of nodes) {
-        if (await getManagedWorkflowById(ctx, valueOf(node, 'workflowId'))) {
+        const wf = await getManagedWorkflowById(ctx, valueOf(node, 'workflowId'));
+        if (!wf) continue;
+        if (!isEditableManagedDuWorkflow(wf)) {
           rejectManagedMutation(ctx);
+        }
+        // On editable type/custom workflows, allow updating downstreamId/upstreamId when inserting custom nodes,
+        // but forbid deleting or changing the type/config of the core DU lifecycle nodes.
+        if (isProtectedCoreNode(node)) {
+          const isSafeLinkPointerUpdate =
+            action === 'update' &&
+            isRecord(values) &&
+            !('type' in values) &&
+            !('key' in values) &&
+            !('config' in values) &&
+            !('branchIndex' in values);
+          if (!isSafeLinkPointerUpdate) {
+            rejectManagedMutation(ctx);
+          }
         }
       }
     }
