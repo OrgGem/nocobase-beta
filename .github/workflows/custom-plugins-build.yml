@@ -238,6 +238,11 @@ jobs:
           if (($serverFiles.Count + $clientFiles.Count) -eq 0) {
             throw "Gated plugin $env:PLUGIN has 0 test files; refusing unverified release."
           }
+          if ($serverFiles.Count -gt 0) {
+            yarn add sqlite3 --no-save -W
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git checkout -- package.json yarn.lock
+          }
           $executed = 0
           foreach ($file in $serverFiles) {
             $rel = [System.IO.Path]::GetRelativePath($env:GITHUB_WORKSPACE, $file.FullName) -replace '\\', '/'
@@ -536,6 +541,11 @@ jobs:
           $serverDir = Join-Path $pluginSrc 'server'
           if (Test-Path $serverDir) {
             $serverFiles = @(Get-ChildItem -Path $serverDir -Recurse -File | Where-Object { $_.Name -match '\.(test|spec)\.tsx?$' } | Sort-Object FullName)
+            if ($serverFiles.Count -gt 0) {
+              yarn add sqlite3 --no-save -W
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              git checkout -- package.json yarn.lock
+            }
             foreach ($file in $serverFiles) {
               $rel = [System.IO.Path]::GetRelativePath($wsRoot, $file.FullName) -replace '\\', '/'
               yarn test $rel
