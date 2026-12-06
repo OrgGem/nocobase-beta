@@ -319,6 +319,62 @@ function logLine(stage: string, message: string): string {
   return `${new Date().toISOString()} [${stage}] ${message}`;
 }
 
+const PROVIDER_AVAILABILITY_ERROR_CODES = new Set([
+  'NETWORK_ERROR',
+  'TIMEOUT',
+  'HTTP_ERROR',
+  'UPSTREAM_STREAM_ERROR',
+  'STREAM_INCOMPLETE',
+  'MALFORMED_STREAM',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+]);
+
+function classifyLlmStepError(error: unknown, aborted: boolean): { code: string; details?: PlainRecord } {
+  if (aborted || (error instanceof Error && (error.name === 'AbortError' || error.message === 'CANCELLED'))) {
+    return { code: 'CANCELLED' };
+  }
+  if (
+    error instanceof Error &&
+    (error.message === 'WORKFLOW_STEP_NOT_OWNED' ||
+      error.message === 'WORKFLOW_RUN_NOT_OWNED' ||
+      error.message === 'WORKFLOW_JOB_NOT_PENDING')
+  ) {
+    return { code: 'UNKNOWN_OUTCOME' };
+  }
+  if (
+    error instanceof Error &&
+    (error.message === 'PROVIDER_UNAVAILABLE' ||
+      error.message === 'INVALID_PLAN' ||
+      error.message === 'SOURCE_ACCESS_DENIED')
+  ) {
+    return { code: error.message };
+  }
+  const details: PlainRecord = {};
+  if (isRecord(error)) {
+    if (typeof error.code === 'string' && error.code) details.providerCode = error.code;
+    if (typeof error.status === 'number') details.status = error.status;
+    if (typeof error.finishReason === 'string' && error.finishReason) details.finishReason = error.finishReason;
+    if (typeof error.correlationId === 'string' && error.correlationId) details.correlationId = error.correlationId;
+  }
+  const hasDetails = Object.keys(details).length > 0;
+  const providerCode = typeof details.providerCode === 'string' ? details.providerCode : '';
+  const status = typeof details.status === 'number' ? details.status : undefined;
+  if (
+    PROVIDER_AVAILABILITY_ERROR_CODES.has(providerCode) ||
+    status === 401 ||
+    status === 403 ||
+    status === 408 ||
+    status === 429 ||
+    (status !== undefined && status >= 500)
+  ) {
+    return { code: 'PROVIDER_UNAVAILABLE', ...(hasDetails ? { details } : {}) };
+  }
+  return { code: 'BUILD_FAILED', ...(hasDetails ? { details } : {}) };
+}
+
 async function savePrivateResult(
   workflow: WorkflowPlugin,
   run: WorkflowRun,
@@ -1226,19 +1282,14 @@ export class GuideLlmInstruction extends Instruction {
         }
         await resumeSavedJob(this.workflow, job.id, processor);
       } catch (error) {
-        const code =
-          error instanceof Error && error.message === 'PROVIDER_UNAVAILABLE'
-            ? 'PROVIDER_UNAVAILABLE'
-            : error instanceof Error && error.message === 'INVALID_PLAN'
-              ? 'INVALID_PLAN'
-              : error instanceof Error && error.message === 'SOURCE_ACCESS_DENIED'
-                ? 'SOURCE_ACCESS_DENIED'
-                : 'UNKNOWN_OUTCOME';
-        await failRun(this.workflow, run, processor.execution.id, code, claim.stepId, job.id, {
+        const classified = classifyLlmStepError(error, abort.signal.aborted);
+        const mergedDetails =
+          errorDetails || classified.details ? { ...(errorDetails ?? {}), ...(classified.details ?? {}) } : undefined;
+        await failRun(this.workflow, run, processor.execution.id, classified.code, claim.stepId, job.id, {
           stage,
           error,
           input: safeInput,
-          details: errorDetails,
+          details: mergedDetails,
           logs,
           startedAt,
         });

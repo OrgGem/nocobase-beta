@@ -22,6 +22,7 @@ const llmModel = 'build-guide-native-test-model';
 const providerCalls: string[] = [];
 const providerDiagnostics: string[] = [];
 let failNextPlan = false;
+let nextChapterError: Error | null = null;
 type Deferred = { promise: Promise<void>; resolve: () => void };
 type PlanGate = { started: Deferred; release: Deferred };
 let nextPlanGate: PlanGate | null = null;
@@ -86,6 +87,11 @@ class DeterministicGuideProvider extends LLMProvider {
           const title = prompt.match(/Chapter to write:\s*\{\s*"title":\s*"([^"]+)"/)?.[1];
           if (!title) throw new Error('Chapter title missing from test prompt');
           providerCalls.push(`chapter:${title}`);
+          if (nextChapterError) {
+            const err = nextChapterError;
+            nextChapterError = null;
+            throw err;
+          }
           return { content: `## ${title}\n\nDeterministic content for ${title}.` };
         }
         throw new Error('Unexpected deterministic provider prompt');
@@ -1290,5 +1296,72 @@ describe('Build Guide managed native Workflow execution', () => {
       await app.db.getRepository('aiBuildGuideSpaces').findOne({ filterByTk: activeSpace.get('id') }),
     ).toBeTruthy();
     expect(await app.db.getRepository('aiBuildGuideSpaces').findOne({ filterByTk: draftSpace.get('id') })).toBeTruthy();
+  }, 120_000);
+
+  it('marks deterministic chapter OUTPUT_LIMIT failures as failed and retryable instead of UNKNOWN_OUTCOME', async () => {
+    providerCalls.length = 0;
+    providerDiagnostics.length = 0;
+    failNextPlan = false;
+    nextChapterError = Object.assign(
+      new Error(
+        'The model stopped because the output token limit was reached. Reference: 11111111-2222-3333-4444-555555555555',
+      ),
+      {
+        name: 'ChatCompletionFailure',
+        code: 'OUTPUT_LIMIT',
+        finishReason: 'length',
+        correlationId: '11111111-2222-3333-4444-555555555555',
+      },
+    );
+
+    const admin = await app.db.getRepository('users').findOne();
+    if (!admin) throw new Error('The disposable test database has no root user');
+    const agent = await app.agent().loginUsingId(admin.id);
+    const setup = await agent.resource('workflowBuildGuide').setup();
+    expect(setup.status).toBe(200);
+
+    const space = await app.db.getRepository('aiBuildGuideSpaces').create({
+      values: {
+        title: 'Chapter output limit fixture',
+        engine: 'workflow',
+        llmService,
+        model: llmModel,
+        systemPrompt: 'Write concise chapters.',
+        outputFormat: 'markdown',
+        targetChapterCount: 2,
+        chapterGuidance: 'Cover the two fixture tasks.',
+        status: 'draft',
+      },
+    });
+    const spaceId = String(space.get('id'));
+    const build = await agent.resource('aiBuildGuideSpaces').build({ filterByTk: spaceId });
+    expect(build.status).toBe(200);
+    const runId: unknown = build.body.data?.runId;
+    expect(typeof runId).toBe('string');
+
+    const failedRun = await waitForValue(
+      async () => {
+        const record = await app.db.getRepository('aiBuildGuideRuns').findOne({ filterByTk: runId });
+        return record
+          ? {
+              status: String(record.get('status')),
+              errorCode: String(record.get('errorCode')),
+            }
+          : null;
+      },
+      (run) => run !== null && run.status === 'failed',
+      'chapter OUTPUT_LIMIT failure to settle as failed',
+      20_000,
+    );
+    expect(failedRun).toEqual({ status: 'failed', errorCode: 'BUILD_FAILED' });
+
+    const status = await agent.resource('aiBuildGuideRuns').getStatus({ filterByTk: runId });
+    expect(status.status).toBe(200);
+    expect(status.body.data).toMatchObject({
+      status: 'failed',
+      errorCode: 'BUILD_FAILED',
+      canRetry: true,
+      canCancel: false,
+    });
   }, 120_000);
 });
