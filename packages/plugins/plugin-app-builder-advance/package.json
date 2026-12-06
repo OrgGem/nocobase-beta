@@ -1,0 +1,57 @@
+{
+  "name": "plugin-app-builder-advance",
+  "displayName": "App Builder Advance",
+  "displayName.vi-VN": "Trình xây dựng ứng dụng nâng cao",
+  "displayName.zh-CN": "高级应用搭建助手",
+  "description": "Build Modern UI, update business records and author workflows with Atlas using user-scoped NocoBase actions.",
+  "version": "0.1.8",
+  "license": "Apache-2.0",
+  "main": "dist/server/index.js",
+  "keywords": [
+    "AI",
+    "Blocks",
+    "Workflow",
+    "Data sources"
+  ],
+  "files": [
+    "dist",
+    "src",
+    "!src/**/__tests__/**",
+    "PHUONG-AN-TRIEN-KHAI.md",
+    "client.js",
+    "client.d.ts",
+    "client-v2.js",
+    "client-v2.d.ts",
+    "server.js",
+    "server.d.ts"
+  ],
+  "nocobase": {
+    "supportedVersions": [
+      "2.x"
+    ],
+    "editionLevel": 0
+  },
+  "dependencies": {
+    "cron-parser": "^4.4.0",
+    "light-my-request": "^6.6.0"
+  },
+  "peerDependencies": {
+    "@nocobase/actions": "2.x",
+    "@nocobase/auth": "2.x",
+    "@nocobase/ai": "2.x",
+    "@nocobase/client": "2.x",
+    "@nocobase/client-v2": "2.x",
+    "@nocobase/database": "2.x",
+    "@nocobase/data-source-manager": "2.x",
+    "@nocobase/flow-engine": "2.x",
+    "@nocobase/plugin-ai": "2.x",
+    "@nocobase/plugin-flow-engine": "2.x",
+    "@nocobase/plugin-workflow": "2.x",
+    "@nocobase/server": "2.x",
+    "antd": "5.x",
+    "react": "*",
+    "react-i18next": "*",
+    "langchain": "^1.2.39",
+    "zod": "4.x"
+  }
+}
