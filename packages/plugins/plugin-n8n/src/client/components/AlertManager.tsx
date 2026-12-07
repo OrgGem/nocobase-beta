@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useState } from 'react';
 import { Table, Button, Modal, Form, Input, Select, InputNumber, Switch, Space, message, Popconfirm } from 'antd';
 import { PlusOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
@@ -7,13 +16,13 @@ import { useCurrentInstance } from '../context/InstanceContext';
 import { useT } from '../locale';
 
 const METRICS = [
-  { label: 'CPU', value: 'cpu' },
+  { label: 'CPU (cores)', value: 'cpuRate' },
   { label: 'Memory RSS', value: 'memoryRss' },
   { label: 'Heap Used', value: 'heapUsed' },
   { label: 'Event Loop Lag', value: 'eventLoopLag' },
   { label: 'Queue Waiting', value: 'queueWaiting' },
   { label: 'Queue Active', value: 'queueActive' },
-  { label: 'Queue Failed', value: 'queueFailed' },
+  { label: 'Queue Fail Rate (/s)', value: 'queueFailRate' },
   { label: 'Active Workflows', value: 'activeWorkflows' },
 ];
 

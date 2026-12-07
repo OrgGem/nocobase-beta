@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { PluginN8nServer } from '../plugin';
 import { N8nApiClient } from './N8nApiClient';
 import { runWithDistributedLock } from './ha-lock';
@@ -51,6 +60,12 @@ const EXEC_PAGE_SIZE = 100;
 const HOURLY_RETENTION_DAYS = 90;
 const DEFAULT_INTERVAL_SECONDS = 60;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_PENDING_RECONCILE_PER_SYNC = 50;
+const CUMULATIVE_METRICS = new Set(['cpu', 'queueCompleted', 'queueFailed']);
+
+function isNotFoundError(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith('n8n API error 404');
+}
 
 function normalizeStatus(status: string): string {
   if (status === 'success' || status === 'running' || status === 'waiting') return status;
@@ -79,6 +94,7 @@ function counterRate(current: number, previous: number | null, dtSec: number): n
 export class N8nCollector {
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
+  private pendingOffsets = new Map<number, number>();
 
   constructor(private plugin: PluginN8nServer) {}
 
@@ -160,7 +176,7 @@ export class N8nCollector {
       await this.collectInstance(instanceId);
       return true;
     } catch (err) {
-      this.logger.debug(`[plugin-n8n] collect failed for instance ${instanceId}: ${err}`);
+      this.logger.warn(`[plugin-n8n] collect failed for instance ${instanceId}: ${err}`);
       return false;
     }
   }
@@ -181,8 +197,14 @@ export class N8nCollector {
 
     let snapshot: Record<string, unknown> | null = null;
     if (instance.get('metricsEnabled')) {
-      snapshot = await this.collectMetrics(instanceId, client, health);
-    } else {
+      try {
+        snapshot = await this.collectMetrics(instanceId, client, health);
+      } catch (err) {
+        // A missing or broken /metrics endpoint must not stop health, execution and workflow collection.
+        this.logger.warn(`[plugin-n8n] metrics collection failed for instance ${instanceId}: ${err}`);
+      }
+    }
+    if (!snapshot) {
       // Health-only snapshot so uptime history works without Prometheus metrics
       await this.db.getRepository('n8nMetricsSnapshots').create({
         values: { instanceId, timestamp: now, healthStatus: health.status, healthLatency: health.latencyMs },
@@ -315,21 +337,7 @@ export class N8nCollector {
             reachedSynced = true;
             break;
           }
-          const oldExec = this.rowToExecution(existing);
-          await this.applyRollupDelta(instanceId, oldExec, -1);
-          await this.applyWorkflowStatsDelta(instanceId, oldExec, -1, false);
-          await this.applyRollupDelta(instanceId, normalized, 1);
-          await this.applyWorkflowStatsDelta(instanceId, normalized, 1, false);
-          await execRepo.update({
-            filter: { id: existing.get('id') },
-            values: {
-              status: normalized.status,
-              finished: normalized.finished,
-              stoppedAt: normalized.stoppedAt,
-              durationMs: normalized.durationMs,
-              workflowName: normalized.workflowName,
-            },
-          });
+          await this.replaceExecution(instanceId, existing, normalized);
         } else {
           await execRepo.create({ values: normalized });
           await this.applyRollupDelta(instanceId, normalized, 1);
@@ -348,6 +356,81 @@ export class N8nCollector {
         values: { lastExecSyncAt: maxStartedAt },
       });
     }
+
+    await this.reconcilePendingExecutions(instanceId, client);
+  }
+
+  /**
+   * The newest-first scan above stops at the first unchanged execution, so an older execution that was still
+   * running when mirrored is never revisited by it. Re-read those pending rows one by one until they settle.
+   */
+  private async reconcilePendingExecutions(instanceId: number, client: N8nApiClient) {
+    const execRepo = this.db.getRepository('n8nExecutionHistory');
+    const filter = { instanceId, status: { $in: ['running', 'waiting'] } };
+    const pendingCount = await execRepo.count({ filter });
+    if (pendingCount === 0) return;
+    // Rotate through the pending rows so long-waiting executions (Wait nodes) cannot starve newer ones.
+    let offset = this.pendingOffsets.get(instanceId) ?? 0;
+    if (offset >= pendingCount) offset = 0;
+    this.pendingOffsets.set(instanceId, offset + MAX_PENDING_RECONCILE_PER_SYNC);
+    const pendingRows = await execRepo.find({
+      filter,
+      sort: ['startedAt', 'id'],
+      offset,
+      limit: MAX_PENDING_RECONCILE_PER_SYNC,
+    });
+
+    for (const row of pendingRows) {
+      const executionId = String(row.get('executionId'));
+      let item: N8nExecutionItem;
+      try {
+        item = await client.getExecution(executionId);
+      } catch (err) {
+        if (isNotFoundError(err)) {
+          // Deleted in n8n: drop it from the mirror so it stops counting as running.
+          const oldExec = this.rowToExecution(row);
+          await this.applyRollupDelta(instanceId, oldExec, -1);
+          await this.applyWorkflowStatsDelta(instanceId, oldExec, -1, true);
+          await execRepo.destroy({ filter: { id: row.get('id') } });
+        } else {
+          this.logger.warn(`[plugin-n8n] failed to reconcile execution ${executionId}: ${err}`);
+        }
+        continue;
+      }
+
+      const normalized = this.normalizeExecution(instanceId, item);
+      if (!normalized.startedAt) continue;
+      if (!normalized.workflowName) normalized.workflowName = (row.get('workflowName') as string) || '';
+      const unchanged =
+        row.get('status') === normalized.status &&
+        Boolean(row.get('finished')) === normalized.finished &&
+        Math.abs(Number(row.get('durationMs')) - normalized.durationMs) < 1;
+      if (!unchanged) {
+        await this.replaceExecution(instanceId, row, normalized);
+      }
+    }
+  }
+
+  private async replaceExecution(
+    instanceId: number,
+    existing: { get: (key: string) => unknown },
+    normalized: NormalizedExecution,
+  ) {
+    const oldExec = this.rowToExecution(existing);
+    await this.applyRollupDelta(instanceId, oldExec, -1);
+    await this.applyWorkflowStatsDelta(instanceId, oldExec, -1, false);
+    await this.applyRollupDelta(instanceId, normalized, 1);
+    await this.applyWorkflowStatsDelta(instanceId, normalized, 1, false);
+    await this.db.getRepository('n8nExecutionHistory').update({
+      filter: { id: existing.get('id') },
+      values: {
+        status: normalized.status,
+        finished: normalized.finished,
+        stoppedAt: normalized.stoppedAt,
+        durationMs: normalized.durationMs,
+        workflowName: normalized.workflowName,
+      },
+    });
   }
 
   private async applyRollupDelta(instanceId: number, exec: NormalizedExecution, sign: 1 | -1) {
@@ -499,6 +582,8 @@ export class N8nCollector {
         if (elapsed < windowMinutes) continue;
       }
 
+      // Cumulative counters only grow, so a threshold on them fires forever; rules must use the *Rate metrics.
+      if (CUMULATIVE_METRICS.has(metric)) continue;
       const value = snapshot[metric];
       if (typeof value !== 'number') continue;
 

@@ -9,13 +9,13 @@ import { useCurrentInstance } from '../context/InstanceContext';
 import { useT } from '../locale';
 
 const METRICS = [
-  { label: 'CPU', value: 'cpu' },
+  { label: 'CPU (cores)', value: 'cpuRate' },
   { label: 'Memory RSS', value: 'memoryRss' },
   { label: 'Heap Used', value: 'heapUsed' },
   { label: 'Event Loop Lag', value: 'eventLoopLag' },
   { label: 'Queue Waiting', value: 'queueWaiting' },
   { label: 'Queue Active', value: 'queueActive' },
-  { label: 'Queue Failed', value: 'queueFailed' },
+  { label: 'Queue Fail Rate (/s)', value: 'queueFailRate' },
   { label: 'Active Workflows', value: 'activeWorkflows' },
 ];
 

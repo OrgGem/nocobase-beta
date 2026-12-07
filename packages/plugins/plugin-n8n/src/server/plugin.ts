@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { Plugin } from '@nocobase/server';
 import { resolve } from 'path';
 import { N8nApiClient } from './services/N8nApiClient';
@@ -19,7 +28,12 @@ export class PluginN8nServer extends Plugin {
     let instance;
 
     if (instanceId) {
-      instance = await repo.findOne({ filter: { id: Number(instanceId) } });
+      // An explicit instance must never fall back to another one: n8n execution IDs are sequential, so the same ID
+      // on a different instance points at a different, real execution.
+      instance = await repo.findOne({ filter: { id: instanceId, enabled: true } });
+      if (!instance) {
+        throw new Error(`n8n instance ${instanceId} not found or disabled.`);
+      }
     }
     if (!instance) {
       instance = await repo.findOne({ filter: { isDefault: true, enabled: true } });
@@ -80,33 +94,6 @@ export class PluginN8nServer extends Plugin {
         'n8nProjects:*',
         'n8nTags:*',
       ],
-    });
-
-    // Strip apiKey from instance responses
-    this.app.resourceManager.use(async (ctx, next) => {
-      await next();
-      if (ctx.action?.resourceName === 'n8nInstances' && ctx.body) {
-        const strip = (item: any) => {
-          if (item && typeof item === 'object') {
-            delete item.apiKey;
-            if (item.dataValues) delete item.dataValues.apiKey;
-            if (item.get && typeof item.get === 'function') {
-              // Sequelize model - override toJSON
-              const orig = item.toJSON ? item.toJSON() : item;
-              delete orig.apiKey;
-            }
-          }
-        };
-        if (Array.isArray(ctx.body)) {
-          ctx.body.forEach(strip);
-        } else if (ctx.body?.data && Array.isArray(ctx.body.data)) {
-          ctx.body.data.forEach(strip);
-        } else if (ctx.body?.rows && Array.isArray(ctx.body.rows)) {
-          ctx.body.rows.forEach(strip);
-        } else {
-          strip(ctx.body);
-        }
-      }
     });
 
     // Register AI tools (graceful)

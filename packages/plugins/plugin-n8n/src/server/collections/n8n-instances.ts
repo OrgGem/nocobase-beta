@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { CollectionOptions } from '@nocobase/database';
 
 export default {
@@ -7,7 +16,8 @@ export default {
     { name: 'id', type: 'bigInt', autoIncrement: true, primaryKey: true },
     { name: 'name', type: 'string', length: 200 },
     { name: 'baseUrl', type: 'string', length: 500 },
-    { name: 'apiKey', type: 'text' },
+    // hidden: omitted from every JSON response, including when n8nInstances is appended through a relation.
+    { name: 'apiKey', type: 'text', hidden: true },
     { name: 'environment', type: 'string', length: 20, defaultValue: 'production' },
     { name: 'isDefault', type: 'boolean', defaultValue: false },
     { name: 'metricsEnabled', type: 'boolean', defaultValue: false },
