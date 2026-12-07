@@ -1,6 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { EnvVariableInput } from '@nocobase/client-v2';
 import {
-  BaseUrlField,
   DefaultField,
   FileSizeField,
   MimetypeField,
@@ -22,7 +23,13 @@ export default function S3PrivateStorageForm() {
     <>
       <TitleField />
       <NameField />
-      <BaseUrlField />
+      <Form.Item
+        name="baseUrl"
+        label={`${t('Base URL')} :`}
+        extra={t('Optional. Leave blank because files are served via the private proxy endpoint.')}
+      >
+        <EnvVariableInput />
+      </Form.Item>
       <Form.Item name={['options', 'region']} label={`${t('Region')} :`} rules={requiredRule}>
         <EnvVariableInput />
       </Form.Item>

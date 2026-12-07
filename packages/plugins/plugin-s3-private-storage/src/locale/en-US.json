@@ -1,5 +1,7 @@
 ﻿{
   "AWS S3 (Private)": "AWS S3 (Private)",
+  "Base URL": "Base URL",
+  "Optional. Leave blank because files are served via the private proxy endpoint.": "Optional. Leave blank because files are served via the private proxy endpoint.",
   "The field value is required": "The field value is required",
   "Region": "Region",
   "AccessKey ID": "AccessKey ID",
