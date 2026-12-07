@@ -1,0 +1,31 @@
+{
+  "name": "nocobase-playwright-runner",
+  "version": "0.1.0",
+  "description": "Pre-baked Playwright E2E & API test runner image compatible with NocoBase plugin-test-manager, plugin-workflow-ci, plugin-workflow-portainer, and plugin-cluster-manager.",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "nb-playwright-runner": "./dist/cli/run.js",
+    "nb-playwright-selfcheck": "./dist/cli/self-check.js"
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/__tests__/runner.test.js",
+    "selfcheck": "node dist/cli/self-check.js",
+    "pw:list": "playwright test --list",
+    "pw:run": "node dist/cli/run.js",
+    "docker:build": "docker build -t nocobase-playwright-runner:0.1.0 -t nocobase-playwright-runner:latest ."
+  },
+  "dependencies": {
+    "@playwright/test": "1.50.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "~5.7.3"
+  }
+}

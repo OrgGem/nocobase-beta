@@ -1,0 +1,26 @@
+# ==============================================================================
+# Portainer Git Build Stack / Docker Compose Image Builder
+# ==============================================================================
+# Compatible with `plugin-workflow-portainer` Build-Only Pipelines:
+#   - Set Build Wait Mode = `container_exit_zero`
+#   - Set `deployEnabled = false`
+#   - Set `imageTagEnvName = IMAGE_TAG` (e.g. template `{{shortSha}}` or `latest`)
+# When Portainer deploys this stack, Docker builds the baked-in Playwright runner
+# image onto the target Docker Engine, runs `nb-playwright-selfcheck` to verify
+# the compiled runner + baked test catalog, and exits with code 0.
+# ==============================================================================
+
+services:
+  playwright-runner-build:
+    image: ${RUNNER_IMAGE_REPO:-nocobase-playwright-runner}:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        IMAGE_VERSION: ${IMAGE_VERSION:-0.1.0}
+        GIT_COMMIT_SHA: ${GIT_COMMIT_SHA:-local}
+        GIT_BRANCH: ${GIT_BRANCH:-main}
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    command: ["nb-playwright-selfcheck"]

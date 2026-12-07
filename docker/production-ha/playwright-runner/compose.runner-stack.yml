@@ -1,0 +1,44 @@
+# ==============================================================================
+# Optional Portainer Test Stack (for `plugin-test-manager` -> `playwright_portainer`)
+# ==============================================================================
+# NOTE:
+# - If you use `plugin-workflow-ci` with `cluster_ephemeral` or `portainer_ephemeral`,
+#   you DO NOT need to deploy this stack; NocoBase automatically creates and cleans up
+#   one-shot containers from `nocobase-playwright-runner:<tag>`.
+# - Deploy this stack ONLY if you configure a Test Suite directly in `plugin-test-manager`
+#   with Execution Connector = `playwright_portainer` (Portainer Test Stack).
+# ==============================================================================
+
+services:
+  playwright-runner:
+    image: ${RUNNER_IMAGE_REPO:-nocobase-playwright-runner}:${IMAGE_TAG:-latest}
+    pull_policy: ${RUNNER_PULL_POLICY:-never}
+    restart: "no"
+    init: true
+    shm_size: "1gb"
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CI: "true"
+      TARGET_BASE_URL: ${TARGET_BASE_URL:-http://nocobase-app:13000}
+      NOCOBASE_INTERNAL_URL: ${NOCOBASE_INTERNAL_URL:-http://nocobase-app:13000}
+      TARGET_NOCOBASE_TOKEN: ${TARGET_NOCOBASE_TOKEN:-}
+      BROWSER_CDP_URL: ${BROWSER_CDP_URL:-}
+      TEST_TENANT_KEY: ${TEST_TENANT_KEY:-default}
+      PG_SCHEMA: ${PG_SCHEMA:-public}
+      TEST_RUN_ID: ${TEST_RUN_ID:-}
+      GIT_COMMIT_SHA: ${GIT_COMMIT_SHA:-}
+      GIT_BRANCH: ${GIT_BRANCH:-}
+      NOCOBASE_MANIFEST_URL: ${NOCOBASE_MANIFEST_URL:-}
+      NOCOBASE_REPORT_URL: ${NOCOBASE_REPORT_URL:-}
+      NOCOBASE_REPORT_TOKEN: ${NOCOBASE_REPORT_TOKEN:-}
+      PLAYWRIGHT_GREP: ${PLAYWRIGHT_GREP:-}
+      WAIT_MODE: ${WAIT_MODE:-callback}
+      REPORT_FORMAT: ${REPORT_FORMAT:-native}
+    networks:
+      - nocobase
+
+networks:
+  nocobase:
+    external: true
+    name: ${NOCOBASE_NETWORK:-nocobase-portal_default}
