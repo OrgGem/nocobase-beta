@@ -5,6 +5,129 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.2.56](https://github.com/nocobase/nocobase/compare/v2.2.55...v2.2.56) - 2026-12-06
+
+### 🚀 Improvements
+
+- **[Action: Import records]** When Excel header validation fails, the error identifies the template row and its missing column names and prompts users to download the template again. ([#11851](https://github.com/nocobase/nocobase/pull/11851))
+
+- **[Action: Import records Pro]** When Excel header validation fails, synchronous and background Pro imports show the template row number and missing column names and prompt users to download the template again.
+
+### 🐛 Bug Fixes
+
+- **[client]**
+  - Fixed read-only single-line and multiline text fields displaying a different value from the edit form when saved text was enclosed in double braces. ([#11794](https://github.com/nocobase/nocobase/pull/11794))
+
+  - Completed Simplified Chinese translations for authentication pages, popup subtable forms, import and database errors, and several plugin settings. ([#11920](https://github.com/nocobase/nocobase/pull/11920))
+
+  - Fixed an issue where a business page could cover the settings page after a menu linkage rule hid a menu item. ([#11878](https://github.com/nocobase/nocobase/pull/11878))
+
+- **[Access control]** Removing users from a role now refreshes their role list and default role immediately. ([#11921](https://github.com/nocobase/nocobase/pull/11921))
+
+- **[Workflow: JavaScript]** Workflow script arguments now show the full field path when several arguments reference nested fields of the same loop item. ([#11850](https://github.com/nocobase/nocobase/pull/11850))
+
+## [v2.2.55](https://github.com/nocobase/nocobase/compare/v2.2.54...v2.2.55) - 2026-12-04
+
+### 🎉 New Features
+
+- **[Notification: In-app message]** Mobile layouts can now include a Message tab with an unread badge, channel filters, and links to message details. ([#11838](https://github.com/nocobase/nocobase/pull/11838))
+Reference: [Mobile messages](https://github.com/nocobase/nocobase/blob/feat/mobile-layout-inbox/packages/plugins/%40nocobase/plugin-ui-layout/README.md#mobile-messages)
+- **[Auth: OIDC]** Administrators can enable account selection at sign-in for individual OIDC authenticators.
+
+### 🚀 Improvements
+
+- **[Flow engine]** Improved the performance of copying UI model trees, including forms and detail pages in approval workflow versions. ([#11841](https://github.com/nocobase/nocobase/pull/11841))
+
+### 🐛 Bug Fixes
+
+- **[client-v2]** Details blocks now keep the same space between visible action buttons and fields when the UI editor is closed. ([#11846](https://github.com/nocobase/nocobase/pull/11846))
+
+- **[Workflow]** Copying a workflow or creating a new version now shows a blocking loading dialog when the operation takes longer than one second. ([#11840](https://github.com/nocobase/nocobase/pull/11840))
+
+- **[Workflow: Approval]** Fixed an empty user picker when delegating an approval or adding an assignee with a “Query users” condition.
+
+## [v2.2.54](https://github.com/nocobase/nocobase/compare/v2.2.53...v2.2.54) - 2026-12-02
+
+### 🚀 Improvements
+
+- **[undefined]** Improve Turkish client localization. ([#10611](https://github.com/nocobase/nocobase/pull/10611))
+
+### 🐛 Bug Fixes
+
+- **[undefined]** The Japanese interface now displays “Tag” as 「タグ」. ([#11790](https://github.com/nocobase/nocobase/pull/11790))
+
+- **[client-v2]**
+  - The JS field picker in a table now hides the built-in child relationship of a tree collection, matching the regular field picker. ([#11730](https://github.com/nocobase/nocobase/pull/11730))
+
+  - The admin home page and nested menu groups now open the first visible page. Parent groups stay visible when a linkage rule hides a child page. ([#11746](https://github.com/nocobase/nocobase/pull/11746))
+
+- **[client]**
+  - The legacy plugin manager now hides the Add & Update button and the Update action on plugin cards. ([#11789](https://github.com/nocobase/nocobase/pull/11789))
+
+  - The client now shows 25 interface labels in Turkish and correctly displays “Tag” as “タグ” in Japanese. ([#11800](https://github.com/nocobase/nocobase/pull/11800))
+
+  - On classic pages, record picker columns now consistently show the current tree node's title when configured and reopened. ([#11703](https://github.com/nocobase/nocobase/pull/11703))
+
+- **[server]** WebSocket connections can continue receiving valid messages after an invalid message is discarded. ([#11714](https://github.com/nocobase/nocobase/pull/11714))
+
+- **[Data source: Main]** New UUID foreign keys created for relationships now stay empty when an optional relation is omitted. ([#11796](https://github.com/nocobase/nocobase/pull/11796))
+
+- **[Action: Import records]** Excel imports now use the permitted workbook columns and collection defaults. The `rowDefaultValues` importer option has been removed. ([#11731](https://github.com/nocobase/nocobase/pull/11731))
+
+- **[Authentication]** Fixed an issue where users could be sent back to sign-in immediately after signing in with WeCom. ([#11617](https://github.com/nocobase/nocobase/pull/11617))
+
+- **[Collection: Tree]** Fixed an issue where moving a menu or another tree node could cause unrelated entries to disappear from the tree. ([#11732](https://github.com/nocobase/nocobase/pull/11732))
+
+- **[Data visualization]** Match chart date-only filters to the selected calendar day. ([#11430](https://github.com/nocobase/nocobase/pull/11430))
+
+- **[AI employees]** Plugin translations are aligned with the central catalog, preserving updated wording and labels used by the interface. ([#11797](https://github.com/nocobase/nocobase/pull/11797))
+
+- **[Backup manager]** PostgreSQL restores now report an incompatible pg_dump before extracting the archive or changing data. ([#11727](https://github.com/nocobase/nocobase/pull/11727))
+
+- **[AI: Knowledge base]** Plugin translations are aligned with the central catalog, preserving updated wording and labels used by the interface.
+
+- **[Action: Import records Pro]** Pro Excel imports no longer accept the `rowDefaultValues` option in synchronous mode, including when auto mode selects synchronous processing.
+
+- **[Workflow: Subflow]** Plugin translations are aligned with the central catalog, preserving updated wording and labels used by the interface.
+
+- **[Migration manager]** Plugin translations are aligned with the central catalog, preserving updated wording and labels used by the interface.
+
+- **[File storage: S3(Pro)]** Plugin translations are aligned with the central catalog, preserving updated wording and labels used by the interface.
+
+- **[Template print]**
+  - Printing selected records or all records matching a V2 table’s filter now follows the table’s current sort order.
+
+  - Plugin translations are aligned with the central catalog, preserving updated wording and labels used by the interface.
+
+- **[Auth: OIDC]** Plugin translations are aligned with the central catalog, preserving updated wording and labels used by the interface.
+
+- **[Record history]** Plugin translations are aligned with the central catalog, preserving updated wording and labels used by the interface.
+
+- **[Data source: External Oracle]** Plugin translations are aligned with the central catalog, preserving updated wording and labels used by the interface.
+
+- **[Workflow: Approval]**
+  - Association fields now open their quick-create popup above the approval form when processing a task from Related approvals.
+
+  - Plugin translations are aligned with the central catalog, preserving updated wording and labels used by the interface.
+
+  - Fixed an issue where existing attachments could fail to display when opening an approval form in the v2 interface.
+
+- **[Audit logs]** Plugin translations are aligned with the central catalog, preserving updated wording and labels used by the interface.
+
+- **[Email manager]** Plugin translations are aligned with the central catalog, preserving updated wording and labels used by the interface.
+
+## [v2.2.53](https://github.com/nocobase/nocobase/compare/v2.2.52...v2.2.53) - 2026-11-25
+
+### 🐛 Bug Fixes
+
+- **[server]** Fixed a stop notification from another replica closing the database connection during a sub-app migration. ([#11699](https://github.com/nocobase/nocobase/pull/11699))
+
+- **[Authentication]** Sign-in audit records now omit the session token and retain user information. ([#11705](https://github.com/nocobase/nocobase/pull/11705))
+
+- **[Variables and secrets]** Audit logs now omit the values of variables and secrets when they are created or updated, including in batches. ([#11708](https://github.com/nocobase/nocobase/pull/11708))
+
+- **[UI layout]** Fixed mobile pages appearing blank when UI configuration was enabled. ([#11709](https://github.com/nocobase/nocobase/pull/11709))
+
 ## [v2.2.52](https://github.com/nocobase/nocobase/compare/v2.2.51...v2.2.52) - 2026-11-24
 
 ### 🐛 Bug Fixes
