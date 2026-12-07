@@ -14,30 +14,52 @@ import type { ToolsOptions } from '@nocobase/ai';
 import { z } from 'zod';
 import { NS, RESOURCE, TOOLS, SKILLS, OPERATIONS, DECISIONS, array, list, object } from '../shared/constants';
 import type { Dict } from '../shared/constants';
-import { fault, grantInput, identifier, rowInput, uiInput, uid, workflowInput } from './contracts';
+import { fault, fieldPath, grantInput, identifier, rowInput, uiInput, uid, workflowInput } from './contracts';
 import { installRequestChecks, principal } from './native';
 import { BuilderPlans } from './plans';
+import { listTabBlocks } from './surfaces';
 import { installColumnContinuation } from './column-continuation';
 import { installWorkflow } from './workflows';
 
 const descriptions = [
-  'Inspect the selected block or the most recent tab in this conversation, including on follow-up turns. Returns model UIDs, titles, fields, columns and the tab’s tableOrder in layout order.',
-  'Add a column to an existing Table by passing just {"field":"status","target":"<inspected Table UID>"} with the actual field name and UID. For other UI changes pass operations. Then submit the returned planId.',
+  'Inspect the picked block (Pick block / flow-model) or selected page/tab in this conversation, persisted across follow-up turns. On an empty page/tab (or when includeCollections=true), also lists accessible business collections across data sources; pass collection (and optional dataSource) to inspect full field metadata before composing new blocks.',
+  'Plan live UI updates on the picked block or selected page/tab: pass {"field":"status"} or {"fields":["id","status",...]} (with optional "target") to add fields; or pass {"operations":[...]} for compose (create new table, filterForm, createForm, editForm, details, list, gridCard, kanban, calendar, markdown, or iframe blocks on a selected page/tab, with optional multi-column rows layout), addField, removeField, moveField, configure, addAction, removeNode, layout, or bindWorkflow. Always call app_builder_submit with the returned planId to apply immediately on the UI.',
   'Preview an update to existing records by primary key, field conditions, or attached Table filter. Returns frozen target count and a planId.',
   'Preview a disabled native workflow draft or a separate enable operation. Use sourceId for a revision. Ordered nodes use after and branch references. Then submit the plan.',
-  'Submit a prepared plan. A pending plan requires the person in this chat to approve its card. Only done means applied. Report partial results.',
+  'Submit a prepared plan to apply it. UI plans under auto policy apply immediately and refresh the live block or page/tab on screen; pending plans show an approval card. Only done means applied.',
   'Read the current state and verified results of this plan in its original conversation.',
 ];
 const idInput = z.strictObject({ planId: z.string().regex(/^[a-f0-9]{48}$/) });
+const tabQueryInput = z.strictObject({ tabUid: uid });
+const inspectToolInput = z.strictObject({
+  dataSource: identifier
+    .optional()
+    .describe('Optional data source key (default "main") when inspecting a collection schema.'),
+  collection: identifier
+    .optional()
+    .describe('Optional collection name to inspect its ACL-allowed fields before creating blocks on a page/tab.'),
+  includeCollections: z
+    .boolean()
+    .optional()
+    .describe('Set true to list accessible business collections across enabled data sources.'),
+});
 const uiToolInput = z
   .strictObject({
-    field: identifier.optional().describe('Existing collection field name to display as a Table column.'),
-    target: uid.optional().describe('UID of the chosen Table when adding a column from a tab.'),
-    operations: uiInput.shape.operations.optional().describe('Batch of UI changes. Omit when using field.'),
+    field: fieldPath.optional().describe('Single collection field name to add to the picked block or target.'),
+    fields: z
+      .array(fieldPath)
+      .min(1)
+      .max(80)
+      .optional()
+      .describe('Multiple collection field names to add in order to the picked block or target.'),
+    target: uid.optional().describe('UID of the target block when editing within a tab.'),
+    operations: uiInput.shape.operations
+      .optional()
+      .describe('Batch of UI changes; may be passed alone or alongside field / fields.'),
   })
-  .refine((input) => (input.field ? !input.operations : !!input.operations && !input.target));
+  .refine((input) => Boolean(input.field || input.fields?.length || input.operations?.length));
 const schemas = [
-  z.strictObject({}),
+  inspectToolInput,
   uiToolInput,
   rowInput,
   z.strictObject({ workflow: workflowInput }),
@@ -88,6 +110,7 @@ export default class AppBuilderAdvance extends Plugin {
       view: (ctx) => plans.act(ctx, idInput.parse(ctx.action.params.values).planId, 'view'),
       confirm: (ctx) => plans.act(ctx, idInput.parse(ctx.action.params.values).planId, 'confirm'),
       reject: (ctx) => plans.act(ctx, idInput.parse(ctx.action.params.values).planId, 'reject'),
+      blocks: (ctx) => listTabBlocks(this.app, principal(ctx), tabQueryInput.parse(ctx.action.params.values).tabUid),
       settings: async () => ({
         operations: OPERATIONS,
         roles: (await this.db.getRepository('roles').find({ fields: ['name', 'title'] })).map((r) => r.toJSON()),
@@ -141,7 +164,7 @@ export default class AppBuilderAdvance extends Plugin {
         ]),
       ),
     });
-    this.app.acl.allow(RESOURCE, ['view', 'confirm', 'reject'], 'loggedIn');
+    this.app.acl.allow(RESOURCE, ['view', 'confirm', 'reject', 'blocks'], 'loggedIn');
     this.app.acl.registerSnippet({ name: 'pm.' + this.name, actions: adminActions.map((a) => RESOURCE + ':' + a) });
     const manager = this.app.aiManager?.toolsManager;
     manager?.registerTools(
@@ -155,10 +178,29 @@ export default class AppBuilderAdvance extends Plugin {
           invoke: async (ctx, args: Dict) => {
             try {
               const parsed = object(schemas[index].parse(args));
-              const input: Dict =
-                index === 1 && parsed.field
-                  ? { operations: [{ kind: 'addField', field: parsed.field, target: parsed.target }] }
-                  : parsed;
+              let input: Dict = parsed;
+              if (index === 1) {
+                const defaultTarget = typeof parsed.target === 'string' ? { target: parsed.target } : {};
+                const combinedOps: Dict[] = [];
+                if (typeof parsed.field === 'string') {
+                  combinedOps.push({ kind: 'addField', field: parsed.field, ...defaultTarget });
+                }
+                if (Array.isArray(parsed.fields) && parsed.fields.length > 0) {
+                  combinedOps.push({ kind: 'addField', fields: parsed.fields, ...defaultTarget });
+                }
+                if (Array.isArray(parsed.operations)) {
+                  for (const op of list(parsed.operations)) {
+                    combinedOps.push(
+                      defaultTarget.target &&
+                        !op.target &&
+                        ['addField', 'removeField', 'moveField', 'configure', 'addAction'].includes(String(op.kind))
+                        ? { ...op, ...defaultTarget }
+                        : op,
+                    );
+                  }
+                }
+                input = { operations: combinedOps };
+              }
               const result = await plans.tool(ctx, index, index === 3 ? object(input.workflow) : input);
               return { status: 'success', content: JSON.stringify(result) };
             } catch (e) {

@@ -83,7 +83,13 @@ export function collectionInfo(app: Application, dataSource: string, name: strin
   const key = typeof pk === 'string' ? pk : Array.isArray(pk) && pk.length === 1 ? pk[0] : undefined;
   if (key && !fields.some((f) => f.name === key) && collection.model?.rawAttributes?.[key]?.primaryKey)
     visible.push({ name: key, primaryKey: true });
-  return { ds, fields: visible, key, readonly: options.writable === false || options.readOnly === true };
+  return {
+    ds,
+    title: String(options.title ?? name),
+    fields: visible,
+    key,
+    readonly: options.writable === false || options.readOnly === true,
+  };
 }
 export async function allowedFields(
   app: Application,
@@ -131,7 +137,90 @@ export async function allowedFields(
         return false;
       }
     })
-    .map((f) => ({ name: String(f.name), title: object(f.uiSchema).title ?? f.title ?? f.name, type: f.type }));
+    .map((f) => {
+      const ui = object(f.uiSchema);
+      const rawEnum = Array.isArray(ui.enum) ? list(ui.enum) : [];
+      const enumOptions = rawEnum
+        .filter((opt) => opt.value !== undefined)
+        .slice(0, 30)
+        .map((opt) => ({ value: opt.value, label: String(opt.label ?? opt.value) }));
+      return {
+        name: String(f.name),
+        title: ui.title ?? f.title ?? f.name,
+        type: f.type,
+        ...(typeof f.interface === 'string' && f.interface ? { interface: f.interface } : {}),
+        ...(typeof f.target === 'string' && f.target ? { target: f.target } : {}),
+        ...(enumOptions.length ? { enum: enumOptions } : {}),
+      };
+    });
+}
+
+export async function accessibleCollections(app: Application, ctx: Context) {
+  const manager = app.dataSourceManager as unknown as {
+    dataSources?: Map<string, { options?: Dict; collectionManager?: { getCollections?: () => unknown[] } }>;
+    get: (key: string) => { options?: Dict; collectionManager?: { getCollections?: () => unknown[] } } | undefined;
+  };
+  const keys = new Set<string>(['main', ...(manager.dataSources instanceof Map ? manager.dataSources.keys() : [])]);
+  const items: {
+    dataSource: string;
+    collection: string;
+    title: string;
+    fieldCount: number;
+    fields?: { name: string; title: unknown; type: unknown; interface?: string }[];
+  }[] = [];
+  for (const dsKey of keys) {
+    if (!identifier.safeParse(dsKey).success) continue;
+    const ds = manager.get(dsKey);
+    if (!ds || object(ds.options).enabled === false) continue;
+    const rawCols = ds.collectionManager?.getCollections?.() ?? [];
+    for (const col of Array.isArray(rawCols) ? rawCols : []) {
+      const colObj = object(col);
+      const name = String(colObj.name ?? '');
+      const opts = object(colObj.options);
+      if (!identifier.safeParse(name).success || opts.hidden === true) continue;
+      if (dsKey === 'main' && opts.loadedFromCollectionManager !== true) continue;
+      try {
+        const fields = await allowedFields(app, ctx, dsKey, name, 'list');
+        if (fields.length > 0) {
+          items.push({
+            dataSource: dsKey,
+            collection: name,
+            title: String(opts.title ?? name),
+            fieldCount: fields.length,
+            ...(items.length < 30
+              ? {
+                  fields: fields.slice(0, 25).map((f) => ({
+                    name: f.name,
+                    title: f.title,
+                    type: f.type,
+                    ...(f.interface ? { interface: f.interface } : {}),
+                  })),
+                }
+              : {}),
+          });
+        }
+      } catch {
+        continue;
+      }
+      if (items.length >= 200) return items;
+    }
+  }
+  return items.sort((a, b) =>
+    a.dataSource === b.dataSource ? a.collection.localeCompare(b.collection) : a.dataSource.localeCompare(b.dataSource),
+  );
+}
+
+export async function inspectCollection(app: Application, ctx: Context, dataSource: string, name: string) {
+  const info = collectionInfo(app, dataSource, name);
+  const fields = await allowedFields(app, ctx, dataSource, name, 'list');
+  return {
+    dataSource,
+    collection: name,
+    title: info.title,
+    ...(info.key ? { primaryKey: info.key } : {}),
+    readonly: info.readonly,
+    fields,
+  };
 }
 export async function requireFields(
   app: Application,

@@ -12,10 +12,10 @@ import { Plugin } from '@nocobase/client';
 import type AIPlugin from '@nocobase/plugin-ai/client';
 import type Workflow from '@nocobase/plugin-workflow/client';
 import { NS, RECORD_NODE, TAB_CONTEXT, TOOLS } from '../shared/constants';
-import { planCard, RecordActionInstruction, Settings, tabContext } from '../client-v2/builder';
+import { createTabContext, planCard, RecordActionInstruction, Settings } from '../client-v2/builder';
 export default class extends Plugin {
   async load() {
-    this.app.pm.get<AIPlugin>('ai')?.aiManager?.registerWorkContext(TAB_CONTEXT, tabContext);
+    this.app.pm.get<AIPlugin>('ai')?.aiManager?.registerWorkContext(TAB_CONTEXT, createTabContext(this.app.apiClient));
     this.ai.toolsManager.registerTools(TOOLS[4], { ui: { card: planCard(this.app.apiClient, this.flowEngine) } });
     this.app.pm.get<Workflow>('workflow')?.registerInstruction(RECORD_NODE, RecordActionInstruction);
     this.app.pluginSettingsManager.add(NS, {

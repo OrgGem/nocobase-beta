@@ -7,12 +7,13 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { LayoutOutlined } from '@ant-design/icons';
 import { Alert, Button, Card, Form, Input, Select, Space, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
 import type { APIClient, ToolsUIProperties } from '@nocobase/client-v2';
-import type { AIManager } from '@nocobase/plugin-ai/client-v2';
-import type { FlowEngine } from '@nocobase/flow-engine';
+import { getGlobalChatBoxRuntime, type AIManager, type ChatBoxRuntime } from '@nocobase/plugin-ai/client-v2';
+import type { FlowEngine, FlowModel } from '@nocobase/flow-engine';
 import { Instruction, useNodeContext } from '@nocobase/plugin-workflow/client-v2';
 import { accessibleTabs } from '../shared/tabs';
 import { NS, TAB_CONTEXT, RECORD_NODE, RESOURCE, OPERATIONS, DECISIONS, list, object } from '../shared/constants';
@@ -54,6 +55,7 @@ function message(error: unknown, fallback: string) {
 type ContextOptions = Parameters<AIManager['registerWorkContext']>[1];
 type PickerProps = Parameters<NonNullable<NonNullable<ContextOptions['menu']>['onClick']>>[0];
 type Route = {
+  id?: string | number;
   title?: string;
   schemaUid?: string;
   type?: string;
@@ -61,63 +63,411 @@ type Route = {
   enableTabs?: boolean;
   hidden?: boolean;
 };
-export function tabOptions(routes: Route[]) {
+export type TabOption = { value: string; pageUid: string; label: string };
+export type BlockSummary = {
+  uid: string;
+  type: string;
+  title: string;
+  collection?: string;
+  dataSource?: string;
+};
+
+const ALL_TAB_SCOPE = '__tab__';
+const BLOCK_TYPE_NAMES: Record<string, string> = {
+  TableBlockModel: 'Table',
+  CreateFormModel: 'Create Form',
+  EditFormModel: 'Edit Form',
+  FormBlockModel: 'Form',
+  DetailsBlockModel: 'Details',
+  FilterFormBlockModel: 'Filter Form',
+  ListBlockModel: 'List',
+  GridCardBlockModel: 'Grid Card',
+  KanbanBlockModel: 'Kanban',
+  CalendarBlockModel: 'Calendar',
+  ChartBlockModel: 'Chart',
+  MarkdownBlockModel: 'Markdown',
+  IframeBlockModel: 'Iframe',
+  JSBlockModel: 'JS Block',
+  AIChatBoxBlockModel: 'AI Chat Box',
+};
+
+export function formatBlockType(modelUse: string): string {
+  if (BLOCK_TYPE_NAMES[modelUse]) return BLOCK_TYPE_NAMES[modelUse];
+  return modelUse.replace(/BlockModel$|Model$/, '') || 'Block';
+}
+
+export function formatBlockOptionLabel(block: BlockSummary, index: number): string {
+  const kind = formatBlockType(block.type);
+  const name = block.title.trim() || block.collection || `#${index + 1}`;
+  const suffix = block.title.trim() && block.collection ? ` (${block.collection})` : '';
+  return `[${kind}] ${name}${suffix}`;
+}
+
+export function tabOptions(routes: Route[]): TabOption[] {
   return accessibleTabs(routes)
     .filter((t) => t.visible)
     .map((t) => ({ value: t.tab, pageUid: t.page, label: t.label }));
 }
-function TabPicker({
+
+export function detectActiveTab(options: TabOption[], routes: Route[], pathname?: string): string | undefined {
+  const path = pathname ?? (typeof window !== 'undefined' ? window.location.pathname : '');
+  if (!path) return undefined;
+  const segments = new Set(path.split('/').filter(Boolean));
+  const direct = options.find((o) => segments.has(o.value) || segments.has(o.pageUid));
+  if (direct) return direct.value;
+
+  const routeIdToSchema = new Map<string, string>();
+  const walk = (items: Route[]) => {
+    for (const r of items) {
+      if (r.id != null && r.schemaUid) routeIdToSchema.set(String(r.id), r.schemaUid);
+      if (Array.isArray(r.children)) walk(r.children);
+    }
+  };
+  walk(routes);
+  for (const seg of segments) {
+    const schemaUid = routeIdToSchema.get(seg);
+    if (schemaUid) {
+      const matched = options.find((o) => o.value === schemaUid || o.pageUid === schemaUid);
+      if (matched) return matched.value;
+    }
+  }
+  return undefined;
+}
+
+function resolveChatRuntime(ctx: PickerProps['ctx']): ChatBoxRuntime | undefined {
+  const model = (ctx as unknown as { model?: { use?: string; parent?: { chatBoxRuntime?: ChatBoxRuntime } } })?.model;
+  if (model) {
+    if (model.use === 'AIChatBoxCoreModel' && model.parent?.chatBoxRuntime) {
+      return model.parent.chatBoxRuntime;
+    }
+  }
+  try {
+    return getGlobalChatBoxRuntime();
+  } catch {
+    return undefined;
+  }
+}
+
+function clearPreviousSurfaceItems(
+  ctx: PickerProps['ctx'],
+  contextItems: PickerProps['contextItems'],
+  onRemove: PickerProps['onRemove'],
+) {
+  for (const item of contextItems ?? []) {
+    if ([TAB_CONTEXT, 'flow-model'].includes(item.type)) onRemove(item.uid);
+  }
+  const runtime = resolveChatRuntime(ctx);
+  if (!runtime?.chatMessageModel) return;
+  const sessionKey = runtime.chatConversationModel?.currentConversation || '__default__';
+  if (typeof runtime.chatMessageModel.setSessionContextItems === 'function') {
+    runtime.chatMessageModel.setSessionContextItems(sessionKey, (prev) =>
+      Array.isArray(prev) ? prev.filter((item) => item.type !== TAB_CONTEXT && item.type !== 'flow-model') : prev,
+    );
+  }
+}
+
+export function SurfacePicker({
+  api,
+  ctx,
   options,
+  initialTab,
   contextItems,
   onRemove,
   onAdd,
   close,
-}: { options: ReturnType<typeof tabOptions>; close: () => void } & Omit<PickerProps, 'ctx'>) {
+}: {
+  api?: API;
+  options: TabOption[];
+  initialTab?: string;
+  close: () => void;
+} & PickerProps) {
   const t = useT();
-  const [value, select] = useState<string>();
-  function attach() {
-    const tab = options.find((o) => o.value === value);
-    if (!tab) return;
-    for (const item of contextItems ?? []) if ([TAB_CONTEXT, 'flow-model'].includes(item.type)) onRemove(item.uid);
-    onAdd({ uid: value, title: tab.label, content: { pageUid: tab.pageUid, tabUid: value } });
+  const baseId = useId();
+  const pageSelectId = `${baseId}-page`;
+  const blockSelectId = `${baseId}-block`;
+  const [tabUid, setTabUid] = useState<string | undefined>(() => initialTab ?? options[0]?.value);
+  const [scopeUid, setScopeUid] = useState<string>(ALL_TAB_SCOPE);
+  const [blocks, setBlocks] = useState<BlockSummary[]>([]);
+  const [loadingBlocks, setLoadingBlocks] = useState(false);
+  const [loadError, setLoadError] = useState('');
+
+  useEffect(() => {
+    if (!tabUid || !api) {
+      setBlocks([]);
+      setScopeUid(ALL_TAB_SCOPE);
+      return;
+    }
+    let active = true;
+    setLoadingBlocks(true);
+    setLoadError('');
+    setScopeUid(ALL_TAB_SCOPE);
+
+    const loadBlocks = async () => {
+      try {
+        const res = await request(api, 'blocks', { tabUid });
+        if (!active) return;
+        const rows = list(res.blocks).map((b) => ({
+          uid: String(b.uid ?? ''),
+          type: String(b.type ?? ''),
+          title: typeof b.title === 'string' ? b.title : '',
+          ...(typeof b.collection === 'string' && b.collection ? { collection: b.collection } : {}),
+          ...(typeof b.dataSource === 'string' && b.dataSource ? { dataSource: b.dataSource } : {}),
+        }));
+        setBlocks(rows.filter((b) => b.uid.length > 0));
+      } catch (e) {
+        if (!active) return;
+        setBlocks([]);
+        setLoadError(message(e, t('Builder action failed')));
+      } finally {
+        if (active) setLoadingBlocks(false);
+      }
+    };
+    loadBlocks();
+    return () => {
+      active = false;
+    };
+  }, [api, tabUid, t]);
+
+  const activeTabOption = useMemo(
+    () => (initialTab ? options.find((o) => o.value === initialTab) : undefined),
+    [initialTab, options],
+  );
+
+  const blockOptions = useMemo(
+    () => [
+      { value: ALL_TAB_SCOPE, label: t('Entire page / tab (all blocks)') },
+      ...blocks.map((block, index) => ({
+        value: block.uid,
+        label: formatBlockOptionLabel(block, index),
+      })),
+    ],
+    [blocks, t],
+  );
+
+  function attachWholeTab(tab: TabOption) {
+    clearPreviousSurfaceItems(ctx, contextItems, onRemove);
+    const tabPrompt =
+      'Page/tab surface attached. Execute the full tool sequence in this turn without stopping after a status announcement: call app_builder_inspect_surface first, then immediately call app_builder_plan_ui (with compose to create new blocks or target to edit existing blocks), then immediately call app_builder_submit.';
+    onAdd({
+      uid: tab.value,
+      title: tab.label,
+      content: { pageUid: tab.pageUid, tabUid: tab.value, surfaceKind: 'tab', prompt: tabPrompt },
+    });
     close();
   }
+
+  function attach() {
+    const tab = options.find((o) => o.value === tabUid);
+    if (!tab) return;
+    const pickedBlock = scopeUid !== ALL_TAB_SCOPE ? blocks.find((b) => b.uid === scopeUid) : undefined;
+    if (!pickedBlock) {
+      attachWholeTab(tab);
+      return;
+    }
+    clearPreviousSurfaceItems(ctx, contextItems, onRemove);
+    const prompt =
+      'Use app_builder_inspect_surface first, then app_builder_plan_ui and app_builder_submit to inspect and update this UI surface directly.';
+    const idx = blocks.indexOf(pickedBlock);
+    const blockLabel = formatBlockOptionLabel(pickedBlock, idx >= 0 ? idx : 0);
+    onAdd({
+      uid: pickedBlock.uid,
+      title: `${tab.label} · ${blockLabel}`,
+      content: {
+        pageUid: tab.pageUid,
+        tabUid: tab.value,
+        blockUid: pickedBlock.uid,
+        blockType: pickedBlock.type,
+        ...(pickedBlock.collection ? { collection: pickedBlock.collection } : {}),
+        ...(pickedBlock.dataSource ? { dataSource: pickedBlock.dataSource } : {}),
+        prompt,
+      },
+    });
+    close();
+  }
+
   return (
-    <Space direction="vertical" style={{ width: '100%' }}>
-      <Select
-        style={{ width: '100%' }}
-        showSearch
-        optionFilterProp="label"
-        aria-label={t('Choose a tab')}
-        value={value}
-        options={options}
-        onChange={select}
-      />
-      <Button type="primary" disabled={!value} onClick={attach}>
-        {t('Attach tab')}
-      </Button>
-    </Space>
+    <Form layout="vertical" onFinish={attach}>
+      {loadError && <Alert type="error" role="alert" showIcon message={loadError} style={{ marginBottom: 12 }} />}
+      {activeTabOption && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={`${t('Current page / tab')}: ${activeTabOption.label}`}
+          action={
+            <Button size="small" type="primary" htmlType="button" onClick={() => attachWholeTab(activeTabOption)}>
+              {t('Attach current page')}
+            </Button>
+          }
+        />
+      )}
+      <Form.Item label={t('Page / tab')} htmlFor={pageSelectId}>
+        <Select
+          id={pageSelectId}
+          style={{ width: '100%' }}
+          showSearch
+          optionFilterProp="label"
+          value={tabUid}
+          options={options}
+          onChange={(next) => setTabUid(next)}
+        />
+      </Form.Item>
+      {api && (
+        <Form.Item
+          label={t('Block in page')}
+          htmlFor={blockSelectId}
+          extra={t('Select a specific block to edit it, or select the entire page/tab to add and arrange blocks.')}
+        >
+          <Select
+            id={blockSelectId}
+            style={{ width: '100%' }}
+            showSearch
+            loading={loadingBlocks}
+            disabled={!tabUid || loadingBlocks}
+            optionFilterProp="label"
+            value={scopeUid}
+            options={blockOptions}
+            onChange={(next) => setScopeUid(next)}
+          />
+        </Form.Item>
+      )}
+      {api && !loadingBlocks && tabUid && blocks.length === 0 && (
+        <Alert
+          type="success"
+          role="status"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={t('No blocks in this page yet. Attach the page/tab to add new blocks.')}
+        />
+      )}
+      <Space>
+        <Button type="primary" htmlType="submit" disabled={!tabUid}>
+          {scopeUid !== ALL_TAB_SCOPE ? t('Attach block') : t('Attach tab')}
+        </Button>
+        <Button htmlType="button" onClick={close}>
+          {t('Cancel')}
+        </Button>
+      </Space>
+    </Form>
   );
 }
-export const tabContext: ContextOptions = {
-  name: TAB_CONTEXT,
-  menu: {
-    Component: function Label() {
-      const t = useT();
-      return <span>{t('Choose a tab')}</span>;
+
+export function createTabContext(api?: API): ContextOptions {
+  return {
+    name: TAB_CONTEXT,
+    menu: {
+      icon: <LayoutOutlined />,
+      Component: function Label() {
+        const t = useT();
+        return <span>{t('Choose page / tab')}</span>;
+      },
+      onClick: (props) => {
+        const routes = (props.ctx.routeRepository?.listAccessible?.() ?? []) as Route[];
+        const options = tabOptions(routes);
+        const initialTab = detectActiveTab(options, routes);
+        props.ctx.viewer.dialog({
+          title: props.ctx.t('Choose page / tab', { ns: NS }),
+          content: (view) => (
+            <SurfacePicker {...props} api={api} options={options} initialTab={initialTab} close={() => view.close()} />
+          ),
+        });
+      },
     },
-    onClick: ({ ctx, ...props }) => {
-      const options = tabOptions(ctx.routeRepository.listAccessible());
-      ctx.viewer.dialog({
-        title: ctx.t('Choose a tab', { ns: NS }),
-        content: (view) => <TabPicker {...props} options={options} close={() => view.close()} />,
-      });
+    tag: {
+      Component: ({ item }) => (
+        <Space size={4}>
+          <LayoutOutlined />
+          <span>{item.title}</span>
+        </Space>
+      ),
     },
-  },
-  tag: { Component: ({ item }) => <span>{item.title}</span> },
+    getContent: async (_app, item) => item.content ?? { uid: item.uid, title: item.title },
+  };
+}
+
+export const tabContext: ContextOptions = createTabContext();
+
+type GridHostEngine = FlowEngine & {
+  findModelByParentId?: (parentId?: string, subKey?: string) => FlowModel | null;
+  removeModelWithSubModels?: (uid: string) => void;
+  removeModel?: (uid: string) => void;
 };
-export async function refreshModel(engine: FlowEngine, uid: string) {
-  const model = engine.getModel(uid, true);
+
+async function syncGridInPlace(liveGrid: FlowModel, persistedGridUid: string, tabModel?: FlowModel) {
+  const fe = liveGrid.flowEngine as GridHostEngine | undefined;
+  const repo = fe?.modelRepository;
+  if (!fe || !repo) {
+    if (typeof liveGrid.refresh === 'function') await liveGrid.refresh();
+    if (typeof tabModel?.refresh === 'function') await tabModel.refresh();
+    return;
+  }
+  const raw = object(await repo.findOne({ uid: persistedGridUid }));
+  if (!raw.uid) {
+    if (typeof liveGrid.refresh === 'function') await liveGrid.refresh();
+    if (typeof tabModel?.refresh === 'function') await tabModel.refresh();
+    return;
+  }
+  const existingItems = Array.isArray(liveGrid.subModels?.items) ? [...liveGrid.subModels.items] : [];
+  for (const oldItem of existingItems) {
+    if (oldItem?.uid) {
+      if (typeof fe.removeModelWithSubModels === 'function') fe.removeModelWithSubModels(oldItem.uid);
+      else if (typeof fe.removeModel === 'function') fe.removeModel(oldItem.uid);
+    }
+  }
+  if (Array.isArray(liveGrid.subModels?.items)) {
+    liveGrid.subModels.items.splice(0, liveGrid.subModels.items.length);
+  }
+  for (const itemSpec of list(object(raw.subModels).items)) {
+    const child = await fe.createModelAsync({
+      ...itemSpec,
+      parentId: liveGrid.uid,
+      subKey: 'items',
+      subType: 'array',
+    } as never);
+    liveGrid.addSubModel('items', child);
+  }
+  if (typeof liveGrid.setProps === 'function') {
+    liveGrid.setProps({ ...object(raw.props) });
+  }
+  if (typeof liveGrid.setStepParams === 'function') {
+    for (const [flowKey, group] of Object.entries(object(raw.stepParams))) {
+      for (const [stepKey, stepVal] of Object.entries(object(group))) {
+        liveGrid.setStepParams(flowKey, stepKey, stepVal);
+      }
+    }
+  }
+  if (typeof liveGrid.invalidateFlowCache === 'function') {
+    liveGrid.invalidateFlowCache('beforeRender', true);
+  }
+  if (typeof liveGrid.refresh === 'function') await liveGrid.refresh();
+  if (typeof tabModel?.refresh === 'function') await tabModel.refresh();
+}
+
+export async function refreshModel(engine: FlowEngine, uid: string, fallbackUid?: string) {
+  const hostEngine = engine as GridHostEngine;
+  const directModel = engine.getModel(uid, true);
+  const tabModel = fallbackUid ? engine.getModel(fallbackUid, true) : undefined;
+  if (fallbackUid || directModel?.use === 'BlockGridModel' || directModel?.subKey === 'grid') {
+    const tabEngine = tabModel?.flowEngine as GridHostEngine | undefined;
+    const liveGrid =
+      directModel ??
+      (tabModel?.subModels?.grid as FlowModel | undefined) ??
+      (fallbackUid
+        ? tabEngine?.findModelByParentId?.(fallbackUid, 'grid') ??
+          hostEngine.findModelByParentId?.(fallbackUid, 'grid') ??
+          undefined
+        : undefined);
+    if (liveGrid && (liveGrid.use === 'BlockGridModel' || liveGrid.subKey === 'grid' || liveGrid !== tabModel)) {
+      await syncGridInPlace(liveGrid, uid, tabModel);
+      return;
+    }
+  }
+  let targetUid = uid;
+  let model = directModel;
+  if (!model && fallbackUid && fallbackUid !== uid) {
+    targetUid = fallbackUid;
+    model = tabModel;
+  }
   if (!model) return;
   const parent = model.parent;
   if (!parent) {
@@ -126,40 +476,54 @@ export async function refreshModel(engine: FlowEngine, uid: string) {
   }
   const key = model.subKey;
   const children = parent.subModels[key];
-  const index = Array.isArray(children) ? children.findIndex((c) => c.uid === uid) : -1;
-  const fresh = await model.flowEngine.loadModel({ uid, refresh: true });
+  const index = Array.isArray(children) ? children.findIndex((c) => c.uid === targetUid) : -1;
+  const fresh = await model.flowEngine.loadModel({ uid: targetUid, refresh: true });
   if (!fresh) throw new Error('Refresh surface failed');
   const slot = parent.subModels[key];
   if (index >= 0) {
-    if (!Array.isArray(slot) || !slot.some((c) => c.uid === uid)) parent.addSubModel(key, fresh);
+    if (!Array.isArray(slot) || !slot.some((c) => c.uid === targetUid)) parent.addSubModel(key, fresh);
     const siblings = parent.subModels[key];
     if (Array.isArray(siblings)) {
-      const at = siblings.findIndex((c) => c.uid === uid);
+      const at = siblings.findIndex((c) => c.uid === targetUid);
       if (at >= 0 && at !== index) siblings.splice(index, 0, ...siblings.splice(at, 1));
     }
   } else if (slot !== fresh) parent.setSubModel(key, fresh);
+  if (typeof fresh.refresh === 'function') fresh.refresh();
   parent.refresh();
 }
+
+const PLAN_ID_PATTERN = /^[a-f0-9]{48}$/;
+
 export function planCard(api: API, engine: FlowEngine) {
   return function PlanCard({ toolCall, decisions }: ToolsUIProperties) {
     const t = useT();
     const planId = object(toolCall.args).planId;
+    const validPlanId = typeof planId === 'string' && PLAN_ID_PATTERN.test(planId) ? planId : undefined;
     const [plan, setPlan] = useState<Dict>(),
       [error, setError] = useState(''),
       [busy, setBusy] = useState(false);
     const refreshed = useRef('');
     const update = useCallback(
       async (action: string) => {
-        if (typeof planId !== 'string') return;
+        if (!validPlanId) return;
         setBusy(true);
         setError('');
         try {
-          const p = await request(api, action, { planId });
+          const p = await request(api, action, { planId: validPlanId });
           setPlan(p);
           const completed = list(p.results).filter((row) => typeof row.refreshUid === 'string');
-          const stamp = planId + '/' + completed.length;
+          const stamp = validPlanId + '/' + completed.length;
           if (completed.length && refreshed.current !== stamp) {
-            await refreshModel(engine, String(completed[completed.length - 1].refreshUid));
+            const seen = new Set<string>();
+            for (const row of completed) {
+              const targetUid = String(row.refreshUid);
+              const fallbackUid = typeof row.tabUid === 'string' ? row.tabUid : undefined;
+              const pairKey = `${targetUid}:${fallbackUid ?? ''}`;
+              if (!seen.has(pairKey)) {
+                seen.add(pairKey);
+                await refreshModel(engine, targetUid, fallbackUid);
+              }
+            }
             refreshed.current = stamp;
           }
         } catch (e) {
@@ -168,27 +532,31 @@ export function planCard(api: API, engine: FlowEngine) {
           setBusy(false);
         }
       },
-      [planId, t],
+      [validPlanId, t],
     );
     useEffect(() => {
-      if (toolCall.invokeStatus !== 'interrupted') update('view');
-    }, [update, toolCall.invokeStatus]);
+      if (validPlanId && toolCall.invokeStatus !== 'interrupted') update('view');
+    }, [update, validPlanId, toolCall.invokeStatus]);
     if (toolCall.invokeStatus === 'interrupted')
       return (
         <Space>
-          <Button onClick={decisions.approve}>{t('Continue')}</Button>
-          <Button onClick={() => decisions.reject()}>{t('Reject')}</Button>
+          <Button htmlType="button" onClick={decisions.approve}>
+            {t('Continue')}
+          </Button>
+          <Button htmlType="button" onClick={() => decisions.reject()}>
+            {t('Reject')}
+          </Button>
         </Space>
       );
     return (
       <Card size="small" title={t('Atlas change plan')}>
         <Space direction="vertical" style={{ width: '100%' }}>
-          {error && <Alert type="error" message={error} />}
+          {error && <Alert type="error" role="alert" message={error} />}
           {plan && (
             <>
               <Typography.Text strong>{t(String(plan.state))}</Typography.Text>
               <PlanPreview plan={plan} />
-              {plan.error && <Alert type="warning" message={t(String(plan.error))} />}
+              {plan.error && <Alert type="warning" role="alert" message={t(String(plan.error))} />}
               {!!list(plan.results).length && (
                 <details>
                   <summary>
@@ -202,15 +570,15 @@ export function planCard(api: API, engine: FlowEngine) {
           <Space>
             {(plan?.state === 'pending' || plan?.state === 'partial') && (
               <>
-                <Button type="primary" loading={busy} onClick={() => update('confirm')}>
+                <Button type="primary" htmlType="button" loading={busy} onClick={() => update('confirm')}>
                   {t('Apply changes')}
                 </Button>
-                <Button disabled={busy} onClick={() => update('reject')}>
+                <Button htmlType="button" disabled={busy} onClick={() => update('reject')}>
                   {t('Reject')}
                 </Button>
               </>
             )}
-            <Button loading={busy} onClick={() => update('view')}>
+            <Button htmlType="button" loading={busy} onClick={() => update('view')}>
               {t('Refresh result')}
             </Button>
           </Space>
@@ -218,6 +586,21 @@ export function planCard(api: API, engine: FlowEngine) {
       </Card>
     );
   };
+}
+function summarizeUiOp(op: Dict): string {
+  if (op.kind === 'addField') return String(op.field ?? (Array.isArray(op.fields) ? op.fields.join(', ') : ''));
+  if (op.kind === 'removeField')
+    return String(op.field ?? op.fieldUid ?? (Array.isArray(op.fields) ? op.fields.join(', ') : ''));
+  if (op.kind === 'moveField')
+    return `${String(op.sourceField)} -> ${String(op.position ?? 'after')} ${String(op.targetField)}`;
+  if (op.kind === 'compose')
+    return list(op.blocks)
+      .map((b) => `[${String(b.type)}] ${String(b.title)}${b.collection ? ` (${String(b.collection)})` : ''}`)
+      .join(', ');
+  if (op.kind === 'addAction') return `${String(op.actionType)} (${String(op.scope ?? 'collection')})`;
+  if (op.kind === 'removeNode') return String(op.target ?? '');
+  if (op.kind === 'bindWorkflow') return String(op.workflowKey);
+  return JSON.stringify(op.settings ?? op.rows);
 }
 function PlanPreview({ plan }: { plan: Dict }) {
   const t = useT(),
@@ -230,16 +613,7 @@ function PlanPreview({ plan }: { plan: Dict }) {
         <ul>
           {operations.map((op, i) => (
             <li key={i}>
-              {t('operation.' + op.kind)}{' '}
-              {op.kind === 'addField'
-                ? String(op.field)
-                : op.kind === 'compose'
-                  ? list(op.blocks)
-                      .map((b) => String(b.title))
-                      .join(', ')
-                  : op.kind === 'bindWorkflow'
-                    ? String(op.workflowKey)
-                    : JSON.stringify(op.settings ?? op.rows)}
+              {t('operation.' + op.kind)} {summarizeUiOp(op)}
             </li>
           ))}
         </ul>
@@ -294,14 +668,16 @@ export function Settings({ api }: { api: API }) {
   const role = Form.useWatch('role', form),
     operation = Form.useWatch('operation', form);
   useEffect(() => {
+    const fallback = typeof operation === 'string' && operation.startsWith('ui.') ? 'auto' : 'ask';
     form.setFieldValue(
       'mode',
-      list(info.policies).find((p) => p.role === role && p.operation === operation)?.mode ?? 'ask',
+      list(info.policies).find((p) => p.role === role && p.operation === operation)?.mode ?? fallback,
     );
   }, [role, operation, info, form]);
   return (
     <Space direction="vertical" style={{ width: '100%', maxWidth: 760, padding: 16 }}>
-      {error && <Alert type="error" message={error} />} {notice && <Alert type="success" message={notice} />}
+      {error && <Alert type="error" role="alert" message={error} />}{' '}
+      {notice && <Alert type="success" message={notice} />}
       <Card title={t('Role policy')}>
         <Form layout="vertical" form={form} onFinish={(v) => save('savePolicy', v)}>
           <Form.Item label={t('Role')} name="role" rules={[{ required: true }]}>
@@ -312,7 +688,7 @@ export function Settings({ api }: { api: API }) {
           <Form.Item label={t('Operation')} name="operation" rules={[{ required: true }]}>
             <Select options={OPERATIONS.map((value) => ({ value, label: t(value) }))} />
           </Form.Item>
-          <Form.Item label={t('Decision')} name="mode" initialValue="ask">
+          <Form.Item label={t('Decision')} name="mode" initialValue="auto">
             <Select options={DECISIONS.map((value) => ({ value, label: t(value) }))} />
           </Form.Item>
           <Button htmlType="submit" type="primary" loading={busy}>
@@ -366,7 +742,7 @@ export function Settings({ api }: { api: API }) {
           </details>
         ))}
       </Card>
-      <Button onClick={() => save('bindAtlas', {})} loading={busy}>
+      <Button htmlType="button" onClick={() => save('bindAtlas', {})} loading={busy}>
         {t('Connect tools to Atlas')}
       </Button>
     </Space>

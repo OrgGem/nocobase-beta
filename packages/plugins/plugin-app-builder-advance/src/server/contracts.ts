@@ -16,6 +16,10 @@ export const identifier = z
   .string()
   .regex(/^[A-Za-z_][A-Za-z0-9_-]{0,119}$/)
   .refine((s) => !['__proto__', 'prototype', 'constructor'].includes(s));
+export const fieldPath = z
+  .string()
+  .regex(/^[A-Za-z_][A-Za-z0-9_-]{0,119}(?:\.[A-Za-z_][A-Za-z0-9_-]{0,119})?$/)
+  .refine((s) => s.split('.').every((part) => !['__proto__', 'prototype', 'constructor'].includes(part)));
 export const uid = z.string().regex(/^[\w-]{1,128}$/);
 export const literal = z.union([
   z
@@ -31,6 +35,7 @@ export const changes = z
   .record(identifier, literal)
   .refine((v) => Object.keys(v).length > 0 && Object.keys(v).length <= 80);
 const fieldList = z.array(identifier).min(1).max(80);
+const uiFieldList = z.array(fieldPath).min(1).max(80);
 export const condition = z
   .strictObject({
     field: identifier,
@@ -47,32 +52,140 @@ export const rowInput = z.strictObject({
   useTableFilter: z.boolean().default(false),
   values: changes,
 });
-export const block = z.strictObject({
-  key: identifier,
-  type: z.enum(['table', 'filterForm', 'createForm', 'editForm', 'details', 'list', 'gridCard']),
-  ...resource,
-  title: z.string().min(1).max(180),
-  fields: fieldList,
-  filterTarget: z.string().min(1).max(128).optional(),
-});
+export const block = z
+  .strictObject({
+    key: identifier,
+    type: z.enum([
+      'table',
+      'filterForm',
+      'createForm',
+      'editForm',
+      'details',
+      'list',
+      'gridCard',
+      'kanban',
+      'calendar',
+      'markdown',
+      'iframe',
+    ]),
+    dataSource: identifier.default('main'),
+    collection: identifier.optional(),
+    title: z.string().min(1).max(180),
+    fields: uiFieldList.optional(),
+    content: z
+      .string()
+      .max(20000)
+      .refine((s) => !s.includes('{{$'))
+      .optional(),
+    url: z
+      .string()
+      .min(1)
+      .max(2000)
+      .refine((s) => /^(https?:\/\/|\/)/i.test(s) && !s.includes('{{$'))
+      .optional(),
+    height: z.number().int().min(80).max(4000).optional(),
+    groupField: identifier.optional(),
+    titleField: identifier.optional(),
+    startField: identifier.optional(),
+    endField: identifier.optional(),
+    colorField: identifier.optional(),
+    defaultView: z.enum(['month', 'week', 'day', 'agenda']).optional(),
+    actions: z.array(identifier).max(20).optional(),
+    recordActions: z.array(identifier).max(20).optional(),
+    filterTarget: z.string().min(1).max(128).optional(),
+  })
+  .refine((b) => {
+    if (b.type === 'markdown') return true;
+    if (b.type === 'iframe') return Boolean(b.url);
+    return Boolean(b.collection);
+  });
+export const configureSettings = z
+  .strictObject({
+    title: z.string().max(180).optional(),
+    description: z.string().max(500).optional(),
+    displayTitle: z.boolean().optional(),
+    pageSize: z.number().int().min(1).max(500).optional(),
+    showRowNumbers: z.boolean().optional(),
+    height: z.number().int().min(80).max(4000).optional(),
+    heightMode: z.enum(['defaultHeight', 'specifyValue', 'fullHeight']).optional(),
+    density: z.enum(['large', 'middle', 'small']).optional(),
+    enableRowSelection: z.boolean().optional(),
+    quickEdit: z.boolean().optional(),
+    dragSort: z.boolean().optional(),
+    dragSortBy: identifier.optional(),
+    sorting: z
+      .array(z.strictObject({ field: fieldPath, direction: z.enum(['asc', 'desc']) }))
+      .max(10)
+      .optional(),
+    layout: z.enum(['vertical', 'horizontal', 'inline', 'list']).optional(),
+    labelAlign: z.enum(['left', 'right']).optional(),
+    labelWidth: z.union([z.string().max(32), z.number().int().min(20).max(800)]).optional(),
+    labelWrap: z.boolean().optional(),
+    colon: z.boolean().optional(),
+    rowCount: z.number().int().min(1).max(12).optional(),
+    content: z
+      .string()
+      .max(20000)
+      .refine((s) => !s.includes('{{$'))
+      .optional(),
+    label: z.string().max(180).optional(),
+    tooltip: z.string().max(500).optional(),
+    width: z.number().int().min(40).max(2000).optional(),
+    fixed: z.enum(['left', 'right']).optional(),
+    sorter: z.boolean().optional(),
+    editable: z.boolean().optional(),
+    disabled: z.boolean().optional(),
+    showLabel: z.boolean().optional(),
+    clickToOpen: z.boolean().optional(),
+  })
+  .refine((x) => Object.keys(x).length > 0);
 export const uiOperation = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('addField'), target: uid.optional(), field: identifier }),
-  z.strictObject({ kind: z.literal('compose'), blocks: z.array(block).min(1).max(20) }),
+  z
+    .strictObject({
+      kind: z.literal('addField'),
+      target: uid.optional(),
+      field: fieldPath.optional(),
+      fields: uiFieldList.optional(),
+    })
+    .refine((op) => Boolean(op.field) !== Boolean(op.fields)),
+  z
+    .strictObject({
+      kind: z.literal('removeField'),
+      target: uid.optional(),
+      field: fieldPath.optional(),
+      fields: uiFieldList.optional(),
+      fieldUid: uid.optional(),
+    })
+    .refine((op) => Number(Boolean(op.field)) + Number(Boolean(op.fields)) + Number(Boolean(op.fieldUid)) === 1),
+  z.strictObject({
+    kind: z.literal('moveField'),
+    target: uid.optional(),
+    sourceField: fieldPath,
+    targetField: fieldPath,
+    position: z.enum(['before', 'after']).default('after'),
+  }),
+  z.strictObject({
+    kind: z.literal('compose'),
+    blocks: z.array(block).min(1).max(20),
+    rows: z.array(z.array(uid).min(1).max(12)).min(1).max(100).optional(),
+  }),
   z.strictObject({
     kind: z.literal('configure'),
-    target: uid,
-    settings: z
-      .strictObject({
-        title: z.string().min(1).max(180).optional(),
-        pageSize: z.number().int().min(1).max(500).optional(),
-        showRowNumbers: z.boolean().optional(),
-      })
-      .refine((x) => Object.keys(x).length > 0),
+    target: uid.optional(),
+    settings: configureSettings,
   }),
+  z.strictObject({
+    kind: z.literal('addAction'),
+    target: uid.optional(),
+    actionType: identifier,
+    scope: z.enum(['collection', 'record']).default('collection'),
+    title: z.string().min(1).max(180).optional(),
+  }),
+  z.strictObject({ kind: z.literal('removeNode'), target: uid }),
   z.strictObject({ kind: z.literal('layout'), rows: z.array(z.array(uid).min(1).max(12)).min(1).max(100) }),
   z.strictObject({ kind: z.literal('bindWorkflow'), target: uid, workflowKey: uid }),
 ]);
-export const uiInput = z.strictObject({ operations: z.array(uiOperation).min(1).max(30) });
+export const uiInput = z.strictObject({ operations: z.array(uiOperation).min(1).max(80) });
 export const recordNode = z
   .strictObject({
     ...resource,
@@ -176,14 +289,19 @@ export function stable(x: unknown): string {
   return JSON.stringify(x) ?? 'null';
 }
 export const hash = (x: unknown) => createHash('sha256').update(stable(x)).digest('hex');
+export function defaultDecision(operation: Operation): Decision {
+  return operation.startsWith('ui.') ? 'auto' : 'ask';
+}
 export function policy(operations: Operation[], rules: { operation: string; mode: Decision }[]): Decision {
   const modes = operations.map((operation) => {
     const matches = rules.filter((r) => r.operation === operation);
     return matches.some((r) => r.mode === 'block')
       ? 'block'
-      : !matches.length || matches.some((r) => r.mode === 'ask')
-        ? 'ask'
-        : 'auto';
+      : !matches.length
+        ? defaultDecision(operation)
+        : matches.some((r) => r.mode === 'ask')
+          ? 'ask'
+          : 'auto';
   });
   return modes.includes('block') ? 'block' : modes.includes('ask') ? 'ask' : 'auto';
 }

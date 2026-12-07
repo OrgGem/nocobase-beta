@@ -12,11 +12,11 @@ import { Plugin, Application } from '@nocobase/client-v2';
 import type AIPlugin from '@nocobase/plugin-ai/client-v2';
 import type Workflow from '@nocobase/plugin-workflow/client-v2';
 import { NS, RECORD_NODE, TAB_CONTEXT, TOOLS } from '../shared/constants';
-import { planCard, RecordActionInstruction, Settings, tabContext } from './builder';
+import { createTabContext, planCard, RecordActionInstruction, Settings } from './builder';
 export default class extends Plugin<{ name?: string }, Application> {
   async load() {
     const aclSnippet = 'pm.' + this.options.name;
-    this.app.pm.get<AIPlugin>('ai')?.aiManager?.registerWorkContext(TAB_CONTEXT, tabContext);
+    this.app.pm.get<AIPlugin>('ai')?.aiManager?.registerWorkContext(TAB_CONTEXT, createTabContext(this.app.apiClient));
     this.ai.toolsManager.registerTools(TOOLS[4], { ui: { card: planCard(this.app.apiClient, this.flowEngine) } });
     this.app.pm.get<Workflow>('workflow')?.registerInstruction(RECORD_NODE, RecordActionInstruction);
     const title = this.t('App Builder Advance');

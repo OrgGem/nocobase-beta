@@ -30,6 +30,11 @@ describe('Atlas builder through authenticated NocoBase actions', () => {
       values: { messageId: ++turn, sessionId: session, role: 'user', workContext: kind ? [{ uid, type: kind }] : [] },
     });
   }
+  async function attachItems(items: Dict[]) {
+    await app.db.getRepository('aiMessages').create({
+      values: { messageId: ++turn, sessionId: session, role: 'user', workContext: items },
+    });
+  }
   async function call(index: number, args: Dict = {}, params: Dict = {}): Promise<Dict> {
     const res = await agent
       .resource('builderTest')
@@ -40,7 +45,9 @@ describe('Atlas builder through authenticated NocoBase actions', () => {
     return JSON.parse(reply.content);
   }
   async function approve(plan: Dict) {
-    expect((await call(4, { planId: plan.planId })).state).toBe('pending');
+    const submitted = await call(4, { planId: plan.planId });
+    if (submitted.state === 'done') return submitted;
+    expect(submitted.state).toBe('pending');
     const res = await agent.resource(RESOURCE).confirm({ values: { planId: plan.planId } });
     const result = res.body.data ?? res.body;
     expect(result.state, JSON.stringify(result)).toBe('done');
@@ -192,16 +199,23 @@ describe('Atlas builder through authenticated NocoBase actions', () => {
     await attach('flow-model', table);
     const inspection = await call(0);
     expect(inspection.models[0].fields).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'status' })]));
+    await agent.resource(RESOURCE).savePolicy({ values: { role: 'root', operation: 'ui.field', mode: 'ask' } });
     const plan = await call(1, { operations: [{ kind: 'addField', field: 'status' }] });
     expect((await other.resource(RESOURCE).confirm({ values: { planId: plan.planId } })).status).toBe(403);
     await approve(plan);
     await agent.resource(RESOURCE).confirm({ values: { planId: plan.planId } });
+    await agent.resource(RESOURCE).savePolicy({ values: { role: 'root', operation: 'ui.field', mode: 'auto' } });
     const readback = await agent.get('/flowSurfaces:get').query({ uid: table });
     expect(readback.status).toBe(200);
     const state = readback.body.data;
     expect(
       state.tree.subModels.columns.filter((c) => c.stepParams?.fieldSettings?.init?.fieldPath === 'status'),
     ).toHaveLength(1);
+    const listedBlocks = await agent.resource(RESOURCE).blocks({ values: { tabUid: tab } });
+    expect(listedBlocks.status).toBe(200);
+    expect(listedBlocks.body.data.blocks).toEqual(
+      expect.arrayContaining([expect.objectContaining({ uid: table, type: 'TableBlockModel', collection })]),
+    );
   }, 60000);
   it('adds a field to the table named in the attached tab and preserves its sibling', async () => {
     const page = await createPage(agent, { title: 'Theo dõi đơn hàng' });
@@ -246,6 +260,7 @@ describe('Atlas builder through authenticated NocoBase actions', () => {
     expect(original).toHaveLength(2);
     const reversed = [...original].reverse();
     await approve(await call(1, { operations: [{ kind: 'layout', rows: reversed.map((uid) => [uid]) }] }));
+    await agent.resource(RESOURCE).savePolicy({ values: { role: 'root', operation: 'ui.field', mode: 'ask' } });
     const olderPlan = await call(1, { operations: [{ kind: 'addField', target: reversed[0], field: 'status' }] });
     await call(4, { planId: olderPlan.planId });
     await attach();
@@ -254,8 +269,10 @@ describe('Atlas builder through authenticated NocoBase actions', () => {
     expect(inspected.selected).toBe(page.tabSchemaUid);
     expect(inspected.tableOrder).toEqual(reversed);
     expect(list(inspected.models).filter((m) => m.title === title)).toHaveLength(2);
+    const newerPlan = await call(1, { target: reversed[1], field: 'status' }, reply);
     expect((await agent.resource(RESOURCE).confirm({ values: { planId: olderPlan.planId } })).status).toBe(409);
-    await approve(await call(1, { target: reversed[1], field: 'status' }, reply));
+    await approve(newerPlan);
+    await agent.resource(RESOURCE).savePolicy({ values: { role: 'root', operation: 'ui.field', mode: 'auto' } });
     const models = list((await call(0, {}, reply)).models);
     expect(models.find((m) => m.uid === reversed[0]).columns).toEqual(['label']);
     expect(models.find((m) => m.uid === reversed[1]).columns).toEqual(['label', 'status']);
@@ -263,12 +280,33 @@ describe('Atlas builder through authenticated NocoBase actions', () => {
     await attach(TAB_CONTEXT, tab);
     await attach();
     expect((await call(0, {}, reply)).selected).toBe(tab);
-    await attach('flow-model', table);
+    // Pick block works alongside an attached tab and persists across follow-up turns
+    await attachItems([
+      { uid: tab, type: TAB_CONTEXT },
+      { uid: table, type: 'flow-model' },
+    ]);
+    expect((await call(0)).selected).toBe(table);
     await attach();
-    const cleared = await agent
-      .resource('builderTest')
-      .run({ values: { sessionId: session, index: 0, args: {}, ...reply } });
-    expect(cleared.body.data.status).toBe('error');
+    expect((await call(0, {}, reply)).selected).toBe(table);
+    // Batch removeField, addField (fields[]), moveField, and target-less configure on a picked block
+    await approve(await call(1, { operations: [{ kind: 'removeField', field: 'status' }] }, reply));
+    expect((await call(0, {}, reply)).models[0].columns).toEqual(['label']);
+    await approve(
+      await call(
+        1,
+        {
+          fields: ['status'],
+          operations: [
+            { kind: 'moveField', sourceField: 'status', targetField: 'label', position: 'before' },
+            { kind: 'configure', settings: { title: 'Live updated orders', displayTitle: true } },
+          ],
+        },
+        reply,
+      ),
+    );
+    const updatedBlock = (await call(0, {}, reply)).models[0];
+    expect(updatedBlock.columns).toEqual(['status', 'label']);
+    expect(updatedBlock.title).toBe('Live updated orders');
     const otherSession = randomUUID();
     await app.db.getRepository('aiConversations').create({ values: { sessionId: otherSession, userId: rootId } });
     await app.db
@@ -549,5 +587,112 @@ describe('Atlas builder through authenticated NocoBase actions', () => {
     await approve(plan);
     expect((await remote.findOne({ filterByTk: local.id })).get('status')).toBe('done');
     expect((await app.db.getRepository(collection).findOne({ filterByTk: local.id })).get('status')).toBe('local');
+  }, 60000);
+
+  it('discovers collections/fields on an empty selected page/tab and composes multiple blocks with multi-column layout', async () => {
+    const richCollection = 'builder_rich_invoices';
+    app.db.collection({
+      name: richCollection,
+      title: 'Rich Invoices',
+      loadedFromCollectionManager: true,
+      fields: [
+        {
+          name: 'invoiceNo',
+          type: 'string',
+          interface: 'input',
+          uiSchema: { title: 'Invoice No', type: 'string', 'x-component': 'Input' },
+        },
+        {
+          name: 'vendorName',
+          type: 'string',
+          interface: 'input',
+          uiSchema: { title: 'Vendor', type: 'string', 'x-component': 'Input' },
+        },
+        {
+          name: 'amount',
+          type: 'integer',
+          interface: 'integer',
+          uiSchema: { title: 'Amount', type: 'number', 'x-component': 'InputNumber' },
+        },
+        {
+          name: 'stage',
+          type: 'string',
+          interface: 'select',
+          uiSchema: {
+            title: 'Stage',
+            type: 'string',
+            'x-component': 'Select',
+            enum: [
+              { value: 'draft', label: 'Draft' },
+              { value: 'paid', label: 'Paid' },
+            ],
+          },
+        },
+      ],
+    });
+    await app.db.sync();
+
+    const emptyPage = await createPage(agent, { title: 'Empty Invoices Workspace' });
+    await attach(TAB_CONTEXT, emptyPage.tabSchemaUid);
+
+    const emptyInspection = await call(0);
+    expect(emptyInspection.kind).toBe('tab');
+    expect(emptyInspection.availableBlockTypes).toEqual(
+      expect.arrayContaining(['table', 'filterForm', 'createForm', 'details']),
+    );
+    expect(emptyInspection.availableCollections).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ dataSource: 'main', collection: richCollection, title: 'Rich Invoices' }),
+      ]),
+    );
+
+    const schemaInspection = await call(0, { dataSource: 'main', collection: richCollection });
+    expect(schemaInspection.inspectedCollection).toMatchObject({
+      dataSource: 'main',
+      collection: richCollection,
+      title: 'Rich Invoices',
+    });
+    expect(schemaInspection.inspectedCollection.fields).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'stage', interface: 'select' }),
+        expect.objectContaining({ name: 'invoiceNo' }),
+      ]),
+    );
+
+    const composePlan = await call(1, {
+      operations: [
+        {
+          kind: 'compose',
+          blocks: [
+            { key: 'filter_bar', type: 'filterForm', collection: richCollection, title: 'Quick Filter' },
+            {
+              key: 'invoices_tbl',
+              type: 'table',
+              collection: richCollection,
+              title: 'Invoices List',
+              fields: ['invoiceNo'],
+            },
+            { key: 'new_invoice_frm', type: 'createForm', collection: richCollection, title: 'Create Invoice' },
+          ],
+          rows: [['filter_bar'], ['invoices_tbl', 'new_invoice_frm']],
+        },
+      ],
+    });
+    const applied = await approve(composePlan);
+    expect(applied.state).toBe('done');
+    expect(applied.results[0].tabUid).toBe(emptyPage.tabSchemaUid);
+
+    const blocksRes = await agent.resource(RESOURCE).blocks({ values: { tabUid: emptyPage.tabSchemaUid } });
+    expect(blocksRes.status).toBe(200);
+    expect(blocksRes.body.data.blocks.map((b: { type: string }) => b.type)).toEqual([
+      'FilterFormBlockModel',
+      'TableBlockModel',
+      'CreateFormModel',
+    ]);
+
+    const afterInspection = await call(0);
+    const createdTable = list(afterInspection.models).find((m) => m.type === 'TableBlockModel');
+    expect(createdTable?.columns.length).toBeGreaterThanOrEqual(3);
+    expect(createdTable?.columns[0]).toBe('invoiceNo');
   }, 60000);
 });

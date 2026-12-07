@@ -11,9 +11,9 @@ import type { Context } from '@nocobase/actions';
 import type { Application } from '@nocobase/server';
 import type { Model } from '@nocobase/database';
 import { randomUUID } from 'node:crypto';
-import { list, object, TAB_CONTEXT } from '../shared/constants';
+import { list, object, TAB_CONTEXT, TOOLS } from '../shared/constants';
 import type { Dict, Decision } from '../shared/constants';
-import { fault, hash, policy, uiInput, rowInput, workflowInput } from './contracts';
+import { defaultDecision, fault, hash, policy, uiInput, rowInput, workflowInput } from './contracts';
 import type { PlanSpec } from './contracts';
 import { principal, native, toolTurns } from './native';
 import type { Principal } from './native';
@@ -23,13 +23,56 @@ import { applyWorkflow, planWorkflow } from './workflows';
 import { Op } from '@nocobase/database';
 
 type Chat = { session: string; turn: string; item?: Dict };
-function surfaceAttachments(context: unknown) {
-  return list(context).filter((item) => item.type === TAB_CONTEXT || item.type === 'flow-model');
+export function surfaceAttachments(context: unknown) {
+  return list(context).filter(
+    (item) =>
+      (item.type === TAB_CONTEXT || item.type === 'flow-model') && typeof item.uid === 'string' && item.uid.length > 0,
+  );
+}
+
+export async function resolveSurfaceItems(
+  app: Application,
+  context: unknown,
+  strict = false,
+): Promise<Dict | undefined> {
+  const seen = new Set<string>();
+  const unique: Dict[] = [];
+  for (const item of surfaceAttachments(context)) {
+    const key = String(item.type) + ':' + String(item.uid);
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(item);
+    }
+  }
+  if (!unique.length) return undefined;
+  if (unique.length === 1) return unique[0];
+  if (unique.length === 2) {
+    const flowItem = unique.find((i) => i.type === 'flow-model');
+    const tabItem = unique.find((i) => i.type === TAB_CONTEXT);
+    if (flowItem && tabItem) {
+      if (flowItem.uid === tabItem.uid) return flowItem;
+      if (app.db.hasCollection('flowModelTreePath')) {
+        const flowPaths = await app.db
+          .getRepository('flowModelTreePath')
+          .find({ filter: { descendant: flowItem.uid }, fields: ['ancestor'] });
+        const flowAncestors = new Set([String(flowItem.uid), ...flowPaths.map((p) => String(p.get('ancestor')))]);
+        if (flowAncestors.has(String(tabItem.uid))) return flowItem;
+        const tabPaths = await app.db
+          .getRepository('flowModelTreePath')
+          .find({ filter: { descendant: tabItem.uid }, fields: ['ancestor'] });
+        const tabAncestors = new Set([String(tabItem.uid), ...tabPaths.map((p) => String(p.get('ancestor')))]);
+        if (tabAncestors.has(String(flowItem.uid))) return tabItem;
+      }
+      return unique[unique.length - 1];
+    }
+  }
+  if (strict) fault('Attach a single block or tab');
+  return undefined;
 }
 
 async function uiAttachment(app: Application, chat: Chat): Promise<Dict | undefined> {
   if (chat.item) return chat.item;
-  // Only a tab persists across turns. A later block pick or ambiguous selection supersedes it.
+  // Remember the most recently attached block (Pick block) or tab/block selection across follow-up turns.
   let before = chat.turn;
   const limit = 32;
   for (;;) {
@@ -41,11 +84,21 @@ async function uiAttachment(app: Application, chat: Chat): Promise<Dict | undefi
     });
     for (const message of messages) {
       const items = surfaceAttachments(message.get('workContext'));
-      if (items.length) return items.length === 1 && items[0].type === TAB_CONTEXT ? items[0] : undefined;
+      if (items.length) return resolveSurfaceItems(app, items, false);
     }
     if (messages.length < limit) return;
     before = String(messages[messages.length - 1].get('messageId'));
   }
+}
+
+async function employeeHasBuilderTools(app: Application, username: unknown): Promise<boolean> {
+  if (username === 'atlas') return true;
+  if (typeof username !== 'string' || !username || !app.db.hasCollection('aiEmployees')) return false;
+  const record = await app.db.getRepository('aiEmployees').findOne({ filter: { username } });
+  if (!record) return false;
+  const configured = list(object(record.get('skillSettings')).tools);
+  const names = new Set<string>(TOOLS);
+  return configured.some((tool) => typeof tool.name === 'string' && names.has(tool.name));
 }
 
 async function chatContext(
@@ -56,15 +109,15 @@ async function chatContext(
   beforeMessage?: unknown,
 ): Promise<Chat> {
   if (typeof session !== 'string' || !session || session.length > 180) fault('Atlas conversation required');
-  const hasEmployeeColumn = Boolean(app.db.getModel('aiConversations')?.rawAttributes?.aiEmployeeUsername);
-  const owner = await app.db.getRepository('aiConversations').count({
-    filter: {
-      sessionId: session,
-      userId: user.actor.id,
-      ...(hasEmployeeColumn ? { aiEmployeeUsername: 'atlas' } : {}),
-    },
+  const conv = await app.db.getRepository('aiConversations').findOne({
+    filter: { sessionId: session, userId: user.actor.id },
   });
-  if (!owner) fault('Conversation unavailable', 403);
+  if (!conv) fault('Conversation unavailable', 403);
+  const hasEmployeeColumn = Boolean(app.db.getModel('aiConversations')?.rawAttributes?.aiEmployeeUsername);
+  if (hasEmployeeColumn) {
+    const employeeName = conv.get('aiEmployeeUsername');
+    if (!employeeName || !(await employeeHasBuilderTools(app, employeeName))) fault('Atlas conversation required', 403);
+  }
   const turn = await app.db.getRepository('aiMessages').findOne({
     filter: {
       sessionId: session,
@@ -75,9 +128,8 @@ async function chatContext(
     fields: ['messageId', 'workContext'],
   });
   if (!turn) fault('Atlas conversation required');
-  const attached = surfaceAttachments(turn.get('workContext'));
-  if (attached.length > 1) fault('Attach a single block or tab');
-  return { session, turn: String(turn.get('messageId')), item: attached[0] };
+  const attached = await resolveSurfaceItems(app, turn.get('workContext'), true);
+  return { session, turn: String(turn.get('messageId')), item: attached };
 }
 function planView(plan: Model) {
   const spec = plan.get('spec') as PlanSpec;
@@ -107,7 +159,7 @@ export class BuilderPlans {
         operation,
         mode:
           (records.find((r) => r.get('role') === role && r.get('operation') === operation)?.get('mode') as Decision) ??
-          'ask',
+          defaultDecision(operation),
       })),
     );
     return policy(spec.ops, rules);
@@ -115,21 +167,33 @@ export class BuilderPlans {
   async tool(ctx: Context, index: number, args: Dict) {
     const user = principal(ctx);
     const values = object(ctx.action.params.values);
-    if (values.aiEmployee && values.aiEmployee !== 'atlas') fault('Atlas conversation required', 403);
+    if (values.aiEmployee && !(await employeeHasBuilderTools(this.app, values.aiEmployee)))
+      fault('Atlas conversation required', 403);
     const chat = await chatContext(this.app, user, values.sessionId, toolTurns.get(ctx), values.messageId);
     if (Array.isArray(values.messages)) {
-      const selected = surfaceAttachments(list(values.messages).find((m) => m.role === 'user')?.workContext);
-      if (selected.length > 1 || selected[0]?.uid !== chat.item?.uid || selected[0]?.type !== chat.item?.type)
-        fault('Selection changed', 409);
+      const selected = await resolveSurfaceItems(
+        this.app,
+        list(values.messages).find((m) => m.role === 'user')?.workContext,
+        true,
+      );
+      if (selected?.uid !== chat.item?.uid || selected?.type !== chat.item?.type) fault('Selection changed', 409);
     }
     if (index >= 4) return this.act(ctx, String(args.planId), index === 4 ? 'submit' : 'result', chat);
     const item = index <= 1 ? await uiAttachment(this.app, chat) : chat.item;
     const selection = item ? await selectionFor(this.app, user, item) : undefined;
-    if (index <= 1 && !selection) fault('Attach a single block or tab');
-    if (!index) return inspect(this.app, ctx, user, selection);
+    if (!index) {
+      if (!selection) fault('Attach a single block or tab');
+      return inspect(this.app, ctx, user, selection, {
+        ...(typeof args.dataSource === 'string' ? { dataSource: args.dataSource } : {}),
+        ...(typeof args.collection === 'string' ? { collection: args.collection } : {}),
+        ...(typeof args.includeCollections === 'boolean' ? { includeCollections: args.includeCollections } : {}),
+      });
+    }
     let spec: PlanSpec;
-    if (index === 1) spec = await planUi(this.app, ctx, user, selection, uiInput.parse(args));
-    else if (index === 2) {
+    if (index === 1) {
+      if (!selection) fault('Attach a single block or tab');
+      spec = await planUi(this.app, ctx, user, selection, uiInput.parse(args));
+    } else if (index === 2) {
       const data = rowInput.parse(args);
       let filter: Dict | undefined;
       if (selection?.kind === 'table') {
@@ -186,14 +250,24 @@ export class BuilderPlans {
     const state = String(plan.get('state'));
     const readOnly = action === 'view' || action === 'result';
     const terminal = ['done', 'rejected'].includes(state);
-    if (!readOnly && chat.turn !== plan.get('turn')) fault('Conversation turn changed', 409);
+    if (action === 'submit' && chat.turn !== plan.get('turn')) fault('Conversation turn changed', 409);
+    if (!readOnly && action !== 'submit' && chat.turn !== plan.get('turn')) {
+      const newerPlans = await this.repo.count({
+        filter: { session: chat.session, id: { $ne: id }, createdAt: { $gt: plan.get('createdAt') } },
+      });
+      if (newerPlans > 0) fault('Conversation turn changed', 409);
+    }
     if (spec.selection && !(readOnly && terminal)) {
-      const item =
-        chat.turn === plan.get('turn')
-          ? spec.domain === 'ui' && spec.selection.kind === 'tab'
-            ? await uiAttachment(this.app, chat)
-            : chat.item
-          : { uid: spec.selection.uid, type: spec.selection.kind === 'tab' ? TAB_CONTEXT : 'flow-model' };
+      const item = !readOnly
+        ? spec.domain === 'ui'
+          ? await uiAttachment(this.app, chat)
+          : chat.turn === plan.get('turn')
+            ? chat.item
+            : (await uiAttachment(this.app, chat)) ?? {
+                uid: spec.selection.uid,
+                type: spec.selection.kind === 'tab' ? TAB_CONTEXT : 'flow-model',
+              }
+        : { uid: spec.selection.uid, type: spec.selection.kind === 'tab' ? TAB_CONTEXT : 'flow-model' };
       if (!item || item.uid !== spec.selection.uid) fault('Selection changed', 409);
       const live = await selectionFor(this.app, user, item);
       if (live.pageUid !== spec.selection.pageUid || live.tabUid !== spec.selection.tabUid)

@@ -195,6 +195,18 @@ async function continuation(employee: AIEmployee, position: number) {
   });
 }
 
+function uiSurfaceGuidance() {
+  const hint =
+    '\nA live NocoBase UI surface (Pick block or page/tab) is attached to this chat (persisted across turns). Whenever the user asks to create new blocks on a page/tab, add, remove, hide, or reorder columns/fields, change block or column settings (title, pageSize, sorting, layout, markdown content, width, label), add/remove actions, or arrange blocks, do NOT follow any data-query-only prompt in the attachment and never claim UI editing is unavailable. Execute the ENTIRE tool chain in this turn without stopping after an introductory text announcement: call app_builder_inspect_surface first (on an empty page/tab it returns availableBlockTypes and availableCollections with fields), then immediately call app_builder_plan_ui (use {"operations":[{"kind":"compose","blocks":[...],"rows":[...]}]} to create new blocks on an attached page/tab), then immediately call app_builder_submit before writing your final reply.';
+  return createMiddleware({
+    name: 'AtlasUiSurfaceGuidance',
+    wrapModelCall: async (modelRequest, handler) => {
+      if (!modelRequest.tools.some((tool) => tool.name === inspect)) return handler(modelRequest);
+      return handler({ ...modelRequest, systemMessage: modelRequest.systemMessage.concat(hint) });
+    },
+  });
+}
+
 // NocoBase 2.x exposes createAgent with a middleware list but no employee-specific middleware registry.
 // Only the active plugin's Atlas send request can install this per-run continuation.
 let installed = false;
@@ -210,8 +222,6 @@ export function installColumnContinuation() {
     if (
       ctx?.action.actionName === 'sendMessages' &&
       this.from === 'main-agent' &&
-      this.employee.get('username') === 'atlas' &&
-      values.aiEmployee === 'atlas' &&
       values.sessionId === this.sessionId &&
       !values.editingMessageId &&
       messages.filter((m) => m.role === 'user').length === 1 &&
@@ -219,17 +229,31 @@ export function installColumnContinuation() {
       options.middleware?.length
     ) {
       const items = list(user?.workContext);
+      const surfaceItems = items.filter((i) => i.type === TAB_CONTEXT || i.type === 'flow-model');
+      const isAtlas = this.employee.get('username') === 'atlas' && values.aiEmployee === 'atlas';
       const position = tablePosition(text);
       let guard;
       if (
+        isAtlas &&
         typeof text === 'string' &&
         items.length === 1 &&
         items[0].type === TAB_CONTEXT &&
         typeof items[0].uid === 'string'
       ) {
         guard = clarifyTable(items[0].uid, text);
-      } else if (position >= 0 && !items.length) {
+      } else if (isAtlas && position >= 0 && !items.length) {
         guard = await continuation(this, position);
+      }
+      if (!guard) {
+        let hasRememberedSurface = surfaceItems.length > 0;
+        if (!hasRememberedSurface && typeof this.aiChatConversation?.listMessages === 'function') {
+          const prior = await this.aiChatConversation.listMessages();
+          hasRememberedSurface = prior.some(
+            (m) =>
+              m.role === 'user' && list(m.workContext).some((a) => a.type === TAB_CONTEXT || a.type === 'flow-model'),
+          );
+        }
+        if (hasRememberedSurface) guard = uiSurfaceGuidance();
       }
       if (guard) return createAgent.call(this, { ...options, middleware: [...options.middleware, guard] });
     }

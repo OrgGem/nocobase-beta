@@ -8,14 +8,20 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { policy, hash, rowInput, workflowInput, grantInput } from '../contracts';
+import { defaultDecision, policy, hash, rowInput, uiInput, workflowInput, grantInput } from '../contracts';
 import { graphMatches, grantRuleFor, validateNodes } from '../workflows';
 import { checkFilter } from '../records';
 import { fieldsAllowed } from '../native';
 describe('builder contracts', () => {
-  it('uses the most restrictive policy including missing operations', () => {
-    expect(policy(['ui.design'], [])).toBe('ask');
-    expect(policy(['ui.field', 'ui.design'], [{ operation: 'ui.field', mode: 'auto' }])).toBe('ask');
+  it('defaults UI edits to auto, records/workflows to ask, and honors explicit ask/block rules', () => {
+    expect(defaultDecision('ui.field')).toBe('auto');
+    expect(defaultDecision('ui.design')).toBe('auto');
+    expect(defaultDecision('records.one')).toBe('ask');
+    expect(defaultDecision('workflow.save')).toBe('ask');
+    expect(policy(['ui.design'], [])).toBe('auto');
+    expect(policy(['records.one'], [])).toBe('ask');
+    expect(policy(['ui.field', 'records.one'], [{ operation: 'ui.field', mode: 'auto' }])).toBe('ask');
+    expect(policy(['ui.design'], [{ operation: 'ui.design', mode: 'ask' }])).toBe('ask');
     expect(
       policy(
         ['ui.design'],
@@ -26,6 +32,43 @@ describe('builder contracts', () => {
       ),
     ).toBe('block');
     expect(hash({ a: 1, b: 2 })).toEqual(hash({ b: 2, a: 1 }));
+  });
+  it('validates multi-field, removeField, moveField, and target-optional configure UI operations', () => {
+    const parsed = uiInput.parse({
+      operations: [
+        { kind: 'addField', fields: ['status', 'stage'] },
+        { kind: 'removeField', field: 'id' },
+        { kind: 'moveField', sourceField: 'stage', targetField: 'status', position: 'before' },
+        { kind: 'configure', settings: { title: 'Updated block', pageSize: 20, showRowNumbers: true } },
+        {
+          kind: 'compose',
+          blocks: [
+            { key: 'note', type: 'markdown', title: 'Guide', content: 'Hello' },
+            { key: 'orders_tbl', type: 'table', collection: 'orders', title: 'Orders' },
+            { key: 'board', type: 'kanban', collection: 'orders', title: 'Board', groupField: 'status' },
+            {
+              key: 'schedule',
+              type: 'calendar',
+              collection: 'orders',
+              title: 'Schedule',
+              startField: 'dueAt',
+            },
+            { key: 'portal', type: 'iframe', title: 'Docs', url: 'https://docs.nocobase.com', height: 420 },
+          ],
+          rows: [['note'], ['orders_tbl', 'board'], ['schedule', 'portal']],
+        },
+      ],
+    });
+    expect(parsed.operations).toHaveLength(5);
+    expect(
+      uiInput.safeParse({
+        operations: [{ kind: 'compose', blocks: [{ key: 'xss', type: 'iframe', title: 'Bad', url: 'javascript:1' }] }],
+      }).success,
+    ).toBe(false);
+    expect(uiInput.safeParse({ operations: [{ kind: 'addField' }] }).success).toBe(false);
+    expect(
+      uiInput.safeParse({ operations: [{ kind: 'configure', settings: { content: '{{$env.SECRET}}' } }] }).success,
+    ).toBe(false);
   });
   it('accepts only typed business changes and declared native filter operators', () => {
     expect(rowInput.safeParse({ collection: 'orders', key: 1, values: { status: '{{$env.secret}}' } }).success).toBe(
