@@ -36,15 +36,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { TEST_MANAGER_RESOURCE } from '../constants';
 import { useTestManagerRuntime } from '../runtime-context';
 import type { ReportOverviewPayload, TestBlockCommonProps, TestTenantRecord } from '../types';
-import { renderVerdictTag } from './TestPipelineMonitorView';
-
-function unwrapBody<T>(resp: { data: { data?: T } | T }): T {
-  const outer = resp.data;
-  if (outer && typeof outer === 'object' && 'data' in outer && outer.data !== undefined) {
-    return outer.data as T;
-  }
-  return outer as T;
-}
+import { errorText, unwrapBody } from './utils';
+import { renderVerdictTag } from './verdict';
 
 export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
   tenantKey: lockedTenantKey,
@@ -88,7 +81,7 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
       });
       setOverview(unwrapBody<ReportOverviewPayload>(resp));
     } catch (error) {
-      message.error(error instanceof Error ? error.message : String(error));
+      message.error(errorText(error));
     } finally {
       setLoading(false);
     }
@@ -122,7 +115,7 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
       ),
     },
     {
-      title: 'Kind / Runner',
+      title: t('Kind / Runner'),
       key: 'kind',
       width: 220,
       render: (_, row) => (
@@ -136,17 +129,23 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
       title: t('Verdict'),
       dataIndex: 'lastStatus',
       width: 150,
-      render: (status: string) => (status === 'never' ? <Tag>NOT RUN</Tag> : renderVerdictTag(status)),
+      render: (status: string) => (status === 'never' ? <Tag>{t('Not run')}</Tag> : renderVerdictTag(status)),
     },
     {
-      title: 'Breakdown',
+      title: t('Breakdown'),
       key: 'counts',
       width: 240,
       render: (_, row) => (
         <Space size={6}>
-          <Tag color="green">{row.passedCases} pass</Tag>
-          <Tag color="gold">{row.diffMismatchCases} diff</Tag>
-          <Tag color="red">{row.failedCases} fail</Tag>
+          <Tag color="green">
+            {row.passedCases} {t('pass')}
+          </Tag>
+          <Tag color="gold">
+            {row.diffMismatchCases} {t('diff')}
+          </Tag>
+          <Tag color="red">
+            {row.failedCases} {t('fail')}
+          </Tag>
         </Space>
       ),
     },
@@ -201,7 +200,7 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
                 />
                 <Typography.Text type={(kpis?.passRateDelta ?? 0) >= 0 ? 'success' : 'danger'}>
                   {(kpis?.passRateDelta ?? 0) >= 0 ? '+' : ''}
-                  {kpis?.passRateDelta ?? 0}% vs prev
+                  {kpis?.passRateDelta ?? 0}% {t('vs previous run')}
                 </Typography.Text>
               </Card>
             </Col>
@@ -212,7 +211,9 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
                   value={kpis?.diffMismatchCount ?? 0}
                   prefix={<WarningOutlined style={{ color: '#faad14' }} />}
                 />
-                <Typography.Text type="secondary">Total cases: {kpis?.totalCasesExecuted ?? 0}</Typography.Text>
+                <Typography.Text type="secondary">
+                  {t('Total cases')}: {kpis?.totalCasesExecuted ?? 0}
+                </Typography.Text>
               </Card>
             </Col>
             <Col xs={12} md={6}>
@@ -222,7 +223,7 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
                   value={kpis?.flakyCount ?? 0}
                   prefix={<BugOutlined style={{ color: '#722ed1' }} />}
                 />
-                <Typography.Text type="secondary">Quarantine watch</Typography.Text>
+                <Typography.Text type="secondary">{t('Quarantine watch')}</Typography.Text>
               </Card>
             </Col>
             <Col xs={12} md={6}>
@@ -256,7 +257,9 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
                   return (
                     <Tooltip
                       key={point.runId}
-                      title={`Run #${point.runId} (${point.shortSha} @ ${point.branch}) — Pass: ${point.passed}, Diff: ${point.diffMismatch}, Fail: ${point.failed}`}
+                      title={`#${point.runId} (${point.shortSha} @ ${point.branch}) — ${t('pass')}: ${
+                        point.passed
+                      }, ${t('diff')}: ${point.diffMismatch}, ${t('fail')}: ${point.failed}`}
                     >
                       <div
                         style={{

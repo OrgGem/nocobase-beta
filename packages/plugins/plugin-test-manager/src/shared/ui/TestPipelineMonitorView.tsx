@@ -9,71 +9,60 @@
 
 import {
   BranchesOutlined,
-  CheckCircleOutlined,
-  CloseCircleOutlined,
   CloudServerOutlined,
   DatabaseOutlined,
-  ExclamationCircleOutlined,
+  DownOutlined,
+  EyeOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
   RetweetOutlined,
-  SyncOutlined,
+  StopOutlined,
 } from '@ant-design/icons';
-import { Alert, Button, Card, Empty, Flex, Select, Space, Steps, Table, Tag, Typography, message } from 'antd';
+import {
+  Alert,
+  Button,
+  Card,
+  Dropdown,
+  Empty,
+  Flex,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Popconfirm,
+  Select,
+  Space,
+  Steps,
+  Table,
+  Tag,
+  Tooltip,
+  Typography,
+  message,
+} from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { TEST_MANAGER_RESOURCE } from '../constants';
+import { TEST_MANAGER_RESOURCE, TEST_SUITES_COLLECTION } from '../constants';
 import { useTestManagerRuntime } from '../runtime-context';
 import type {
   PipelineMonitorPayload,
   TestBlockCommonProps,
   TestRunRecord,
   TestRunVerdict,
+  TestSuiteRecord,
   TestTenantRecord,
 } from '../types';
+import { RunDetailDrawer } from './RunDetailDrawer';
+import { errorText, formatDateTime, formatDuration, unwrapBody } from './utils';
+import { canRerunFailedRun, isRunActive, renderVerdictTag } from './verdict';
 
-function unwrapBody<T>(resp: { data: { data?: T } | T }): T {
-  const outer = resp.data;
-  if (outer && typeof outer === 'object' && 'data' in outer && outer.data !== undefined) {
-    return outer.data as T;
-  }
-  return outer as T;
-}
+export { renderVerdictTag } from './verdict';
 
-export function renderVerdictTag(verdict?: TestRunVerdict | string | null): React.ReactNode {
-  switch (verdict) {
-    case 'passed':
-      return (
-        <Tag color="success" icon={<CheckCircleOutlined />}>
-          PASSED
-        </Tag>
-      );
-    case 'diff_mismatch':
-      return (
-        <Tag color="warning" icon={<ExclamationCircleOutlined />}>
-          DIFF MISMATCH
-        </Tag>
-      );
-    case 'failed':
-    case 'error':
-      return (
-        <Tag color="error" icon={<CloseCircleOutlined />}>
-          {String(verdict).toUpperCase()}
-        </Tag>
-      );
-    case 'running':
-      return (
-        <Tag color="processing" icon={<SyncOutlined spin />}>
-          RUNNING
-        </Tag>
-      );
-    case 'canceled':
-      return <Tag color="default">CANCELED</Tag>;
-    case 'queued':
-      return <Tag color="default">QUEUED</Tag>;
-    default:
-      return <Tag>IDLE</Tag>;
-  }
+interface CustomRunValues {
+  suiteId?: number;
+  gitBranch?: string;
+  gitCommitSha?: string;
+  gitCommitMessage?: string;
+  mrIid?: number;
 }
 
 export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
@@ -87,6 +76,10 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
   const [monitor, setMonitor] = useState<PipelineMonitorPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const [detailRunId, setDetailRunId] = useState<number | null>(null);
+  const [customOpen, setCustomOpen] = useState(false);
+  const [suites, setSuites] = useState<TestSuiteRecord[]>([]);
+  const [customForm] = Form.useForm<CustomRunValues>();
 
   const effectiveTenantKey = lockedTenantKey || selectedTenantKey;
 
@@ -119,8 +112,7 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
       });
       setMonitor(unwrapBody<PipelineMonitorPayload>(resp));
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      message.error(msg);
+      message.error(errorText(error));
     } finally {
       setLoading(false);
     }
@@ -142,69 +134,86 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
     return () => clearInterval(interval);
   }, [autoRefreshSec, loadMonitor]);
 
-  const handleTriggerRun = async (smokeOnly: boolean) => {
-    if (!monitor?.tenant) return;
-    setActionBusy(smokeOnly ? 'smoke' : 'all');
+  const tenant = monitor?.tenant;
+  const pRun = monitor?.latestPortainerRun;
+  const tRun = monitor?.latestTestRun;
+
+  const runAction = async (busyKey: string, action: string, data: Record<string, unknown>, successText: string) => {
+    setActionBusy(busyKey);
     try {
-      await api.request({
-        url: `${TEST_MANAGER_RESOURCE}:triggerRun`,
-        method: 'post',
-        data: {
-          tenantId: monitor.tenant.id,
-          smokeOnly,
-          gitBranch: branchFilter || monitor.latestPortainerRun?.branch || monitor.tenant.gitBranch,
-          gitCommitSha: monitor.latestPortainerRun?.commitSha || undefined,
-        },
-      });
-      message.success(t('Test run queued via workflow'));
+      await api.request({ url: `${TEST_MANAGER_RESOURCE}:${action}`, method: 'post', data });
+      message.success(successText);
       await loadMonitor();
+      return true;
     } catch (error) {
-      message.error(error instanceof Error ? error.message : String(error));
+      message.error(errorText(error));
+      return false;
     } finally {
       setActionBusy(null);
     }
   };
 
-  const handleRerunFailed = async () => {
-    if (!monitor?.latestTestRun) return;
-    setActionBusy('rerun');
+  const defaultBranch = () => branchFilter || pRun?.branch || tenant?.gitBranch || undefined;
+
+  const handleTriggerRun = (smokeOnly: boolean) => {
+    if (!tenant) return;
+    runAction(
+      smokeOnly ? 'smoke' : 'all',
+      'triggerRun',
+      {
+        tenantId: tenant.id,
+        smokeOnly,
+        gitBranch: defaultBranch(),
+        gitCommitSha: pRun?.commitSha || undefined,
+      },
+      t('Test run queued via workflow'),
+    );
+  };
+
+  const openCustomRun = async () => {
+    if (!tenant) return;
+    customForm.resetFields();
+    customForm.setFieldsValue({ gitBranch: defaultBranch(), gitCommitSha: pRun?.commitSha || undefined });
+    setCustomOpen(true);
     try {
-      await api.request({
-        url: `${TEST_MANAGER_RESOURCE}:rerunFailed`,
-        method: 'post',
-        data: { runId: monitor.latestTestRun.id },
+      const resp = await api.request<{ data?: TestSuiteRecord[] }>({
+        url: `${TEST_SUITES_COLLECTION}:list`,
+        method: 'get',
+        params: { filter: { tenantId: tenant.id, enabled: true }, pageSize: 200 },
       });
-      message.success(t('Test run queued via workflow'));
-      await loadMonitor();
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setActionBusy(null);
+      setSuites(unwrapBody<TestSuiteRecord[]>(resp) || []);
+    } catch {
+      setSuites([]);
     }
   };
 
-  const handleResetAndSeed = async () => {
-    if (!monitor?.tenant) return;
-    setActionBusy('seed');
-    try {
-      await api.request({
-        url: `${TEST_MANAGER_RESOURCE}:resetAndSeedTenant`,
-        method: 'post',
-        data: { tenantId: monitor.tenant.id },
-      });
-      message.success(t('Tenant test database reset and seeded'));
-      await loadMonitor();
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setActionBusy(null);
-    }
+  const submitCustomRun = async () => {
+    if (!tenant) return;
+    const values = await customForm.validateFields();
+    const ok = await runAction(
+      'custom',
+      'triggerRun',
+      {
+        tenantId: tenant.id,
+        suiteId: values.suiteId || undefined,
+        gitBranch: values.gitBranch || undefined,
+        gitCommitSha: values.gitCommitSha || undefined,
+        gitCommitMessage: values.gitCommitMessage || undefined,
+        mrIid: values.mrIid || undefined,
+      },
+      t('Test run queued via workflow'),
+    );
+    if (ok) setCustomOpen(false);
   };
+
+  const cancelRun = (run: TestRunRecord) =>
+    runAction(`cancel-${run.id}`, 'cancelRun', { runId: run.id }, t('Run canceled'));
+  const rerunFailed = (run: TestRunRecord) =>
+    runAction(`rerun-${run.id}`, 'rerunFailed', { runId: run.id }, t('Test run queued via workflow'));
 
   const activeStepIndex = useMemo(() => {
-    const latest = monitor?.latestTestRun;
-    if (!latest) return monitor?.latestPortainerRun?.state === 'succeeded' ? 2 : 0;
-    switch (latest.stage) {
+    if (!tRun) return pRun?.state === 'succeeded' ? 2 : 0;
+    switch (tRun.stage) {
       case 'preparing_schema':
         return 2;
       case 'running_e2e':
@@ -216,19 +225,20 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
       default:
         return 1;
     }
-  }, [monitor]);
+  }, [pRun?.state, tRun]);
 
-  const tenant = monitor?.tenant;
-  const pRun = monitor?.latestPortainerRun;
-  const tRun = monitor?.latestTestRun;
-  const canRerunFailed = Boolean(tRun && (tRun.verdict === 'failed' || tRun.verdict === 'diff_mismatch'));
+  const recentRuns = useMemo(() => monitor?.recentRuns || [], [monitor?.recentRuns]);
+  const detailRun = useMemo(() => {
+    if (!detailRunId) return null;
+    return recentRuns.find((r) => r.id === detailRunId) ?? (tRun?.id === detailRunId ? tRun : null);
+  }, [detailRunId, recentRuns, tRun]);
 
   const columns: ColumnsType<TestRunRecord> = [
     {
       title: '#',
       dataIndex: 'id',
       width: 70,
-      render: (id: number) => `#${id}`,
+      render: (id: number) => <Typography.Link onClick={() => setDetailRunId(id)}>#{id}</Typography.Link>,
     },
     {
       title: t('Git Commit'),
@@ -244,6 +254,22 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
       ),
     },
     {
+      title: t('Trigger'),
+      key: 'trigger',
+      width: 190,
+      render: (_, row) => (
+        <Space direction="vertical" size={0}>
+          <Space size={4}>
+            <Tag color="blue">{row.triggerSource}</Tag>
+            {row.triggeredByUser ? <Typography.Text type="secondary">{row.triggeredByUser}</Typography.Text> : null}
+          </Space>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {formatDateTime(row.createdAt)} · {formatDuration(row.durationMs ?? row.summaryMetrics?.durationMs)}
+          </Typography.Text>
+        </Space>
+      ),
+    },
+    {
       title: t('E2E & Unit Gate'),
       key: 'metrics',
       render: (_, row) => {
@@ -252,12 +278,26 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
         if (!m) return <Typography.Text type="secondary">{row.stage}</Typography.Text>;
         return (
           <Space size={6} wrap>
-            <Tag color="green">{m.passed} pass</Tag>
-            {m.flaky > 0 ? <Tag color="purple">{m.flaky} flaky</Tag> : null}
-            {m.diffMismatch > 0 ? <Tag color="gold">{m.diffMismatch} diff</Tag> : null}
-            {m.failed > 0 ? <Tag color="red">{m.failed} fail</Tag> : null}
+            <Tag color="green">
+              {m.passed} {t('pass')}
+            </Tag>
+            {m.flaky > 0 ? (
+              <Tag color="purple">
+                {m.flaky} {t('flaky')}
+              </Tag>
+            ) : null}
+            {m.diffMismatch > 0 ? (
+              <Tag color="gold">
+                {m.diffMismatch} {t('diff')}
+              </Tag>
+            ) : null}
+            {m.failed > 0 ? (
+              <Tag color="red">
+                {m.failed} {t('fail')}
+              </Tag>
+            ) : null}
             <Typography.Text type="secondary">{m.passRate != null ? `${m.passRate}%` : '—'}</Typography.Text>
-            {snap?.baselineApproval?.state === 'approved' ? <Tag color="cyan">QA Approved</Tag> : null}
+            {snap?.baselineApproval?.state === 'approved' ? <Tag color="cyan">{t('QA Approved')}</Tag> : null}
           </Space>
         );
       },
@@ -271,6 +311,50 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
           {renderVerdictTag(verdict)}
           {row.verdictReasonCode && row.verdictReasonCode !== 'ALL_REQUIRED_PASSED' ? (
             <Tag>{row.verdictReasonCode}</Tag>
+          ) : null}
+        </Space>
+      ),
+    },
+    {
+      title: t('Actions'),
+      key: 'actions',
+      width: 110,
+      render: (_, row) => (
+        <Space size={2}>
+          <Tooltip title={t('Details')}>
+            <Button
+              size="small"
+              type="text"
+              aria-label={t('Details')}
+              icon={<EyeOutlined />}
+              onClick={() => setDetailRunId(row.id)}
+            />
+          </Tooltip>
+          {isRunActive(row.verdict) ? (
+            <Popconfirm title={t('Cancel this run?')} onConfirm={() => cancelRun(row)}>
+              <Tooltip title={t('Cancel run')}>
+                <Button
+                  size="small"
+                  type="text"
+                  danger
+                  aria-label={t('Cancel run')}
+                  icon={<StopOutlined />}
+                  loading={actionBusy === `cancel-${row.id}`}
+                />
+              </Tooltip>
+            </Popconfirm>
+          ) : null}
+          {canRerunFailedRun(row.verdict) ? (
+            <Tooltip title={t('Re-run Failed Cases')}>
+              <Button
+                size="small"
+                type="text"
+                aria-label={t('Re-run Failed Cases')}
+                icon={<RetweetOutlined />}
+                loading={actionBusy === `rerun-${row.id}`}
+                onClick={() => rerunFailed(row)}
+              />
+            </Tooltip>
           ) : null}
         </Space>
       ),
@@ -301,36 +385,60 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
                 onChange={(val) => setSelectedTenantKey(val)}
               />
             ) : null}
-            <Button
+            <Dropdown.Button
               type="primary"
-              icon={<PlayCircleOutlined />}
-              loading={actionBusy === 'smoke'}
               disabled={!tenant}
+              loading={actionBusy === 'smoke' || actionBusy === 'all'}
+              icon={<DownOutlined />}
               onClick={() => handleTriggerRun(true)}
+              menu={{
+                items: [
+                  { key: 'all', icon: <PlayCircleOutlined />, label: t('Dispatch All Suites') },
+                  { key: 'custom', icon: <BranchesOutlined />, label: t('Custom run…') },
+                ],
+                onClick: ({ key }) => {
+                  if (key === 'all') handleTriggerRun(false);
+                  if (key === 'custom') {
+                    openCustomRun().catch(() => undefined);
+                  }
+                },
+              }}
             >
-              {t('Dispatch Smoke Suites')}
-            </Button>
-            <Button
-              icon={<PlayCircleOutlined />}
-              loading={actionBusy === 'all'}
-              disabled={!tenant}
-              onClick={() => handleTriggerRun(false)}
-            >
-              {t('Dispatch All Suites')}
-            </Button>
-            {canRerunFailed ? (
-              <Button danger icon={<RetweetOutlined />} loading={actionBusy === 'rerun'} onClick={handleRerunFailed}>
+              <PlayCircleOutlined /> {t('Dispatch Smoke Suites')}
+            </Dropdown.Button>
+            {tRun && canRerunFailedRun(tRun.verdict) ? (
+              <Button
+                danger
+                icon={<RetweetOutlined />}
+                loading={actionBusy === `rerun-${tRun.id}`}
+                onClick={() => rerunFailed(tRun)}
+              >
                 {t('Re-run Failed Cases')}
               </Button>
             ) : null}
-            <Button
-              icon={<DatabaseOutlined />}
-              loading={actionBusy === 'seed'}
+            <Popconfirm
+              title={t('Reset & Seed Tenant DB')}
+              description={t('All data in the tenant test schema is replaced with the dataset seeds.')}
               disabled={!tenant || !tenant.schemaInitialized}
-              onClick={handleResetAndSeed}
+              onConfirm={() => {
+                if (tenant) {
+                  runAction(
+                    'seed',
+                    'resetAndSeedTenant',
+                    { tenantId: tenant.id },
+                    t('Tenant test database reset and seeded'),
+                  );
+                }
+              }}
             >
-              {t('Reset & Seed Tenant DB')}
-            </Button>
+              <Button
+                icon={<DatabaseOutlined />}
+                loading={actionBusy === 'seed'}
+                disabled={!tenant || !tenant.schemaInitialized}
+              >
+                {t('Reset & Seed Tenant DB')}
+              </Button>
+            </Popconfirm>
             <Button
               aria-label={t('Refresh')}
               icon={<ReloadOutlined spin={loading} />}
@@ -346,6 +454,13 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
         <Empty description={t('Select or configure a Test Tenant to display live pipeline telemetry.')} />
       ) : (
         <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+          {!tenant.schemaInitialized ? (
+            <Alert
+              type="warning"
+              showIcon
+              message={t('The tenant schema is not initialized yet. Initialize it before running tests.')}
+            />
+          ) : null}
           <Steps
             size="small"
             current={activeStepIndex}
@@ -378,7 +493,7 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
                     {pRun.healthy ? <Tag color="cyan">healthy</Tag> : null}
                   </Space>
                 ) : (
-                  <Typography.Text type="secondary">Standby</Typography.Text>
+                  <Typography.Text type="secondary">{t('Standby')}</Typography.Text>
                 ),
               },
               {
@@ -405,7 +520,13 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
               },
               {
                 title: t('Verdict'),
-                description: renderVerdictTag(tRun?.verdict),
+                description: tRun ? (
+                  <Typography.Link onClick={() => setDetailRunId(tRun.id)}>
+                    {renderVerdictTag(tRun.verdict)}
+                  </Typography.Link>
+                ) : (
+                  renderVerdictTag(undefined)
+                ),
               },
             ]}
           />
@@ -434,11 +555,64 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
             pagination={false}
             loading={loading}
             columns={columns}
-            dataSource={monitor?.recentRuns || []}
+            dataSource={recentRuns}
             locale={{ emptyText: t('No test runs recorded for this tenant yet.') }}
           />
         </Space>
       )}
+
+      <Modal
+        open={customOpen}
+        title={t('Custom run')}
+        okText={t('Dispatch')}
+        cancelText={t('Cancel')}
+        confirmLoading={actionBusy === 'custom'}
+        onCancel={() => setCustomOpen(false)}
+        onOk={() => {
+          submitCustomRun().catch(() => undefined);
+        }}
+      >
+        <Form form={customForm} layout="vertical">
+          <Form.Item name="suiteId" label={t('Suite')} tooltip={t('Leave empty to run every enabled suite.')}>
+            <Select
+              allowClear
+              showSearch
+              optionFilterProp="label"
+              placeholder={t('All suites')}
+              options={suites.map((s) => ({ label: `${s.name} (${s.key})`, value: s.id }))}
+            />
+          </Form.Item>
+          <Flex gap={12}>
+            <Form.Item style={{ flex: 1 }} name="gitBranch" label={t('Git Branch')}>
+              <Input placeholder="staging" />
+            </Form.Item>
+            <Form.Item style={{ flex: 1 }} name="gitCommitSha" label={t('Commit SHA')}>
+              <Input placeholder="9f8e7d6c" />
+            </Form.Item>
+          </Flex>
+          <Flex gap={12}>
+            <Form.Item style={{ flex: 2 }} name="gitCommitMessage" label={t('Commit Message')}>
+              <Input />
+            </Form.Item>
+            <Form.Item style={{ flex: 1 }} name="mrIid" label={t('Merge Request')}>
+              <InputNumber style={{ width: '100%' }} min={1} prefix="!" />
+            </Form.Item>
+          </Flex>
+        </Form>
+      </Modal>
+
+      <RunDetailDrawer
+        run={detailRun}
+        tenantKey={tenant?.key}
+        busy={actionBusy}
+        onClose={() => setDetailRunId(null)}
+        onCancelRun={(run) => {
+          cancelRun(run).catch(() => undefined);
+        }}
+        onRerunFailed={(run) => {
+          rerunFailed(run).catch(() => undefined);
+        }}
+      />
     </Card>
   );
 };

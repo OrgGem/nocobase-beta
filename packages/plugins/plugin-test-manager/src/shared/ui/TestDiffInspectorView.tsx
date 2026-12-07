@@ -7,7 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import { CheckOutlined, DiffOutlined, FileSearchOutlined, ReloadOutlined } from '@ant-design/icons';
+import { CheckOutlined, DiffOutlined, FileSearchOutlined, ReloadOutlined, SafetyOutlined } from '@ant-design/icons';
 import {
   Alert,
   Button,
@@ -16,6 +16,7 @@ import {
   Collapse,
   Empty,
   Flex,
+  Input,
   Popconfirm,
   Row,
   Select,
@@ -39,15 +40,8 @@ import type {
   TestRunRecord,
   TestTenantRecord,
 } from '../types';
-import { renderVerdictTag } from './TestPipelineMonitorView';
-
-function unwrapBody<T>(resp: { data: { data?: T } | T }): T {
-  const outer = resp.data;
-  if (outer && typeof outer === 'object' && 'data' in outer && outer.data !== undefined) {
-    return outer.data as T;
-  }
-  return outer as T;
-}
+import { errorText, unwrapBody } from './utils';
+import { renderVerdictTag } from './verdict';
 
 function formatJsonCompact(value: unknown): string {
   if (value === undefined) return 'undefined';
@@ -58,17 +52,28 @@ function formatJsonCompact(value: unknown): string {
   }
 }
 
-export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKey: lockedTenantKey, branchFilter }) => {
+export interface TestDiffInspectorViewProps extends TestBlockCommonProps {
+  /** Pin the inspector to one run (used by the run detail drawer). */
+  runId?: number;
+}
+
+export const TestDiffInspectorView: React.FC<TestDiffInspectorViewProps> = ({
+  tenantKey: lockedTenantKey,
+  branchFilter,
+  runId: pinnedRunId,
+}) => {
   const { api, t } = useTestManagerRuntime();
   const [tenants, setTenants] = useState<TestTenantRecord[]>([]);
   const [selectedTenantKey, setSelectedTenantKey] = useState<string>(lockedTenantKey || '');
   const [runs, setRuns] = useState<TestRunRecord[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
-  const [onlyProblems, setOnlyProblems] = useState<boolean>(false);
+  const [selectedRunId, setSelectedRunId] = useState<number | null>(pinnedRunId ?? null);
+  const [onlyProblems, setOnlyProblems] = useState<boolean>(Boolean(pinnedRunId));
+  const [caseSearch, setCaseSearch] = useState('');
   const [results, setResults] = useState<TestCaseResultRecord[]>([]);
   const [selectedResultId, setSelectedResultId] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [accepting, setAccepting] = useState(false);
+  const [approvingRun, setApprovingRun] = useState(false);
 
   const effectiveTenantKey = lockedTenantKey || selectedTenantKey;
   const activeTenant = useMemo(
@@ -93,6 +98,7 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
   }, [api, lockedTenantKey, selectedTenantKey]);
 
   const loadRunsForTenant = useCallback(async () => {
+    if (pinnedRunId) return;
     if (!activeTenant) {
       setRuns([]);
       return;
@@ -124,7 +130,7 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
     } catch {
       setRuns([]);
     }
-  }, [activeTenant, api, branchFilter, selectedRunId]);
+  }, [activeTenant, api, branchFilter, pinnedRunId, selectedRunId]);
 
   const loadCaseResults = useCallback(async () => {
     if (!selectedRunId && !effectiveTenantKey) {
@@ -142,6 +148,7 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
         },
       });
       const payload = unwrapBody<{ run: TestRunRecord | null; results: TestCaseResultRecord[] }>(resp);
+      if (pinnedRunId && payload?.run) setRuns([payload.run]);
       const nextList = payload?.results || [];
       setResults(nextList);
       if (nextList.length > 0 && (!selectedResultId || !nextList.some((r) => r.id === selectedResultId))) {
@@ -150,11 +157,11 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
         setSelectedResultId(null);
       }
     } catch (error) {
-      message.error(error instanceof Error ? error.message : String(error));
+      message.error(errorText(error));
     } finally {
       setLoading(false);
     }
-  }, [api, effectiveTenantKey, onlyProblems, selectedResultId, selectedRunId]);
+  }, [api, effectiveTenantKey, onlyProblems, pinnedRunId, selectedResultId, selectedRunId]);
 
   useEffect(() => {
     loadTenants().catch(() => undefined);
@@ -176,10 +183,39 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
       Number(activeRun.summaryMetrics?.failed ?? 0) === 0 &&
       Number(activeRun.summaryMetrics?.flaky ?? 0) === 0);
 
+  const visibleResults = useMemo(() => {
+    const q = caseSearch.trim().toLowerCase();
+    if (!q) return results;
+    return results.filter((r) => `${r.caseCode} ${r.caseTitle}`.toLowerCase().includes(q));
+  }, [caseSearch, results]);
+
   const activeResult = useMemo(
-    () => results.find((item) => item.id === selectedResultId) ?? results[0] ?? null,
-    [results, selectedResultId],
+    () => results.find((item) => item.id === selectedResultId) ?? visibleResults[0] ?? null,
+    [results, selectedResultId, visibleResults],
   );
+
+  const runHasMismatch = Boolean(
+    activeRun && activeRun.verdict === 'diff_mismatch' && results.some((r) => r.status === 'diff_mismatch'),
+  );
+
+  const handleApproveRun = async () => {
+    if (!activeRun) return;
+    setApprovingRun(true);
+    try {
+      await api.request({
+        url: `${TEST_MANAGER_RESOURCE}:approveRunBaselines`,
+        method: 'post',
+        data: { runId: activeRun.id, expectedCommitSha: activeRun.gitCommitSha || undefined },
+      });
+      message.success(t('All mismatched baselines in this run were approved'));
+      await loadRunsForTenant();
+      await loadCaseResults();
+    } catch (error) {
+      message.error(errorText(error));
+    } finally {
+      setApprovingRun(false);
+    }
+  };
 
   const handleAcceptBaseline = async () => {
     if (!activeResult) return;
@@ -197,7 +233,7 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
       message.success(t('Baseline dataset updated from actual result'));
       await loadCaseResults();
     } catch (error) {
-      message.error(error instanceof Error ? error.message : String(error));
+      message.error(errorText(error));
     } finally {
       setAccepting(false);
     }
@@ -227,7 +263,7 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
           {renderVerdictTag(status)}
           {(row.diffReport?.mismatchCount ?? 0) > 0 ? (
             <Typography.Text type="warning" style={{ fontSize: 11 }}>
-              {row.diffReport?.mismatchCount} diffs
+              {t('{{count}} diffs', { count: row.diffReport?.mismatchCount })}
             </Typography.Text>
           ) : null}
         </Space>
@@ -297,17 +333,38 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
                 onChange={(val) => setSelectedTenantKey(val)}
               />
             ) : null}
-            <Select
-              aria-label="Select Test Run"
-              style={{ minWidth: 220 }}
-              value={selectedRunId ?? undefined}
-              placeholder="Select Run"
-              options={runs.map((r) => ({
-                label: `Run #${r.id} (${(r.gitCommitSha || 'HEAD').slice(0, 7)} - ${r.verdict})`,
-                value: r.id,
-              }))}
-              onChange={(val) => setSelectedRunId(val)}
-            />
+            {!pinnedRunId ? (
+              <Select
+                aria-label={t('Select Run')}
+                style={{ minWidth: 220 }}
+                value={selectedRunId ?? undefined}
+                placeholder={t('Select Run')}
+                options={runs.map((r) => ({
+                  label: `#${r.id} (${(r.gitCommitSha || 'HEAD').slice(0, 7)} - ${r.verdict})`,
+                  value: r.id,
+                }))}
+                onChange={(val) => setSelectedRunId(val)}
+              />
+            ) : null}
+            {runHasMismatch ? (
+              <Popconfirm
+                title={t('Approve all baselines in this run?')}
+                description={t(
+                  'Every diff-mismatched dataset in this run takes the actual result as its new baseline.',
+                )}
+                onConfirm={handleApproveRun}
+                disabled={!canApproveSelectedRunBaseline}
+              >
+                <Button
+                  size="small"
+                  icon={<SafetyOutlined />}
+                  loading={approvingRun}
+                  disabled={!canApproveSelectedRunBaseline}
+                >
+                  {t('Approve run baselines')}
+                </Button>
+              </Popconfirm>
+            ) : null}
             <Space size={6}>
               <Switch size="small" checked={onlyProblems} onChange={(checked) => setOnlyProblems(checked)} />
               <Typography.Text style={{ fontSize: 12 }}>
@@ -330,18 +387,30 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
       {results.length === 0 ? (
         <Empty
           image={<FileSearchOutlined style={{ fontSize: 40, color: '#8c8c8c' }} />}
-          description={t('No test runs recorded for this tenant yet.')}
+          description={
+            onlyProblems && runs.length > 0
+              ? t('No failed or mismatched cases in this run.')
+              : t('No test runs recorded for this tenant yet.')
+          }
         />
       ) : (
         <Row gutter={[16, 16]}>
           <Col xs={24} lg={8}>
+            <Input.Search
+              allowClear
+              size="small"
+              aria-label={t('Search cases')}
+              placeholder={t('Search cases')}
+              style={{ marginBottom: 8 }}
+              onChange={(e) => setCaseSearch(e.target.value)}
+            />
             <Table<TestCaseResultRecord>
               rowKey="id"
               size="small"
               loading={loading}
               pagination={{ pageSize: 8, size: 'small' }}
               columns={leftColumns}
-              dataSource={results}
+              dataSource={visibleResults}
               onRow={(record) => ({
                 onClick: () => setSelectedResultId(record.id),
                 style: {
@@ -404,7 +473,7 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
                             <Alert
                               type="success"
                               showIcon
-                              message="All checked output and PostgreSQL table assertions matched baseline."
+                              message={t('All checked output and PostgreSQL table assertions matched baseline.')}
                             />
                           )}
 
@@ -413,7 +482,7 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
                             items={[
                               {
                                 key: 'actualOutput',
-                                label: 'Actual Output Payload',
+                                label: t('Actual Output Payload'),
                                 children: (
                                   <pre style={{ margin: 0, maxHeight: 200, overflow: 'auto', fontSize: 12 }}>
                                     {formatJsonCompact(activeResult.actualOutput)}
@@ -422,7 +491,7 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
                               },
                               {
                                 key: 'actualDb',
-                                label: 'Captured PostgreSQL Schema Rows',
+                                label: t('Captured PostgreSQL Schema Rows'),
                                 children: (
                                   <pre style={{ margin: 0, maxHeight: 220, overflow: 'auto', fontSize: 12 }}>
                                     {formatJsonCompact(activeResult.actualDbState)}
@@ -443,7 +512,9 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
                             <Alert
                               type="warning"
                               showIcon
-                              message={`Captured HTTP 5xx Errors: ${activeResult.artifacts?.networkErrors?.join('; ')}`}
+                              message={`${t('Captured HTTP 5xx Errors')}: ${activeResult.artifacts?.networkErrors?.join(
+                                '; ',
+                              )}`}
                             />
                           ) : null}
                           {(activeResult.artifacts?.steps?.length ?? 0) > 0 ? (
@@ -480,12 +551,12 @@ export const TestDiffInspectorView: React.FC<TestBlockCommonProps> = ({ tenantKe
                           ) : (
                             <Empty
                               image={Empty.PRESENTED_IMAGE_SIMPLE}
-                              description="No step trace attached for this case."
+                              description={t('No step trace attached for this case.')}
                             />
                           )}
                           {activeResult.artifacts?.traceUrl ? (
                             <Typography.Link href={activeResult.artifacts.traceUrl} target="_blank">
-                              Download / Open Playwright Trace
+                              {t('Download / Open Playwright Trace')}
                             </Typography.Link>
                           ) : null}
                         </Space>
