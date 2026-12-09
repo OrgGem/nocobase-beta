@@ -9,6 +9,7 @@ import { createProblem } from '../contracts/du-contracts';
 import { DuHttpError } from './ArtifactStorageService';
 
 export const DU_POLICY_COLLECTION = 'doc_understanding_role_policies';
+export const DU_RUNTIME_SNIPPET_PREFIX = 'du.document-understanding.runtime.';
 export const DU_RUNTIME_ACTIONS = [
   'upload',
   'submit',
@@ -314,12 +315,13 @@ export class DuAccessService {
       const role = await this.app.db.getRepository('roles').findOne({ filterByTk: policy.roleName });
       if (role) {
         const snippets = ((role.get('snippets') as string[]) || []).filter(
-          (name) => !name.startsWith('pm.document-understanding.runtime.'),
+          (name) =>
+            !name.startsWith('pm.document-understanding.runtime.') && !name.startsWith(DU_RUNTIME_SNIPPET_PREFIX),
         );
         await this.app.db.getRepository('roles').update({
           filterByTk: policy.roleName,
           values: {
-            snippets: [...snippets, ...actions.map((action) => `pm.document-understanding.runtime.${action}`)],
+            snippets: [...snippets, ...actions.map((action) => `${DU_RUNTIME_SNIPPET_PREFIX}${action}`)],
           },
         });
       }

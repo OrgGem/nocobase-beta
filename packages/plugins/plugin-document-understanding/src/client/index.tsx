@@ -2,6 +2,7 @@
 
 import React from 'react';
 import { Plugin } from '@nocobase/client';
+import { FlowContext, FlowContextProvider } from '@nocobase/flow-engine';
 import { RolePolicyEditor } from '../client-v2/components/RolePermissionsTab';
 import type WorkflowPlugin from '@nocobase/plugin-workflow/client';
 import V2DocumentUnderstandingInstruction from '../client-v2/workflow/DocumentUnderstandingInstruction';
@@ -10,6 +11,14 @@ class LegacyDocumentUnderstandingInstruction extends V2DocumentUnderstandingInst
 
 export class PluginDocumentUnderstandingClient extends Plugin {
   async load() {
+    const context = new FlowContext();
+    context.defineProperty('api', { value: this.app.apiClient });
+    const Workspace = React.lazy(() => import('../client-v2/components/PluginSettings'));
+    const WorkspacePage = () => (
+      <FlowContextProvider context={context}>
+        <Workspace />
+      </FlowContextProvider>
+    );
     const acl = this.app.pm.get('@nocobase/plugin-acl') as
       | {
           settingsUI?: {
@@ -35,9 +44,11 @@ export class PluginDocumentUnderstandingClient extends Plugin {
     this.pluginSettingsManager.add('document-understanding', {
       title: this.t('Document Understanding'),
       icon: 'FileSearchOutlined',
-      Component: React.lazy(() => import('../client-v2/components/PluginSettings')),
+      Component: WorkspacePage,
       aclSnippet: 'pm.document-understanding',
     });
+
+    this.app.router.add('admin.du-workspace', { path: '/admin/du', Component: WorkspacePage });
 
     const workflow = (this.app.pm.get('workflow') || this.app.pm.get('@nocobase/plugin-workflow')) as
       | WorkflowPlugin

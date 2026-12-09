@@ -3,11 +3,12 @@
 import { EXECUTION_STATUS } from '@nocobase/plugin-workflow';
 import type { Model, Transaction } from '@nocobase/database';
 import { Plugin } from '@nocobase/server';
-import { DU_RUNTIME_ACTIONS } from './services/DuAccessService';
+import { DU_RUNTIME_ACTIONS, DU_RUNTIME_SNIPPET_PREFIX } from './services/DuAccessService';
 import type WorkflowPlugin from '@nocobase/plugin-workflow';
 import { resolve } from 'path';
 import { DocumentUnderstandingService } from './services/DocumentUnderstandingService';
 import { defineActions } from './actions';
+import { defineWorkspaceActions } from './workspace-actions';
 import { createDynamicPipelineToolsProvider } from './tools/document-understanding-tool';
 import { seedDugateEndpoints } from './dugate-seed';
 import { createDuDisableBodyParserMiddleware, createDuGatewayRouter } from './routes/du-gateway-router';
@@ -105,6 +106,11 @@ export class PluginDocumentUnderstandingServer extends Plugin {
     this.registerActions();
     for (const action of DU_RUNTIME_ACTIONS) {
       this.app.acl.registerSnippet({
+        name: `${DU_RUNTIME_SNIPPET_PREFIX}${action}`,
+        actions: [`docUnderstandingRuntime:${action}`],
+      });
+      // Preserve existing grants; new runtime grants live outside plugin-management permissions.
+      this.app.acl.registerSnippet({
         name: `pm.document-understanding.runtime.${action}`,
         actions: [`docUnderstandingRuntime:${action}`],
       });
@@ -113,6 +119,12 @@ export class PluginDocumentUnderstandingServer extends Plugin {
       'docUnderstanding',
       [
         'getMyRoles',
+        'getWorkspaceCapabilities',
+        'getWorkspaceRuntimeContext',
+        'listWorkspaceFlows',
+        'listRequests',
+        'getRequest',
+        'downloadRequestArtifact',
         'listOperations',
         'getOperation',
         'submitOperation',
@@ -160,6 +172,8 @@ export class PluginDocumentUnderstandingServer extends Plugin {
     this.app.resource({
       name: 'docUnderstanding',
       actions: {
+        ...defineWorkspaceActions(this.service, this.app),
+        testFlowDraft: actions.executePipeline,
         getConfig: actions.getConfig,
         updateConfig: actions.updateConfig,
         getHealth: actions.getHealth,

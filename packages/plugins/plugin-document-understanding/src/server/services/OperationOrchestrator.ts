@@ -3,10 +3,12 @@
 import * as crypto from 'crypto';
 import { DuAccessService, type DuPrincipal } from './DuAccessService';
 import { EventEmitter } from 'events';
-import { isIP } from 'net';
+import { Agent as HttpAgent } from 'http';
+import { Agent as HttpsAgent } from 'https';
+import { callbackLookup, isBlockedCallbackHost } from './callback-egress';
 import axios from 'axios';
 import type { Application } from '@nocobase/server';
-import type { Database } from '@nocobase/database';
+import { UniqueConstraintError, type Database } from '@nocobase/database';
 import {
   createProblem,
   isDuWorkflowType,
@@ -54,7 +56,12 @@ const MAX_INLINE_WEBHOOK_RESULT_BYTES = 256 * 1024; // 256 KiB per BRD Section 4
 const DEFAULT_OPERATION_LEASE_MS = 10 * 60 * 1000;
 const CROSS_NODE_POLL_MS = 250;
 
+import { FlowDefinitionService } from './FlowDefinitionService';
+
 export interface PrivateOperationSubmission extends SubmissionPayload {
+  _definition?: PipelineDef;
+  _flowRevisionId?: number | null;
+  _submittedInput?: Record<string, unknown>;
   _principal?: DuPrincipal;
   _checkpoint?: Record<string, unknown>;
   _parentJobId?: number;
@@ -140,27 +147,6 @@ function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function isPrivateOrBlockedHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  if (lower === 'localhost' || lower.endsWith('.localhost') || lower.endsWith('.internal')) {
-    return true;
-  }
-  const ipVer = isIP(lower);
-  if (ipVer === 4) {
-    const parts = lower.split('.').map(Number);
-    if (parts[0] === 127 || parts[0] === 10 || parts[0] === 0) return true;
-    if (parts[0] === 169 && parts[1] === 254) return true;
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-    if (parts[0] === 192 && parts[1] === 168) return true;
-    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
-  } else if (ipVer === 6) {
-    if (lower === '::1' || lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function assertSafeOutboundCallbackUrl(rawUrl: string): string {
   let parsed: URL;
   try {
@@ -178,7 +164,7 @@ function assertSafeOutboundCallbackUrl(rawUrl: string): string {
   if (parsed.username || parsed.password) {
     throw new DuHttpError(createProblem(422, 'INVALID_SCHEMA', 'callback.url must not embed credentials'));
   }
-  if (isPrivateOrBlockedHost(parsed.hostname)) {
+  if (isBlockedCallbackHost(parsed.hostname)) {
     throw new DuHttpError(
       createProblem(422, 'INVALID_SCHEMA', 'callback.url target host is blocked by egress SSRF policy'),
     );
@@ -316,7 +302,8 @@ export class OperationOrchestrator {
     );
 
     const opsRepo = this.db.getRepository(OPERATIONS_COLLECTION);
-    if (idempotencyKey && idempotencyKey.trim()) {
+    const replayExisting = async () => {
+      if (!idempotencyKey?.trim()) return undefined;
       const existingRow = await opsRepo.findOne({
         filter: { tenantId: principal.tenantId, idempotencyKey: idempotencyKey.trim() },
       });
@@ -334,11 +321,11 @@ export class OperationOrchestrator {
           );
         }
         return {
-          httpStatus: 200,
+          httpStatus: 200 as const,
           operationId: existing.operationId,
           state: existing.state,
           stateVersion: existing.stateVersion,
-          replayed: true,
+          replayed: true as const,
           correlationId: existing.correlationId || correlationId,
           links: {
             self: `${urlPrefix}/operations/${existing.operationId}`,
@@ -346,7 +333,9 @@ export class OperationOrchestrator {
           },
         };
       }
-    }
+    };
+    const replay = await replayExisting();
+    if (replay) return replay;
 
     const config = await this.getConfig();
     const maxFiles = config.maxFilesPerRequest ?? 20;
@@ -421,6 +410,11 @@ export class OperationOrchestrator {
 
     const privateSubmission: PrivateOperationSubmission = {
       input: effectiveInput,
+      _submittedInput: submission.input,
+      _flowRevisionId: matchedPipeline?.activeRevisionId,
+      _definition: matchedPipeline
+        ? await new FlowDefinitionService(this.db).executionDefinition(matchedPipeline)
+        : undefined,
       artifacts: submission.artifacts,
       documentSelection: submission.documentSelection,
       sourceUrl: submission.sourceUrl,
@@ -431,29 +425,6 @@ export class OperationOrchestrator {
       _source: runSource,
       _urlPrefix: urlPrefix,
     };
-
-    // Persist private submission checkpoint BEFORE creating the trigger row
-    // so `executions.context.data` never stores sensitive document inputs/callbacks.
-    await this.db.getRepository(CHECKPOINTS_COLLECTION).create({
-      values: {
-        scopeType: 'operation',
-        scopeId: operationId,
-        stepKey: 'input',
-        status: 'completed',
-        payload: privateSubmission,
-      },
-    });
-
-    if (resolvedArtifacts.length > 0) {
-      await this.db.getRepository(ARTIFACTS_COLLECTION).update({
-        filter: {
-          tenantId: principal.tenantId,
-          artifactId: { $in: resolvedArtifacts.map((a) => a.artifactId) },
-          operationId: null,
-        },
-        values: { operationId },
-      });
-    }
 
     const admitAndCreateOperation = async (): Promise<{
       initialState: DuOperationState;
@@ -480,77 +451,118 @@ export class OperationOrchestrator {
 
       const initialState: DuOperationState = dispatch.queuedForSlot ? 'QUEUED' : 'ACCEPTED';
 
-      await this.historyLedger.recordOperationStart({
-        operationId,
-        principal,
-        source: runSource,
-        ingressPath: params.ingressPath,
-        parentJobId: params.parentJobId,
-        stepLabel: params.stepLabel,
-        pipelineId: matchedPipeline?.id ?? null,
-        businessId,
-        action,
-        variant,
-        engineMode: config.engineMode || 'builtin',
-        correlationId,
-        workflowType: dispatch.workflowType,
-        workflowKey: dispatch.workflowKey,
-        workflowRevisionId: dispatch.workflowRevisionId,
-        queuedForSlot: dispatch.queuedForSlot,
-        activeCount: dispatch.activeCount,
-        maxConcurrency: dispatch.maxConcurrency,
-        input: effectiveInput,
-        artifacts: resolvedArtifacts,
-      });
+      return this.db.sequelize.transaction(async (transaction) => {
+        // Persist private submission checkpoint BEFORE creating the trigger row
+        // so `executions.context.data` never stores sensitive document inputs/callbacks.
+        await this.db.getRepository(CHECKPOINTS_COLLECTION).create({
+          transaction,
+          values: {
+            scopeType: 'operation',
+            scopeId: operationId,
+            stepKey: 'input',
+            status: 'completed',
+            payload: privateSubmission,
+          },
+        });
 
-      const createdRow = await opsRepo.create({
-        values: {
+        if (resolvedArtifacts.length > 0) {
+          await this.db.getRepository(ARTIFACTS_COLLECTION).update({
+            transaction,
+            filter: {
+              tenantId: principal.tenantId,
+              artifactId: { $in: resolvedArtifacts.map((a) => a.artifactId) },
+              operationId: null,
+            },
+            values: { operationId },
+          });
+        }
+
+        const createdRow = await opsRepo.create({
+          transaction,
+          values: {
+            operationId,
+            tenantId: principal.tenantId,
+            roleName: principal.roleName,
+            authType: principal.kind,
+            credentialFingerprint: principal.credentialFingerprint,
+            businessId,
+            businessVersion,
+            action,
+            variant,
+            pipelineId: matchedPipeline?.id ?? null,
+            workflowType: dispatch.workflowType,
+            state: initialState,
+            stateVersion: 1,
+            correlationId,
+            clientReference: submission.clientReference ?? null,
+            idempotencyKey: idempotencyKey?.trim() || null,
+            requestFingerprint: fingerprint,
+            workflowKey: dispatch.workflowKey,
+            workflowRevisionId: dispatch.workflowRevisionId,
+            submission: {
+              artifactCount: resolvedArtifacts.length,
+              inputKeys: Object.keys(effectiveInput),
+              hasCallback: Boolean(submission.callback?.url),
+              ...(params.parentJobId ? { _parentJobId: params.parentJobId } : {}),
+              _source: runSource,
+            },
+            progress: { percent: 0, message: initialState },
+            documentInputPlan,
+            deadlineAt,
+            ownedBy: this.nodeId,
+            leaseExpiresAt: dispatch.queuedForSlot ? null : new Date(Date.now() + DEFAULT_OPERATION_LEASE_MS),
+            createdById: principal.userId ?? null,
+          },
+        });
+        await this.historyLedger.recordOperationStart({
+          transaction,
           operationId,
-          tenantId: principal.tenantId,
-          roleName: principal.roleName,
-          authType: principal.kind,
-          credentialFingerprint: principal.credentialFingerprint,
+          principal,
+          source: runSource,
+          ingressPath: params.ingressPath,
+          parentJobId: params.parentJobId,
+          stepLabel: params.stepLabel,
+          pipelineId: matchedPipeline?.id ?? null,
+          flowRevisionId: matchedPipeline?.activeRevisionId,
           businessId,
-          businessVersion,
           action,
           variant,
-          pipelineId: matchedPipeline?.id ?? null,
-          workflowType: dispatch.workflowType,
-          state: initialState,
-          stateVersion: 1,
+          engineMode: config.engineMode || 'builtin',
           correlationId,
-          clientReference: submission.clientReference ?? null,
-          idempotencyKey: idempotencyKey?.trim() || null,
-          requestFingerprint: fingerprint,
+          workflowType: dispatch.workflowType,
           workflowKey: dispatch.workflowKey,
           workflowRevisionId: dispatch.workflowRevisionId,
-          submission: {
-            artifactCount: resolvedArtifacts.length,
-            inputKeys: Object.keys(effectiveInput),
-            hasCallback: Boolean(submission.callback?.url),
-            ...(params.parentJobId ? { _parentJobId: params.parentJobId } : {}),
-            _source: runSource,
-          },
-          progress: { percent: 0, message: initialState },
-          documentInputPlan,
-          deadlineAt,
-          ownedBy: this.nodeId,
-          leaseExpiresAt: dispatch.queuedForSlot ? null : new Date(Date.now() + DEFAULT_OPERATION_LEASE_MS),
-          createdById: principal.userId ?? null,
-        },
-      });
-      const plainCreated = toPlain<{ id: number | string }>(createdRow);
+          queuedForSlot: dispatch.queuedForSlot,
+          activeCount: dispatch.activeCount,
+          maxConcurrency: dispatch.maxConcurrency,
+          input: effectiveInput,
+          artifacts: resolvedArtifacts,
+        });
 
-      return {
-        initialState,
-        workflowRevisionId: dispatch.workflowRevisionId,
-        rowId: plainCreated.id,
-      };
+        const plainCreated = toPlain<{ id: number | string }>(createdRow);
+
+        return {
+          initialState,
+          workflowRevisionId: dispatch.workflowRevisionId,
+          rowId: plainCreated.id,
+        };
+      });
     };
 
-    const { initialState, workflowRevisionId, rowId } = adapter.runWithAdmissionLock
-      ? await adapter.runWithAdmissionLock(workflowType, admitAndCreateOperation)
-      : await admitAndCreateOperation();
+    let admitted: Awaited<ReturnType<typeof admitAndCreateOperation>>;
+    try {
+      admitted = adapter.runWithAdmissionLock
+        ? await adapter.runWithAdmissionLock(workflowType, admitAndCreateOperation)
+        : await admitAndCreateOperation();
+    } catch (error) {
+      // The unique tenant/key index chooses the winner even across different workflow admission locks.
+      if (error instanceof UniqueConstraintError) {
+        const replay = await replayExisting();
+        if (replay) return replay;
+      }
+      throw error;
+    }
+    const { initialState, workflowRevisionId, rowId } = admitted;
 
     if (initialState === 'ACCEPTED' && adapter.dispatchOperationExecution) {
       await adapter.dispatchOperationExecution({
@@ -729,8 +741,8 @@ export class OperationOrchestrator {
         filter: { id: op.pipelineId },
         appends: ['steps', 'steps.endpoint'],
       });
-      const matchedPipeline = pipelineRow ? toPlain<PipelineDef>(pipelineRow) : null;
-      if (matchedPipeline && !matchedPipeline.enabled) {
+      const matchedPipeline = privateSub._definition || (pipelineRow ? toPlain<PipelineDef>(pipelineRow) : null);
+      if (!privateSub._definition && matchedPipeline && !matchedPipeline.enabled) {
         throw new DuHttpError(
           createProblem(503, 'PIPELINE_DISABLED', `Configured pipeline "${matchedPipeline.name}" is disabled`),
         );
@@ -1501,6 +1513,9 @@ export class OperationOrchestrator {
         headers,
         timeout: 10_000,
         maxRedirects: 0,
+        proxy: false,
+        httpAgent: new HttpAgent({ lookup: callbackLookup }),
+        httpsAgent: new HttpsAgent({ lookup: callbackLookup }),
       });
       await this.syncJobForOperation(op, privateSub, [
         {
@@ -1796,30 +1811,64 @@ export class OperationOrchestrator {
 
     const privateSub = await this.getPrivateSubmission(params.operationId);
     const resumedAtIso = new Date().toISOString();
-    if (params.principal) {
-      this.access.applyDefaults(params.principal, privateSub.input);
-      if (privateSub._parentJobId) {
-        await this.access.assertJob(params.principal, privateSub._parentJobId, 'resume');
-        const parent = await this.db
-          .getRepository('doc_understanding_jobs')
-          .findOne({ filterByTk: privateSub._parentJobId });
-        const checkpoint = await this.db.getRepository(CHECKPOINTS_COLLECTION).findOne({
-          filter: { scopeType: 'pipeline_input', scopeId: parent.get('correlationId'), stepKey: 'input' },
-        });
-        const payload = checkpoint?.get('payload');
-        if (!isRecord(payload)) this.access.fail(403, 'The job has no DU authorization snapshot.');
-        this.access.applyDefaults(params.principal, isRecord(payload.input) ? payload.input : {});
+    await this.db.sequelize.transaction(async (transaction) => {
+      const [updated] = await this.db.getModel(OPERATIONS_COLLECTION).update(
+        {
+          state: 'QUEUED',
+          stateVersion: op.stateVersion + 1,
+          progress: { percent: 60, message: 'RESUMED' },
+          waitState: {
+            ...op.waitState,
+            resumedAt: resumedAtIso,
+            resumedBy: params.resumedBy,
+            resumedInput: enrichedInput,
+          },
+        },
+        {
+          where: { operationId: params.operationId, state: 'WAITING_INPUT', stateVersion: op.stateVersion },
+          transaction,
+        },
+      );
+      if (updated !== 1) {
+        throw new DuHttpError(
+          createProblem(
+            409,
+            'STATE_CONFLICT',
+            this.app.i18n.t('The operation changed while submitting the decision. Reload and try again.', {
+              ns: 'plugin-document-understanding',
+            }),
+          ),
+        );
+      }
+      if (params.principal) {
+        this.access.applyDefaults(params.principal, privateSub.input);
+        if (privateSub._parentJobId) {
+          await this.access.assertJob(params.principal, privateSub._parentJobId, 'resume');
+          const parent = await this.db
+            .getRepository('doc_understanding_jobs')
+            .findOne({ filterByTk: privateSub._parentJobId, transaction });
+          const checkpoint = await this.db.getRepository(CHECKPOINTS_COLLECTION).findOne({
+            transaction,
+            filter: { scopeType: 'pipeline_input', scopeId: parent.get('correlationId'), stepKey: 'input' },
+          });
+          const payload = checkpoint?.get('payload');
+          if (!isRecord(payload)) this.access.fail(403, 'The job has no DU authorization snapshot.');
+          this.access.applyDefaults(params.principal, isRecord(payload.input) ? payload.input : {});
+          await this.db.getRepository(CHECKPOINTS_COLLECTION).update({
+            transaction,
+            filterByTk: checkpoint.get('id'),
+            values: { payload: { ...payload, userId: params.principal.userId, principal: params.principal } },
+          });
+        }
+        privateSub._principal = params.principal;
         await this.db.getRepository(CHECKPOINTS_COLLECTION).update({
-          filterByTk: checkpoint.get('id'),
-          values: { payload: { ...payload, userId: params.principal.userId, principal: params.principal } },
+          transaction,
+          filter: { scopeType: 'operation', scopeId: params.operationId, stepKey: 'input' },
+          values: { payload: privateSub },
         });
       }
-      privateSub._principal = params.principal;
-      await this.db.getRepository(CHECKPOINTS_COLLECTION).update({
-        filter: { scopeType: 'operation', scopeId: params.operationId, stepKey: 'input' },
-        values: { payload: privateSub },
-      });
-    }
+    });
+    this.stateEvents.emit(`op:${params.operationId}`, 'QUEUED');
     await this.syncJobForOperation(
       op,
       privateSub,
@@ -1843,17 +1892,6 @@ export class OperationOrchestrator {
       ],
       { status: 'running', leaseExpiresAt: new Date(Date.now() + DEFAULT_OPERATION_LEASE_MS) },
     );
-
-    await this.transitionOperation(params.operationId, {
-      state: 'QUEUED',
-      progress: { percent: 60, message: 'RESUMED' },
-      waitState: {
-        ...op.waitState,
-        resumedAt: resumedAtIso,
-        resumedBy: params.resumedBy,
-        resumedInput: enrichedInput,
-      },
-    });
 
     const refreshed = await this.getOperationRecordOrThrow(params.tenantId, params.operationId);
 

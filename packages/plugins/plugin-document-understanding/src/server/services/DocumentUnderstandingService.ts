@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import * as crypto from 'crypto';
+import { flowHash } from './FlowDefinitionService';
 import { DuAccessService, type DuPrincipal } from './DuAccessService';
 import type { Application } from '@nocobase/server';
 import type { Database } from '@nocobase/database';
@@ -484,6 +485,17 @@ export class DocumentUnderstandingService {
   }
 
   async updatePipeline(id: number, data: Partial<PipelineDef>): Promise<void> {
+    const existing = await this.db.getRepository('doc_understanding_pipelines').findOne({ filterByTk: id });
+    if (
+      data.enabled &&
+      !existing?.get('activeRevisionId') &&
+      (await this.db.getRepository('doc_understanding_flow_drafts').findOne({ filter: { pipelineId: id } }))
+    ) {
+      this.access.fail(422, 'Run a successful test of this draft before activation');
+    }
+    if (existing?.get('activeRevisionId') && Object.keys(data).some((key) => key !== 'enabled')) {
+      this.access.fail(409, 'Edit the flow draft and activate a revision to change this flow.');
+    }
     this.validateStepAliases(data.steps);
     const values: Partial<PipelineDef> = { ...data };
     if (values.workflowType !== undefined && !isDuWorkflowType(values.workflowType)) {
@@ -558,7 +570,16 @@ export class DocumentUnderstandingService {
     input: Record<string, unknown>,
     files: FileInput[] = [],
     userId?: number,
-    options?: { source?: JobRunSource; principal?: DuPrincipal },
+    options?: {
+      source?: JobRunSource;
+      principal?: DuPrincipal;
+      testRevisionId?: number;
+      expectedRevisionId?: number;
+      idempotencyKey?: string;
+      submissionKey?: string;
+      submissionHash?: string;
+      submittedInput?: Record<string, unknown>;
+    },
   ): Promise<{ jobId: number }> {
     await this.ensureInitialized();
     const principal = options?.principal;
@@ -566,14 +587,45 @@ export class DocumentUnderstandingService {
     this.access.require(principal, 'executePipeline');
     if (!principal.allowedPipelineIds.includes(pipelineId))
       this.access.fail(403, 'The DU role does not permit this pipeline.');
-    const job = await this.pipelineExecutor.execute(
-      pipelineId,
-      this.access.applyDefaults(principal, input),
-      files,
+    const execute = async () => {
+      const job = await this.pipelineExecutor.execute(
+        pipelineId,
+        this.access.applyDefaults(principal, input),
+        files,
+        principal.userId,
+        options,
+      );
+      return { jobId: job.id };
+    };
+    if (!options?.idempotencyKey) return execute();
+    const submissionKey = flowHash([
+      principal.tenantId,
       principal.userId,
-      options,
-    );
-    return { jobId: job.id };
+      principal.roleName,
+      pipelineId,
+      options.idempotencyKey,
+    ]);
+    const submissionHash = flowHash({
+      input,
+      expectedRevisionId: options.expectedRevisionId,
+      testRevisionId: options.testRevisionId,
+      files: files.map((file) => ({
+        name: file.filename,
+        type: file.mimeType,
+        hash: crypto.createHash('sha256').update(file.buffer).digest('hex'),
+      })),
+    });
+    const lock = await this.app.lockManager.tryAcquire(`du-submit:${submissionKey}`, 10000);
+    return lock.runExclusive(async () => {
+      const existing = await this.db.getRepository('doc_understanding_jobs').findOne({ filter: { submissionKey } });
+      if (existing) {
+        if (existing.get('submissionHash') !== submissionHash)
+          this.access.fail(409, 'Submission key was used for different input.');
+        return { jobId: Number(existing.get('id')) };
+      }
+      options = { ...options, submissionKey, submissionHash };
+      return execute();
+    }, 60000);
   }
 
   async getJobStatus(jobId: number, userId?: number): Promise<JobState> {

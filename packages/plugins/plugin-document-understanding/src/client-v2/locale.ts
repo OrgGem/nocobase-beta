@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { tExpr as _tExpr, useFlowEngine } from '@nocobase/flow-engine';
+import { tExpr as _tExpr } from '@nocobase/flow-engine';
+import { useCallback } from 'react';
+import { useTranslation } from 'react-i18next';
 // @ts-ignore
 import pkg from './../../package.json';
 
 export function useT() {
-  const engine = useFlowEngine();
-  return (str: string) => engine.context.t(str, { ns: [pkg.name, 'client'] });
+  const { t } = useTranslation([pkg.name, 'client']);
+  return useCallback((str: string) => t(str), [t]);
 }
 
 export function tExpr(key: string) {

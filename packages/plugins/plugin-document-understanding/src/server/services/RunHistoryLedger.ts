@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { Database } from '@nocobase/database';
+import type { Database, Transaction } from '@nocobase/database';
 import {
   DU_BUSINESS_CATALOG,
   resolveDuWorkflowType,
@@ -149,10 +149,11 @@ export class RunHistoryLedger {
     jobId: number,
     events: JobTimelineEvent[],
     patch: Partial<Record<string, unknown>> = {},
+    transaction?: Transaction,
   ): Promise<void> {
     try {
       const repo = this.db.getRepository(JOBS_COLLECTION);
-      const row = await repo.findOne({ filterByTk: jobId });
+      const row = await repo.findOne({ filterByTk: jobId, transaction });
       if (!row) return;
       const current = toPlain<JobState>(row);
       const existingTimeline = Array.isArray(current.timeline) ? current.timeline : [];
@@ -162,6 +163,7 @@ export class RunHistoryLedger {
 
       await repo.update({
         filterByTk: jobId,
+        transaction,
         values: {
           ...patch,
           ...(mergedWarnings.length > 0 ? { warnings: mergedWarnings } : {}),
@@ -169,6 +171,7 @@ export class RunHistoryLedger {
         },
       });
     } catch (err) {
+      if (transaction) throw err;
       this.logger?.warn?.(`RunHistoryLedger: failed to append timeline for job #${jobId}`, err);
     }
   }
@@ -190,6 +193,7 @@ export class RunHistoryLedger {
   }
 
   async recordOperationStart(params: {
+    transaction?: Transaction;
     operationId: string;
     principal: DuPrincipal;
     source: JobRunSource;
@@ -197,6 +201,7 @@ export class RunHistoryLedger {
     parentJobId?: number;
     stepLabel?: string;
     pipelineId?: number | null;
+    flowRevisionId?: number | null;
     businessId: string;
     action: string;
     variant?: string | null;
@@ -214,25 +219,30 @@ export class RunHistoryLedger {
     const nowIso = new Date().toISOString();
     try {
       if (params.parentJobId) {
-        await this.appendTimelineByJobId(params.parentJobId, [
-          {
-            at: nowIso,
-            stage: 'pipeline_step',
-            status: 'info',
-            message: `${params.stepLabel || `${params.businessId}/${params.action}`} -> Operation ${
-              params.operationId
-            }`,
-            meta: {
-              operationId: params.operationId,
-              businessId: params.businessId,
-              action: params.action,
-              variant: params.variant ?? undefined,
-              artifactCount: params.artifacts.length,
-              workflowKey: params.workflowKey,
-              workflowRevisionId: params.workflowRevisionId,
+        await this.appendTimelineByJobId(
+          params.parentJobId,
+          [
+            {
+              at: nowIso,
+              stage: 'pipeline_step',
+              status: 'info',
+              message: `${params.stepLabel || `${params.businessId}/${params.action}`} -> Operation ${
+                params.operationId
+              }`,
+              meta: {
+                operationId: params.operationId,
+                businessId: params.businessId,
+                action: params.action,
+                variant: params.variant ?? undefined,
+                artifactCount: params.artifacts.length,
+                workflowKey: params.workflowKey,
+                workflowRevisionId: params.workflowRevisionId,
+              },
             },
-          },
-        ]);
+          ],
+          {},
+          params.transaction,
+        );
         return params.parentJobId;
       }
 
@@ -301,9 +311,11 @@ export class RunHistoryLedger {
       }
 
       const created = await this.db.getRepository(JOBS_COLLECTION).create({
+        transaction: params.transaction,
         values: {
           pipelineId,
           source: params.source,
+          flowRevisionId: params.flowRevisionId,
           tenantId: params.principal.tenantId,
           roleName: params.principal.roleName,
           authType: params.principal.kind,
@@ -332,6 +344,7 @@ export class RunHistoryLedger {
       const plain = toPlain<{ id: number }>(created);
       return plain.id;
     } catch (err) {
+      if (params.transaction) throw err;
       this.logger?.warn?.(`RunHistoryLedger: failed to record start for operation ${params.operationId}`, err);
       return null;
     }
@@ -439,7 +452,8 @@ export class RunHistoryLedger {
       let count = 0;
       for (const opRow of allOpsRows) {
         const op = toPlain<OperationRecord>(opRow);
-        if (!op.operationId || coveredOpIds.has(op.operationId)) continue;
+        // Child operations belong to their pipeline even if the step failed before recording externalTaskIds.
+        if (!op.operationId || op.submission?._parentJobId || coveredOpIds.has(op.operationId)) continue;
 
         const createdDate = op.createdAt ? new Date(op.createdAt) : new Date();
         const completedDate = op.completedAt ? new Date(op.completedAt) : null;

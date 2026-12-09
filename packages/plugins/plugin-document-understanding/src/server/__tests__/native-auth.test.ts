@@ -176,6 +176,38 @@ describe('DU native API key authentication', () => {
     }
   });
 
+  it("grants runtime permissions without removing a normal role's plugin-management exclusions", async () => {
+    const operator = 'du_operator_no_plugin_management';
+    await app.db.getRepository('roles').create({
+      values: { name: operator, snippets: ['!pm', '!pm.*', '!ui.*'] },
+    });
+    await app.db.getRepository('rolesUsers').create({ values: { userId, roleName: operator } });
+    const policy = {
+      roleName: operator,
+      enabled: true,
+      tenantId: 'tenant-a',
+      allowedBusinesses: ['document-core'],
+      allowedActions: ['extract'],
+      allowedPipelineIds: [],
+      requestDefaults: {},
+      lockedFields: [],
+      runtimeActions: ['read', 'upload'],
+    };
+    await plugin.service.access.savePolicy(policy);
+    expect((await plugin.service.access.forIdentity(userId, operator, 'nocobase_user')).runtimeActions).toEqual([
+      'upload',
+      'read',
+    ]);
+    expect(app.acl.can({ role: operator, resource: 'docUnderstanding', action: 'updateConfig' })).toBeNull();
+    expect((await app.db.getRepository('roles').findOne({ filterByTk: operator })).get('snippets')).toEqual(
+      expect.arrayContaining(['!pm', '!pm.*', '!ui.*']),
+    );
+    await plugin.service.access.savePolicy({ ...policy, runtimeActions: ['read'] });
+    expect((await plugin.service.access.forIdentity(userId, operator, 'nocobase_user')).runtimeActions).toEqual([
+      'read',
+    ]);
+  });
+
   it('filters before pagination and usage aggregation', async () => {
     const repo = app.db.getRepository('doc_understanding_operations');
     for (const [operationId, tenantId, action, inputTokens] of [

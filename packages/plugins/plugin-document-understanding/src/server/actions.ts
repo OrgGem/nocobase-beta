@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Context, Next } from '@nocobase/actions';
-import type { Database } from '@nocobase/database';
+import type { Database, Model } from '@nocobase/database';
 import { koaMulter } from '@nocobase/utils';
 import { DocumentUnderstandingService } from './services/DocumentUnderstandingService';
 import { FileInput } from './services/ExternalApiClient';
+import { FlowDefinitionService, plain } from './services/FlowDefinitionService';
+import type { PipelineDef } from './types';
 import { DU_BUSINESS_CATALOG } from './contracts/du-contracts';
 
 interface LoggerLike {
@@ -22,7 +24,7 @@ interface DocumentUnderstandingPluginLike {
 // Parse uploads after resource ACL. Memory storage never accepts or opens a client-supplied local path.
 const uploadDocuments = koaMulter({
   storage: koaMulter.memoryStorage(),
-  limits: { files: 5, fileSize: 20 * 1024 * 1024, fields: 2, fieldSize: 1024 * 1024, parts: 8 },
+  limits: { files: 5, fileSize: 20 * 1024 * 1024, fields: 6, fieldSize: 1024 * 1024, parts: 12 },
 }).any();
 
 const uploadOperationDocuments = koaMulter({
@@ -319,7 +321,21 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
     },
 
     async listPipelines(ctx: Context, next: Next) {
-      ctx.body = await service.listPipelines();
+      const pipelines = await service.listPipelines();
+      const drafts = await plugin.app.db.getRepository('doc_understanding_flow_drafts').find({
+        filter: { pipelineId: { $in: pipelines.map((pipeline) => pipeline.id) } },
+        fields: ['pipelineId', 'version', 'definition'],
+      });
+      const byPipeline = new Map<number, Model>(drafts.map((draft) => [Number(draft.get('pipelineId')), draft]));
+      ctx.body = pipelines.map((pipeline) => {
+        const draft = byPipeline.get(pipeline.id);
+        const definition = draft?.get('definition');
+        return {
+          ...plain<PipelineDef>(pipeline),
+          draftName: isRecord(definition) && typeof definition.name === 'string' ? definition.name : undefined,
+          draftVersion: draft ? Number(draft.get('version')) : undefined,
+        };
+      });
       await next();
     },
 
@@ -414,7 +430,19 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
       if (!Number.isSafeInteger(pipelineId) || pipelineId <= 0 || !isRecord(input)) {
         ctx.throw(400, ctx.t('Invalid pipeline input.', { ns: 'plugin-document-understanding' }));
       }
-      ctx.body = await service.executePipeline(pipelineId, input, multipartFiles, principal.userId, { principal });
+      const definitions = new FlowDefinitionService(plugin.app.db);
+      let testRevisionId: number | undefined;
+      if (ctx.action.actionName === 'testFlowDraft') {
+        testRevisionId = (await definitions.freezeDraft(pipelineId, Number(values.draftVersion))).id;
+      }
+      ctx.body = await service.executePipeline(pipelineId, input, multipartFiles, principal.userId, {
+        principal,
+        source: 'admin_ui',
+        testRevisionId,
+        expectedRevisionId: values.expectedRevisionId === undefined ? undefined : Number(values.expectedRevisionId),
+        idempotencyKey: String(values.submissionKey || '').slice(0, 128) || undefined,
+        submittedInput: input,
+      });
       await next();
     },
 

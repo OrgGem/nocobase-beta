@@ -25,6 +25,9 @@ import {
   WorkflowQueueAdapter,
 } from '../types';
 
+import Ajv from 'ajv';
+import { FlowDefinitionService } from './FlowDefinitionService';
+
 const JOBS_COLLECTION = 'doc_understanding_jobs';
 const PIPELINES_COLLECTION = 'doc_understanding_pipelines';
 const CHECKPOINTS_COLLECTION = 'doc_understanding_checkpoints';
@@ -46,6 +49,8 @@ interface PipelineInputCheckpoint {
   input: Record<string, unknown>;
   artifactIds: string[];
   userId?: number;
+  definition?: PipelineDef;
+  submittedInput?: Record<string, unknown>;
 }
 
 const UPLOAD_ROOTS = [resolve(process.cwd(), 'storage', 'uploads')];
@@ -203,34 +208,33 @@ export class PipelineExecutor {
     return adapter;
   }
 
-  async resolveFile(urlOrPath: string, fieldName = 'file'): Promise<FileInput | null> {
+  async resolveFile(urlOrPath: string, fieldName = 'file', principal?: DuPrincipal): Promise<FileInput | null> {
     if (!urlOrPath || typeof urlOrPath !== 'string') return null;
 
+    let localPath: string | null;
     try {
-      const localPath = resolveUploadFilePath(urlOrPath);
-      if (localPath) {
-        const buffer = readFileSync(localPath);
-        const mimeType = mime.lookup(localPath) || 'application/octet-stream';
-
-        return {
-          fieldName,
-          buffer,
-          filename: basename(localPath),
-          mimeType: String(mimeType),
-        };
-      }
-
-      // Only files in NocoBase's upload storage are accepted. Fetching arbitrary
-      // HTTP(S) URLs here would turn a user/AI-provided value into an SSRF primitive.
-      if (urlOrPath.startsWith('http://') || urlOrPath.startsWith('https://')) {
-        this.logger.warn?.('Ignoring remote file URL; use a NocoBase upload URL instead.');
-      }
+      localPath = resolveUploadFilePath(urlOrPath);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.logger.warn?.(`Failed to resolve file input: ${message}`);
+      return null;
     }
-
-    return null;
+    if (!localPath) return null;
+    if (!this.orchestrator) throw new Error('OperationOrchestrator is not attached');
+    if (!principal) return this.orchestrator.access.fail(401, 'DU authentication is required.');
+    this.orchestrator.access.require(principal, 'upload');
+    const row = await this.db.getRepository('doc_understanding_artifacts').findOne({
+      filter: { tenantId: principal.tenantId, storagePath: localPath, state: 'READY' },
+    });
+    if (!row) this.orchestrator.access.fail(404, 'DU resource not found.');
+    const artifact = toPlain<{ artifactId: string }>(row);
+    await this.orchestrator.access.assertArtifact(principal, artifact.artifactId);
+    return {
+      fieldName,
+      buffer: readFileSync(localPath),
+      filename: basename(localPath),
+      mimeType: String(mime.lookup(localPath) || 'application/octet-stream'),
+    };
   }
 
   async appendJobTimeline(jobId: number, events: JobTimelineEvent[]): Promise<void> {
@@ -265,7 +269,16 @@ export class PipelineExecutor {
     input: Record<string, unknown>,
     files: FileInput[] = [],
     userId?: number,
-    options?: { source?: JobRunSource; principal?: DuPrincipal },
+    options?: {
+      source?: JobRunSource;
+      principal?: DuPrincipal;
+      testRevisionId?: number;
+      expectedRevisionId?: number;
+      idempotencyKey?: string;
+      submissionKey?: string;
+      submissionHash?: string;
+      submittedInput?: Record<string, unknown>;
+    },
   ): Promise<JobState> {
     const principal = options?.principal;
     if (!principal) throw new Error('DU authentication is required.');
@@ -274,24 +287,42 @@ export class PipelineExecutor {
       throw new Error('The DU role does not permit this pipeline.');
     userId = principal.userId;
     if (files.length) this.orchestrator?.access.require(principal, 'upload');
-    const pipelineRepo = this.db.getRepository(PIPELINES_COLLECTION);
     const jobsRepo = this.db.getRepository(JOBS_COLLECTION);
 
-    const pipelineRow = await pipelineRepo.findOne({
+    const pipelineRow = await this.db.getRepository(PIPELINES_COLLECTION).findOne({
       filter: { id: pipelineId },
       appends: ['steps', 'steps.endpoint'],
     });
-    const pipeline = pipelineRow ? toPlain<PipelineDef>(pipelineRow) : null;
+    let pipeline = pipelineRow ? toPlain<PipelineDef>(pipelineRow) : null;
 
     if (!pipeline) throw new Error(`Pipeline ${pipelineId} not found`);
-    if (!pipeline.enabled) throw new Error(`Pipeline ${pipelineId} is disabled`);
+    if (!pipeline.enabled && !options?.testRevisionId) throw new Error(`Pipeline ${pipelineId} is disabled`);
+    const definitions = new FlowDefinitionService(this.db);
+    const revision = options?.testRevisionId ? await definitions.revision(options.testRevisionId) : null;
+    if (revision && revision.pipelineId !== pipelineId) throw new Error('Flow revision does not match pipeline');
+    if (
+      !revision &&
+      options?.expectedRevisionId !== undefined &&
+      Number(pipeline.activeRevisionId || 0) !== options.expectedRevisionId
+    ) {
+      this.orchestrator?.access.fail(409, 'Flow changed. Reload before submitting.');
+    }
+    const revisionId = revision?.id || pipeline.activeRevisionId || undefined;
+    pipeline = revision
+      ? await definitions.withCredentials(revision.definition)
+      : await definitions.executionDefinition(pipeline);
 
+    // Legacy pipeline schemas were advisory. Strict admission applies to tested, versioned flows.
+    if (revisionId && pipeline.inputSchema) {
+      const validator = new Ajv({ allErrors: true, strictKeywords: false }).compile(pipeline.inputSchema);
+      if (!validator(input)) this.orchestrator?.access.fail(422, 'Input does not match the flow schema.');
+    }
     const adapter = this.requireWorkflowAdapter();
     const workflowType = this.inferPipelineWorkflowType(pipeline);
 
     const resolvedFiles: FileInput[] = [];
     const tryAddFile = async (urlOrPath: string, fieldName = 'file') => {
-      const resolved = await this.resolveFile(urlOrPath, fieldName);
+      const resolved = await this.resolveFile(urlOrPath, fieldName, principal);
       if (resolved) {
         resolvedFiles.push(resolved);
       }
@@ -399,6 +430,8 @@ export class PipelineExecutor {
           input,
           artifactIds,
           userId,
+          definition: pipeline,
+          submittedInput: options?.submittedInput,
         } satisfies PipelineInputCheckpoint,
       },
     });
@@ -463,6 +496,10 @@ export class PipelineExecutor {
       const jobRow = await jobsRepo.create({
         values: {
           pipelineId,
+          submissionKey: options?.submissionKey,
+          submissionHash: options?.submissionHash,
+          flowRevisionId: revisionId,
+          runMode: options?.testRevisionId ? 'test' : 'production',
           source,
           tenantId: principal.tenantId,
           roleName: principal.roleName,
@@ -505,21 +542,31 @@ export class PipelineExecutor {
     return job;
   }
 
-  /* ─── Domain Pipeline Methods Called by `plugin-workflow-document-understanding` ─── */
+  /* â”€â”€â”€ Domain Pipeline Methods Called by `plugin-workflow-document-understanding` â”€â”€â”€ */
+
+  async getJobDefinition(job: JobState): Promise<PipelineDef | null> {
+    const checkpoint =
+      job.correlationId &&
+      (await this.db.getRepository(CHECKPOINTS_COLLECTION).findOne({
+        filter: { scopeType: 'pipeline_input', scopeId: job.correlationId, stepKey: 'input' },
+      }));
+    const payload = checkpoint ? toPlain<{ payload?: PipelineInputCheckpoint }>(checkpoint).payload : undefined;
+    if (payload?.definition) return payload.definition;
+    const row = await this.db.getRepository(PIPELINES_COLLECTION).findOne({
+      filterByTk: job.pipelineId,
+      appends: ['steps', 'steps.endpoint'],
+    });
+    return row ? toPlain<PipelineDef>(row) : null;
+  }
 
   async preparePipelineJob(jobId: number, executionId: string): Promise<{ stepKeys: string[]; pipelineName: string }> {
     const jobsRepo = this.db.getRepository(JOBS_COLLECTION);
-    const pipelineRepo = this.db.getRepository(PIPELINES_COLLECTION);
 
     const jobRow = await jobsRepo.findOne({ filterByTk: jobId });
     if (!jobRow) throw new Error(`Pipeline job #${jobId} not found`);
     const job = toPlain<JobState>(jobRow);
 
-    const pipelineRow = await pipelineRepo.findOne({
-      filter: { id: job.pipelineId },
-      appends: ['steps', 'steps.endpoint'],
-    });
-    const pipeline = pipelineRow ? toPlain<PipelineDef>(pipelineRow) : null;
+    const pipeline = await this.getJobDefinition(job);
     if (!pipeline) throw new Error(`Pipeline ${String(job.pipelineId)} not found`);
 
     const sortedSteps = [...(pipeline.steps || [])].sort((a, b) => a.stepOrder - b.stepOrder);
@@ -715,17 +762,12 @@ export class PipelineExecutor {
     signal?: AbortSignal;
   }): Promise<PipelineStepDomainOutcome> {
     const jobsRepo = this.db.getRepository(JOBS_COLLECTION);
-    const pipelineRepo = this.db.getRepository(PIPELINES_COLLECTION);
 
     const jobRow = await jobsRepo.findOne({ filterByTk: params.jobId });
     if (!jobRow) throw new Error(`Pipeline job #${params.jobId} not found`);
     const job = toPlain<JobState>(jobRow);
 
-    const pipelineRow = await pipelineRepo.findOne({
-      filter: { id: job.pipelineId },
-      appends: ['steps', 'steps.endpoint'],
-    });
-    const pipeline = pipelineRow ? toPlain<PipelineDef>(pipelineRow) : null;
+    const pipeline = await this.getJobDefinition(job);
     if (!pipeline) throw new Error(`Pipeline ${String(job.pipelineId)} not found`);
 
     const step = (pipeline.steps || []).find((s) => String(s.stepOrder) === String(params.stepKey));
@@ -987,13 +1029,11 @@ export class PipelineExecutor {
 
   async finalizePipelineJob(jobId: number): Promise<Record<string, unknown>> {
     const jobsRepo = this.db.getRepository(JOBS_COLLECTION);
-    const pipelineRepo = this.db.getRepository(PIPELINES_COLLECTION);
     const jobRow = await jobsRepo.findOne({ filterByTk: jobId });
     if (!jobRow) throw new Error(`Pipeline job #${jobId} not found`);
     const job = toPlain<JobState>(jobRow);
 
-    const pipelineRow = await pipelineRepo.findOne({ filter: { id: job.pipelineId } });
-    const pipeline = pipelineRow ? toPlain<PipelineDef>(pipelineRow) : null;
+    const pipeline = await this.getJobDefinition(job);
     if (!pipeline) throw new Error(`Pipeline ${String(job.pipelineId)} not found`);
 
     const context = await this.loadPipelineContext(jobId);
@@ -1085,7 +1125,13 @@ export class PipelineExecutor {
             const stepKey = match[1];
             const path = match[2];
             const stepResult = context.stepResults[stepKey];
-            result[key] = path ? this.getNestedValue(stepResult, path) : stepResult;
+            result[key] =
+              path === 'response' &&
+              (!isRecord(stepResult) || !Object.prototype.hasOwnProperty.call(stepResult, 'response'))
+                ? stepResult
+                : path
+                  ? this.getNestedValue(stepResult, path)
+                  : stepResult;
           } else {
             result[key] = value;
           }

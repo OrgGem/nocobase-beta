@@ -41,6 +41,24 @@ describe('PipelineExecutor upload path resolution', () => {
 });
 
 describe('PipelineExecutor remote file handling', () => {
+  it('maps the whole step response and nested fields without losing false or zero', () => {
+    const executor = new PipelineExecutor({ getRepository: vi.fn() } as never, {} as ExternalApiClient, {
+      error: vi.fn(),
+      warn: vi.fn(),
+    });
+    expect(
+      executor.resolveMapping(
+        { all: '$step[extract].response', amount: '$step[extract].response.amount', accepted: '$input.accepted' },
+        {
+          jobId: 1,
+          input: { accepted: false },
+          files: [],
+          artifactIds: [],
+          stepResults: { extract: { amount: 0 } },
+        },
+      ),
+    ).toEqual({ all: { amount: 0 }, amount: 0, accepted: false });
+  });
   it('does not fetch arbitrary remote URLs', async () => {
     const getSpy = vi.spyOn(axios, 'get');
     const executor = new PipelineExecutor({ getRepository: vi.fn() } as never, {} as ExternalApiClient, {

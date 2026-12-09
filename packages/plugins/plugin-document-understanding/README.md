@@ -1,8 +1,27 @@
 # plugin-document-understanding
 
+## Desktop workspace in 2.1.5
+
+- Open `/admin/du` for the runtime workspace. Requests is available to authorized DU roles; Flows and Settings require plugin management permissions.
+- Configure flows through Purpose → Input → Processing steps → Output → Test → Activate. Drafts autosave with version checks; immutable revisions require a successful test before activation. Previous revisions can be restored as a new draft.
+- Browse requests with server pagination and status, flow, source, date and run-mode filters. Inspect submitted/effective input beside the result, preview authorized PDF/images, download JSON, view steps/history, cancel and submit human-review decisions through the existing workflow engine.
+- New pipeline submissions support replay-safe submission keys. Running requests retain their admitted **flow definition**; global engine/provider configuration is still resolved by the existing runtime.
+- Run NocoBase upgrade after installation to sync draft/revision collections and job metadata. Legacy pipelines remain compatible; strict input-schema validation applies to versioned flows.
+
+Implementation details, validation and remaining scope: [Desktop implementation (Vietnamese)](docs/desktop-implementation.vi.md).
+
+## Security fixes in 2.1.4
+
+- Pipeline URL/path inputs must reference a READY DU artifact accessible to the execution role. Upload other files through the DU upload API or multipart input first; arbitrary paths in shared NocoBase storage are rejected.
+- Callback connections reject non-public IPv4/IPv6 and DNS destinations, including IPv4-mapped IPv6. Redirects and environment proxies are disabled for these callbacks.
+- Concurrent submissions share one operation per tenant and idempotency key. Upgrade preserves all existing operations and keeps the earliest operation as the owner of any duplicated key.
+- Operation creation, private input, history, and artifact links commit together. Concurrent resume decisions use an atomic state/version check.
+
+Run the normal NocoBase upgrade when installing 2.1.4 to apply the idempotency index migration.
+
 ## Overview
 
-`plugin-document-understanding` (`v2.1.1`, for NocoBase 2.x) provides an asynchronous **Document Understanding Service, Public API Gateway, and Pipeline Orchestrator** directly inside NocoBase, compatible with the `du-rework` specification.
+`plugin-document-understanding` (`v2.1.5`, for NocoBase 2.x) provides an asynchronous **Document Understanding Service, Public API Gateway, and Pipeline Orchestrator** directly inside NocoBase, compatible with the `du-rework` specification.
 
 It runs document parsing, OCR/Vision, structured extraction, compliance/risk analysis, comparison, and domain workflows natively using NocoBase's isolated document loader (`@nocobase/ai`) and LLM services (`@nocobase/plugin-ai`), while also supporting optional API delegation to an external `du-rework` orchestrator or custom HTTP endpoints.
 
@@ -36,7 +55,7 @@ DU no longer issues keys or accepts `X-API-Key` / `du_live_*`, including mixed c
 4. Send `Authorization: Bearer <NocoBase API key>` to the existing DU URLs. Remove `X-API-Key`. Omit `X-Tenant-Id`, or send exactly the tenant configured in the role policy. Tenant overrides are rejected.
 5. For the DU UI, select **DU execution role**. Only enabled policies belonging to the signed-in user appear. AI tools use the trusted request context; model arguments cannot select an actor.
 
-The policy includes `enabled`, `tenantId`, `allowedBusinesses`, `allowedActions`, `allowedPipelineIds`, `requestDefaults`, and `lockedFields`. Business actions accept an action name, `businessId:action`, or `*`. Empty allowlists deny access. Pipeline IDs are explicit positive integers. Locked fields are top-level input keys with defaults and are enforced on submission and resume. Runtime permissions are native role ACL snippets: `pm.document-understanding.runtime.{upload,submit,read,download,cancel,resume,usage,executePipeline}`. Policy and runtime grants can be saved together through `docUnderstanding:saveRolePolicy` by a DU administrator.
+The policy includes `enabled`, `tenantId`, `allowedBusinesses`, `allowedActions`, `allowedPipelineIds`, `requestDefaults`, and `lockedFields`. Business actions accept an action name, `businessId:action`, or `*`. Empty allowlists deny access. Pipeline IDs are explicit positive integers. Locked fields are top-level input keys with defaults and are enforced on submission and resume. Runtime permissions are native role ACL snippets: `du.document-understanding.runtime.{upload,submit,read,download,cancel,resume,usage,executePipeline}`. Legacy `pm.document-understanding.runtime.*` grants remain supported; saving a role policy writes the runtime namespace so normal `!pm.*` exclusions can keep plugin administration disabled. Policy and runtime grants can be saved together through `docUnderstanding:saveRolePolicy` by a DU administrator.
 
 Operations and usage queries are scoped before pagination/aggregation. Pipeline jobs are scoped by tenant and the allowed pipeline IDs; business history is scoped by business/action. Unattached uploads belong to their creating user; linked artifacts require access to the owning operation and cannot be overwritten. Generic HTTP CRUD on DU internal collections is blocked, including for root; administrators use DU actions.
 

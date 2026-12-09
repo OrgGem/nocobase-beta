@@ -20,6 +20,7 @@ export default {
     { type: 'string', name: 'workflowType', length: 64 },
     { type: 'string', name: 'workflowKey', length: 120 },
     { type: 'boolean', name: 'enabled', defaultValue: true },
+    { type: 'bigInt', name: 'activeRevisionId' },
     {
       type: 'hasMany',
       name: 'steps',

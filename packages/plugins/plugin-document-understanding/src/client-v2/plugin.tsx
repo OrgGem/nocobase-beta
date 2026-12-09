@@ -46,6 +46,11 @@ export class PluginDocumentUnderstandingClient extends Plugin<Record<string, nev
       aclSnippet: `pm.${this.options.name || 'document-understanding'}`,
     });
 
+    this.router.add('admin.du-workspace', {
+      path: '/admin/du',
+      componentLoader: () => import('./components/PluginSettings'),
+    });
+
     const workflow = (this.app.pm.get('workflow') || this.app.pm.get('@nocobase/plugin-workflow')) as
       | WorkflowClientV2Like
       | undefined;

@@ -133,6 +133,9 @@ export interface PipelineStepDef {
 }
 
 export interface PipelineDef {
+  activeRevisionId?: number | null;
+  draftName?: string;
+  draftVersion?: number;
   id: number;
   name: string;
   description?: string;
@@ -178,6 +181,8 @@ export interface JobTimelineEvent {
 }
 
 export interface JobState {
+  flowRevisionId?: number;
+  runMode?: 'production' | 'test';
   roleName?: string;
   authType?: string;
   credentialFingerprint?: string;

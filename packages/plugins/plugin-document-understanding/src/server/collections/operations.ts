@@ -58,7 +58,7 @@ export default {
   indexes: [
     { fields: ['tenantId', 'state'] },
     { fields: ['tenantId', 'businessId', 'action'] },
-    { fields: ['tenantId', 'idempotencyKey'] },
+    { fields: ['tenantId', 'idempotencyKey'], unique: true, name: 'du_operations_tenant_idempotency_unique' },
     { fields: ['leaseExpiresAt'] },
     { fields: ['executionId'] },
   ],

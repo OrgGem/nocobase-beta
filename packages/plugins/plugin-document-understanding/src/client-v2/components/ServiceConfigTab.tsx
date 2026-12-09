@@ -79,8 +79,6 @@ export const ServiceConfigTab = () => {
         form.setFieldsValue({
           engineMode: 'builtin',
           publicGatewayEnabled: true,
-          llmDocumentDeliveryMode: 'split_pages',
-          llmPagesPerBatch: 5,
           maxFileSizeBytes: 10485760,
           maxFilesPerRequest: 20,
           ...loadedConfig,

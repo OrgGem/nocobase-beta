@@ -44,12 +44,12 @@ export function RolePolicyEditor({ roleName, api }: { roleName?: string; api: Du
         const pipelinesRes = await api.request({ url: 'docUnderstanding:listPipelines' }).catch(() => null);
         if (cancelled) return;
         if (pipelinesRes) {
-          const pipes = unwrapData<Array<{ id?: number; name?: string }>>(pipelinesRes, []);
+          const pipes = unwrapData<Array<{ id?: number; name?: string; draftName?: string }>>(pipelinesRes, []);
           if (Array.isArray(pipes)) {
             setPipelineOptions(
               pipes
                 .filter((p) => typeof p.id === 'number')
-                .map((p) => ({ value: String(p.id), label: `#${p.id} — ${p.name || p.id}` })),
+                .map((p) => ({ value: String(p.id), label: `#${p.id} — ${p.draftName || p.name || p.id}` })),
             );
           }
         }
