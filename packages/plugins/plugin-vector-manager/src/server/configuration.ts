@@ -10,17 +10,27 @@
 import type { Context } from '@nocobase/actions';
 import type Database from '@nocobase/database';
 import { ConnectionService } from './connection';
-import { isPlainObject, validateYamlSyntax, VectorManagerError } from './domain';
 import {
+  compileAndValidatePipeline,
+  DEFAULT_CONNECTION_ID,
+  isPlainObject,
+  normalizeConnectionId,
+  validateYamlSyntax,
+  VectorManagerError,
+} from './domain';
+import {
+  cloneConfigVersion,
   exportConfigVersion,
   getConfigurationState,
   importHistoryBatch,
+  publishConfigVersion,
   reconcileHistory,
   restoreConfigVersion,
   saveConfigVersion,
 } from './store';
 
 export const PRIVATE_COLLECTIONS = new Set([
+  'vectorManagerConnections',
   'vectorManagerSettings',
   'vectorManagerLogs',
   'vectorManagerConfigs',
@@ -28,12 +38,17 @@ export const PRIVATE_COLLECTIONS = new Set([
 ]);
 
 export const CONFIG_ACTIONS = [
+  'connections',
   'connection',
   'testConnection',
   'saveConnection',
+  'deleteConnection',
   'config',
+  'compilePipeline',
   'validateConfig',
   'saveConfig',
+  'publishConfig',
+  'cloneConfig',
   'restoreConfig',
   'exportConfig',
   'importHistory',
@@ -53,7 +68,7 @@ export async function protectConfigurationInputs(ctx: Context, next: () => Promi
     const values = ctx.action.params?.values;
     if (isPlainObject(values)) {
       ctx.state.vectorManagerValues = { ...values };
-      for (const key of ['password', 'ingestToken', 'yaml']) {
+      for (const key of ['password', 'ingestToken', 'yaml', 'pipelineSpec']) {
         if (key in values) values[key] = '[REDACTED]';
       }
     }
@@ -90,12 +105,32 @@ export function createConfigurationHandlers(
   }
 
   return {
-    connection: action('GET', () => connection.describe(apiPrefix)),
+    connections: action('GET', async () => ({ rows: await connection.listConnections(apiPrefix) })),
+    connection: action('GET', (_values, _actor, ctx) => {
+      const params = isPlainObject(ctx.action?.params) ? ctx.action.params : {};
+      const connId = normalizeConnectionId(params.connectionId, DEFAULT_CONNECTION_ID);
+      return connection.describe(apiPrefix, connId);
+    }),
     testConnection: action('POST', (values) => connection.test(values)),
     saveConnection: action('POST', (values, actor) => connection.save(values, actor, apiPrefix)),
-    config: action('GET', () => getConfigurationState(db)),
-    validateConfig: action('POST', async (values) => validateYamlSyntax(values.yaml)),
+    deleteConnection: action('POST', (values, actor) => connection.deleteConnection(values, actor)),
+    config: action('GET', (_values, _actor, ctx) =>
+      getConfigurationState(db, isPlainObject(ctx.action?.params) ? ctx.action.params : {}),
+    ),
+    compilePipeline: action('POST', async (values) => {
+      const compiled = compileAndValidatePipeline(values.pipelineSpec);
+      return { valid: true, yaml: compiled.yaml, hash: compiled.hash };
+    }),
+    validateConfig: action('POST', async (values) => {
+      if (values.configMode === 'builder' && values.pipelineSpec !== undefined && values.pipelineSpec !== null) {
+        const compiled = compileAndValidatePipeline(values.pipelineSpec);
+        return { valid: true, hash: compiled.hash, yaml: compiled.yaml };
+      }
+      return validateYamlSyntax(values.yaml);
+    }),
     saveConfig: action('POST', (values, actor) => saveConfigVersion(db, values, actor)),
+    publishConfig: action('POST', (values, actor) => publishConfigVersion(db, values, actor)),
+    cloneConfig: action('POST', (values, actor) => cloneConfigVersion(db, values, actor)),
     restoreConfig: action('POST', (values, actor) => restoreConfigVersion(db, values, actor)),
     exportConfig: action('GET', (_values, _actor, ctx) =>
       exportConfigVersion(db, isPlainObject(ctx.action.params) ? ctx.action.params : {}),

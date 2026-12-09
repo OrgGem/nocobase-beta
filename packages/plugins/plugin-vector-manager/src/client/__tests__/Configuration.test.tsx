@@ -171,4 +171,45 @@ describe('Configuration editor (direct Vector & offline YAML versioning)', () =>
       }),
     );
   });
+
+  it('compiles 1:1 Vector YAML live in Visual Builder mode when adding S3 archive and filter rules, and publishes to agent', async () => {
+    const request = fixture(false);
+    await screen.findByLabelText('Vector YAML', { selector: 'textarea' });
+
+    fireEvent.click(screen.getByText('Visual Builder (1:1 Vector)'));
+    await screen.findByText('1. Log sources (Vector sources)');
+
+    fireEvent.click(screen.getByRole('button', { name: '+ Add filter rule' }));
+    fireEvent.click(screen.getByRole('button', { name: '+ AWS S3 / MinIO' }));
+
+    const bucketInput = await screen.findByLabelText('S3 Bucket');
+    fireEvent.change(bucketInput, { target: { value: 'prod-s3-logs' } });
+
+    const preview = screen.getByLabelText('Vector YAML', { selector: 'textarea' }) as HTMLTextAreaElement;
+    await waitFor(() => {
+      expect(preview.value).toContain('type: aws_s3');
+      expect(preview.value).toContain('bucket: prod-s3-logs');
+      expect(preview.value).toContain('timeout_secs: 300');
+      expect(preview.value).toContain('app_filter:');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Validate YAML' }));
+    const publishBtn = screen.getByRole('button', { name: 'Save & publish to agent' });
+    await waitFor(() => expect(publishBtn.hasAttribute('disabled')).toBe(false));
+
+    fireEvent.click(publishBtn);
+    fireEvent.click(await screen.findByRole('button', { name: 'OK' }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith({
+        url: 'vectorManager:saveConfig',
+        method: 'post',
+        data: expect.objectContaining({
+          configMode: 'builder',
+          publish: true,
+          expectedRevision: 2,
+          yaml: expect.stringContaining('bucket: prod-s3-logs'),
+        }),
+      }),
+    );
+  });
 });

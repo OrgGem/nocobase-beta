@@ -1,39 +1,38 @@
-# Hướng dẫn Vector Manager 0.3.2
+# Hướng dẫn Vector Manager 0.4.0
 
-Bản **0.3.2** kết nối trực tiếp giữa NocoBase và Vector (hỗ trợ `timberio/vector:0.62.0-debian` và `ghcr.io/vectordotdev/vector:0.63.0-debian`), không còn phụ thuộc companion `controller`, `docker-reader`, Docker socket hay biến môi trường Docker `VECTOR_*` trên NocoBase.
+Bản **0.4.0** nâng cấp `plugin-vector-manager` thành trung tâm quản trị đội ngũ **Vector Agent đa môi trường / đa máy chủ**, đồng thời tích hợp **Thiết kế Pipeline Trực quan ánh xạ 1:1 sang cấu hình gốc của Vector** (`sources` → `transforms`/VRL → `sinks` như S3/MinIO, NocoBase, Loki, Elasticsearch, Webhook).
 
-## Tìm log và xem trạng thái trực tiếp
+## 1. Quản trị Đa Môi trường & Đa Kết nối (Mỗi Server 1 Vector Agent)
 
-1. Mở **Settings → Vector Manager → Xem log**.
-2. Thẻ trên cùng hiển thị **Sức khỏe Vector** (đọc trực tiếp `/health`), số log/lỗi trong 24 giờ và **Dung lượng log (MiB)** tính riêng trên bảng `vectorManagerLogs` của plugin.
-3. Khi kết nối mới chưa thiết lập hoặc Vector tạm mất liên lạc, giao diện hiển thị cảnh báo rõ nhưng toàn bộ log lịch sử đã lưu trong NocoBase vẫn tìm kiếm và xem chi tiết bình thường. Nếu `/health` sống nhưng `/metrics` timeout, giao diện vẫn hiển thị health và lịch sử log.
-4. Lọc theo khoảng thời gian (mặc định 24 giờ, tối đa 31 ngày), **Mức độ**, **Dịch vụ** chính xác và từ khóa con trong **Nội dung**; dùng **Cũ hơn / Mới nhất** để phân trang cursor.
+1. Mở **Settings → Vector Manager → Cấu hình**.
+2. Dùng ô **Chọn Vector Agent** ở góc phải trên hoặc bấm **`+ Thêm Vector Agent`** để đăng ký từng server chạy Vector:
+   - **Mã định danh Agent (`slug`):** ví dụ `prod-app-01`, `prod-rpa-worker`, `staging-app-x`.
+   - **Môi trường (`Environment`):** ví dụ `production`, `staging`, `uat`, `dev`.
+   - **Chế độ kết nối mạng:**
+     - *Kết nối trực tiếp (`:8686/:9598`) + Agent đẩy log*: dùng khi NocoBase thông mạng nội bộ/VPN tới container Vector.
+     - *Agent chỉ gọi chiều ra (`Outbound-only`)*: dùng khi Vector đặt trên server khác mạng / sau NAT / Firewall (không cần mở cổng trên server đích).
+   - **Token Agent (`Ingest token`):** Mỗi server có một token riêng tối thiểu 32 ký tự (bấm **Tạo token ngẫu nhiên** để sinh nhanh chuỗi 64 ký tự).
+3. Bấm **Mẫu Docker Compose** để lấy file `compose.agent.yml` điền sẵn thông tin kết nối cho server đó.
 
-## Phân quyền theo role
+## 2. Thiết kế Pipeline Trực quan 1:1 với Vector (Lọc App/Regex & Đẩy S3 Định kỳ)
 
-Trong **Users & Permissions → Roles & Permissions → System → Plugin settings → Vector Manager**:
+Trong thẻ **YAML của Vector**, chọn chế độ **`Thiết kế trực quan (1:1 Vector)`**:
 
-| Role | Xem log (`.view`) | Cấu hình (`.configure`) |
-| --- | --- | --- |
-| Log Viewer | Bật | Tắt |
-| Vector Config Admin | Bật | Bật |
-| Người dùng thông thường | Tắt | Tắt |
+1. **Bước 1 — Nguồn thu thập log (`Sources`):**
+   - Thêm nguồn **File log** (khai báo đường dẫn `include`/`exclude`, đọc dòng mới `end`, gộp dòng stacktrace bằng `Multiline regex`), **Docker container** (lọc theo label project/service hoặc tên container), hoặc **Systemd Journal**.
+   - Có thể gắn **Nhãn ứng dụng / service mặc định** (ví dụ `app-x`) ngay trên nguồn.
+2. **Bước 2 — Quy tắc lọc & phân luồng (`Transforms / VRL Filters`):**
+   - Tạo một hoặc nhiều bộ lọc theo: **Ứng dụng (`service`)**, **Mức độ (`warn`, `error`, `fatal`...)**, **Từ khóa (`contains` / `not contains`)**, hoặc **Regex (`match` / loại bỏ dòng nhiễu như `GET /health`)**.
+   - Giao diện hiển thị trực tiếp biểu thức **VRL** gốc mà Vector sẽ thực thi.
+3. **Bước 3 — Đích nhận log & Định kỳ đẩy (`Sinks`):**
+   - Bật chạy song song nhiều đích và chọn đầu vào riêng cho từng đích (ví dụ: đích **AWS S3 / MinIO** nhận *Tất cả log đã chuẩn hóa* và xuất file nén `gzip` **mỗi 5 phút (`300s`)** hoặc khi đủ `10 MiB` theo phân vùng `logs/env=prod/service={{ service }}/dt=%Y-%m-%d/`; trong khi đích **NocoBase Log Viewer** chỉ nhận nhánh bộ lọc `warn/error` với chu kỳ `1–5 giây`).
+   - Toàn bộ secret (`Access Key`, `Secret Key`, `Bearer Token`) đều bắt buộc dùng tham chiếu `${AWS_ACCESS_KEY_ID}` hoặc `SECRET[local....]`, không lưu lộ khóa trần trong YAML.
+4. Khung **Xem trước trực tiếp (`Live preview`)** bên phải hiển thị chính xác nội dung `vector.yaml` sinh ra. Bấm **Kiểm tra cú pháp YAML** rồi chọn:
+   - **Lưu phiên bản:** Lưu bản nháp/lịch sử vào NocoBase.
+   - **Lưu & phát hành xuống Agent:** Phát hành cho sidecar `vector-sync` trên server đích tự kéo về qua `ETag` và kích hoạt `vector --watch-config` hot-reload tự động.
 
-- Chức năng điều khiển vòng đời container (`Start`/`Stop`/`Restart`) đã được gỡ bỏ hoàn toàn trên cả giao diện lẫn API server.
-- Các role cũ từng được gán `pm.plugin-vector-manager.control` ở bản 0.2.0 vẫn giữ quyền đọc log/tổng quan hiện có, **không** tự động nâng thành quyền `Cấu hình`. Đường dẫn bookmark cũ `/admin/settings/vector-manager/control` tự chuyển hướng về trang tổng quan.
+## 3. Tra cứu Log Tập trung theo Môi trường & Server
 
-## Kết nối trực tiếp và biến môi trường NocoBase (`Variables and secrets`)
-
-Không cần khai báo bất kỳ biến môi trường Docker `VECTOR_*` hay file `nocobase.override.yml` nào trên các node NocoBase. Ngay khi cài đặt, bật hoặc khởi động plugin, hệ thống **tự động khởi tạo sẵn 4 biến** trong `Settings → Variables and secrets` nếu chưa tồn tại (không bao giờ ghi đè biến đã có): `VECTOR_API_URL` (`http://vector:8686/health`), `VECTOR_METRICS_URL` (`http://vector:9598/metrics`), `VECTOR_RETENTION_DAYS` (`7`) và biến kiểu **Secret** `VECTOR_INGEST_TOKEN` (chuỗi ngẫu nhiên 64 ký tự). Bạn có thể chỉnh sửa theo một trong hai cách (tự đồng bộ hai chiều trên mọi node HA):
-
-1. **Qua NocoBase Variables and secrets (`Settings → Variables and secrets`):** tạo các biến `VECTOR_API_URL` (`http://vector:8686/health`), `VECTOR_METRICS_URL` (`http://vector:9598/metrics`), `VECTOR_RETENTION_DAYS` (`7`) và biến kiểu **Secret** `VECTOR_INGEST_TOKEN` (tối thiểu 32 ký tự, khớp với file secret của Vector).
-2. **Qua `Settings → Vector Manager → Configuration`:** nhập trực tiếp địa chỉ / ingest token (khi bấm **Lưu kết nối**, plugin sẽ tự đồng bộ vào `Variables and secrets` của NocoBase, mã hóa `VECTOR_INGEST_TOKEN` dạng `secret`), hoặc nhập tham chiếu `{{$env.TEN_BIEN}}` bất kỳ.
-
-## Quản lý phiên bản YAML (trạng thái `Đã lưu`)
-
-1. Mở **Configuration → YAML của Vector**.
-2. Chỉnh sửa cấu hình, lưu ý dùng tham chiếu `SECRET[local.vector_ingest]` thay vì dán secret trực tiếp vào YAML.
-3. Bấm **Kiểm tra cú pháp YAML** (kiểm tra cú pháp YAML, giới hạn batch và chặn literal secret).
-4. Bấm **Lưu phiên bản** để tạo phiên bản mới trong database NocoBase với nhãn **`Đã lưu`** — hoạt động ngay cả khi Vector đang offline.
-5. Bấm **Xuất file YAML** để tải file `vector-r<N>.yaml` phục vụ triển khai sang máy chạy Vector (ví dụ đồng bộ qua `rclone` ở quy trình triển khai riêng).
-6. Trong **Lịch sử phiên bản YAML**, có thể xuất bất kỳ bản cũ nào hoặc bấm **Khôi phục phiên bản** để tạo một phiên bản `Đã lưu` mới từ nội dung lịch sử. Các bản nhập từ 0.2.0 giữ nguyên nhãn lịch sử cũ (`Đã áp dụng (cũ)`), tách biệt rõ với bản `Đã lưu` mới.
+Mở **Settings → Vector Manager → Xem log**:
+- Dùng 2 bộ chọn **Môi trường** và **Vector Agent** trên thanh tiêu đề để xem tổng hợp toàn hệ thống, lọc riêng môi trường `production`/`staging`, hoặc soi chi tiết từng máy chủ.
+- Tab **Trạng thái trực tiếp (`Runtime`)** liệt kê toàn bộ đội ngũ Vector Agent, trạng thái đồng bộ cấu hình (`Đã đồng bộ`, `Chờ Agent kéo về`, `Nạp cấu hình lỗi`), thời điểm nhận heartbeat và nhận log gần nhất.

@@ -9,10 +9,15 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { parseDocument } from 'yaml';
+import { compilePipelineSpecToYaml, PipelineSpec, validatePipelineSpec } from '../shared/pipeline';
 
 export const MAX_INGEST_BYTES = 1024 * 1024;
 export const MAX_INGEST_EVENTS = 100;
 export const MAX_YAML_BYTES = 65536;
+export const DEFAULT_CONNECTION_ID = 'default';
+export const DEFAULT_ENVIRONMENT = 'production';
+export const CONNECTION_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+export const ENVIRONMENT_PATTERN = /^[a-z0-9][a-z0-9_.-]{0,62}$/;
 export const LOG_LEVELS = ['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'unknown'] as const;
 export type LogLevel = (typeof LOG_LEVELS)[number];
 
@@ -27,6 +32,32 @@ export class VectorManagerError extends Error {
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function normalizeConnectionId(raw: unknown, fallback = DEFAULT_CONNECTION_ID): string {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw !== 'string') throw new VectorManagerError(400, 'Invalid connection ID');
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return fallback;
+  if (!CONNECTION_ID_PATTERN.test(trimmed)) {
+    throw new VectorManagerError(400, 'Invalid connection ID');
+  }
+  return trimmed;
+}
+
+export function normalizeEnvironmentName(raw: unknown, fallback = DEFAULT_ENVIRONMENT): string {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw !== 'string') throw new VectorManagerError(400, 'Invalid environment name');
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return fallback;
+  if (!ENVIRONMENT_PATTERN.test(trimmed)) {
+    throw new VectorManagerError(400, 'Invalid environment name');
+  }
+  return trimmed;
+}
+
+export function tokenDigest(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('hex');
 }
 
 export function authorizedBearer(header: unknown, expectedToken: string | null | undefined): boolean {
@@ -101,8 +132,16 @@ function inferServiceFromFile(filePath: unknown): string {
 function isSelfIngestLoopEvent(rawMessage: string, parsed: Record<string, unknown>): boolean {
   if (parsed.module === 'vectorManager' && parsed.submodule === 'ingestLogs') return true;
   const pathValue = typeof parsed.path === 'string' ? parsed.path : '';
-  if (pathValue.includes('vectorManager:ingestLogs')) return true;
-  return /(?:request\s+POST|response|"POST)\s+[^\n"]*vectorManager:ingestLogs\b/i.test(rawMessage);
+  if (
+    pathValue.includes('vectorManager:ingestLogs') ||
+    pathValue.includes('vectorManager:agentConfig') ||
+    pathValue.includes('vectorManager:agentHeartbeat')
+  ) {
+    return true;
+  }
+  return /(?:request\s+(?:POST|GET)|response|"(?:POST|GET))\s+[^\n"]*vectorManager:(?:ingestLogs|agentConfig|agentHeartbeat)\b/i.test(
+    rawMessage,
+  );
 }
 
 export function normalizeEvent(event: unknown, now = new Date()): NormalizedLogEvent | null {
@@ -217,10 +256,12 @@ export interface ParsedLogQuery {
   level: string;
   service: string;
   q: string;
+  connectionId: string;
+  environment: string;
 }
 
 export function parseLogQuery(params: Record<string, unknown>, now = new Date()): ParsedLogQuery {
-  for (const key of ['from', 'to', 'level', 'service', 'q', 'limit', 'cursor']) {
+  for (const key of ['from', 'to', 'level', 'service', 'q', 'limit', 'cursor', 'connectionId', 'environment']) {
     const val = params[key];
     if (val !== undefined && val !== '' && typeof val !== 'string' && typeof val !== 'number') {
       throw new VectorManagerError(400, 'Invalid log filter');
@@ -243,6 +284,14 @@ export function parseLogQuery(params: Record<string, unknown>, now = new Date())
   const level = params.level !== undefined && params.level !== '' ? String(params.level) : '';
   const service = params.service !== undefined && params.service !== '' ? String(params.service) : '';
   const q = params.q !== undefined && params.q !== '' ? String(params.q) : '';
+  const connectionId =
+    params.connectionId !== undefined && params.connectionId !== ''
+      ? normalizeConnectionId(params.connectionId, '')
+      : '';
+  const environment =
+    params.environment !== undefined && params.environment !== ''
+      ? normalizeEnvironmentName(params.environment, '')
+      : '';
 
   if (
     !Number.isInteger(limit) ||
@@ -255,7 +304,7 @@ export function parseLogQuery(params: Record<string, unknown>, now = new Date())
   if ((level && !LOG_LEVELS.includes(level as LogLevel)) || service.length > 256 || q.length > 256) {
     throw new VectorManagerError(400, 'Invalid log filter');
   }
-  return { from, to, limit, cursor, level, service, q };
+  return { from, to, limit, cursor, level, service, q, connectionId, environment };
 }
 
 export interface MetricSample {
@@ -292,7 +341,7 @@ export function configHash(yaml: string): string {
 }
 
 const CREDENTIAL_FIELD_NAME =
-  /^(?:token|password|passwd|secret|api[-_]?key|credential|private[-_]?key|access[-_]?key|secret[-_]?key|authorization)$/i;
+  /^(?:token|password|passwd|secret|api[-_]?key|credential|private[-_]?key|access[-_]?key|access[-_]?key[-_]?id|secret[-_]?access[-_]?key|secret[-_]?key|authorization)$/i;
 const SAFE_SECRET_REFERENCE = /^(?:SECRET\[[A-Za-z0-9_.-]+\]|\$\{[A-Za-z0-9_]+(?:(?::-|:\?)[^}]*)?\})$/;
 
 function containsLiteralSecret(value: unknown, depth = 0): boolean {
@@ -368,6 +417,23 @@ export function validateYamlSyntax(
     }
   }
   return { valid: true, hash: configHash(yaml) };
+}
+
+export function compileAndValidatePipeline(rawSpec: unknown): {
+  spec: PipelineSpec;
+  yaml: string;
+  hash: string;
+} {
+  let spec: PipelineSpec;
+  let yaml: string;
+  try {
+    spec = validatePipelineSpec(rawSpec);
+    yaml = compilePipelineSpecToYaml(spec);
+  } catch (error) {
+    throw new VectorManagerError(400, error instanceof Error ? error.message : 'Invalid pipeline specification');
+  }
+  const { hash } = validateYamlSyntax(yaml);
+  return { spec, yaml, hash };
 }
 
 export const DEFAULT_VECTOR_YAML = `data_dir: /var/lib/vector

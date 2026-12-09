@@ -7,15 +7,23 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import type { IncomingMessage } from 'node:http';
+import { IncomingMessage } from 'node:http';
 import { Plugin } from '@nocobase/server';
 import type { Context } from '@nocobase/actions';
 import type Database from '@nocobase/database';
-import { ConnectionService, createNocoBaseEnvBridge } from './connection';
 import { CONFIG_ACTIONS, createConfigurationHandlers, protectConfigurationInputs } from './configuration';
-import { authorizedBearer, isPlainObject, MAX_INGEST_BYTES, VectorManagerError } from './domain';
+import { ConnectionService, createNocoBaseEnvBridge } from './connection';
+import {
+  DEFAULT_CONNECTION_ID,
+  isPlainObject,
+  MAX_INGEST_BYTES,
+  normalizeConnectionId,
+  normalizeEnvironmentName,
+  VectorManagerError,
+} from './domain';
 import {
   createDatabaseConnectionStore,
+  getPublishedAgentConfig,
   ingestLogBatch,
   queryAudits,
   queryLogs,
@@ -24,6 +32,7 @@ import {
 } from './store';
 
 export const VIEW_ACTIONS = ['vectorManager:overview', 'vectorManager:logs', 'vectorManager:audit'];
+export const PUBLIC_MACHINE_ACTIONS = ['ingestLogs', 'agentConfig', 'agentHeartbeat'];
 
 type Handler = (ctx: Context, next: () => Promise<void>) => Promise<void>;
 
@@ -73,7 +82,6 @@ export function createIngestBodyMiddleware(apiPrefix: string, t: (key: string) =
       ctx.state.vectorIngestRawBody = rawBody;
       // Bypass koa-bodyparser and keep request.body empty so requestLogger never logs raw log batches.
       (ctx as unknown as Record<string, unknown>).disableBodyParser = true;
-      (ctx.request as unknown as Record<string, unknown>).body = {};
     } catch (error) {
       if (error instanceof VectorManagerError) {
         ctx.throw(error.status, t(error.message));
@@ -84,19 +92,46 @@ export function createIngestBodyMiddleware(apiPrefix: string, t: (key: string) =
   };
 }
 
+function readConnectionHint(ctx: Context): unknown {
+  const headerHint =
+    typeof ctx.get === 'function' ? ctx.get('x-vector-connection') : ctx.req?.headers?.['x-vector-connection'];
+  if (typeof headerHint === 'string' && headerHint.trim()) return headerHint;
+  const params = isPlainObject(ctx.action?.params) ? ctx.action.params : {};
+  return params.connectionId ?? params.connection;
+}
+
 export function createHandlers(options: {
   connection: ConnectionService;
   db: Database;
   t: (key: string) => string;
+  apiPrefix?: string;
 }): Record<string, Handler> {
-  const { connection, db, t } = options;
+  const { connection, db, t, apiPrefix = '/api' } = options;
 
   return {
     async overview(ctx, next) {
       if (ctx.method !== 'GET') ctx.throw(405, t('Method not allowed'));
       try {
-        const [probeState, stats] = await Promise.all([connection.probeCurrent(), queryOverviewStats(db)]);
+        const params = isPlainObject(ctx.action?.params) ? ctx.action.params : {};
+        const selectedConn =
+          params.connectionId !== undefined && params.connectionId !== ''
+            ? normalizeConnectionId(params.connectionId)
+            : undefined;
+        const selectedEnv =
+          params.environment !== undefined && params.environment !== ''
+            ? normalizeEnvironmentName(params.environment)
+            : undefined;
+
+        const probeTarget = selectedConn || DEFAULT_CONNECTION_ID;
+        const [probeState, stats, fleet] = await Promise.all([
+          connection.probeCurrent(probeTarget),
+          queryOverviewStats(db, new Date(), { connectionId: selectedConn, environment: selectedEnv }),
+          connection.listConnectionSummaries(apiPrefix),
+        ]);
         ctx.body = {
+          connectionId: probeState.connectionId,
+          environment: selectedEnv || probeState.environment,
+          mode: probeState.mode,
           configured: probeState.configured,
           reachable: probeState.probe.reachable,
           vectorHealthy: probeState.probe.vectorHealthy,
@@ -105,6 +140,8 @@ export function createHandlers(options: {
           summary: stats.summary,
           logBytes: stats.logBytes,
           retentionDays: probeState.retentionDays,
+          connections: fleet.connections,
+          environments: fleet.environments,
         };
       } catch (error) {
         if (error instanceof VectorManagerError) ctx.throw(error.status, t(error.message));
@@ -128,7 +165,8 @@ export function createHandlers(options: {
     async audit(ctx, next) {
       if (ctx.method !== 'GET') ctx.throw(405, t('Method not allowed'));
       try {
-        ctx.body = await queryAudits(db);
+        const params = isPlainObject(ctx.action?.params) ? ctx.action.params : {};
+        ctx.body = await queryAudits(db, params);
       } catch (error) {
         if (error instanceof VectorManagerError) ctx.throw(error.status, t(error.message));
         throw error;
@@ -139,25 +177,78 @@ export function createHandlers(options: {
     async ingestLogs(ctx, next) {
       if (ctx.method !== 'POST') ctx.throw(405, t('Method not allowed'));
       try {
-        const expectedToken = await connection.currentIngestToken();
-        if (!expectedToken) {
-          throw new VectorManagerError(503, 'Ingest token is not configured');
-        }
         const authHeader = typeof ctx.get === 'function' ? ctx.get('authorization') : ctx.req?.headers?.authorization;
-        if (!authorizedBearer(authHeader, expectedToken)) {
-          throw new VectorManagerError(401, 'Unauthorized');
-        }
+        const matched = await connection.authenticateIngestToken(authHeader, readConnectionHint(ctx));
         let rawBody = ctx.state.vectorIngestRawBody;
         if (typeof rawBody !== 'string') {
           const fallbackValues = ctx.action?.params?.values;
           rawBody = fallbackValues !== undefined ? JSON.stringify(fallbackValues) : '';
         }
-        ctx.body = await ingestLogBatch(db, rawBody);
+        const now = new Date();
+        const result = await ingestLogBatch(db, rawBody, now, matched);
+        await connection.touchIngest(matched.connectionId, now);
+        ctx.body = result;
       } catch (error) {
         if (error instanceof VectorManagerError) ctx.throw(error.status, t(error.message));
         throw error;
       } finally {
         delete ctx.state.vectorIngestRawBody;
+      }
+      await next();
+    },
+
+    async agentConfig(ctx, next) {
+      if (ctx.method !== 'GET') ctx.throw(405, t('Method not allowed'));
+      try {
+        const authHeader = typeof ctx.get === 'function' ? ctx.get('authorization') : ctx.req?.headers?.authorization;
+        const matched = await connection.authenticateIngestToken(authHeader, readConnectionHint(ctx));
+        const published = await getPublishedAgentConfig(db, matched.connectionId);
+        if (!published) {
+          throw new VectorManagerError(404, 'No published configuration');
+        }
+
+        const etag = `"${published.hash}"`;
+        const ifNoneMatch =
+          typeof ctx.get === 'function' ? ctx.get('if-none-match') : ctx.req?.headers?.['if-none-match'];
+        const normalizedIfNoneMatch = typeof ifNoneMatch === 'string' ? ifNoneMatch.trim().replace(/^W\//i, '') : '';
+
+        ctx.withoutDataWrapping = true;
+        if (typeof ctx.set === 'function') {
+          ctx.set('ETag', etag);
+          ctx.set('X-Vector-Config-Sha256', published.hash);
+          ctx.set('X-Vector-Revision', String(published.revision));
+          ctx.set('Cache-Control', 'no-cache');
+        }
+
+        if (normalizedIfNoneMatch === etag || normalizedIfNoneMatch === published.hash) {
+          ctx.status = 304;
+          ctx.body = '';
+        } else {
+          ctx.status = 200;
+          if (typeof ctx.set === 'function') {
+            ctx.set('Content-Type', 'text/yaml; charset=utf-8');
+          }
+          ctx.body = published.yaml;
+        }
+      } catch (error) {
+        if (error instanceof VectorManagerError) ctx.throw(error.status, t(error.message));
+        throw error;
+      }
+      await next();
+    },
+
+    async agentHeartbeat(ctx, next) {
+      if (ctx.method !== 'POST') ctx.throw(405, t('Method not allowed'));
+      try {
+        const authHeader = typeof ctx.get === 'function' ? ctx.get('authorization') : ctx.req?.headers?.authorization;
+        const rawValues = ctx.action?.params?.values;
+        const payload = isPlainObject(rawValues) ? rawValues : {};
+        const hint = readConnectionHint(ctx) ?? payload.connectionId;
+        const matched = await connection.authenticateIngestToken(authHeader, hint);
+        ctx.body = await connection.recordHeartbeat(matched.connectionId, payload);
+      } catch (error) {
+        if (error instanceof VectorManagerError) ctx.throw(error.status, t(error.message));
+        throw error;
       }
       await next();
     },
@@ -228,13 +319,15 @@ export default class PluginVectorManagerServer extends Plugin {
     this.app.resourceManager.define({
       name: 'vectorManager',
       actions: {
-        ...createHandlers({ connection, db, t: translate }),
+        ...createHandlers({ connection, db, t: translate, apiPrefix }),
         ...createConfigurationHandlers(connection, db, translate, apiPrefix),
       },
     });
 
-    // Machine-authenticated endpoint: bypass NocoBase user JWT verification; handler enforces machine Bearer token.
-    this.app.acl.allow('vectorManager', 'ingestLogs', 'public');
+    // Machine-authenticated endpoints: bypass NocoBase user JWT verification; handlers enforce per-agent Bearer token.
+    for (const machineAction of PUBLIC_MACHINE_ACTIONS) {
+      this.app.acl.allow('vectorManager', machineAction, 'public');
+    }
 
     this.app.acl.registerSnippet({ name: 'pm.plugin-vector-manager.access', actions: [] });
     this.app.acl.registerSnippet({ name: 'pm.plugin-vector-manager.view', actions: VIEW_ACTIONS });

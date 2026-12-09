@@ -1,0 +1,102 @@
+# Remote / Multi-Server Vector Agent with Auto Config Pull & Hot-Reload (0.4.0+)
+# Place each server's dedicated 32+ char Ingest Token in ./.secrets/ingest-token
+# Set NOCOBASE_BASE_URL and VECTOR_CONNECTION_ID in ./.env
+name: nocobase-vector-agent
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: '3'
+
+services:
+  vector:
+    image: ${VECTOR_IMAGE:-timberio/vector:0.63.0-debian}
+    container_name: ${VECTOR_CONTAINER:-nocobase-vector-agent}
+    restart: unless-stopped
+    command:
+      - --config
+      - /etc/vector/vector.yaml
+      - --watch-config
+      - --watch-config-method
+      - poll
+      - --watch-config-poll-interval-seconds
+      - '5'
+    environment:
+      VECTOR_LOG: ${VECTOR_LOG:-info}
+    secrets: [vector_ingest]
+    volumes:
+      - vector-config:/etc/vector:ro
+      - vector-buffer:/var/lib/vector
+      - ${HOST_LOG_DIR:-/var/log}:/var/log/host:ro
+    healthcheck:
+      test: [CMD, vector, --version]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    logging: *logging
+
+  vector-sync:
+    image: ${CURL_IMAGE:-curlimages/curl:8.11.1}
+    container_name: ${VECTOR_SYNC_CONTAINER:-nocobase-vector-sync}
+    restart: unless-stopped
+    entrypoint: ['/bin/sh', '-c']
+    environment:
+      NOCOBASE_BASE_URL: ${NOCOBASE_BASE_URL:-http://nginx}
+      CONNECTION_ID: ${VECTOR_CONNECTION_ID:-default}
+      POLL_INTERVAL_SECS: ${VECTOR_SYNC_POLL_SECS:-15}
+    secrets: [vector_ingest]
+    volumes:
+      - vector-config:/etc/vector
+      - ./vector.direct.yaml:/bootstrap/vector.yaml:ro
+    command:
+      - |
+        set -eu
+        if [ ! -f /etc/vector/vector.yaml ] && [ -f /bootstrap/vector.yaml ]; then
+          cp /bootstrap/vector.yaml /etc/vector/vector.yaml
+        fi
+        ETAG=""
+        while true; do
+          TOKEN=$$(tr -d '\r\n' < /run/secrets/vector_ingest)
+          CODE=$$(curl -sS -o /tmp/next.yaml -D /tmp/headers.txt -w "%{http_code}" \
+            -H "Authorization: Bearer $$TOKEN" \
+            -H "X-Vector-Connection: $$CONNECTION_ID" \
+            $${ETAG:+-H "If-None-Match: $$ETAG"} \
+            "$$NOCOBASE_BASE_URL/api/vectorManager:agentConfig?connectionId=$$CONNECTION_ID" || echo "000")
+          if [ "$$CODE" = "200" ] && [ -s /tmp/next.yaml ]; then
+            NEW_HASH=$$(awk 'tolower($$1)=="x-vector-config-sha256:" {gsub(/\r/,"",$$2); print $$2}' /tmp/headers.txt)
+            cp /tmp/next.yaml /etc/vector/.staging.yaml
+            mv /etc/vector/.staging.yaml /etc/vector/vector.yaml
+            ETAG="\"$$NEW_HASH\""
+            curl -sS -X POST "$$NOCOBASE_BASE_URL/api/vectorManager:agentHeartbeat" \
+              -H "Authorization: Bearer $$TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "{\"connectionId\":\"$$CONNECTION_ID\",\"activeHash\":\"$$NEW_HASH\",\"status\":\"applied\"}" >/dev/null || true
+          elif [ "$$CODE" = "304" ] && [ -n "$$ETAG" ]; then
+            CLEAN_HASH=$$(printf "%s" "$$ETAG" | tr -d '"')
+            curl -sS -X POST "$$NOCOBASE_BASE_URL/api/vectorManager:agentHeartbeat" \
+              -H "Authorization: Bearer $$TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "{\"connectionId\":\"$$CONNECTION_ID\",\"activeHash\":\"$$CLEAN_HASH\",\"status\":\"applied\"}" >/dev/null || true
+          fi
+          sleep "$$POLL_INTERVAL_SECS"
+        done
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    logging: *logging
+
+volumes:
+  vector-config:
+  vector-buffer:
+
+secrets:
+  vector_ingest:
+    file: ./.secrets/ingest-token

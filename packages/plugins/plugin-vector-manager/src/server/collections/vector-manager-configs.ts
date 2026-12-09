@@ -16,14 +16,21 @@ export default defineCollection({
   timestamps: false,
   fields: [
     { type: 'string', name: 'requestId', primaryKey: true },
-    { type: 'integer', name: 'revision', allowNull: false, unique: true },
+    { type: 'string', name: 'connectionId', allowNull: false, defaultValue: 'default' },
+    { type: 'integer', name: 'revision', allowNull: false },
     { type: 'string', name: 'actor', allowNull: false },
     { type: 'string', name: 'operation', allowNull: false },
     { type: 'string', name: 'baseHash', allowNull: false },
     { type: 'string', name: 'hash', allowNull: false },
+    { type: 'string', name: 'configMode', allowNull: false, defaultValue: 'raw' },
+    { type: 'json', name: 'pipelineSpec' },
     { type: 'text', name: 'yaml', allowNull: false },
     { type: 'string', name: 'status', allowNull: false },
     { type: 'date', name: 'createdAt', allowNull: false },
   ],
-  indexes: [{ fields: ['revision'], unique: true }, { fields: ['createdAt'] }],
+  indexes: [
+    { fields: ['connectionId', 'revision'], unique: true },
+    { fields: ['connectionId', 'createdAt'] },
+    { fields: ['createdAt'] },
+  ],
 });

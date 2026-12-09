@@ -16,6 +16,8 @@ export default defineCollection({
   timestamps: false,
   fields: [
     { type: 'bigInt', name: 'id', primaryKey: true, autoIncrement: true },
+    { type: 'string', name: 'connectionId', allowNull: false, defaultValue: 'default' },
+    { type: 'string', name: 'environment', allowNull: false, defaultValue: 'production' },
     { type: 'string', name: 'eventId', allowNull: false, unique: true },
     { type: 'date', name: 'timestamp', allowNull: false },
     { type: 'date', name: 'receivedAt', allowNull: false },
@@ -29,6 +31,8 @@ export default defineCollection({
   indexes: [
     { fields: ['eventId'], unique: true },
     { fields: ['timestamp', 'id'] },
+    { fields: ['connectionId', 'timestamp', 'id'] },
+    { fields: ['environment', 'timestamp', 'id'] },
     { fields: ['receivedAt'] },
     { fields: ['service', 'timestamp'] },
     { fields: ['level', 'timestamp'] },

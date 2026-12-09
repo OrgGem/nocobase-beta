@@ -16,11 +16,12 @@ export default defineCollection({
   timestamps: false,
   fields: [
     { type: 'string', name: 'requestId', primaryKey: true },
+    { type: 'string', name: 'connectionId', allowNull: false, defaultValue: 'default' },
     { type: 'string', name: 'actor', allowNull: false },
     { type: 'string', name: 'operation', allowNull: false },
     { type: 'string', name: 'status', allowNull: false },
     { type: 'text', name: 'detail' },
     { type: 'date', name: 'createdAt', allowNull: false },
   ],
-  indexes: [{ fields: ['createdAt'] }],
+  indexes: [{ fields: ['connectionId', 'createdAt'] }, { fields: ['createdAt'] }],
 });

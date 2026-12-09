@@ -8,12 +8,25 @@
  */
 
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
-import { MetricSample, parseMetrics, VectorManagerError } from './domain';
+import type { AgentSyncStatus, ConnectionMode, ConnectionSummary } from '../shared/types';
+import {
+  authorizedBearer,
+  DEFAULT_CONNECTION_ID,
+  DEFAULT_ENVIRONMENT,
+  MetricSample,
+  normalizeConnectionId,
+  normalizeEnvironmentName,
+  parseMetrics,
+  redact,
+  tokenDigest,
+  VectorManagerError,
+} from './domain';
 
 const INGEST_TOKEN_AAD = 'vector-manager:ingest-token:v1';
 const MAX_HEALTH_RESPONSE_BYTES = 64 * 1024;
 const MAX_METRICS_RESPONSE_BYTES = 1024 * 1024;
 const PROBE_TIMEOUT_MS = 5000;
+const OUTBOUND_LIVE_WINDOW_MS = 120000;
 const ENV_TEMPLATE_PATTERN = /\{\{\s*\$env\.([A-Za-z0-9_]+)\s*\}\}/g;
 
 export interface StoredConnection {
@@ -28,6 +41,22 @@ export interface StoredConnection {
   updatedBy: string | null;
 }
 
+export interface StoredConnectionRecord extends StoredConnection {
+  name: string;
+  environment: string;
+  mode: ConnectionMode;
+  tokenHash?: string | null;
+  enabled: boolean;
+  publishedRevision?: number | null;
+  publishedHash?: string | null;
+  reportedHash?: string | null;
+  reportedVectorVersion?: string | null;
+  syncStatus?: AgentSyncStatus;
+  lastHeartbeatAt?: Date | string | null;
+  lastIngestAt?: Date | string | null;
+  lastSyncError?: string | null;
+}
+
 export interface ConnectionWriteValues {
   apiUrl: string;
   metricsUrl: string;
@@ -36,9 +65,42 @@ export interface ConnectionWriteValues {
   updatedBy: string;
 }
 
+export interface ConnectionRecordWriteValues {
+  name: string;
+  environment: string;
+  mode: ConnectionMode;
+  apiUrl: string | null;
+  metricsUrl: string | null;
+  encryptedIngestToken: string | null;
+  tokenHash: string | null;
+  retentionDays: number;
+  enabled: boolean;
+  revision: number;
+  updatedBy: string;
+}
+
+export interface HeartbeatRecordValues {
+  reportedHash: string | null;
+  reportedVectorVersion: string | null;
+  status: 'applied' | 'failed';
+  lastSyncError: string | null;
+  now: Date;
+}
+
 export interface ConnectionStore {
   read(): Promise<StoredConnection | null>;
   write(expectedRevision: number, values: ConnectionWriteValues, requestId?: string): Promise<boolean>;
+  listConnections?(): Promise<StoredConnectionRecord[]>;
+  readConnection?(id: string): Promise<StoredConnectionRecord | null>;
+  writeConnection?(
+    id: string,
+    expectedRevision: number,
+    values: ConnectionRecordWriteValues,
+    requestId?: string,
+  ): Promise<boolean>;
+  deleteConnection?(id: string, actor: string, requestId?: string): Promise<boolean>;
+  touchConnectionIngest?(id: string, now: Date): Promise<void>;
+  recordHeartbeat?(id: string, values: HeartbeatRecordValues): Promise<void>;
 }
 
 export interface NocoBaseEnvBridge {
@@ -84,6 +146,12 @@ interface EnvCapableApp {
         }
       | undefined;
   };
+}
+
+function toIsoOrNull(val: Date | string | null | undefined): string | null {
+  if (!val) return null;
+  const date = val instanceof Date ? val : new Date(val);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
 export function createNocoBaseEnvBridge(app: unknown, fallbackEnv: NodeJS.ProcessEnv = process.env): NocoBaseEnvBridge {
@@ -474,27 +542,97 @@ export class ConnectionService {
     }
   }
 
-  async resolveEndpoints(): Promise<{
+  private async getRecordOrDefault(connectionId = DEFAULT_CONNECTION_ID): Promise<StoredConnectionRecord | null> {
+    const id = normalizeConnectionId(connectionId);
+    const directRow = this.store.readConnection ? await this.store.readConnection(id) : null;
+    if (directRow) {
+      if (id === DEFAULT_CONNECTION_ID) {
+        const legacy = await this.store.read();
+        return {
+          ...directRow,
+          url: directRow.url ?? legacy?.url ?? null,
+          encryptedToken: directRow.encryptedToken ?? legacy?.encryptedToken ?? null,
+        };
+      }
+      return directRow;
+    }
+    if (id !== DEFAULT_CONNECTION_ID) {
+      return null;
+    }
+    const legacy = await this.store.read();
+    return {
+      id: DEFAULT_CONNECTION_ID,
+      name: 'Default Vector Agent',
+      environment: DEFAULT_ENVIRONMENT,
+      mode: 'direct',
+      enabled: true,
+      syncStatus: 'never',
+      url: legacy?.url ?? null,
+      encryptedToken: legacy?.encryptedToken ?? null,
+      apiUrl: legacy?.apiUrl ?? null,
+      metricsUrl: legacy?.metricsUrl ?? null,
+      encryptedIngestToken: legacy?.encryptedIngestToken ?? null,
+      retentionDays: legacy?.retentionDays ?? null,
+      revision: legacy?.revision || 0,
+      updatedBy: legacy?.updatedBy ?? null,
+    };
+  }
+
+  async resolveEndpoints(connectionId = DEFAULT_CONNECTION_ID): Promise<{
     configured: boolean;
+    mode: ConnectionMode;
     endpoints: DirectEndpoints | null;
     source: 'database' | 'nocobase-env' | 'unconfigured';
     revision: number;
     retentionDays: number;
+    record: StoredConnectionRecord | null;
   }> {
-    const stored = await this.store.read();
+    const id = normalizeConnectionId(connectionId);
+    const stored = await this.getRecordOrDefault(id);
     const retentionDays = await this.retentionDays(stored);
-    const envApi = await this.envBridge.get('VECTOR_API_URL');
-    const envMetrics = await this.envBridge.get('VECTOR_METRICS_URL');
+    const mode: ConnectionMode = stored?.mode === 'outbound' ? 'outbound' : 'direct';
+
+    if (!stored && id !== DEFAULT_CONNECTION_ID) {
+      return {
+        configured: false,
+        mode: 'direct',
+        endpoints: null,
+        source: 'unconfigured',
+        revision: 0,
+        retentionDays,
+        record: null,
+      };
+    }
+
+    const useEnvFallback = id === DEFAULT_CONNECTION_ID;
+    const envApi = useEnvFallback ? await this.envBridge.get('VECTOR_API_URL') : undefined;
+    const envMetrics = useEnvFallback ? await this.envBridge.get('VECTOR_METRICS_URL') : undefined;
     const rawApi = stored?.apiUrl || envApi || '';
     const rawMetrics = stored?.metricsUrl || envMetrics || '';
+
+    if (mode === 'outbound') {
+      const token = await this.currentIngestToken(id);
+      return {
+        configured: Boolean(token),
+        mode: 'outbound',
+        endpoints: null,
+        source: stored?.encryptedIngestToken ? 'database' : 'unconfigured',
+        revision: stored?.revision || 0,
+        retentionDays,
+        record: stored,
+      };
+    }
+
     // Deliberately never infer direct Vector endpoints from legacy controller `stored.url`.
     if (!rawApi || !rawMetrics) {
       return {
         configured: false,
+        mode: 'direct',
         endpoints: null,
         source: 'unconfigured',
         revision: stored?.revision || 0,
         retentionDays,
+        record: stored,
       };
     }
     const expandedApi = await expandEnvTemplate(rawApi, this.envBridge);
@@ -505,31 +643,142 @@ export class ConnectionService {
       (!stored?.apiUrl && Boolean(envApi)) || isSingleEnvTemplate(rawApi) || isSingleEnvTemplate(rawMetrics);
     return {
       configured: true,
+      mode: 'direct',
       endpoints: { apiUrl, metricsUrl },
       source: fromEnv ? 'nocobase-env' : 'database',
       revision: stored?.revision || 0,
       retentionDays,
+      record: stored,
     };
   }
 
-  async currentIngestToken(): Promise<string | null> {
-    const stored = await this.store.read();
-    const envToken = await this.envBridge.get('VECTOR_INGEST_TOKEN');
+  async currentIngestToken(connectionId = DEFAULT_CONNECTION_ID): Promise<string | null> {
+    const id = normalizeConnectionId(connectionId);
+    const stored = await this.getRecordOrDefault(id);
     if (stored?.encryptedIngestToken) {
       const opened = await this.openIngestToken(stored.encryptedIngestToken);
       const resolved = await expandEnvTemplate(opened, this.envBridge);
       return resolved.length >= 32 ? resolved : null;
     }
-    if (envToken && envToken.length >= 32) return envToken;
+    if (id === DEFAULT_CONNECTION_ID) {
+      const envToken = await this.envBridge.get('VECTOR_INGEST_TOKEN');
+      if (envToken && envToken.length >= 32) return envToken;
+    }
     return null;
   }
 
-  async describe(apiPrefix = '/api') {
-    const stored = await this.store.read();
-    const envApi = (await this.envBridge.get('VECTOR_API_URL')) || '';
-    const envMetrics = (await this.envBridge.get('VECTOR_METRICS_URL')) || '';
-    const envIngest = await this.envBridge.get('VECTOR_INGEST_TOKEN');
+  async authenticateIngestToken(
+    authHeader: unknown,
+    connectionHint?: unknown,
+  ): Promise<{ connectionId: string; environment: string }> {
+    const hint =
+      typeof connectionHint === 'string' && connectionHint.trim() !== ''
+        ? normalizeConnectionId(connectionHint)
+        : undefined;
 
+    if (hint) {
+      const record = await this.getRecordOrDefault(hint);
+      if (!record || record.enabled === false) {
+        throw new VectorManagerError(401, 'Unauthorized');
+      }
+      const expected = await this.currentIngestToken(hint);
+      if (!expected) {
+        throw new VectorManagerError(503, 'Ingest token is not configured');
+      }
+      if (!authorizedBearer(authHeader, expected)) {
+        throw new VectorManagerError(401, 'Unauthorized');
+      }
+      return { connectionId: record.id, environment: record.environment || DEFAULT_ENVIRONMENT };
+    }
+
+    const records = await this.allConnectionRecords();
+    const rawBearer = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+    const candidateHash = rawBearer.length >= 32 ? tokenDigest(rawBearer) : '';
+
+    // Check O(1) hash match candidates first, then remaining enabled connections (such as $env-templated ones).
+    const ordered = [...records].sort((a, b) => {
+      const aMatch = candidateHash && a.tokenHash === candidateHash ? 0 : 1;
+      const bMatch = candidateHash && b.tokenHash === candidateHash ? 0 : 1;
+      return aMatch - bMatch;
+    });
+
+    let anyConfigured = false;
+    for (const rec of ordered) {
+      if (rec.enabled === false) continue;
+      let expected: string | null = null;
+      try {
+        expected = await this.currentIngestToken(rec.id);
+      } catch {
+        expected = null;
+      }
+      if (!expected) continue;
+      anyConfigured = true;
+      if (authorizedBearer(authHeader, expected)) {
+        return { connectionId: rec.id, environment: rec.environment || DEFAULT_ENVIRONMENT };
+      }
+    }
+
+    if (!anyConfigured) {
+      throw new VectorManagerError(503, 'Ingest token is not configured');
+    }
+    throw new VectorManagerError(401, 'Unauthorized');
+  }
+
+  private async allConnectionRecords(): Promise<StoredConnectionRecord[]> {
+    const list = this.store.listConnections ? await this.store.listConnections() : [];
+    const hasDefault = list.some((item) => item.id === DEFAULT_CONNECTION_ID);
+    if (hasDefault) {
+      return list;
+    }
+    const def = await this.getRecordOrDefault(DEFAULT_CONNECTION_ID);
+    return def ? [def, ...list] : list;
+  }
+
+  async listConnections(apiPrefix = '/api') {
+    const records = await this.allConnectionRecords();
+    const states = await Promise.all(records.map((rec) => this.describe(apiPrefix, rec.id)));
+    return states.sort((a, b) => {
+      if (a.id === DEFAULT_CONNECTION_ID) return -1;
+      if (b.id === DEFAULT_CONNECTION_ID) return 1;
+      const envCmp = String(a.environment || '').localeCompare(String(b.environment || ''));
+      return envCmp !== 0 ? envCmp : String(a.id || '').localeCompare(String(b.id || ''));
+    });
+  }
+
+  async listConnectionSummaries(apiPrefix = '/api'): Promise<{
+    connections: ConnectionSummary[];
+    environments: string[];
+  }> {
+    const all = await this.listConnections(apiPrefix);
+    const connections: ConnectionSummary[] = all.map((item) => ({
+      id: item.id || DEFAULT_CONNECTION_ID,
+      name: item.name || item.id || DEFAULT_CONNECTION_ID,
+      environment: item.environment || DEFAULT_ENVIRONMENT,
+      mode: item.mode || 'direct',
+      enabled: item.enabled !== false,
+      configured: item.configured,
+      syncStatus: item.syncStatus || 'never',
+      publishedRevision: item.publishedRevision ?? null,
+      lastHeartbeatAt: item.lastHeartbeatAt ?? null,
+      lastIngestAt: item.lastIngestAt ?? null,
+    }));
+    const environments = [...new Set(connections.map((c) => c.environment))].sort();
+    return { connections, environments };
+  }
+
+  async describe(apiPrefix = '/api', connectionId = DEFAULT_CONNECTION_ID) {
+    const id = normalizeConnectionId(connectionId);
+    const stored = await this.getRecordOrDefault(id);
+    if (!stored && id !== DEFAULT_CONNECTION_ID) {
+      throw new VectorManagerError(404, 'Connection not found');
+    }
+
+    const useEnvFallback = id === DEFAULT_CONNECTION_ID;
+    const envApi = useEnvFallback ? (await this.envBridge.get('VECTOR_API_URL')) || '' : '';
+    const envMetrics = useEnvFallback ? (await this.envBridge.get('VECTOR_METRICS_URL')) || '' : '';
+    const envIngest = useEnvFallback ? await this.envBridge.get('VECTOR_INGEST_TOKEN') : undefined;
+
+    const mode: ConnectionMode = stored?.mode === 'outbound' ? 'outbound' : 'direct';
     const rawApi = stored?.apiUrl || envApi;
     const rawMetrics = stored?.metricsUrl || envMetrics;
     const safeFormat = async (raw: string, path: '/health' | '/metrics') => {
@@ -552,35 +801,67 @@ export class ConnectionService {
     const apiUrl = await safeFormat(rawApi, '/health');
     const metricsUrl = await safeFormat(rawMetrics, '/metrics');
     let configured = false;
-    if (rawApi && rawMetrics) {
+    try {
+      const resolved = await this.resolveEndpoints(id);
+      configured = resolved.configured;
+    } catch {
+      configured = false;
+    }
+
+    let storedTokenUsesEnv = false;
+    if (stored?.encryptedIngestToken) {
       try {
-        const resolved = await this.resolveEndpoints();
-        configured = resolved.configured;
+        const opened = await this.openIngestToken(stored.encryptedIngestToken);
+        storedTokenUsesEnv = isSingleEnvTemplate(opened);
       } catch {
-        configured = false;
+        storedTokenUsesEnv = false;
       }
     }
 
-    const ingestSource: 'nocobase-env' | 'database' | 'none' = envIngest
-      ? 'nocobase-env'
-      : stored?.encryptedIngestToken
-        ? 'database'
-        : 'none';
+    const ingestSource: 'nocobase-env' | 'database' | 'none' =
+      (useEnvFallback && envIngest && (!stored?.encryptedIngestToken || storedTokenUsesEnv)) || storedTokenUsesEnv
+        ? 'nocobase-env'
+        : stored?.encryptedIngestToken
+          ? 'database'
+          : 'none';
     const normalizedPrefix = apiPrefix.endsWith('/') ? apiPrefix.slice(0, -1) : apiPrefix;
     const source: 'nocobase-env' | 'database' | 'unconfigured' =
-      rawApi && rawMetrics
-        ? !stored?.apiUrl || isSingleEnvTemplate(rawApi)
-          ? 'nocobase-env'
-          : 'database'
-        : 'unconfigured';
+      mode === 'outbound'
+        ? configured
+          ? ingestSource === 'nocobase-env'
+            ? 'nocobase-env'
+            : 'database'
+          : 'unconfigured'
+        : rawApi && rawMetrics
+          ? !stored?.apiUrl || isSingleEnvTemplate(rawApi)
+            ? 'nocobase-env'
+            : 'database'
+          : 'unconfigured';
 
+    const querySuffix = id === DEFAULT_CONNECTION_ID ? '' : `?connectionId=${encodeURIComponent(id)}`;
     return {
+      id,
+      name: stored?.name || (id === DEFAULT_CONNECTION_ID ? 'Default Vector Agent' : id),
+      environment: stored?.environment || DEFAULT_ENVIRONMENT,
+      mode,
+      enabled: stored?.enabled !== false,
+      retentionDays: await this.retentionDays(stored),
       configured,
       apiUrl,
       metricsUrl,
-      hasIngestToken: Boolean(envIngest || stored?.encryptedIngestToken),
+      hasIngestToken: Boolean((useEnvFallback && envIngest) || stored?.encryptedIngestToken),
       ingestSource,
-      ingestEndpoint: `${normalizedPrefix}/vectorManager:ingestLogs`,
+      ingestEndpoint: `${normalizedPrefix}/vectorManager:ingestLogs${querySuffix}`,
+      agentConfigEndpoint: `${normalizedPrefix}/vectorManager:agentConfig${querySuffix}`,
+      agentHeartbeatEndpoint: `${normalizedPrefix}/vectorManager:agentHeartbeat`,
+      publishedRevision: stored?.publishedRevision ?? null,
+      publishedHash: stored?.publishedHash ?? null,
+      reportedHash: stored?.reportedHash ?? null,
+      reportedVectorVersion: stored?.reportedVectorVersion ?? null,
+      syncStatus: stored?.syncStatus || 'never',
+      lastHeartbeatAt: toIsoOrNull(stored?.lastHeartbeatAt),
+      lastIngestAt: toIsoOrNull(stored?.lastIngestAt),
+      lastSyncError: stored?.lastSyncError ?? null,
       revision: stored?.revision || 0,
       source,
       envVariables: ['VECTOR_API_URL', 'VECTOR_METRICS_URL', 'VECTOR_INGEST_TOKEN', 'VECTOR_RETENTION_DAYS'],
@@ -609,24 +890,72 @@ export class ConnectionService {
     };
   }
 
-  async probeCurrent(): Promise<{
+  async probeCurrent(
+    connectionId = DEFAULT_CONNECTION_ID,
+    now = new Date(),
+  ): Promise<{
+    connectionId: string;
+    environment: string;
+    mode: ConnectionMode;
     configured: boolean;
     retentionDays: number;
     probe: ProbeResult;
   }> {
-    const resolved = await this.resolveEndpoints();
+    const id = normalizeConnectionId(connectionId);
+    const resolved = await this.resolveEndpoints(id);
+    const environment = resolved.record?.environment || DEFAULT_ENVIRONMENT;
+
+    if (resolved.mode === 'outbound') {
+      const lastSeenRaw = resolved.record?.lastHeartbeatAt || resolved.record?.lastIngestAt;
+      const lastSeen = lastSeenRaw ? new Date(lastSeenRaw) : null;
+      const recentlySeen =
+        Boolean(lastSeen && Number.isFinite(lastSeen.getTime())) &&
+        now.getTime() - (lastSeen as Date).getTime() <= OUTBOUND_LIVE_WINDOW_MS;
+      const healthy = recentlySeen && resolved.record?.syncStatus !== 'failed';
+      return {
+        connectionId: id,
+        environment,
+        mode: 'outbound',
+        configured: resolved.configured,
+        retentionDays: resolved.retentionDays,
+        probe: {
+          reachable: recentlySeen,
+          vectorHealthy: healthy,
+          metricsAvailable: false,
+          metrics: [],
+        },
+      };
+    }
+
     if (!resolved.configured || !resolved.endpoints) {
       return {
+        connectionId: id,
+        environment,
+        mode: 'direct',
         configured: false,
         retentionDays: resolved.retentionDays,
         probe: { reachable: false, vectorHealthy: false, metricsAvailable: false, metrics: [] },
       };
     }
     const probe = await this.directClient.probe(resolved.endpoints);
-    return { configured: true, retentionDays: resolved.retentionDays, probe };
+    return {
+      connectionId: id,
+      environment,
+      mode: 'direct',
+      configured: true,
+      retentionDays: resolved.retentionDays,
+      probe,
+    };
   }
 
   async test(values: Record<string, unknown>) {
+    if (values.mode === 'outbound') {
+      return {
+        connected: true,
+        vectorHealthy: true,
+        metricsAvailable: false,
+      };
+    }
     const { resolved } = await this.validateCandidateEndpoints(values);
     const probe = await this.directClient.probe(resolved);
     if (!probe.reachable) {
@@ -640,15 +969,55 @@ export class ConnectionService {
   }
 
   async save(values: Record<string, unknown>, actor: string, apiPrefix = '/api') {
+    const connectionId = normalizeConnectionId(values.connectionId ?? values.id, DEFAULT_CONNECTION_ID);
     if (!Number.isSafeInteger(values.revision) || Number(values.revision) < 0) {
       throw new VectorManagerError(400, 'Invalid connection revision');
     }
-    const { resolved, rawApiInput, rawMetricsInput } = await this.validateCandidateEndpoints(values);
-    const stored = await this.store.read();
-    const existingEnvToken = await this.envBridge.get('VECTOR_INGEST_TOKEN');
+
+    const mode: ConnectionMode = values.mode === 'outbound' ? 'outbound' : 'direct';
+    const stored = await this.getRecordOrDefault(connectionId);
+    const nameRaw = typeof values.name === 'string' ? values.name.trim() : '';
+    const name =
+      nameRaw.slice(0, 128) ||
+      stored?.name ||
+      (connectionId === DEFAULT_CONNECTION_ID ? 'Default Vector Agent' : connectionId);
+    const environment = normalizeEnvironmentName(values.environment ?? stored?.environment, DEFAULT_ENVIRONMENT);
+    const enabled = values.enabled === undefined ? stored?.enabled !== false : Boolean(values.enabled);
+
+    let retentionDays = await this.retentionDays(stored);
+    if (values.retentionDays !== undefined && values.retentionDays !== '') {
+      const candidateRet = Number(values.retentionDays);
+      if (!Number.isInteger(candidateRet) || candidateRet < 1 || candidateRet > 365) {
+        throw new VectorManagerError(400, 'Invalid retention days');
+      }
+      retentionDays = candidateRet;
+    }
+
+    let resolvedEndpoints: DirectEndpoints | null = null;
+    let rawApiInput = '';
+    let rawMetricsInput = '';
+    if (mode === 'direct') {
+      const validated = await this.validateCandidateEndpoints(values);
+      resolvedEndpoints = validated.resolved;
+      rawApiInput = validated.rawApiInput;
+      rawMetricsInput = validated.rawMetricsInput;
+    } else {
+      if (typeof values.apiUrl === 'string' && values.apiUrl.trim()) {
+        const expApi = await expandEnvTemplate(values.apiUrl.trim(), this.envBridge);
+        rawApiInput = normalizeEndpointUrl(expApi, '/health');
+      }
+      if (typeof values.metricsUrl === 'string' && values.metricsUrl.trim()) {
+        const expMet = await expandEnvTemplate(values.metricsUrl.trim(), this.envBridge);
+        rawMetricsInput = normalizeEndpointUrl(expMet, '/metrics');
+      }
+    }
+
+    const useEnvFallback = connectionId === DEFAULT_CONNECTION_ID;
+    const existingEnvToken = useEnvFallback ? await this.envBridge.get('VECTOR_INGEST_TOKEN') : undefined;
 
     let plainIngestToken: string | undefined;
     let encryptedIngestToken = stored?.encryptedIngestToken ?? null;
+    let computedTokenHash: string | null = stored?.tokenHash ?? null;
     const rawIngestToken = values.ingestToken;
 
     if (rawIngestToken !== undefined && rawIngestToken !== '') {
@@ -660,48 +1029,55 @@ export class ConnectionService {
       if (expandedToken.length < 32 || expandedToken.length > 4096 || /[\r\n]/.test(expandedToken)) {
         throw new VectorManagerError(400, 'Invalid ingest credential');
       }
-      plainIngestToken = isSingleEnvTemplate(trimmedToken) ? undefined : expandedToken;
-      encryptedIngestToken = await this.sealIngestToken(
-        isSingleEnvTemplate(trimmedToken) ? trimmedToken : expandedToken,
-      );
+      const usesEnvRef = isSingleEnvTemplate(trimmedToken);
+      plainIngestToken = usesEnvRef ? undefined : expandedToken;
+      computedTokenHash = usesEnvRef ? null : tokenDigest(expandedToken);
+      encryptedIngestToken = await this.sealIngestToken(usesEnvRef ? trimmedToken : expandedToken);
     } else if (!encryptedIngestToken && (!existingEnvToken || existingEnvToken.length < 32)) {
       throw new VectorManagerError(400, 'Ingest token is required');
     }
 
-    // Sync plain values into NocoBase Variables & Secrets (`environmentVariables`) when available so
-    // admins can inspect/rotate them centrally across HA nodes without container env overrides.
-    const toSync: Array<{ name: string; value: string; secret?: boolean }> = [];
-    if (!isSingleEnvTemplate(rawApiInput)) {
-      toSync.push({ name: 'VECTOR_API_URL', value: resolved.apiUrl, secret: false });
-    }
-    if (!isSingleEnvTemplate(rawMetricsInput)) {
-      toSync.push({ name: 'VECTOR_METRICS_URL', value: resolved.metricsUrl, secret: false });
-    }
-    if (plainIngestToken) {
-      toSync.push({ name: 'VECTOR_INGEST_TOKEN', value: plainIngestToken, secret: true });
-    }
-    const syncedToNocoBaseEnv =
-      toSync.length > 0 && this.envBridge.upsert ? await this.envBridge.upsert(toSync) : false;
-    if (this.envBridge.ensureMissing) {
-      await this.envBridge.ensureMissing([
-        { name: 'VECTOR_RETENTION_DAYS', value: String(await this.retentionDays(stored)), secret: false },
-      ]);
-    }
+    let storedApiValue: string | null = rawApiInput || null;
+    let storedMetricsValue: string | null = rawMetricsInput || null;
 
-    const storedApiValue =
-      syncedToNocoBaseEnv && !isSingleEnvTemplate(rawApiInput)
-        ? '{{$env.VECTOR_API_URL}}'
-        : isSingleEnvTemplate(rawApiInput)
-          ? rawApiInput
-          : resolved.apiUrl;
-    const storedMetricsValue =
-      syncedToNocoBaseEnv && !isSingleEnvTemplate(rawMetricsInput)
-        ? '{{$env.VECTOR_METRICS_URL}}'
-        : isSingleEnvTemplate(rawMetricsInput)
-          ? rawMetricsInput
-          : resolved.metricsUrl;
-    if (syncedToNocoBaseEnv && plainIngestToken) {
-      encryptedIngestToken = await this.sealIngestToken('{{$env.VECTOR_INGEST_TOKEN}}');
+    if (connectionId === DEFAULT_CONNECTION_ID && mode === 'direct' && resolvedEndpoints) {
+      const toSync: Array<{ name: string; value: string; secret?: boolean }> = [];
+      if (!isSingleEnvTemplate(rawApiInput)) {
+        toSync.push({ name: 'VECTOR_API_URL', value: resolvedEndpoints.apiUrl, secret: false });
+      }
+      if (!isSingleEnvTemplate(rawMetricsInput)) {
+        toSync.push({ name: 'VECTOR_METRICS_URL', value: resolvedEndpoints.metricsUrl, secret: false });
+      }
+      if (plainIngestToken) {
+        toSync.push({ name: 'VECTOR_INGEST_TOKEN', value: plainIngestToken, secret: true });
+      }
+      const syncedToNocoBaseEnv =
+        toSync.length > 0 && this.envBridge.upsert ? await this.envBridge.upsert(toSync) : false;
+      if (this.envBridge.ensureMissing) {
+        await this.envBridge.ensureMissing([
+          { name: 'VECTOR_RETENTION_DAYS', value: String(retentionDays), secret: false },
+        ]);
+      }
+
+      storedApiValue =
+        syncedToNocoBaseEnv && !isSingleEnvTemplate(rawApiInput)
+          ? '{{$env.VECTOR_API_URL}}'
+          : isSingleEnvTemplate(rawApiInput)
+            ? rawApiInput
+            : resolvedEndpoints.apiUrl;
+      storedMetricsValue =
+        syncedToNocoBaseEnv && !isSingleEnvTemplate(rawMetricsInput)
+          ? '{{$env.VECTOR_METRICS_URL}}'
+          : isSingleEnvTemplate(rawMetricsInput)
+            ? rawMetricsInput
+            : resolvedEndpoints.metricsUrl;
+      if (syncedToNocoBaseEnv && plainIngestToken) {
+        encryptedIngestToken = await this.sealIngestToken('{{$env.VECTOR_INGEST_TOKEN}}');
+        computedTokenHash = null;
+      }
+    } else if (mode === 'direct' && resolvedEndpoints) {
+      storedApiValue = isSingleEnvTemplate(rawApiInput) ? rawApiInput : resolvedEndpoints.apiUrl;
+      storedMetricsValue = isSingleEnvTemplate(rawMetricsInput) ? rawMetricsInput : resolvedEndpoints.metricsUrl;
     }
 
     const expectedRevision = Number(values.revision);
@@ -709,26 +1085,110 @@ export class ConnectionService {
       typeof values.requestId === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(values.requestId)
         ? values.requestId
         : undefined;
-    const updated = await this.store.write(
-      expectedRevision,
-      {
-        apiUrl: storedApiValue,
-        metricsUrl: storedMetricsValue,
-        encryptedIngestToken,
-        revision: expectedRevision + 1,
-        updatedBy: actor,
-      },
-      requestId,
-    );
-    if (!updated) {
-      throw new VectorManagerError(409, 'Connection changed; reload before saving');
+
+    if (connectionId === DEFAULT_CONNECTION_ID && !this.store.writeConnection) {
+      const updated = await this.store.write(
+        expectedRevision,
+        {
+          apiUrl: storedApiValue || '',
+          metricsUrl: storedMetricsValue || '',
+          encryptedIngestToken,
+          revision: expectedRevision + 1,
+          updatedBy: actor,
+        },
+        requestId,
+      );
+      if (!updated) {
+        throw new VectorManagerError(409, 'Connection changed; reload before saving');
+      }
+    } else if (this.store.writeConnection) {
+      const updated = await this.store.writeConnection(
+        connectionId,
+        expectedRevision,
+        {
+          name,
+          environment,
+          mode,
+          apiUrl: storedApiValue,
+          metricsUrl: storedMetricsValue,
+          encryptedIngestToken,
+          tokenHash: computedTokenHash,
+          retentionDays,
+          enabled,
+          revision: expectedRevision + 1,
+          updatedBy: actor,
+        },
+        requestId,
+      );
+      if (!updated) {
+        throw new VectorManagerError(409, 'Connection changed; reload before saving');
+      }
+    } else {
+      throw new VectorManagerError(503, 'Multi-connection store unavailable');
     }
-    const probe = await this.directClient.probe(resolved);
+
+    const probe =
+      mode === 'direct' && resolvedEndpoints
+        ? await this.directClient.probe(resolvedEndpoints)
+        : { reachable: true, vectorHealthy: true, metricsAvailable: false, metrics: [] };
+
     return {
-      ...(await this.describe(apiPrefix)),
+      ...(await this.describe(apiPrefix, connectionId)),
       reachable: probe.reachable,
       vectorHealthy: probe.vectorHealthy,
       metricsAvailable: probe.metricsAvailable,
     };
+  }
+
+  async deleteConnection(values: Record<string, unknown>, actor: string) {
+    const connectionId = normalizeConnectionId(values.connectionId ?? values.id, '');
+    if (!connectionId) {
+      throw new VectorManagerError(400, 'Invalid connection ID');
+    }
+    if (connectionId === DEFAULT_CONNECTION_ID) {
+      throw new VectorManagerError(400, 'Default connection cannot be deleted');
+    }
+    if (!this.store.deleteConnection) {
+      throw new VectorManagerError(503, 'Multi-connection store unavailable');
+    }
+    const requestId =
+      typeof values.requestId === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(values.requestId)
+        ? values.requestId
+        : undefined;
+    const removed = await this.store.deleteConnection(connectionId, actor, requestId);
+    if (!removed) {
+      throw new VectorManagerError(404, 'Connection not found');
+    }
+    return { deleted: true, connectionId };
+  }
+
+  async touchIngest(connectionId: string, now = new Date()): Promise<void> {
+    if (!this.store.touchConnectionIngest) return;
+    await this.store.touchConnectionIngest(connectionId, now).catch(() => undefined);
+  }
+
+  async recordHeartbeat(connectionId: string, payload: Record<string, unknown>, now = new Date()) {
+    const activeHash =
+      typeof payload.activeHash === 'string' && /^[a-f0-9]{64}$/i.test(payload.activeHash.trim())
+        ? payload.activeHash.trim().toLowerCase()
+        : null;
+    const vectorVersion =
+      typeof payload.vectorVersion === 'string' ? String(redact(payload.vectorVersion)).slice(0, 64) : null;
+    const status: 'applied' | 'failed' = payload.status === 'failed' ? 'failed' : 'applied';
+    const errorMsg =
+      typeof payload.error === 'string' && payload.error.trim()
+        ? String(redact(payload.error.trim())).slice(0, 1024)
+        : null;
+
+    if (this.store.recordHeartbeat) {
+      await this.store.recordHeartbeat(connectionId, {
+        reportedHash: activeHash,
+        reportedVectorVersion: vectorVersion,
+        status,
+        lastSyncError: status === 'failed' ? errorMsg || 'Configuration reload failed' : null,
+        now,
+      });
+    }
+    return { ok: true, connectionId, receivedAt: now.toISOString() };
   }
 }

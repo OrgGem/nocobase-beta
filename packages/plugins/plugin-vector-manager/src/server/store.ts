@@ -9,14 +9,27 @@
 
 import { randomUUID } from 'node:crypto';
 import type Database from '@nocobase/database';
-import { col, fn, Op, QueryTypes, where } from 'sequelize';
-import type { ConnectionStore, StoredConnection } from './connection';
+import { col, fn, Op, QueryTypes, Transaction, where } from 'sequelize';
+import { createDefaultPipelineSpec, PipelineSpec } from '../shared/pipeline';
+import type { AgentSyncStatus, ConfigEditorMode } from '../shared/types';
+import type {
+  ConnectionRecordWriteValues,
+  ConnectionStore,
+  HeartbeatRecordValues,
+  StoredConnection,
+  StoredConnectionRecord,
+} from './connection';
 import {
+  compileAndValidatePipeline,
   configHash,
+  DEFAULT_CONNECTION_ID,
+  DEFAULT_ENVIRONMENT,
   DEFAULT_VECTOR_YAML,
   isPlainObject,
   LOG_LEVELS,
   LogLevel,
+  normalizeConnectionId,
+  normalizeEnvironmentName,
   normalizeEvent,
   parseIngestPayload,
   parseLogQuery,
@@ -27,6 +40,17 @@ import {
 
 const UUID_PATTERN = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const LEGACY_STATUSES = new Set(['applied', 'rolled_back', 'rollback_failed', 'recovery_required', 'recovered']);
+
+function safeGetModel(db: Database, name: string) {
+  if (typeof db.getCollection === 'function' && !db.getCollection(name)) {
+    return null;
+  }
+  try {
+    return db.getModel(name) || null;
+  } catch {
+    return null;
+  }
+}
 
 function toIso(value: unknown): string {
   if (value instanceof Date) return value.toISOString();
@@ -54,15 +78,60 @@ function parseMetadataRecord(value: unknown): Record<string, string> {
   );
 }
 
+function parsePipelineSpecColumn(value: unknown): PipelineSpec | null {
+  if (!value) return null;
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      return isPlainObject(parsed) ? (parsed as unknown as PipelineSpec) : null;
+    } catch {
+      return null;
+    }
+  }
+  return isPlainObject(value) ? (value as unknown as PipelineSpec) : null;
+}
+
+function mapConnectionRow(raw: Record<string, unknown>): StoredConnectionRecord {
+  return {
+    id: String(raw.id),
+    name: String(raw.name || raw.id),
+    environment: String(raw.environment || DEFAULT_ENVIRONMENT),
+    mode: raw.mode === 'outbound' ? 'outbound' : 'direct',
+    apiUrl: raw.apiUrl !== undefined && raw.apiUrl !== null ? String(raw.apiUrl) : null,
+    metricsUrl: raw.metricsUrl !== undefined && raw.metricsUrl !== null ? String(raw.metricsUrl) : null,
+    encryptedIngestToken:
+      raw.encryptedIngestToken !== undefined && raw.encryptedIngestToken !== null
+        ? String(raw.encryptedIngestToken)
+        : null,
+    tokenHash: raw.tokenHash !== undefined && raw.tokenHash !== null ? String(raw.tokenHash) : null,
+    retentionDays: typeof raw.retentionDays === 'number' ? raw.retentionDays : Number(raw.retentionDays || 7),
+    enabled: raw.enabled === undefined || raw.enabled === null ? true : Boolean(raw.enabled),
+    publishedRevision:
+      raw.publishedRevision !== undefined && raw.publishedRevision !== null ? Number(raw.publishedRevision) : null,
+    publishedHash: raw.publishedHash ? String(raw.publishedHash) : null,
+    reportedHash: raw.reportedHash ? String(raw.reportedHash) : null,
+    reportedVectorVersion: raw.reportedVectorVersion ? String(raw.reportedVectorVersion) : null,
+    syncStatus: (['never', 'pending', 'synced', 'failed'].includes(String(raw.syncStatus))
+      ? String(raw.syncStatus)
+      : 'never') as AgentSyncStatus,
+    lastHeartbeatAt: (raw.lastHeartbeatAt as Date | string | null | undefined) ?? null,
+    lastIngestAt: (raw.lastIngestAt as Date | string | null | undefined) ?? null,
+    lastSyncError: raw.lastSyncError ? String(raw.lastSyncError) : null,
+    revision: Number(raw.revision || 0),
+    updatedBy: raw.updatedBy ? String(raw.updatedBy) : null,
+  };
+}
+
 export function createDatabaseConnectionStore(db: Database): ConnectionStore {
   return {
     async read(): Promise<StoredConnection | null> {
-      const model = db.getModel('vectorManagerSettings');
+      const model = safeGetModel(db, 'vectorManagerSettings');
       if (!model) return null;
       return (await model.findByPk('main', { raw: true })) as unknown as StoredConnection | null;
     },
     async write(expectedRevision, values, requestId): Promise<boolean> {
-      const settingsModel = db.getModel('vectorManagerSettings');
+      const settingsModel = safeGetModel(db, 'vectorManagerSettings');
+      if (!settingsModel) return false;
       const auditModel = db.getModel('vectorManagerAudits');
       return db.sequelize.transaction(async (transaction) => {
         await settingsModel.findOrCreate({
@@ -78,15 +147,206 @@ export function createDatabaseConnectionStore(db: Database): ConnectionStore {
         await auditModel.create(
           {
             requestId: requestId || randomUUID(),
+            connectionId: DEFAULT_CONNECTION_ID,
             actor: values.updatedBy,
             operation: 'connection.save',
             status: 'saved',
-            detail: `revision=${values.revision}`,
+            detail: `connection=${DEFAULT_CONNECTION_ID} revision=${values.revision}`,
             createdAt: new Date(),
           },
           { transaction },
         );
         return true;
+      });
+    },
+    async listConnections(): Promise<StoredConnectionRecord[]> {
+      const connModel = safeGetModel(db, 'vectorManagerConnections');
+      if (!connModel) return [];
+      const rows = (await connModel.findAll({
+        order: [
+          ['environment', 'ASC'],
+          ['id', 'ASC'],
+        ],
+        raw: true,
+      })) as unknown as Array<Record<string, unknown>>;
+      return rows.map(mapConnectionRow);
+    },
+    async readConnection(id: string): Promise<StoredConnectionRecord | null> {
+      const connModel = safeGetModel(db, 'vectorManagerConnections');
+      if (!connModel) return null;
+      const row = (await connModel.findByPk(id, { raw: true })) as unknown as Record<string, unknown> | null;
+      return row ? mapConnectionRow(row) : null;
+    },
+    async writeConnection(
+      id: string,
+      expectedRevision: number,
+      values: ConnectionRecordWriteValues,
+      requestId?: string,
+    ): Promise<boolean> {
+      const connModel = safeGetModel(db, 'vectorManagerConnections');
+      const settingsModel = safeGetModel(db, 'vectorManagerSettings');
+      if (!settingsModel) return false;
+      const auditModel = db.getModel('vectorManagerAudits');
+      if (!connModel) {
+        if (id !== DEFAULT_CONNECTION_ID) return false;
+        return this.write(
+          expectedRevision,
+          {
+            apiUrl: values.apiUrl || '',
+            metricsUrl: values.metricsUrl || '',
+            encryptedIngestToken: values.encryptedIngestToken,
+            revision: values.revision,
+            updatedBy: values.updatedBy,
+          },
+          requestId,
+        );
+      }
+
+      const now = new Date();
+      return db.sequelize.transaction(async (transaction) => {
+        const existing = (await connModel.findByPk(id, {
+          raw: true,
+          transaction,
+        })) as unknown as Record<string, unknown> | null;
+
+        if (!existing) {
+          let initialRevision = 0;
+          if (id === DEFAULT_CONNECTION_ID && settingsModel) {
+            const legacyMain = (await settingsModel.findByPk('main', {
+              raw: true,
+              transaction,
+            })) as unknown as Record<string, unknown> | null;
+            initialRevision = Number(legacyMain?.revision || 0);
+          }
+          if (expectedRevision !== initialRevision) {
+            return false;
+          }
+          await connModel.create(
+            {
+              id,
+              ...values,
+              syncStatus: 'never',
+              createdAt: now,
+              updatedAt: now,
+            },
+            { transaction },
+          );
+        } else {
+          const [updatedCount] = await connModel.update(
+            {
+              ...values,
+              updatedAt: now,
+            },
+            {
+              where: { id, revision: expectedRevision },
+              transaction,
+            },
+          );
+          if (updatedCount !== 1) return false;
+        }
+
+        // Keep legacy `vectorManagerSettings(id='main')` mirrored for `default` connection rollback safety.
+        if (id === DEFAULT_CONNECTION_ID && settingsModel) {
+          await settingsModel.findOrCreate({
+            where: { id: 'main' },
+            defaults: { id: 'main', revision: 0 },
+            transaction,
+          });
+          await settingsModel.update(
+            {
+              apiUrl: values.apiUrl,
+              metricsUrl: values.metricsUrl,
+              encryptedIngestToken: values.encryptedIngestToken,
+              retentionDays: values.retentionDays,
+              revision: values.revision,
+              updatedBy: values.updatedBy,
+            },
+            { where: { id: 'main' }, transaction },
+          );
+        }
+
+        await auditModel.create(
+          {
+            requestId: requestId || randomUUID(),
+            connectionId: id,
+            actor: values.updatedBy,
+            operation: 'connection.save',
+            status: 'saved',
+            detail: `connection=${id} env=${values.environment} mode=${values.mode} revision=${values.revision}`,
+            createdAt: now,
+          },
+          { transaction },
+        );
+        return true;
+      });
+    },
+    async deleteConnection(id: string, actor: string, requestId?: string): Promise<boolean> {
+      const connModel = safeGetModel(db, 'vectorManagerConnections');
+      const auditModel = db.getModel('vectorManagerAudits');
+      if (!connModel || id === DEFAULT_CONNECTION_ID) return false;
+      const now = new Date();
+      return db.sequelize.transaction(async (transaction) => {
+        const deleted = await connModel.destroy({ where: { id }, transaction });
+        if (!deleted) return false;
+        await auditModel.create(
+          {
+            requestId: requestId || randomUUID(),
+            connectionId: id,
+            actor,
+            operation: 'connection.delete',
+            status: 'succeeded',
+            detail: `connection=${id}`,
+            createdAt: now,
+          },
+          { transaction },
+        );
+        return true;
+      });
+    },
+    async touchConnectionIngest(id: string, now: Date): Promise<void> {
+      const connModel = safeGetModel(db, 'vectorManagerConnections');
+      if (!connModel) return;
+      await connModel.update({ lastIngestAt: now }, { where: { id } });
+    },
+    async recordHeartbeat(id: string, values: HeartbeatRecordValues): Promise<void> {
+      const connModel = safeGetModel(db, 'vectorManagerConnections');
+      if (!connModel) return;
+      await db.sequelize.transaction(async (transaction) => {
+        const [existing] = await connModel.findOrCreate({
+          where: { id },
+          defaults: {
+            id,
+            name: id === DEFAULT_CONNECTION_ID ? 'Default Vector Agent' : id,
+            environment: DEFAULT_ENVIRONMENT,
+            mode: 'direct',
+            enabled: true,
+            syncStatus: 'never',
+            revision: 0,
+            createdAt: values.now,
+            updatedAt: values.now,
+          },
+          transaction,
+        });
+        const publishedHash = existing.get('publishedHash') ? String(existing.get('publishedHash')) : null;
+        let syncStatus: AgentSyncStatus = 'never';
+        if (values.status === 'failed') {
+          syncStatus = 'failed';
+        } else if (publishedHash && values.reportedHash) {
+          syncStatus = publishedHash === values.reportedHash ? 'synced' : 'pending';
+        } else if (publishedHash) {
+          syncStatus = 'pending';
+        }
+        await connModel.update(
+          {
+            reportedHash: values.reportedHash,
+            reportedVectorVersion: values.reportedVectorVersion,
+            syncStatus,
+            lastHeartbeatAt: values.now,
+            lastSyncError: values.lastSyncError,
+            updatedAt: values.now,
+          },
+          { where: { id }, transaction },
+        );
       });
     },
   };
@@ -96,11 +356,14 @@ export async function ingestLogBatch(
   db: Database,
   rawBody: string,
   now = new Date(),
+  scope: { connectionId?: string; environment?: string } = {},
 ): Promise<{ accepted: number; inserted: number }> {
   const { accepted, events } = parseIngestPayload(rawBody, now);
   if (events.length === 0) {
     return { accepted, inserted: 0 };
   }
+  const connectionId = scope.connectionId || DEFAULT_CONNECTION_ID;
+  const environment = scope.environment || DEFAULT_ENVIRONMENT;
   const model = db.getModel('vectorManagerLogs');
   try {
     const inserted = await db.sequelize.transaction(async (transaction) => {
@@ -112,7 +375,13 @@ export async function ingestLogBatch(
         transaction,
       })) as unknown as Array<{ eventId: string }>;
       const existingIds = new Set(existingRows.map((row) => String(row.eventId)));
-      const newEvents = events.filter((item) => !existingIds.has(item.eventId));
+      const newEvents = events
+        .filter((item) => !existingIds.has(item.eventId))
+        .map((item) => ({
+          ...item,
+          connectionId,
+          environment,
+        }));
       if (newEvents.length === 0) return 0;
 
       if (db.sequelize.getDialect() === 'postgres') {
@@ -137,6 +406,8 @@ export async function ingestLogBatch(
 
 export interface LogWireRow {
   id: string;
+  connection_id: string;
+  environment: string;
   timestamp: string;
   received_at: string;
   container: string;
@@ -156,6 +427,8 @@ export async function queryLogs(
   const model = db.getModel('vectorManagerLogs');
   const conditions: unknown[] = [{ timestamp: { [Op.gte]: query.from, [Op.lte]: query.to } }];
   if (query.cursor) conditions.push({ id: { [Op.lt]: query.cursor } });
+  if (query.connectionId) conditions.push({ connectionId: query.connectionId });
+  if (query.environment) conditions.push({ environment: query.environment });
   if (query.level) conditions.push({ level: query.level });
   if (query.service) conditions.push({ service: query.service });
   if (query.q) {
@@ -173,6 +446,8 @@ export async function queryLogs(
   const slice = rawRows.slice(0, query.limit);
   const rows: LogWireRow[] = slice.map((row) => ({
     id: String(row.id),
+    connection_id: String(row.connectionId ?? DEFAULT_CONNECTION_ID),
+    environment: String(row.environment ?? DEFAULT_ENVIRONMENT),
     timestamp: toIso(row.timestamp),
     received_at: toIso(row.receivedAt),
     container: String(row.container ?? ''),
@@ -206,21 +481,26 @@ function resolveTableIdentifier(model: ReturnType<Database['getModel']>): {
 export async function queryOverviewStats(
   db: Database,
   now = new Date(),
+  scope: { connectionId?: string; environment?: string } = {},
 ): Promise<{
   summary: { total: number; errors: number; latest: string | null };
   logBytes: string;
 }> {
   const model = db.getModel('vectorManagerLogs');
   const since = new Date(now.getTime() - 86400000);
+  const baseWhere: Record<string, unknown> = { timestamp: { [Op.gte]: since } };
+  if (scope.connectionId) baseWhere.connectionId = normalizeConnectionId(scope.connectionId);
+  if (scope.environment) baseWhere.environment = normalizeEnvironmentName(scope.environment);
+
   const [total, errors, latestRaw] = await Promise.all([
-    model.count({ where: { timestamp: { [Op.gte]: since } } }),
+    model.count({ where: baseWhere }),
     model.count({
       where: {
-        timestamp: { [Op.gte]: since },
+        ...baseWhere,
         level: { [Op.in]: ['error', 'fatal'] },
       },
     }),
-    model.max('timestamp', { where: { timestamp: { [Op.gte]: since } } }),
+    model.max('timestamp', { where: baseWhere }),
   ]);
 
   const { regclassArg, quotedSql } = resolveTableIdentifier(model);
@@ -249,9 +529,14 @@ export async function queryOverviewStats(
   };
 }
 
-export async function queryAudits(db: Database) {
+export async function queryAudits(db: Database, params: Record<string, unknown> = {}) {
   const model = db.getModel('vectorManagerAudits');
+  const whereClause: Record<string, unknown> = {};
+  if (params.connectionId !== undefined && params.connectionId !== '') {
+    whereClause.connectionId = normalizeConnectionId(params.connectionId);
+  }
   const rows = (await model.findAll({
+    where: whereClause,
     order: [['createdAt', 'DESC']],
     limit: 100,
     raw: true,
@@ -260,6 +545,7 @@ export async function queryAudits(db: Database) {
   return {
     rows: rows.map((row) => ({
       request_id: String(row.requestId),
+      connection_id: String(row.connectionId ?? DEFAULT_CONNECTION_ID),
       created_at: toIso(row.createdAt),
       actor: String(row.actor ?? ''),
       operation: String(row.operation ?? ''),
@@ -275,7 +561,7 @@ export async function runRetentionCleanup(
   now = new Date(),
   batchLimit = 1000,
 ): Promise<number> {
-  const settingsModel = db.getModel('vectorManagerSettings');
+  const settingsModel = safeGetModel(db, 'vectorManagerSettings');
   const logsModel = db.getModel('vectorManagerLogs');
   if (!settingsModel || !logsModel) return 0;
 
@@ -301,25 +587,74 @@ export async function runRetentionCleanup(
 
   if (!leaseClaimed) return 0;
 
-  const cutoff = new Date(now.getTime() - retentionDays * 86400000);
-  const expired = (await logsModel.findAll({
-    attributes: ['id'],
-    where: { receivedAt: { [Op.lt]: cutoff } },
-    order: [['id', 'ASC']],
-    limit: batchLimit,
-    raw: true,
-  })) as unknown as Array<{ id: string | number }>;
+  const connModel = safeGetModel(db, 'vectorManagerConnections');
+  const customRetentions = new Map<string, number>();
+  if (connModel) {
+    const connRows = (await connModel.findAll({
+      attributes: ['id', 'retentionDays'],
+      raw: true,
+    })) as unknown as Array<{ id: string; retentionDays?: number | null }>;
+    for (const c of connRows) {
+      const days = Number(c.retentionDays);
+      if (Number.isInteger(days) && days >= 1 && days <= 365) {
+        customRetentions.set(String(c.id), days);
+      }
+    }
+  }
 
-  if (expired.length === 0) return 0;
-  return logsModel.destroy({
-    where: { id: { [Op.in]: expired.map((row) => row.id) } },
-  });
+  let deletedTotal = 0;
+  let remainingBudget = batchLimit;
+
+  for (const [connId, days] of customRetentions.entries()) {
+    if (remainingBudget <= 0) break;
+    const cutoff = new Date(now.getTime() - days * 86400000);
+    const expired = (await logsModel.findAll({
+      attributes: ['id'],
+      where: { connectionId: connId, receivedAt: { [Op.lt]: cutoff } },
+      order: [['id', 'ASC']],
+      limit: remainingBudget,
+      raw: true,
+    })) as unknown as Array<{ id: string | number }>;
+    if (expired.length > 0) {
+      const count = await logsModel.destroy({
+        where: { id: { [Op.in]: expired.map((row) => row.id) } },
+      });
+      deletedTotal += count;
+      remainingBudget -= expired.length;
+    }
+  }
+
+  if (remainingBudget > 0) {
+    const defaultCutoff = new Date(now.getTime() - retentionDays * 86400000);
+    const fallbackWhere: Record<string, unknown> = { receivedAt: { [Op.lt]: defaultCutoff } };
+    if (customRetentions.size > 0) {
+      fallbackWhere.connectionId = { [Op.notIn]: [...customRetentions.keys()] };
+    }
+    const expired = (await logsModel.findAll({
+      attributes: ['id'],
+      where: fallbackWhere,
+      order: [['id', 'ASC']],
+      limit: remainingBudget,
+      raw: true,
+    })) as unknown as Array<{ id: string | number }>;
+    if (expired.length > 0) {
+      deletedTotal += await logsModel.destroy({
+        where: { id: { [Op.in]: expired.map((row) => row.id) } },
+      });
+    }
+  }
+
+  return deletedTotal;
 }
 
-export async function getConfigurationState(db: Database) {
+export async function getConfigurationState(db: Database, params: Record<string, unknown> = {}) {
+  const connectionId = normalizeConnectionId(params.connectionId, DEFAULT_CONNECTION_ID);
   const model = db.getModel('vectorManagerConfigs');
-  const [historyRows, latestSaved] = await Promise.all([
+  const connModel = safeGetModel(db, 'vectorManagerConnections');
+
+  const [historyRows, latestActive, connRow] = await Promise.all([
     model.findAll({
+      where: { connectionId },
       order: [
         ['createdAt', 'DESC'],
         ['revision', 'DESC'],
@@ -328,18 +663,43 @@ export async function getConfigurationState(db: Database) {
       raw: true,
     }) as unknown as Promise<Array<Record<string, unknown>>>,
     model.findOne({
-      where: { status: 'saved' },
+      where: { connectionId, status: { [Op.in]: ['published', 'saved'] } },
       order: [['revision', 'DESC']],
       raw: true,
     }) as unknown as Promise<Record<string, unknown> | null>,
+    connModel
+      ? (connModel.findByPk(connectionId, { raw: true }) as unknown as Promise<Record<string, unknown> | null>)
+      : Promise.resolve(null),
   ]);
 
+  const publishedRevision =
+    connRow?.publishedRevision !== undefined && connRow?.publishedRevision !== null
+      ? Number(connRow.publishedRevision)
+      : null;
+  const publishedHash = connRow?.publishedHash ? String(connRow.publishedHash) : null;
+  const syncStatus: AgentSyncStatus = ['never', 'pending', 'synced', 'failed'].includes(String(connRow?.syncStatus))
+    ? (String(connRow?.syncStatus) as AgentSyncStatus)
+    : 'never';
+
   if (historyRows.length === 0) {
+    const defaultSpec = createDefaultPipelineSpec({
+      nocobaseIngestUri:
+        connectionId === DEFAULT_CONNECTION_ID
+          ? 'http://nginx/api/vectorManager:ingestLogs'
+          : `http://nginx/api/vectorManager:ingestLogs?connectionId=${encodeURIComponent(connectionId)}`,
+      defaultEnvironment: connRow?.environment ? String(connRow.environment) : DEFAULT_ENVIRONMENT,
+    });
     return {
+      connectionId,
+      configMode: 'builder' as ConfigEditorMode,
+      pipelineSpec: defaultSpec,
       yaml: DEFAULT_VECTOR_YAML,
       hash: configHash(DEFAULT_VECTOR_YAML),
       revision: 0,
       status: 'draft',
+      publishedRevision,
+      publishedHash,
+      syncStatus,
       updatedAt: null,
       updatedBy: null,
       history: [],
@@ -347,20 +707,31 @@ export async function getConfigurationState(db: Database) {
   }
 
   const maxRevision = Math.max(...historyRows.map((row) => Number(row.revision)));
-  const active = latestSaved ?? historyRows[0];
+  const active = latestActive ?? historyRows[0];
+  const parsedSpec = parsePipelineSpecColumn(active.pipelineSpec);
+  const configMode: ConfigEditorMode = active.configMode === 'builder' && parsedSpec ? 'builder' : 'raw';
+
   return {
+    connectionId,
+    configMode,
+    pipelineSpec: parsedSpec,
     yaml: String(active.yaml),
     hash: String(active.hash),
     revision: maxRevision,
     status: String(active.status),
+    publishedRevision,
+    publishedHash,
+    syncStatus,
     updatedAt: toIso(active.createdAt),
     updatedBy: String(active.actor),
     history: historyRows.map((row) => ({
       request_id: String(row.requestId),
+      connection_id: String(row.connectionId ?? connectionId),
       revision: Number(row.revision),
       actor: String(row.actor),
       operation: String(row.operation),
       hash: String(row.hash),
+      config_mode: (row.configMode === 'builder' ? 'builder' : 'raw') as ConfigEditorMode,
       status: String(row.status),
       created_at: toIso(row.createdAt),
     })),
@@ -382,12 +753,70 @@ function parseExpectedRevision(raw: unknown): number {
   return Number(raw);
 }
 
+async function applyPublishedStateInTx(
+  db: Database,
+  transaction: Transaction,
+  connectionId: string,
+  revision: number,
+  hash: string,
+  now: Date,
+) {
+  const connModel = safeGetModel(db, 'vectorManagerConnections');
+  if (!connModel) return;
+  const [conn] = await connModel.findOrCreate({
+    where: { id: connectionId },
+    defaults: {
+      id: connectionId,
+      name: connectionId === DEFAULT_CONNECTION_ID ? 'Default Vector Agent' : connectionId,
+      environment: DEFAULT_ENVIRONMENT,
+      mode: 'direct',
+      enabled: true,
+      syncStatus: 'pending',
+      revision: 0,
+      createdAt: now,
+      updatedAt: now,
+    },
+    transaction,
+  });
+  const reportedHash = conn.get('reportedHash') ? String(conn.get('reportedHash')) : null;
+  const syncStatus: AgentSyncStatus = reportedHash === hash ? 'synced' : 'pending';
+  await connModel.update(
+    {
+      publishedRevision: revision,
+      publishedHash: hash,
+      syncStatus,
+      lastSyncError: null,
+      updatedAt: now,
+    },
+    { where: { id: connectionId }, transaction },
+  );
+}
+
 export async function saveConfigVersion(db: Database, values: Record<string, unknown>, actor: string) {
+  const connectionId = normalizeConnectionId(values.connectionId, DEFAULT_CONNECTION_ID);
   const requestId = parseRequestId(values.requestId);
   const expectedRevision = parseExpectedRevision(values.expectedRevision);
-  const { hash } = validateYamlSyntax(values.yaml);
-  const yaml = String(values.yaml);
+  const publish = Boolean(values.publish);
 
+  let configMode: ConfigEditorMode = 'raw';
+  let pipelineSpec: PipelineSpec | null = null;
+  let yaml: string;
+  let hash: string;
+
+  if (values.configMode === 'builder' && values.pipelineSpec !== undefined && values.pipelineSpec !== null) {
+    const compiled = compileAndValidatePipeline(values.pipelineSpec);
+    configMode = 'builder';
+    pipelineSpec = compiled.spec;
+    yaml = compiled.yaml;
+    hash = compiled.hash;
+  } else {
+    const validated = validateYamlSyntax(values.yaml);
+    yaml = String(values.yaml);
+    hash = validated.hash;
+  }
+
+  const targetStatus = publish ? 'published' : 'saved';
+  const operation = publish ? 'config.publish' : 'config.save';
   const configModel = db.getModel('vectorManagerConfigs');
   const auditModel = db.getModel('vectorManagerAudits');
 
@@ -396,20 +825,27 @@ export async function saveConfigVersion(db: Database, values: Record<string, unk
     if (existing) {
       if (
         String(existing.get('actor')) !== actor ||
-        String(existing.get('operation')) !== 'config.save' ||
+        String(existing.get('connectionId') || DEFAULT_CONNECTION_ID) !== connectionId ||
         String(existing.get('hash')) !== hash
       ) {
         throw new VectorManagerError(409, 'Request ID conflict');
       }
       return {
+        connectionId,
         requestId,
         revision: Number(existing.get('revision')),
         status: String(existing.get('status')),
+        configMode,
+        yaml,
         hash,
       };
     }
 
-    const latest = await configModel.findOne({ order: [['revision', 'DESC']], transaction });
+    const latest = await configModel.findOne({
+      where: { connectionId },
+      order: [['revision', 'DESC']],
+      transaction,
+    });
     const currentRevision = latest ? Number(latest.get('revision')) : 0;
     if (expectedRevision !== currentRevision) {
       throw new VectorManagerError(409, 'Configuration changed; reload before saving');
@@ -421,36 +857,134 @@ export async function saveConfigVersion(db: Database, values: Record<string, unk
     await configModel.create(
       {
         requestId,
+        connectionId,
         revision: nextRevision,
         actor,
-        operation: 'config.save',
+        operation,
         baseHash,
         hash,
+        configMode,
+        pipelineSpec,
         yaml,
-        status: 'saved',
+        status: targetStatus,
         createdAt: now,
       },
       { transaction },
     );
+
+    if (publish) {
+      await applyPublishedStateInTx(db, transaction, connectionId, nextRevision, hash, now);
+    }
+
     await auditModel.create(
       {
         requestId,
+        connectionId,
         actor,
-        operation: 'config.save',
-        status: 'saved',
-        detail: `revision=${nextRevision}`,
+        operation,
+        status: targetStatus,
+        detail: `connection=${connectionId} mode=${configMode} revision=${nextRevision}`,
         createdAt: now,
       },
       { transaction },
     );
 
-    return { requestId, revision: nextRevision, status: 'saved', hash };
+    return { connectionId, requestId, revision: nextRevision, status: targetStatus, configMode, yaml, hash };
   });
 }
 
+export async function publishConfigVersion(db: Database, values: Record<string, unknown>, actor: string) {
+  const connectionId = normalizeConnectionId(values.connectionId, DEFAULT_CONNECTION_ID);
+  const requestId = parseRequestId(values.requestId);
+  const configModel = db.getModel('vectorManagerConfigs');
+  const auditModel = db.getModel('vectorManagerAudits');
+
+  return db.sequelize.transaction(async (transaction) => {
+    let target = null;
+    if (typeof values.targetRequestId === 'string' && values.targetRequestId.trim()) {
+      if (!UUID_PATTERN.test(values.targetRequestId)) {
+        throw new VectorManagerError(400, 'Invalid target revision');
+      }
+      target = await configModel.findOne({
+        where: { requestId: values.targetRequestId, connectionId },
+        transaction,
+      });
+    } else if (values.revision !== undefined && values.revision !== '') {
+      const rev = Number(values.revision);
+      if (!Number.isSafeInteger(rev) || rev < 1) {
+        throw new VectorManagerError(400, 'Invalid configuration revision');
+      }
+      target = await configModel.findOne({ where: { connectionId, revision: rev }, transaction });
+    } else {
+      target = await configModel.findOne({
+        where: { connectionId },
+        order: [['revision', 'DESC']],
+        transaction,
+      });
+    }
+
+    if (!target) {
+      throw new VectorManagerError(404, 'Revision not found');
+    }
+
+    const yaml = String(target.get('yaml'));
+    const { hash } = validateYamlSyntax(yaml);
+    const revision = Number(target.get('revision'));
+    const now = new Date();
+
+    await configModel.update(
+      { status: 'published' },
+      { where: { requestId: String(target.get('requestId')) }, transaction },
+    );
+    await applyPublishedStateInTx(db, transaction, connectionId, revision, hash, now);
+
+    const existingAudit = await auditModel.findByPk(requestId, { transaction });
+    if (!existingAudit) {
+      await auditModel.create(
+        {
+          requestId,
+          connectionId,
+          actor,
+          operation: 'config.publish',
+          status: 'published',
+          detail: `connection=${connectionId} revision=${revision}`,
+          createdAt: now,
+        },
+        { transaction },
+      );
+    }
+
+    return { connectionId, revision, hash, status: 'published' };
+  });
+}
+
+export async function cloneConfigVersion(db: Database, values: Record<string, unknown>, actor: string) {
+  const sourceConnectionId = normalizeConnectionId(values.sourceConnectionId, '');
+  const targetConnectionId = normalizeConnectionId(values.targetConnectionId, '');
+  if (!sourceConnectionId || !targetConnectionId || sourceConnectionId === targetConnectionId) {
+    throw new VectorManagerError(400, 'Invalid connection ID');
+  }
+  const sourceState = await getConfigurationState(db, { connectionId: sourceConnectionId });
+  return saveConfigVersion(
+    db,
+    {
+      connectionId: targetConnectionId,
+      configMode: sourceState.configMode,
+      pipelineSpec: sourceState.pipelineSpec,
+      yaml: sourceState.yaml,
+      publish: Boolean(values.publish),
+      expectedRevision: values.expectedRevision,
+      requestId: values.requestId,
+    },
+    actor,
+  );
+}
+
 export async function restoreConfigVersion(db: Database, values: Record<string, unknown>, actor: string) {
+  const connectionId = normalizeConnectionId(values.connectionId, DEFAULT_CONNECTION_ID);
   const requestId = parseRequestId(values.requestId);
   const expectedRevision = parseExpectedRevision(values.expectedRevision);
+  const publish = Boolean(values.publish);
   const targetRequestId = values.targetRequestId;
   if (typeof targetRequestId !== 'string' || !UUID_PATTERN.test(targetRequestId)) {
     throw new VectorManagerError(400, 'Invalid target revision');
@@ -466,6 +1000,7 @@ export async function restoreConfigVersion(db: Database, values: Record<string, 
         throw new VectorManagerError(409, 'Request ID conflict');
       }
       return {
+        connectionId,
         requestId,
         revision: Number(existing.get('revision')),
         status: String(existing.get('status')),
@@ -473,14 +1008,23 @@ export async function restoreConfigVersion(db: Database, values: Record<string, 
       };
     }
 
-    const target = await configModel.findByPk(targetRequestId, { transaction });
+    const target = await configModel.findOne({
+      where: { requestId: targetRequestId, connectionId },
+      transaction,
+    });
     if (!target) {
       throw new VectorManagerError(404, 'Revision not found');
     }
     const yaml = String(target.get('yaml'));
     const { hash } = validateYamlSyntax(yaml);
+    const restoredSpec = parsePipelineSpecColumn(target.get('pipelineSpec'));
+    const restoredMode: ConfigEditorMode = target.get('configMode') === 'builder' && restoredSpec ? 'builder' : 'raw';
 
-    const latest = await configModel.findOne({ order: [['revision', 'DESC']], transaction });
+    const latest = await configModel.findOne({
+      where: { connectionId },
+      order: [['revision', 'DESC']],
+      transaction,
+    });
     const currentRevision = latest ? Number(latest.get('revision')) : 0;
     if (expectedRevision !== currentRevision) {
       throw new VectorManagerError(409, 'Configuration changed; reload before saving');
@@ -488,38 +1032,49 @@ export async function restoreConfigVersion(db: Database, values: Record<string, 
     const baseHash = latest ? String(latest.get('hash')) : configHash(DEFAULT_VECTOR_YAML);
     const nextRevision = currentRevision + 1;
     const now = new Date();
+    const targetStatus = publish ? 'published' : 'saved';
 
     await configModel.create(
       {
         requestId,
+        connectionId,
         revision: nextRevision,
         actor,
         operation: 'config.restore',
         baseHash,
         hash,
+        configMode: restoredMode,
+        pipelineSpec: restoredSpec,
         yaml,
-        status: 'saved',
-        createdAt: now,
-      },
-      { transaction },
-    );
-    await auditModel.create(
-      {
-        requestId,
-        actor,
-        operation: 'config.restore',
-        status: 'saved',
-        detail: `revision=${nextRevision} restoredFrom=${Number(target.get('revision'))}`,
+        status: targetStatus,
         createdAt: now,
       },
       { transaction },
     );
 
-    return { requestId, revision: nextRevision, status: 'saved', hash };
+    if (publish) {
+      await applyPublishedStateInTx(db, transaction, connectionId, nextRevision, hash, now);
+    }
+
+    await auditModel.create(
+      {
+        requestId,
+        connectionId,
+        actor,
+        operation: 'config.restore',
+        status: targetStatus,
+        detail: `connection=${connectionId} revision=${nextRevision} restoredFrom=${Number(target.get('revision'))}`,
+        createdAt: now,
+      },
+      { transaction },
+    );
+
+    return { connectionId, requestId, revision: nextRevision, status: targetStatus, hash };
   });
 }
 
 export async function exportConfigVersion(db: Database, params: Record<string, unknown>) {
+  const connectionId = normalizeConnectionId(params.connectionId, DEFAULT_CONNECTION_ID);
   const configModel = db.getModel('vectorManagerConfigs');
   let row: Record<string, unknown> | null = null;
 
@@ -527,18 +1082,22 @@ export async function exportConfigVersion(db: Database, params: Record<string, u
     if (typeof params.requestId !== 'string' || !UUID_PATTERN.test(params.requestId)) {
       throw new VectorManagerError(400, 'Invalid target revision');
     }
-    row = (await configModel.findByPk(params.requestId, { raw: true })) as unknown as Record<string, unknown> | null;
+    row = (await configModel.findOne({
+      where: { requestId: params.requestId, connectionId },
+      raw: true,
+    })) as unknown as Record<string, unknown> | null;
     if (!row) throw new VectorManagerError(404, 'Revision not found');
   } else if (params.revision !== undefined && params.revision !== '') {
     const rev = Number(params.revision);
     if (!Number.isSafeInteger(rev) || rev < 1) throw new VectorManagerError(400, 'Invalid configuration revision');
     row = (await configModel.findOne({
-      where: { revision: rev },
+      where: { connectionId, revision: rev },
       raw: true,
     })) as unknown as Record<string, unknown> | null;
     if (!row) throw new VectorManagerError(404, 'Revision not found');
   } else {
     row = (await configModel.findOne({
+      where: { connectionId },
       order: [['revision', 'DESC']],
       raw: true,
     })) as unknown as Record<string, unknown> | null;
@@ -546,7 +1105,7 @@ export async function exportConfigVersion(db: Database, params: Record<string, u
 
   if (!row) {
     return {
-      filename: 'vector.yaml',
+      filename: connectionId === DEFAULT_CONNECTION_ID ? 'vector.yaml' : `vector-${connectionId}.yaml`,
       yaml: DEFAULT_VECTOR_YAML,
       hash: configHash(DEFAULT_VECTOR_YAML),
       revision: 0,
@@ -555,12 +1114,46 @@ export async function exportConfigVersion(db: Database, params: Record<string, u
   }
 
   const revision = Number(row.revision);
+  const prefix = connectionId === DEFAULT_CONNECTION_ID ? 'vector' : `vector-${connectionId}`;
   return {
-    filename: `vector-r${revision}.yaml`,
+    filename: `${prefix}-r${revision}.yaml`,
     yaml: String(row.yaml),
     hash: String(row.hash),
     revision,
     status: String(row.status),
+  };
+}
+
+export async function getPublishedAgentConfig(
+  db: Database,
+  connectionId: string,
+): Promise<{ revision: number; hash: string; yaml: string } | null> {
+  const id = normalizeConnectionId(connectionId);
+  const configModel = db.getModel('vectorManagerConfigs');
+  const connModel = safeGetModel(db, 'vectorManagerConnections');
+
+  let targetRevision: number | null = null;
+  if (connModel) {
+    const conn = (await connModel.findByPk(id, { raw: true })) as unknown as Record<string, unknown> | null;
+    if (conn?.publishedRevision !== undefined && conn?.publishedRevision !== null) {
+      targetRevision = Number(conn.publishedRevision);
+    }
+  }
+
+  const row = (await configModel.findOne({
+    where:
+      targetRevision !== null
+        ? { connectionId: id, revision: targetRevision }
+        : { connectionId: id, status: 'published' },
+    order: [['revision', 'DESC']],
+    raw: true,
+  })) as unknown as Record<string, unknown> | null;
+
+  if (!row) return null;
+  return {
+    revision: Number(row.revision),
+    hash: String(row.hash),
+    yaml: String(row.yaml),
   };
 }
 
@@ -570,7 +1163,9 @@ export async function importHistoryBatch(
   actor: string,
   now = new Date(),
 ) {
-  const settingsModel = db.getModel('vectorManagerSettings');
+  const connectionId = normalizeConnectionId(values.connectionId, DEFAULT_CONNECTION_ID);
+  const environment = normalizeEnvironmentName(values.environment, DEFAULT_ENVIRONMENT);
+  const settingsModel = safeGetModel(db, 'vectorManagerSettings');
   const logsModel = db.getModel('vectorManagerLogs');
   const configModel = db.getModel('vectorManagerConfigs');
   const auditModel = db.getModel('vectorManagerAudits');
@@ -608,6 +1203,8 @@ export async function importHistoryBatch(
       }
       const lvl = String(item.level ?? 'unknown').toLowerCase();
       return {
+        connectionId,
+        environment,
         eventId: item.event_id.toLowerCase(),
         timestamp: ts,
         receivedAt: rx,
@@ -621,7 +1218,11 @@ export async function importHistoryBatch(
     }
     const normalized = normalizeEvent(item, now);
     if (!normalized) throw new VectorManagerError(400, 'Invalid log event');
-    return normalized;
+    return {
+      ...normalized,
+      connectionId,
+      environment,
+    };
   });
 
   const preparedRevisions = rawRevisions.map((item) => {
@@ -637,10 +1238,13 @@ export async function importHistoryBatch(
     const status = LEGACY_STATUSES.has(rawStatus) ? rawStatus : 'legacy_imported';
     return {
       requestId: reqId,
+      connectionId,
       actor: String(item.actor ?? actor).slice(0, 128),
       operation: String(item.operation ?? 'config.baseline').slice(0, 128),
       baseHash: typeof item.base_hash === 'string' && item.base_hash ? item.base_hash : configHash(yaml),
       hash: typeof item.hash === 'string' && item.hash ? item.hash : configHash(yaml),
+      configMode: 'raw',
+      pipelineSpec: null,
       yaml,
       status,
       createdAt,
@@ -655,6 +1259,7 @@ export async function importHistoryBatch(
     if (!Number.isFinite(createdAt.getTime())) throw new VectorManagerError(400, 'Invalid legacy audit');
     return {
       requestId: reqId,
+      connectionId,
       actor: String(item.actor ?? 'system').slice(0, 128),
       operation: String(item.operation ?? 'legacy').slice(0, 128),
       status: String(item.status ?? 'unknown').slice(0, 64),
@@ -665,7 +1270,7 @@ export async function importHistoryBatch(
   });
 
   return db.sequelize.transaction(async (transaction) => {
-    if (pauseMinutes > 0) {
+    if (pauseMinutes > 0 && settingsModel) {
       const pauseUntil = new Date(now.getTime() + pauseMinutes * 60000);
       await settingsModel.findOrCreate({
         where: { id: 'retention' },
@@ -698,7 +1303,11 @@ export async function importHistoryBatch(
     let revisionsInserted = 0;
     if (preparedRevisions.length > 0) {
       const sorted = [...preparedRevisions].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
-      const latest = await configModel.findOne({ order: [['revision', 'DESC']], transaction });
+      const latest = await configModel.findOne({
+        where: { connectionId },
+        order: [['revision', 'DESC']],
+        transaction,
+      });
       let nextRevision = latest ? Number(latest.get('revision')) + 1 : 1;
       for (const rev of sorted) {
         const exists = await configModel.findByPk(rev.requestId, { transaction });
@@ -744,6 +1353,9 @@ export async function reconcileHistory(db: Database, values: Record<string, unkn
   const auditModel = db.getModel('vectorManagerAudits');
 
   const whereClause: Record<string, unknown> = {};
+  if (values.connectionId !== undefined && values.connectionId !== '') {
+    whereClause.connectionId = normalizeConnectionId(values.connectionId);
+  }
   if (values.from !== undefined && values.from !== '' && values.to !== undefined && values.to !== '') {
     const from = new Date(String(values.from));
     const to = new Date(String(values.to));

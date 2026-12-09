@@ -146,4 +146,91 @@ describe('Vector dashboard (direct monitoring)', () => {
     await screen.findByText('Vector is unreachable');
     await screen.findByText('historical error while offline');
   });
+
+  it('displays multi-environment fleet status and agent tags across multiple Vector agents', async () => {
+    const api = {
+      request: vi.fn(async ({ url }: { url: string }) => {
+        if (url === 'vectorManager:overview') {
+          return {
+            data: {
+              data: {
+                configured: true,
+                reachable: true,
+                vectorHealthy: true,
+                metricsAvailable: true,
+                metrics: [],
+                summary: { total: 2, errors: 0, latest: '2026-12-04T00:00:00Z' },
+                logBytes: '4096',
+                retentionDays: 14,
+                environments: ['production', 'staging'],
+                connections: [
+                  {
+                    id: 'prod-01',
+                    name: 'Prod Server 01',
+                    environment: 'production',
+                    mode: 'direct',
+                    enabled: true,
+                    configured: true,
+                    syncStatus: 'synced',
+                    publishedRevision: 4,
+                    lastHeartbeatAt: '2026-12-04T00:00:00Z',
+                    lastIngestAt: '2026-12-04T00:00:00Z',
+                  },
+                  {
+                    id: 'stg-01',
+                    name: 'Staging App X',
+                    environment: 'staging',
+                    mode: 'outbound',
+                    enabled: true,
+                    configured: true,
+                    syncStatus: 'pending',
+                    publishedRevision: 2,
+                    lastHeartbeatAt: null,
+                    lastIngestAt: null,
+                  },
+                ],
+              },
+            },
+          };
+        }
+        if (url === 'vectorManager:logs') {
+          return {
+            data: {
+              data: [
+                {
+                  id: '99',
+                  connection_id: 'stg-01',
+                  environment: 'staging',
+                  timestamp: '2026-12-04T00:00:00Z',
+                  received_at: '2026-12-04T00:00:01Z',
+                  container: 'app-x',
+                  service: 'app-x',
+                  level: 'warn',
+                  stream: 'stdout',
+                  message: 'staging payment retry',
+                  metadata: {},
+                },
+              ],
+              meta: { nextCursor: null },
+            },
+          };
+        }
+        return { data: { data: [], meta: {} } };
+      }),
+    };
+
+    render(
+      <App>
+        <Dashboard api={api} />
+      </App>,
+    );
+
+    await screen.findByText('staging payment retry');
+    await screen.findByText('stg-01');
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Runtime' }));
+    await screen.findByText('Prod Server 01 (prod-01)');
+    await screen.findByText('Staging App X (stg-01)');
+    await screen.findByText('sync.synced');
+  });
 });
