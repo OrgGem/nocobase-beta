@@ -7,6 +7,8 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import { parseDocument, stringify as yamlStringify } from 'yaml';
+
 export type PipelineLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal' | 'unknown';
 
 export const PIPELINE_LOG_LEVELS: readonly PipelineLogLevel[] = [
@@ -40,6 +42,8 @@ export interface PipelineSourceSpec {
   includeUnits?: string[];
   excludeUnits?: string[];
   currentBootOnly?: boolean;
+  // extra native Vector source options preserved from Raw YAML
+  extraConfig?: Record<string, unknown>;
 }
 
 export interface PipelineFilterSpec {
@@ -91,6 +95,8 @@ export interface PipelineSinkSpec {
   esIndex?: string;
   authUserRef?: string;
   authPasswordRef?: string;
+  // extra native Vector sink options preserved from Raw YAML
+  extraConfig?: Record<string, unknown>;
 }
 
 export interface PipelineSpec {
@@ -109,11 +115,46 @@ export interface PipelineSpec {
   sources: PipelineSourceSpec[];
   filters: PipelineFilterSpec[];
   sinks: PipelineSinkSpec[];
+  // Lossless passthrough sections preserved when reverse-mapping arbitrary Raw Vector YAML
+  extraTopLevel?: Record<string, unknown>;
+  extraSecrets?: Record<string, Record<string, unknown>>;
+  extraSources?: Record<string, Record<string, unknown>>;
+  extraTransforms?: Record<string, Record<string, unknown>>;
+  extraSinks?: Record<string, Record<string, unknown>>;
 }
 
 const COMPONENT_ID_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
 const RESERVED_COMPONENT_IDS = new Set(['internal_metrics', 'drop_ingest_loop', 'log_envelope', 'prometheus']);
 const SAFE_REF_PATTERN = /^(?:SECRET\[[A-Za-z0-9_.-]+\]|\$\{[A-Za-z0-9_]+(?:(?::-|:\?)[^}]*)?\})$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasRecordEntries(value: Record<string, unknown> | undefined): value is Record<string, unknown> {
+  return Boolean(value && Object.keys(value).length > 0);
+}
+
+function toStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => String(item ?? '').trim()).filter(Boolean);
+}
+
+function omitKeys(obj: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> | undefined {
+  const excluded = new Set(keys);
+  const entries = Object.entries(obj).filter(([key, val]) => !excluded.has(key) && val !== undefined);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+function appendExtraYamlBlock(lines: string[], extra: Record<string, unknown> | undefined, indentSpaces: number): void {
+  if (!hasRecordEntries(extra)) return;
+  const serialized = yamlStringify(extra).replace(/\r\n/g, '\n').trimEnd();
+  if (!serialized) return;
+  const pad = ' '.repeat(indentSpaces);
+  for (const line of serialized.split('\n')) {
+    lines.push(line ? `${pad}${line}` : '');
+  }
+}
 
 export function createDefaultPipelineSpec(options?: {
   nocobaseIngestUri?: string;
@@ -188,6 +229,10 @@ function escapeVrlString(raw: string): string {
   return raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
 }
 
+function unescapeVrlString(raw: string): string {
+  return raw.replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+}
+
 function escapeVrlRegex(pattern: string): string {
   // Validate regex syntax eagerly and escape single quotes for VRL raw regex literals `r'...'`.
   new RegExp(pattern);
@@ -229,12 +274,12 @@ export function validatePipelineSpec(spec: unknown): PipelineSpec {
   }
 
   const usedIds = new Set<string>();
-  const registerId = (id: string, kind: string) => {
+  const registerId = (id: string, kind: string, allowReserved = false) => {
     const trimmed = String(id || '').trim();
     if (!COMPONENT_ID_PATTERN.test(trimmed)) {
       throw new Error(`Invalid ${kind} ID "${trimmed}"`);
     }
-    if (RESERVED_COMPONENT_IDS.has(trimmed)) {
+    if (!allowReserved && RESERVED_COMPONENT_IDS.has(trimmed)) {
       throw new Error(`Component ID "${trimmed}" is reserved by Vector Manager`);
     }
     if (usedIds.has(trimmed)) {
@@ -243,8 +288,16 @@ export function validatePipelineSpec(spec: unknown): PipelineSpec {
     usedIds.add(trimmed);
   };
 
+  const extraSourceIds = Object.keys(isRecord(candidate.extraSources) ? candidate.extraSources : {});
+  const extraTransformIds = Object.keys(isRecord(candidate.extraTransforms) ? candidate.extraTransforms : {});
+  const extraSinkIds = Object.keys(isRecord(candidate.extraSinks) ? candidate.extraSinks : {});
+
+  for (const id of extraSourceIds) registerId(id, 'extra source');
+  for (const id of extraTransformIds) registerId(id, 'extra transform');
+  for (const id of extraSinkIds) registerId(id, 'extra sink');
+
   const enabledSources = candidate.sources.filter((src) => src.enabled);
-  if (enabledSources.length === 0) {
+  if (enabledSources.length + extraSourceIds.length === 0) {
     throw new Error('At least one log source must be enabled');
   }
 
@@ -261,7 +314,7 @@ export function validatePipelineSpec(spec: unknown): PipelineSpec {
     }
   }
 
-  const enabledSourceIds = new Set(enabledSources.map((src) => src.id.trim()));
+  const enabledSourceIds = new Set([...enabledSources.map((src) => src.id.trim()), ...extraSourceIds]);
   const filters = Array.isArray(candidate.filters) ? candidate.filters : [];
   const enabledFilterIds = new Set<string>();
 
@@ -279,11 +332,16 @@ export function validatePipelineSpec(spec: unknown): PipelineSpec {
   }
 
   const enabledSinks = candidate.sinks.filter((snk) => snk.enabled);
-  if (enabledSinks.length === 0) {
+  if (enabledSinks.length + extraSinkIds.length === 0) {
     throw new Error('At least one destination sink must be enabled');
   }
 
-  const validSinkInputs = new Set<string>(['log_envelope', ...enabledFilterIds]);
+  const validSinkInputs = new Set<string>([
+    'log_envelope',
+    ...enabledFilterIds,
+    ...extraSourceIds,
+    ...extraTransformIds,
+  ]);
   for (const snk of candidate.sinks) {
     registerId(snk.id, 'sink');
     if (!snk.enabled) continue;
@@ -398,15 +456,23 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
 
   lines.push(`data_dir: ${yamlScalar(spec.dataDir.trim())}`, '');
 
-  if (spec.secretDir?.trim()) {
-    lines.push(
-      'secret:',
-      '  local:',
-      '    type: directory',
-      `    path: ${yamlScalar(spec.secretDir.trim())}`,
-      '    remove_trailing_whitespace: true',
-      '',
-    );
+  if (hasRecordEntries(spec.extraTopLevel)) {
+    appendExtraYamlBlock(lines, spec.extraTopLevel, 0);
+    lines.push('');
+  }
+
+  if (spec.secretDir?.trim() || hasRecordEntries(spec.extraSecrets)) {
+    lines.push('secret:');
+    if (spec.secretDir?.trim()) {
+      lines.push(
+        '  local:',
+        '    type: directory',
+        `    path: ${yamlScalar(spec.secretDir.trim())}`,
+        '    remove_trailing_whitespace: true',
+      );
+    }
+    appendExtraYamlBlock(lines, spec.extraSecrets, 2);
+    lines.push('');
   }
 
   lines.push(
@@ -417,6 +483,8 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
   );
 
   const enabledSources = spec.sources.filter((src) => src.enabled);
+  const extraSourceIds = Object.keys(isRecord(spec.extraSources) ? spec.extraSources : {});
+
   lines.push('sources:');
   for (const src of enabledSources) {
     const id = src.id.trim();
@@ -476,7 +544,10 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
         lines.push('    current_boot_only: true');
       }
     }
+    appendExtraYamlBlock(lines, src.extraConfig, 4);
   }
+
+  appendExtraYamlBlock(lines, spec.extraSources, 2);
 
   if (spec.prometheus.enabled) {
     lines.push(
@@ -489,13 +560,11 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
 
   // Transforms: optional per-source service tagger -> drop_ingest_loop -> log_envelope -> user filter profiles
   const loopInputs: string[] = [];
+  const needsSourceTagging = (spec.filters || []).some((f) => f.enabled && cleanStringList(f.sourceIds).length > 0);
   lines.push('transforms:');
   for (const src of enabledSources) {
     const id = src.id.trim();
-    if (
-      src.defaultService?.trim() ||
-      (spec.filters || []).some((f) => f.enabled && cleanStringList(f.sourceIds).length > 0)
-    ) {
+    if (src.defaultService?.trim() || needsSourceTagging) {
       const tagId = `${id}_tag`;
       loopInputs.push(tagId);
       lines.push(`  ${tagId}:`, '    type: remap', `    inputs: [${id}]`, '    source: |');
@@ -511,30 +580,47 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
       loopInputs.push(id);
     }
   }
+  for (const extraSrcId of extraSourceIds) {
+    if (needsSourceTagging) {
+      const tagId = `${extraSrcId}_tag`;
+      loopInputs.push(tagId);
+      lines.push(
+        `  ${tagId}:`,
+        '    type: remap',
+        `    inputs: [${extraSrcId}]`,
+        '    source: |',
+        `      .vector_source_id = "${escapeVrlString(extraSrcId)}"`,
+      );
+    } else {
+      loopInputs.push(extraSrcId);
+    }
+  }
 
-  lines.push(
-    '  drop_ingest_loop:',
-    '    type: filter',
-    `    inputs: [${loopInputs.join(', ')}]`,
-    `    condition: '!contains(string(.message) ?? "", "vectorManager:ingestLogs")'`,
-  );
+  if (loopInputs.length > 0) {
+    lines.push(
+      '  drop_ingest_loop:',
+      '    type: filter',
+      `    inputs: [${loopInputs.join(', ')}]`,
+      `    condition: '!contains(string(.message) ?? "", "vectorManager:ingestLogs")'`,
+    );
 
-  lines.push(
-    '  log_envelope:',
-    '    type: remap',
-    '    inputs: [drop_ingest_loop]',
-    '    source: |',
-    '      parsed, err = parse_json(string(.message) ?? "")',
-    '      if err == null && is_object(parsed) {',
-    '        if is_null(.level) && !is_null(parsed.level) { .level = to_string!(parsed.level) }',
-    '        if is_null(.service) && !is_null(parsed.app) { .service = to_string!(parsed.app) }',
-    '      }',
-    '      .event_id = sha2(encode_json([.file, .container_id, .host, .timestamp, .stream, .message]))',
-    '      .message = truncate(string!(.message), limit: 32768)',
-  );
-  if (spec.customRemapVrl?.trim()) {
-    for (const vrlLine of spec.customRemapVrl.trim().split(/\r?\n/)) {
-      lines.push(`      ${vrlLine}`);
+    lines.push(
+      '  log_envelope:',
+      '    type: remap',
+      '    inputs: [drop_ingest_loop]',
+      '    source: |',
+      '      parsed, err = parse_json(string(.message) ?? "")',
+      '      if err == null && is_object(parsed) {',
+      '        if is_null(.level) && !is_null(parsed.level) { .level = to_string!(parsed.level) }',
+      '        if is_null(.service) && !is_null(parsed.app) { .service = to_string!(parsed.app) }',
+      '      }',
+      '      .event_id = sha2(encode_json([.file, .container_id, .host, .timestamp, .stream, .message]))',
+      '      .message = truncate(string!(.message), limit: 32768)',
+    );
+    if (spec.customRemapVrl?.trim()) {
+      for (const vrlLine of spec.customRemapVrl.trim().split(/\r?\n/)) {
+        lines.push(`      ${vrlLine}`);
+      }
     }
   }
 
@@ -547,6 +633,7 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
       `    condition: ${JSON.stringify(condition)}`,
     );
   }
+  appendExtraYamlBlock(lines, spec.extraTransforms, 2);
   lines.push('');
 
   // Sinks
@@ -685,7 +772,10 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
       }
       appendBufferLines(lines, snk);
     }
+    appendExtraYamlBlock(lines, snk.extraConfig, 4);
   }
+
+  appendExtraYamlBlock(lines, spec.extraSinks, 2);
 
   if (spec.prometheus.enabled) {
     lines.push(
@@ -715,6 +805,723 @@ function appendBufferLines(lines: string[], snk: PipelineSinkSpec): void {
     `      max_size: ${snk.bufferMaxBytes ?? 536870912}`,
     '      when_full: block',
   );
+}
+
+// Split a VRL condition string on top-level `&&` operators while respecting quotes, raw regex literals, brackets, and parens.
+function splitTopLevelVrlAnd(condition: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let inDouble = false;
+  let inSingle = false;
+
+  for (let i = 0; i < condition.length; i += 1) {
+    const ch = condition[i];
+    if (inDouble) {
+      if (ch === '\\') {
+        i += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') {
+        i += 1;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '(') {
+      parenDepth += 1;
+    } else if (ch === ')' && parenDepth > 0) {
+      parenDepth -= 1;
+    } else if (ch === '[') {
+      bracketDepth += 1;
+    } else if (ch === ']' && bracketDepth > 0) {
+      bracketDepth -= 1;
+    } else if (parenDepth === 0 && bracketDepth === 0 && ch === '&' && condition[i + 1] === '&') {
+      const segment = condition.slice(start, i).trim();
+      if (segment) parts.push(segment);
+      i += 1;
+      start = i + 1;
+    }
+  }
+  const tail = condition.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function parseVrlStringArrayLiteral(listText: string): string[] | null {
+  try {
+    const parsed: unknown = JSON.parse(`[${listText}]`);
+    if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function unwrapOuterParens(expr: string): string {
+  const trimmed = expr.trim();
+  if (!trimmed.startsWith('(') || !trimmed.endsWith(')')) return trimmed;
+  let depth = 0;
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (inDouble) {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') i += 1;
+      else if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0 && i < trimmed.length - 1) return trimmed;
+    }
+  }
+  return depth === 0 ? trimmed.slice(1, -1).trim() : trimmed;
+}
+
+function parseVrlConditionToFilterSpec(id: string, rawCondition: string): PipelineFilterSpec {
+  const flt: PipelineFilterSpec = {
+    id,
+    enabled: true,
+    sourceIds: [],
+    appsInclude: [],
+    appsExclude: [],
+    levels: [],
+    textContains: '',
+    textNotContains: '',
+    regexMatch: '',
+    regexExclude: '',
+  };
+
+  const customClauses: string[] = [];
+  for (const rawClause of splitTopLevelVrlAnd(rawCondition)) {
+    const clause = rawClause.trim();
+    if (!clause || clause === 'true') continue;
+
+    const srcMatch = clause.match(
+      /^includes\(\[([^\]]*)\],\s*(?:to_)?string!?\(\.vector_source_id\)(?:\s*\?\?\s*"[^"]*")?\)$/,
+    );
+    if (srcMatch) {
+      const items = parseVrlStringArrayLiteral(srcMatch[1]);
+      if (items) {
+        flt.sourceIds = [...new Set([...(flt.sourceIds || []), ...items])];
+        continue;
+      }
+    }
+
+    const appIncMatch = clause.match(
+      /^includes\(\[([^\]]*)\],\s*(?:to_)?string!?\(\.service\)(?:\s*\?\?\s*"[^"]*")?\)$/,
+    );
+    if (appIncMatch) {
+      const items = parseVrlStringArrayLiteral(appIncMatch[1]);
+      if (items) {
+        flt.appsInclude = [...new Set([...(flt.appsInclude || []), ...items])];
+        continue;
+      }
+    }
+
+    const appExcMatch = clause.match(
+      /^!includes\(\[([^\]]*)\],\s*(?:to_)?string!?\(\.service\)(?:\s*\?\?\s*"[^"]*")?\)$/,
+    );
+    if (appExcMatch) {
+      const items = parseVrlStringArrayLiteral(appExcMatch[1]);
+      if (items) {
+        flt.appsExclude = [...new Set([...(flt.appsExclude || []), ...items])];
+        continue;
+      }
+    }
+
+    const lvlMatch = clause.match(
+      /^includes\(\[([^\]]*)\],\s*downcase\((?:to_)?string!?\(\.level\)(?:\s*\?\?\s*"[^"]*")?\)\)$/,
+    );
+    if (lvlMatch) {
+      const items = parseVrlStringArrayLiteral(lvlMatch[1]);
+      if (items && items.every((item) => PIPELINE_LOG_LEVELS.includes(item as PipelineLogLevel))) {
+        flt.levels = [...new Set([...(flt.levels || []), ...(items as PipelineLogLevel[])])];
+        continue;
+      }
+    }
+
+    const containsMatch = clause.match(
+      /^contains\((?:to_)?string!?\(\.message\)(?:\s*\?\?\s*"[^"]*")?,\s*"((?:\\.|[^"\\])*)"(?:,\s*case_sensitive:\s*false)?\)$/,
+    );
+    if (containsMatch && !flt.textContains) {
+      flt.textContains = unescapeVrlString(containsMatch[1]);
+      continue;
+    }
+
+    const notContainsMatch = clause.match(
+      /^!contains\((?:to_)?string!?\(\.message\)(?:\s*\?\?\s*"[^"]*")?,\s*"((?:\\.|[^"\\])*)"(?:,\s*case_sensitive:\s*false)?\)$/,
+    );
+    if (notContainsMatch) {
+      const text = unescapeVrlString(notContainsMatch[1]);
+      if (text === 'vectorManager:ingestLogs') continue;
+      if (!flt.textNotContains) {
+        flt.textNotContains = text;
+        continue;
+      }
+    }
+
+    const regexIncMatch = clause.match(/^match\((?:to_)?string!?\(\.message\)(?:\s*\?\?\s*"[^"]*")?,\s*r'([^']*)'\)$/);
+    if (regexIncMatch && !flt.regexMatch) {
+      flt.regexMatch = regexIncMatch[1].replace(/\\x27/g, "'");
+      continue;
+    }
+
+    const regexExcMatch = clause.match(/^!match\((?:to_)?string!?\(\.message\)(?:\s*\?\?\s*"[^"]*")?,\s*r'([^']*)'\)$/);
+    if (regexExcMatch && !flt.regexExclude) {
+      flt.regexExclude = regexExcMatch[1].replace(/\\x27/g, "'");
+      continue;
+    }
+
+    customClauses.push(unwrapOuterParens(clause));
+  }
+
+  if (customClauses.length > 0) {
+    flt.customVrlCondition = customClauses.join(' && ');
+  }
+  return flt;
+}
+
+function extractCustomEnvelopeVrlLines(rawSource: string): string[] {
+  const custom: string[] = [];
+  const lines = rawSource.replace(/\r\n/g, '\n').split('\n');
+  let insideBoilerplateIf = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (/^parsed,\s*err\s*=\s*parse_json\(/.test(trimmed)) continue;
+    if (/^if\s+err\s*==\s*null\s*&&\s*is_object\(parsed\)\s*\{$/.test(trimmed)) {
+      insideBoilerplateIf = true;
+      continue;
+    }
+    if (insideBoilerplateIf) {
+      if (trimmed === '}') {
+        insideBoilerplateIf = false;
+        continue;
+      }
+      if (
+        /^if\s+is_null\(\.level\)\s*&&\s*!is_null\(parsed\.level\)/.test(trimmed) ||
+        /^if\s+is_null\(\.service\)\s*&&\s*!is_null\(parsed\.app\)/.test(trimmed)
+      ) {
+        continue;
+      }
+    }
+    if (/^\.event_id\s*=\s*sha2\(encode_json\(\[/.test(trimmed)) continue;
+    if (/^\.message\s*=\s*truncate\(string!\(\.message\),\s*limit:\s*32768\)$/.test(trimmed)) continue;
+    custom.push(trimmed);
+  }
+  return custom;
+}
+
+function parseBufferSettings(rawBuffer: unknown): {
+  bufferType: 'disk' | 'memory';
+  bufferMaxBytes?: number;
+  bufferMaxEvents?: number;
+} {
+  if (isRecord(rawBuffer) && rawBuffer.type === 'memory') {
+    const maxEv = Number(rawBuffer.max_events);
+    return {
+      bufferType: 'memory',
+      bufferMaxEvents: Number.isInteger(maxEv) && maxEv > 0 ? maxEv : 5000,
+    };
+  }
+  const maxBytes = isRecord(rawBuffer) ? Number(rawBuffer.max_size) : NaN;
+  return {
+    bufferType: 'disk',
+    bufferMaxBytes: Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : 536870912,
+  };
+}
+
+export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
+  const trimmed = typeof yamlText === 'string' ? yamlText.trim() : '';
+  if (!trimmed) {
+    throw new Error('YAML configuration is empty');
+  }
+  const doc = parseDocument(trimmed, { maxAliasCount: 0, prettyErrors: true });
+  if (doc.errors.length > 0) {
+    throw new Error('Invalid YAML syntax');
+  }
+  let parsed: unknown;
+  try {
+    parsed = doc.toJSON();
+  } catch {
+    throw new Error('Invalid YAML syntax');
+  }
+  if (!isRecord(parsed) || (!isRecord(parsed.sources) && !isRecord(parsed.sinks))) {
+    throw new Error('YAML does not contain Vector sources or sinks');
+  }
+
+  const dataDir =
+    typeof parsed.data_dir === 'string' && parsed.data_dir.trim() ? parsed.data_dir.trim() : '/var/lib/vector';
+
+  let secretDir = '';
+  const extraSecrets: Record<string, Record<string, unknown>> = {};
+  if (isRecord(parsed.secret)) {
+    for (const [secKey, secVal] of Object.entries(parsed.secret)) {
+      if (secKey === 'local' && isRecord(secVal) && secVal.type === 'directory' && typeof secVal.path === 'string') {
+        secretDir = secVal.path.trim();
+      } else if (isRecord(secVal)) {
+        extraSecrets[secKey] = secVal;
+      }
+    }
+  }
+
+  const api = isRecord(parsed.api)
+    ? {
+        enabled: Boolean(parsed.api.enabled ?? false),
+        address:
+          typeof parsed.api.address === 'string' && parsed.api.address.trim()
+            ? parsed.api.address.trim()
+            : '0.0.0.0:8686',
+      }
+    : { enabled: false, address: '0.0.0.0:8686' };
+
+  const extraTopLevel = omitKeys(parsed, ['data_dir', 'secret', 'api', 'sources', 'transforms', 'sinks']);
+
+  const sources: PipelineSourceSpec[] = [];
+  const extraSources: Record<string, Record<string, unknown>> = {};
+  let hasInternalMetrics = false;
+  let scrapeIntervalSecs = 10;
+
+  if (isRecord(parsed.sources)) {
+    for (const [id, rawSrc] of Object.entries(parsed.sources)) {
+      if (!isRecord(rawSrc)) continue;
+      const srcType = String(rawSrc.type || '');
+      if (srcType === 'internal_metrics') {
+        hasInternalMetrics = true;
+        const interval = Number(rawSrc.scrape_interval_secs);
+        if (Number.isInteger(interval) && interval > 0) scrapeIntervalSecs = interval;
+        continue;
+      }
+      if (RESERVED_COMPONENT_IDS.has(id)) {
+        continue;
+      }
+      if (srcType === 'file') {
+        let multilineStartPattern: string | undefined;
+        let preserveRawMultiline = false;
+        if (isRecord(rawSrc.multiline)) {
+          if (
+            typeof rawSrc.multiline.start_pattern === 'string' &&
+            (!rawSrc.multiline.mode || rawSrc.multiline.mode === 'halt_before')
+          ) {
+            multilineStartPattern = rawSrc.multiline.start_pattern;
+          } else {
+            preserveRawMultiline = true;
+          }
+        }
+        sources.push({
+          id,
+          enabled: true,
+          type: 'file',
+          include: toStringArray(rawSrc.include),
+          exclude: toStringArray(rawSrc.exclude),
+          readFrom: rawSrc.read_from === 'beginning' ? 'beginning' : 'end',
+          multilineStartPattern,
+          extraConfig: omitKeys(
+            rawSrc,
+            preserveRawMultiline
+              ? ['type', 'include', 'exclude', 'read_from']
+              : ['type', 'include', 'exclude', 'read_from', 'multiline'],
+          ),
+        });
+      } else if (srcType === 'docker_logs') {
+        sources.push({
+          id,
+          enabled: true,
+          type: 'docker_logs',
+          dockerHost:
+            typeof rawSrc.docker_host === 'string' && rawSrc.docker_host.trim()
+              ? rawSrc.docker_host.trim()
+              : 'unix:///var/run/docker.sock',
+          includeLabels: toStringArray(rawSrc.include_labels),
+          includeContainers: toStringArray(rawSrc.include_containers),
+          excludeContainers: toStringArray(rawSrc.exclude_containers),
+          extraConfig: omitKeys(rawSrc, [
+            'type',
+            'docker_host',
+            'include_labels',
+            'include_containers',
+            'exclude_containers',
+          ]),
+        });
+      } else if (srcType === 'journald') {
+        sources.push({
+          id,
+          enabled: true,
+          type: 'journald',
+          includeUnits: toStringArray(rawSrc.include_units),
+          excludeUnits: toStringArray(rawSrc.exclude_units),
+          currentBootOnly: Boolean(rawSrc.current_boot_only),
+          extraConfig: omitKeys(rawSrc, ['type', 'include_units', 'exclude_units', 'current_boot_only']),
+        });
+      } else {
+        extraSources[id] = rawSrc;
+      }
+    }
+  }
+
+  const structuredSourceById = new Map(sources.map((s) => [s.id, s]));
+  const allFlowSourceIds = [...sources.map((s) => s.id), ...Object.keys(extraSources)];
+  const allFlowSourceSet = new Set(allFlowSourceIds);
+
+  const filters: PipelineFilterSpec[] = [];
+  const extraTransforms: Record<string, Record<string, unknown>> = {};
+  const customRemapLines: string[] = [];
+
+  if (isRecord(parsed.transforms)) {
+    // First pass: identify non-filter / custom transforms so dependent filters stay intact.
+    for (const [id, rawTr] of Object.entries(parsed.transforms)) {
+      if (!isRecord(rawTr)) continue;
+      const trType = String(rawTr.type || '');
+      if (id === 'drop_ingest_loop' && trType === 'filter') {
+        if (typeof rawTr.condition === 'string') {
+          const parsedDrop = parseVrlConditionToFilterSpec('_drop', rawTr.condition);
+          const hasExtra =
+            (parsedDrop.appsInclude?.length || 0) > 0 ||
+            (parsedDrop.appsExclude?.length || 0) > 0 ||
+            (parsedDrop.levels?.length || 0) > 0 ||
+            Boolean(parsedDrop.textContains) ||
+            Boolean(parsedDrop.textNotContains) ||
+            Boolean(parsedDrop.regexMatch) ||
+            Boolean(parsedDrop.regexExclude) ||
+            Boolean(parsedDrop.customVrlCondition);
+          if (hasExtra) {
+            filters.push({ ...parsedDrop, id: 'ingest_pre_filter' });
+          }
+        }
+        continue;
+      }
+      if (id === 'log_envelope' && trType === 'remap') {
+        if (typeof rawTr.source === 'string') {
+          customRemapLines.push(...extractCustomEnvelopeVrlLines(rawTr.source));
+        }
+        continue;
+      }
+      if (id.endsWith('_tag') && trType === 'remap') {
+        const baseSourceId = id.slice(0, -4);
+        const targetSrc = structuredSourceById.get(baseSourceId);
+        if ((targetSrc || extraSources[baseSourceId]) && typeof rawTr.source === 'string') {
+          const svcMatch = rawTr.source.match(/\.service\s*=\s*"((?:\\.|[^"\\])*)"/);
+          if (svcMatch && targetSrc) {
+            targetSrc.defaultService = unescapeVrlString(svcMatch[1]);
+          }
+          for (const line of rawTr.source.split(/\r?\n/)) {
+            const t = line.trim();
+            if (!t) continue;
+            if (/^\.vector_source_id\s*=/.test(t)) continue;
+            if (/^if\s+is_null\(\.service\)/.test(t)) continue;
+            customRemapLines.push(t);
+          }
+          continue;
+        }
+      }
+      if (trType !== 'filter' || RESERVED_COMPONENT_IDS.has(id)) {
+        if (!RESERVED_COMPONENT_IDS.has(id)) {
+          extraTransforms[id] = rawTr;
+        }
+      }
+    }
+
+    // Second pass: convert user `filter` transforms to structured PipelineFilterSpec rules.
+    for (const [id, rawTr] of Object.entries(parsed.transforms)) {
+      if (!isRecord(rawTr) || rawTr.type !== 'filter' || RESERVED_COMPONENT_IDS.has(id)) continue;
+      const trInputs = toStringArray(rawTr.inputs).map((inp) =>
+        inp.endsWith('_tag') && allFlowSourceSet.has(inp.slice(0, -4)) ? inp.slice(0, -4) : inp,
+      );
+      if (trInputs.some((inp) => Boolean(extraTransforms[inp]))) {
+        extraTransforms[id] = rawTr;
+        continue;
+      }
+      const flt = parseVrlConditionToFilterSpec(id, typeof rawTr.condition === 'string' ? rawTr.condition : 'true');
+      const directSources = trInputs.filter((inp) => allFlowSourceSet.has(inp));
+      if (
+        (flt.sourceIds?.length || 0) === 0 &&
+        directSources.length > 0 &&
+        directSources.length < allFlowSourceIds.length
+      ) {
+        flt.sourceIds = directSources;
+      }
+      filters.push(flt);
+    }
+  }
+
+  const filterIdSet = new Set(filters.map((f) => f.id));
+  const autoRouteFilterByKey = new Map<string, string>();
+
+  const resolveSinkInputs = (rawInputs: unknown): string[] => {
+    const list = toStringArray(rawInputs).map((inp) =>
+      inp.endsWith('_tag') && allFlowSourceSet.has(inp.slice(0, -4)) ? inp.slice(0, -4) : inp,
+    );
+    if (list.length === 0) return ['log_envelope'];
+
+    const directSources: string[] = [];
+    const mapped: string[] = [];
+
+    for (const inp of list) {
+      if (inp === 'log_envelope' || inp === 'drop_ingest_loop') {
+        mapped.push('log_envelope');
+      } else if (filterIdSet.has(inp) || extraTransforms[inp]) {
+        mapped.push(inp);
+      } else if (allFlowSourceSet.has(inp)) {
+        directSources.push(inp);
+      }
+    }
+
+    if (directSources.length > 0) {
+      if (directSources.length >= allFlowSourceIds.length || allFlowSourceIds.length <= 1) {
+        mapped.push('log_envelope');
+      } else {
+        const sortedKey = [...new Set(directSources)].sort().join(',');
+        let routeFilterId = autoRouteFilterByKey.get(sortedKey);
+        if (!routeFilterId) {
+          let candidate = `route_${directSources[0]}`.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 58);
+          let suffix = 2;
+          while (
+            filterIdSet.has(candidate) ||
+            allFlowSourceSet.has(candidate) ||
+            extraTransforms[candidate] ||
+            RESERVED_COMPONENT_IDS.has(candidate)
+          ) {
+            candidate = `route_${directSources[0]}_${suffix}`;
+            suffix += 1;
+          }
+          routeFilterId = candidate;
+          autoRouteFilterByKey.set(sortedKey, routeFilterId);
+          filterIdSet.add(routeFilterId);
+          filters.push({
+            id: routeFilterId,
+            name: `Source: ${sortedKey}`,
+            enabled: true,
+            sourceIds: [...new Set(directSources)],
+          });
+        }
+        mapped.push(routeFilterId);
+      }
+    }
+
+    const deduped = [...new Set(mapped)];
+    return deduped.length > 0 ? deduped : ['log_envelope'];
+  };
+
+  const sinks: PipelineSinkSpec[] = [];
+  const extraSinks: Record<string, Record<string, unknown>> = {};
+  let hasPrometheusSink = false;
+  let prometheusAddress = '0.0.0.0:9598';
+
+  if (isRecord(parsed.sinks)) {
+    for (const [id, rawSnk] of Object.entries(parsed.sinks)) {
+      if (!isRecord(rawSnk)) continue;
+      const snkType = String(rawSnk.type || '');
+      if (snkType === 'prometheus_exporter' && !hasPrometheusSink) {
+        hasPrometheusSink = true;
+        if (typeof rawSnk.address === 'string' && rawSnk.address.trim()) {
+          prometheusAddress = rawSnk.address.trim();
+        }
+        continue;
+      }
+      if (RESERVED_COMPONENT_IDS.has(id)) {
+        continue;
+      }
+
+      const batch = isRecord(rawSnk.batch) ? rawSnk.batch : {};
+      const auth = isRecord(rawSnk.auth) ? rawSnk.auth : {};
+      const bufferProps = parseBufferSettings(rawSnk.buffer);
+      const timeoutCandidate = Number(batch.timeout_secs);
+
+      if (snkType === 'http') {
+        const uri = typeof rawSnk.uri === 'string' ? rawSnk.uri.trim() : '';
+        const isNocoBase = uri.includes('vectorManager:ingestLogs') || id === 'nocobase_http';
+        const maxEv = Number(batch.max_events);
+        const maxBytes = Number(batch.max_bytes);
+        if (isNocoBase) {
+          sinks.push({
+            id,
+            enabled: true,
+            type: 'nocobase_http',
+            inputs: resolveSinkInputs(rawSnk.inputs),
+            uri,
+            tokenSecretRef:
+              typeof auth.token === 'string' && auth.token.trim() ? auth.token.trim() : 'SECRET[local.vector_ingest]',
+            compression: 'none',
+            batchMaxEvents: Number.isInteger(maxEv) && maxEv >= 1 && maxEv <= 100 ? maxEv : 100,
+            batchMaxBytes: Number.isInteger(maxBytes) && maxBytes >= 1024 && maxBytes <= 1048576 ? maxBytes : 262144,
+            batchTimeoutSecs: Number.isInteger(timeoutCandidate) && timeoutCandidate >= 1 ? timeoutCandidate : 1,
+            ...bufferProps,
+            extraConfig: omitKeys(rawSnk, [
+              'type',
+              'inputs',
+              'uri',
+              'method',
+              'auth',
+              'encoding',
+              'framing',
+              'compression',
+              'batch',
+              'buffer',
+              'healthcheck',
+              'request',
+            ]),
+          });
+        } else {
+          sinks.push({
+            id,
+            enabled: true,
+            type: 'http_webhook',
+            inputs: resolveSinkInputs(rawSnk.inputs),
+            uri,
+            tokenSecretRef: typeof auth.token === 'string' ? auth.token.trim() : undefined,
+            compression: rawSnk.compression === 'gzip' ? 'gzip' : 'none',
+            batchMaxEvents: Number.isInteger(maxEv) && maxEv > 0 ? maxEv : 100,
+            batchTimeoutSecs: Number.isInteger(timeoutCandidate) && timeoutCandidate >= 1 ? timeoutCandidate : 10,
+            ...bufferProps,
+            extraConfig: omitKeys(rawSnk, [
+              'type',
+              'inputs',
+              'uri',
+              'method',
+              'encoding',
+              'compression',
+              'batch',
+              'auth',
+              'buffer',
+            ]),
+          });
+        }
+      } else if (snkType === 'aws_s3') {
+        const maxBytes = Number(batch.max_bytes);
+        const hasKeys = Boolean(auth.access_key_id || auth.secret_access_key);
+        sinks.push({
+          id,
+          enabled: true,
+          type: 'aws_s3',
+          inputs: resolveSinkInputs(rawSnk.inputs),
+          bucket: typeof rawSnk.bucket === 'string' ? rawSnk.bucket.trim() : '',
+          region: typeof rawSnk.region === 'string' ? rawSnk.region.trim() : 'us-east-1',
+          endpoint: typeof rawSnk.endpoint === 'string' ? rawSnk.endpoint.trim() : '',
+          forcePathStyle: Boolean(rawSnk.force_path_style),
+          keyPrefix: typeof rawSnk.key_prefix === 'string' ? rawSnk.key_prefix : 'logs/dt=%Y-%m-%d/',
+          compression: rawSnk.compression === 'zstd' ? 'zstd' : rawSnk.compression === 'none' ? 'none' : 'gzip',
+          batchTimeoutSecs: Number.isInteger(timeoutCandidate) && timeoutCandidate >= 1 ? timeoutCandidate : 300,
+          batchMaxBytes: Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : 10485760,
+          authMode: hasKeys ? 'access_keys' : 'env_or_iam',
+          accessKeyRef: typeof auth.access_key_id === 'string' ? auth.access_key_id.trim() : undefined,
+          secretKeyRef: typeof auth.secret_access_key === 'string' ? auth.secret_access_key.trim() : undefined,
+          ...bufferProps,
+          extraConfig: omitKeys(rawSnk, [
+            'type',
+            'inputs',
+            'bucket',
+            'region',
+            'endpoint',
+            'force_path_style',
+            'key_prefix',
+            'compression',
+            'encoding',
+            'framing',
+            'batch',
+            'auth',
+            'buffer',
+            'healthcheck',
+          ]),
+        });
+      } else if (snkType === 'loki') {
+        const maxBytes = Number(batch.max_bytes);
+        const labelsRecord = isRecord(rawSnk.labels)
+          ? Object.fromEntries(Object.entries(rawSnk.labels).map(([k, v]) => [k, String(v ?? '')]))
+          : undefined;
+        sinks.push({
+          id,
+          enabled: true,
+          type: 'loki',
+          inputs: resolveSinkInputs(rawSnk.inputs),
+          lokiEndpoint: typeof rawSnk.endpoint === 'string' ? rawSnk.endpoint.trim() : '',
+          lokiLabels: labelsRecord,
+          tokenSecretRef: typeof auth.token === 'string' ? auth.token.trim() : undefined,
+          compression: rawSnk.compression === 'snappy' ? 'snappy' : rawSnk.compression === 'none' ? 'none' : 'gzip',
+          batchTimeoutSecs: Number.isInteger(timeoutCandidate) && timeoutCandidate >= 1 ? timeoutCandidate : 5,
+          batchMaxBytes: Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : 1048576,
+          ...bufferProps,
+          extraConfig: omitKeys(rawSnk, [
+            'type',
+            'inputs',
+            'endpoint',
+            'compression',
+            'encoding',
+            'labels',
+            'auth',
+            'batch',
+            'buffer',
+          ]),
+        });
+      } else if (snkType === 'elasticsearch') {
+        const maxBytes = Number(batch.max_bytes);
+        const bulk = isRecord(rawSnk.bulk) ? rawSnk.bulk : {};
+        sinks.push({
+          id,
+          enabled: true,
+          type: 'elasticsearch',
+          inputs: resolveSinkInputs(rawSnk.inputs),
+          esEndpoints: toStringArray(rawSnk.endpoints),
+          esIndex:
+            typeof bulk.index === 'string'
+              ? bulk.index
+              : typeof rawSnk.index === 'string'
+                ? rawSnk.index
+                : 'vector-logs-%Y.%m.%d',
+          authUserRef: typeof auth.user === 'string' ? auth.user.trim() : undefined,
+          authPasswordRef: typeof auth.password === 'string' ? auth.password.trim() : undefined,
+          batchTimeoutSecs: Number.isInteger(timeoutCandidate) && timeoutCandidate >= 1 ? timeoutCandidate : 5,
+          batchMaxBytes: Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : 5242880,
+          ...bufferProps,
+          extraConfig: omitKeys(rawSnk, ['type', 'inputs', 'endpoints', 'bulk', 'index', 'batch', 'auth', 'buffer']),
+        });
+      } else {
+        extraSinks[id] = rawSnk;
+      }
+    }
+  }
+
+  const candidate: PipelineSpec = {
+    dataDir,
+    secretDir,
+    api,
+    prometheus: {
+      enabled: Boolean(hasPrometheusSink || hasInternalMetrics),
+      address: prometheusAddress,
+      scrapeIntervalSecs,
+    },
+    ...(customRemapLines.length > 0 ? { customRemapVrl: customRemapLines.join('\n') } : {}),
+    sources,
+    filters,
+    sinks,
+    ...(hasRecordEntries(extraTopLevel) ? { extraTopLevel } : {}),
+    ...(hasRecordEntries(extraSecrets) ? { extraSecrets } : {}),
+    ...(hasRecordEntries(extraSources) ? { extraSources } : {}),
+    ...(hasRecordEntries(extraTransforms) ? { extraTransforms } : {}),
+    ...(hasRecordEntries(extraSinks) ? { extraSinks } : {}),
+  };
+
+  return validatePipelineSpec(candidate);
 }
 
 export function generateAgentComposeSnippet(options: {

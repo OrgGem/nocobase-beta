@@ -303,5 +303,9 @@
   "Invalid history import batch": "Invalid history import batch",
   "Invalid legacy revision": "Invalid legacy revision",
   "Invalid legacy audit": "Invalid legacy audit",
-  "Invalid reconciliation sample": "Invalid reconciliation sample"
+  "Invalid reconciliation sample": "Invalid reconciliation sample",
+  "Custom VRL condition (optional)": "Custom VRL condition (optional)",
+  "Preserved advanced YAML sections": "Preserved advanced YAML sections",
+  "Custom Vector blocks kept from Raw YAML": "Custom Vector blocks kept intact from Raw YAML",
+  "Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first": "Cannot switch to Visual Builder; fix YAML syntax and ensure at least one source and sink exist first"
 }

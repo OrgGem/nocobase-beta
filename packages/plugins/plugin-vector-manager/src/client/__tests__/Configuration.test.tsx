@@ -15,7 +15,28 @@ import { Configuration } from '../../shared/Configuration';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
-function fixture(saveFails = false) {
+const CUSTOM_RAW_VECTOR_YAML = `# Custom operator comment preserved when peeking
+data_dir: /var/lib/vector
+sources:
+  docker_app_x:
+    type: docker_logs
+    docker_host: unix:///var/run/docker.sock
+    include_labels:
+      - com.docker.compose.project=app-x
+sinks:
+  custom_nocobase:
+    type: http
+    inputs: [docker_app_x]
+    uri: http://10.0.0.9:13000/api/vectorManager:ingestLogs
+    auth:
+      strategy: bearer
+      token: SECRET[local.vector_ingest]
+    batch:
+      max_events: 80
+      timeout_secs: 5
+`;
+
+function fixture(saveFails = false, initialYaml = 'initial yaml') {
   const request = vi.fn(async ({ url }: { url: string; data?: Record<string, unknown> }) => {
     if (url === 'vectorManager:connection') {
       return {
@@ -38,7 +59,7 @@ function fixture(saveFails = false) {
       return {
         data: {
           data: {
-            yaml: 'initial yaml',
+            yaml: initialYaml,
             hash: 'base-hash',
             revision: 2,
             status: 'saved',
@@ -172,10 +193,33 @@ describe('Configuration editor (direct Vector & offline YAML versioning)', () =>
     );
   });
 
-  it('compiles 1:1 Vector YAML live in Visual Builder mode when adding S3 archive and filter rules, and publishes to agent', async () => {
-    const request = fixture(false);
-    await screen.findByLabelText('Vector YAML', { selector: 'textarea' });
+  it('reverse-maps existing Raw YAML into Visual Builder without overwriting custom sources/sinks, restores untouched Raw YAML, and blocks switching on invalid YAML', async () => {
+    const request = fixture(false, CUSTOM_RAW_VECTOR_YAML);
+    const rawEditor = (await screen.findByLabelText('Vector YAML', { selector: 'textarea' })) as HTMLTextAreaElement;
+    await waitFor(() => expect(rawEditor.value).toBe(CUSTOM_RAW_VECTOR_YAML));
 
+    // Switch Raw -> Visual Builder -> back to Raw without editing: original YAML (including comments) is restored!
+    fireEvent.click(screen.getByText('Visual Builder (1:1 Vector)'));
+    await screen.findByText('1. Log sources (Vector sources)');
+    const sourceIdInput = screen.getByLabelText('Source ID') as HTMLInputElement;
+    expect(sourceIdInput.value).toBe('docker_app_x');
+
+    fireEvent.click(screen.getByText('Raw YAML'));
+    await waitFor(() => {
+      const restoredEditor = screen.getByLabelText('Vector YAML', { selector: 'textarea' }) as HTMLTextAreaElement;
+      expect(restoredEditor.value).toBe(CUSTOM_RAW_VECTOR_YAML);
+    });
+
+    // If user temporarily breaks Raw YAML syntax and clicks Visual Builder, keep Raw mode & preserve text
+    const editorBeforeBadSwitch = screen.getByLabelText('Vector YAML', { selector: 'textarea' }) as HTMLTextAreaElement;
+    fireEvent.change(editorBeforeBadSwitch, { target: { value: 'broken_yaml: [' } });
+    fireEvent.click(screen.getByText('Visual Builder (1:1 Vector)'));
+    await screen.findByText('Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first');
+    expect(screen.queryByText('1. Log sources (Vector sources)')).toBeNull();
+    expect(editorBeforeBadSwitch.value).toBe('broken_yaml: [');
+
+    // Restore valid custom Raw YAML, switch to Visual Builder, add Filter + S3, and verify custom docker_app_x + custom_nocobase URI are preserved!
+    fireEvent.change(editorBeforeBadSwitch, { target: { value: CUSTOM_RAW_VECTOR_YAML } });
     fireEvent.click(screen.getByText('Visual Builder (1:1 Vector)'));
     await screen.findByText('1. Log sources (Vector sources)');
 
@@ -187,6 +231,10 @@ describe('Configuration editor (direct Vector & offline YAML versioning)', () =>
 
     const preview = screen.getByLabelText('Vector YAML', { selector: 'textarea' }) as HTMLTextAreaElement;
     await waitFor(() => {
+      expect(preview.value).toContain('docker_app_x:');
+      expect(preview.value).toContain('com.docker.compose.project=app-x');
+      expect(preview.value).toContain('custom_nocobase:');
+      expect(preview.value).toContain('http://10.0.0.9:13000/api/vectorManager:ingestLogs');
       expect(preview.value).toContain('type: aws_s3');
       expect(preview.value).toContain('bucket: prod-s3-logs');
       expect(preview.value).toContain('timeout_secs: 300');
@@ -207,7 +255,7 @@ describe('Configuration editor (direct Vector & offline YAML versioning)', () =>
           configMode: 'builder',
           publish: true,
           expectedRevision: 2,
-          yaml: expect.stringContaining('bucket: prod-s3-logs'),
+          yaml: expect.stringMatching(/docker_app_x:[\s\S]*custom_nocobase:[\s\S]*bucket: prod-s3-logs/),
         }),
       }),
     );

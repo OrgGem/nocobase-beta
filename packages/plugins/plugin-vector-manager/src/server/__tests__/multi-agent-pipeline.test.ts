@@ -7,6 +7,8 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseDocument } from 'yaml';
 import type { Context } from '@nocobase/actions';
@@ -16,7 +18,12 @@ import settingsCollection from '../collections/vector-manager-settings';
 import logsCollection from '../collections/vector-manager-logs';
 import configsCollection from '../collections/vector-manager-configs';
 import auditsCollection from '../collections/vector-manager-audits';
-import { createDefaultPipelineSpec, createS3SinkPreset } from '../../shared/pipeline';
+import {
+  compilePipelineSpecToYaml,
+  createDefaultPipelineSpec,
+  createS3SinkPreset,
+  parseYamlToPipelineSpec,
+} from '../../shared/pipeline';
 import { ConnectionService } from '../connection';
 import { compileAndValidatePipeline, VectorManagerError } from '../domain';
 import MultiConnectionPipelineMigration from '../migrations/20261209000000-multi-connection-pipeline';
@@ -406,5 +413,254 @@ describe('Multi-environment Vector agents, 1:1 pipeline builder & ETag config sy
       retentionDays: 10,
       revision: 3,
     });
+  });
+
+  it('reverse-maps arbitrary Raw Vector YAML (docker_logs, file, journald, VRL filters, custom VRL, S3/Loki/ES/Webhook & extra blocks) into PipelineSpec without losing existing config', async () => {
+    const dockerTemplatePath = path.resolve(
+      __dirname,
+      '../../../../../../docker/production-ha/vector/vector.direct.docker.yaml',
+    );
+    const dockerRawYaml = fs.readFileSync(dockerTemplatePath, 'utf8');
+    const dockerSpec = parseYamlToPipelineSpec(dockerRawYaml);
+    expect(dockerSpec.sources).toHaveLength(1);
+    expect(dockerSpec.sources[0]).toMatchObject({
+      id: 'docker',
+      type: 'docker_logs',
+      dockerHost: 'unix:///var/run/docker.sock',
+      includeLabels: ['com.docker.compose.project=nocobase-portal'],
+    });
+    expect(dockerSpec.sinks[0]).toMatchObject({
+      id: 'nocobase_http',
+      type: 'nocobase_http',
+      uri: 'http://nginx/api/vectorManager:ingestLogs',
+      batchTimeoutSecs: 1,
+    });
+    expect(dockerSpec.customRemapVrl).toBeUndefined();
+
+    const complexRawYaml = `
+timezone: Asia/Ho_Chi_Minh
+data_dir: /data/vector-agent
+
+secret:
+  local:
+    type: directory
+    path: /etc/vector/secrets
+    remove_trailing_whitespace: true
+  vault_kv:
+    type: exec
+    command: ["/usr/local/bin/fetch-secrets"]
+
+api:
+  enabled: true
+  address: 127.0.0.1:8686
+
+sources:
+  app_files:
+    type: file
+    include:
+      - /var/log/app-x/*.log
+    exclude:
+      - /var/log/app-x/*.gz
+    read_from: beginning
+    ignore_older_secs: 600
+    multiline:
+      start_pattern: "^\\\\d{4}-\\\\d{2}-\\\\d{2}"
+      mode: halt_before
+      condition_pattern: "^\\\\d{4}-\\\\d{2}-\\\\d{2}"
+      timeout_ms: 1000
+  docker_prod:
+    type: docker_logs
+    docker_host: unix:///var/run/docker.sock
+    include_labels:
+      - com.docker.compose.service=payment-api
+    exclude_containers:
+      - vector-agent
+  sys_journal:
+    type: journald
+    include_units:
+      - nginx.service
+    current_boot_only: true
+  syslog_udp:
+    type: syslog
+    address: 0.0.0.0:5140
+    mode: udp
+
+transforms:
+  app_files_tag:
+    type: remap
+    inputs: [app_files]
+    source: |
+      .vector_source_id = "app_files"
+      if is_null(.service) { .service = "app-x" }
+  log_envelope:
+    type: remap
+    inputs: [app_files_tag, docker_prod, sys_journal]
+    source: |
+      .event_id = sha2(encode_json([.file, .container_id, .host, .timestamp, .stream, .message]))
+      .message = truncate(string!(.message), limit: 32768)
+      .cluster = "vn-prod-01"
+  payment_errors:
+    type: filter
+    inputs: [log_envelope]
+    condition: |
+      includes(["docker_prod"], string(.vector_source_id) ?? "") && includes(["payment-api", "app-x"], string(.service) ?? "") && !includes(["health-bot"], string(.service) ?? "") && includes(["error", "fatal"], downcase(string(.level) ?? "unknown")) && contains(string(.message) ?? "", "timeout", case_sensitive: false) && !contains(string(.message) ?? "", "ignore-me", case_sensitive: false) && match(string(.message) ?? "", r'status=5\\d{2}') && !match(string(.message) ?? "", r'GET /health') && exists(.trace_id)
+  custom_enricher:
+    type: remap
+    inputs: [syslog_udp]
+    source: '.datacenter = "dc1"'
+
+sinks:
+  nocobase_custom:
+    type: http
+    inputs: [payment_errors]
+    uri: http://10.10.0.5:13000/api/vectorManager:ingestLogs?connectionId=prod-01
+    method: post
+    auth:
+      strategy: bearer
+      token: SECRET[local.vector_ingest]
+    batch:
+      max_events: 50
+      max_bytes: 131072
+      timeout_secs: 3
+    buffer:
+      type: disk
+      max_size: 268435456
+      when_full: block
+  s3_cold:
+    type: aws_s3
+    inputs: [log_envelope]
+    bucket: prod-archive-vn
+    region: ap-southeast-1
+    endpoint: https://minio.internal:9000
+    force_path_style: true
+    key_prefix: "archive/dt=%Y-%m-%d/"
+    compression: zstd
+    storage_class: STANDARD_IA
+    batch:
+      max_bytes: 20971520
+      timeout_secs: 900
+    auth:
+      access_key_id: "\${AWS_ACCESS_KEY_ID}"
+      secret_access_key: "\${AWS_SECRET_ACCESS_KEY}"
+    buffer:
+      type: memory
+      max_events: 8000
+      when_full: block
+  loki_hot:
+    type: loki
+    inputs: [log_envelope]
+    endpoint: http://loki.internal:3100
+    compression: snappy
+    labels:
+      service: "{{ service }}"
+      cluster: vn-prod-01
+    batch:
+      max_bytes: 1048576
+      timeout_secs: 5
+  es_audit:
+    type: elasticsearch
+    inputs: [payment_errors]
+    endpoints:
+      - http://es1.internal:9200
+    bulk:
+      index: audit-logs-%Y.%m.%d
+    auth:
+      strategy: basic
+      user: "\${ES_USER}"
+      password: "\${ES_PASSWORD}"
+    batch:
+      max_bytes: 5242880
+      timeout_secs: 10
+  alert_hook:
+    type: http
+    inputs: [payment_errors]
+    uri: https://hooks.internal/alerts
+    compression: gzip
+    batch:
+      max_events: 20
+      timeout_secs: 15
+  stdout_debug:
+    type: console
+    inputs: [custom_enricher]
+    encoding:
+      codec: json
+`;
+
+    const mapped = parseYamlToPipelineSpec(complexRawYaml);
+    expect(mapped.dataDir).toBe('/data/vector-agent');
+    expect(mapped.secretDir).toBe('/etc/vector/secrets');
+    expect(mapped.api).toEqual({ enabled: true, address: '127.0.0.1:8686' });
+    expect(mapped.prometheus.enabled).toBe(false);
+    expect(mapped.customRemapVrl).toBe('.cluster = "vn-prod-01"');
+    expect(mapped.extraTopLevel).toEqual({ timezone: 'Asia/Ho_Chi_Minh' });
+    expect(mapped.extraSecrets).toHaveProperty('vault_kv');
+    expect(mapped.extraSources).toHaveProperty('syslog_udp');
+    expect(mapped.extraTransforms).toHaveProperty('custom_enricher');
+    expect(mapped.extraSinks).toHaveProperty('stdout_debug');
+
+    expect(mapped.sources).toHaveLength(3);
+    expect(mapped.sources[0]).toMatchObject({
+      id: 'app_files',
+      type: 'file',
+      defaultService: 'app-x',
+      readFrom: 'beginning',
+      include: ['/var/log/app-x/*.log'],
+      exclude: ['/var/log/app-x/*.gz'],
+      extraConfig: { ignore_older_secs: 600 },
+    });
+    expect(mapped.filters).toHaveLength(1);
+    expect(mapped.filters[0]).toMatchObject({
+      id: 'payment_errors',
+      sourceIds: ['docker_prod'],
+      appsInclude: ['payment-api', 'app-x'],
+      appsExclude: ['health-bot'],
+      levels: ['error', 'fatal'],
+      textContains: 'timeout',
+      textNotContains: 'ignore-me',
+      regexMatch: 'status=5\\d{2}',
+      regexExclude: 'GET /health',
+      customVrlCondition: 'exists(.trace_id)',
+    });
+    expect(mapped.sinks).toHaveLength(5);
+
+    const recompiled = compilePipelineSpecToYaml(mapped);
+    const recompiledDoc = parseDocument(recompiled).toJSON() as Record<string, unknown>;
+    expect(recompiledDoc.timezone).toBe('Asia/Ho_Chi_Minh');
+    expect(recompiled).toContain('vault_kv:');
+    expect(recompiled).toContain('syslog_udp:');
+    expect(recompiled).toContain('custom_enricher:');
+    expect(recompiled).toContain('stdout_debug:');
+    expect(recompiled).toContain('ignore_older_secs: 600');
+    expect(recompiled).toContain('storage_class: STANDARD_IA');
+    expect(recompiled).toContain('.cluster = "vn-prod-01"');
+    expect(recompiled).toContain('exists(.trace_id)');
+
+    // Second pass round-trip must remain structurally stable
+    const secondPass = parseYamlToPipelineSpec(recompiled);
+    expect(secondPass.sources.map((s) => s.id)).toEqual(['app_files', 'docker_prod', 'sys_journal']);
+    expect(secondPass.filters[0]).toMatchObject(mapped.filters[0]);
+    expect(secondPass.sinks.map((s) => s.id)).toEqual([
+      'nocobase_custom',
+      's3_cold',
+      'loki_hot',
+      'es_audit',
+      'alert_hook',
+    ]);
+
+    // Store pre-populates reverse-mapped pipelineSpec when loading a saved `raw` revision
+    const db = await setupMultiAgentDb();
+    cleanups.push(() => db.close());
+    await saveConfigVersion(
+      db,
+      { connectionId: 'default', configMode: 'raw', yaml: dockerRawYaml, expectedRevision: 0 },
+      '1',
+    );
+    const rawState = await getConfigurationState(db, { connectionId: 'default' });
+    expect(rawState.configMode).toBe('raw');
+    expect(rawState.pipelineSpec?.sources[0]).toMatchObject({ id: 'docker', type: 'docker_logs' });
+
+    // Rejects broken or non-Vector YAML cleanly without silent overwrite
+    expect(() => parseYamlToPipelineSpec('broken: [')).toThrow();
+    expect(() => parseYamlToPipelineSpec('just a string')).toThrow();
   });
 });

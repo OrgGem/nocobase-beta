@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import type Database from '@nocobase/database';
 import { col, fn, Op, QueryTypes, Transaction, where } from 'sequelize';
-import { createDefaultPipelineSpec, PipelineSpec } from '../shared/pipeline';
+import { createDefaultPipelineSpec, parseYamlToPipelineSpec, PipelineSpec } from '../shared/pipeline';
 import type { AgentSyncStatus, ConfigEditorMode } from '../shared/types';
 import type {
   ConnectionRecordWriteValues,
@@ -708,14 +708,23 @@ export async function getConfigurationState(db: Database, params: Record<string,
 
   const maxRevision = Math.max(...historyRows.map((row) => Number(row.revision)));
   const active = latestActive ?? historyRows[0];
-  const parsedSpec = parsePipelineSpecColumn(active.pipelineSpec);
-  const configMode: ConfigEditorMode = active.configMode === 'builder' && parsedSpec ? 'builder' : 'raw';
+  const rawYaml = String(active.yaml);
+  const storedSpec = parsePipelineSpecColumn(active.pipelineSpec);
+  const configMode: ConfigEditorMode = active.configMode === 'builder' && storedSpec ? 'builder' : 'raw';
+  let resolvedSpec = storedSpec;
+  if (!resolvedSpec) {
+    try {
+      resolvedSpec = parseYamlToPipelineSpec(rawYaml);
+    } catch {
+      resolvedSpec = null;
+    }
+  }
 
   return {
     connectionId,
     configMode,
-    pipelineSpec: parsedSpec,
-    yaml: String(active.yaml),
+    pipelineSpec: resolvedSpec,
+    yaml: rawYaml,
     hash: String(active.hash),
     revision: maxRevision,
     status: String(active.status),

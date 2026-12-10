@@ -303,5 +303,9 @@
   "Invalid history import batch": "历史导入批次无效",
   "Invalid legacy revision": "旧配置版本记录无效",
   "Invalid legacy audit": "旧审计记录无效",
-  "Invalid reconciliation sample": "对账样本无效"
+  "Invalid reconciliation sample": "对账样本无效",
+  "Custom VRL condition (optional)": "自定义 VRL 过滤条件（可选）",
+  "Preserved advanced YAML sections": "已保留高级 YAML 配置块",
+  "Custom Vector blocks kept from Raw YAML": "从原生 YAML 完整保留的自定义 Vector 组件",
+  "Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first": "无法切换至可视化构建器；请先修复 YAML 语法并确保至少包含一个采集源 (sources) 和输出目标 (sinks)"
 }

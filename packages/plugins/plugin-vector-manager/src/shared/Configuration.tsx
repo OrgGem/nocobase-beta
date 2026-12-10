@@ -7,7 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   App,
@@ -33,6 +33,7 @@ import {
   compilePipelineSpecToYaml,
   createDefaultPipelineSpec,
   generateAgentComposeSnippet,
+  parseYamlToPipelineSpec,
   PipelineSpec,
 } from './pipeline';
 import { PipelineBuilder } from './PipelineBuilder';
@@ -102,6 +103,8 @@ export function Configuration({ api }: { api: Api }) {
   const [deployOpen, setDeployOpen] = useState(false);
   const [cloneSourceId, setCloneSourceId] = useState<string>();
   const [cloneOpen, setCloneOpen] = useState(false);
+  const rawYamlSnapshotRef = useRef<string | null>(null);
+  const builderTouchedRef = useRef(false);
 
   const watchedMode = Form.useWatch('mode', form) || connection?.mode || 'direct';
 
@@ -113,6 +116,8 @@ export function Configuration({ api }: { api: Api }) {
           : { url: 'vectorManager:config', method: 'get', params: { connectionId: connId } },
       );
       const value = unwrap<ConfigurationState>(response);
+      rawYamlSnapshotRef.current = null;
+      builderTouchedRef.current = false;
       setConfig(value);
       setYaml(value.yaml);
       if (value.configMode === 'builder' && value.pipelineSpec) {
@@ -121,6 +126,10 @@ export function Configuration({ api }: { api: Api }) {
         setCompileError(null);
       } else {
         setEditorMode('raw');
+        if (value.pipelineSpec) {
+          setPipelineSpec(value.pipelineSpec);
+        }
+        setCompileError(null);
       }
       setValidated(undefined);
     },
@@ -170,6 +179,7 @@ export function Configuration({ api }: { api: Api }) {
   }, [load, selectedConnectionId]);
 
   function handleSpecChange(nextSpec: PipelineSpec) {
+    builderTouchedRef.current = true;
     setPipelineSpec(nextSpec);
     setValidated(undefined);
     try {
@@ -182,22 +192,48 @@ export function Configuration({ api }: { api: Api }) {
   }
 
   function handleModeSwitch(nextMode: ConfigEditorMode) {
-    setEditorMode(nextMode);
-    setValidated(undefined);
+    if (nextMode === editorMode) return;
     if (nextMode === 'builder') {
-      const baseSpec =
-        config?.pipelineSpec ||
-        pipelineSpec ||
-        createDefaultPipelineSpec({
+      if (!yaml.trim()) {
+        const freshSpec = createDefaultPipelineSpec({
           nocobaseIngestUri:
             selectedConnectionId === DEFAULT_CONNECTION_ID
               ? 'http://nginx/api/vectorManager:ingestLogs'
               : `http://nginx/api/vectorManager:ingestLogs?connectionId=${encodeURIComponent(selectedConnectionId)}`,
           defaultEnvironment: connection?.environment || 'production',
         });
-      handleSpecChange(baseSpec);
-    } else {
-      setCompileError(null);
+        rawYamlSnapshotRef.current = yaml;
+        builderTouchedRef.current = true;
+        setPipelineSpec(freshSpec);
+        setYaml(compilePipelineSpecToYaml(freshSpec));
+        setCompileError(null);
+        setValidated(undefined);
+        setEditorMode('builder');
+        return;
+      }
+      try {
+        const mappedSpec = parseYamlToPipelineSpec(yaml);
+        const compiled = compilePipelineSpecToYaml(mappedSpec);
+        rawYamlSnapshotRef.current = yaml;
+        builderTouchedRef.current = false;
+        setPipelineSpec(mappedSpec);
+        if (compiled !== yaml) {
+          setYaml(compiled);
+          setValidated(undefined);
+        }
+        setCompileError(null);
+        setEditorMode('builder');
+      } catch {
+        message.warning(t('Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first'));
+      }
+      return;
+    }
+
+    setEditorMode('raw');
+    setCompileError(null);
+    if (!builderTouchedRef.current && rawYamlSnapshotRef.current !== null && rawYamlSnapshotRef.current !== yaml) {
+      setYaml(rawYamlSnapshotRef.current);
+      setValidated(undefined);
     }
   }
 
@@ -722,6 +758,7 @@ export function Configuration({ api }: { api: Api }) {
                 rows={editorMode === 'builder' ? 32 : 22}
                 disabled={busy || !config}
                 onChange={(event) => {
+                  rawYamlSnapshotRef.current = null;
                   setYaml(event.target.value);
                   setValidated(undefined);
                 }}

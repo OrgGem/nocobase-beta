@@ -1,6 +1,6 @@
-# Hướng dẫn Vector Manager 0.4.0
+# Hướng dẫn Vector Manager 0.4.1
 
-Bản **0.4.0** nâng cấp `plugin-vector-manager` thành trung tâm quản trị đội ngũ **Vector Agent đa môi trường / đa máy chủ**, đồng thời tích hợp **Thiết kế Pipeline Trực quan ánh xạ 1:1 sang cấu hình gốc của Vector** (`sources` → `transforms`/VRL → `sinks` như S3/MinIO, NocoBase, Loki, Elasticsearch, Webhook).
+Bản **0.4.1** nâng cấp `plugin-vector-manager` thành trung tâm quản trị đội ngũ **Vector Agent đa môi trường / đa máy chủ**, tích hợp **Thiết kế Pipeline Trực quan ánh xạ 2 chiều 1:1 với cấu hình gốc của Vector** (`Raw YAML ⇄ Visual Builder`, bảo toàn cấu hình cũ khi chuyển chế độ).
 
 ## 1. Quản trị Đa Môi trường & Đa Kết nối (Mỗi Server 1 Vector Agent)
 

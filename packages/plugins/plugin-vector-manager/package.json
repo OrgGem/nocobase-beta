@@ -4,7 +4,7 @@
   "displayName.vi-VN": "Quản lý Vector",
   "displayName.zh-CN": "Vector 管理",
   "description": "Centralized multi-environment Vector agent manager with 1:1 visual pipeline builder, S3/Loki/ES/NocoBase routing, and live log search.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": ["nocobase-plugin", "vector", "logs", "observability"],

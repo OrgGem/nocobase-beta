@@ -9,6 +9,7 @@
 
 import React from 'react';
 import {
+  Alert,
   Button,
   Card,
   Checkbox,
@@ -75,15 +76,30 @@ export function PipelineBuilder({
 }: PipelineBuilderProps) {
   const { t } = useTranslation('plugin-vector-manager');
 
+  const extraSourceIds = Object.keys(spec.extraSources || {});
+  const extraTransformIds = Object.keys(spec.extraTransforms || {});
+  const extraSinkIds = Object.keys(spec.extraSinks || {});
+  const preservedAdvancedBlocks = [
+    ...Object.keys(spec.extraTopLevel || {}),
+    ...Object.keys(spec.extraSecrets || {}).map((id) => `secret.${id}`),
+    ...extraSourceIds.map((id) => `sources.${id}`),
+    ...extraTransformIds.map((id) => `transforms.${id}`),
+    ...extraSinkIds.map((id) => `sinks.${id}`),
+  ];
+
   const allIds = [
     ...spec.sources.map((s) => s.id),
     ...(spec.filters || []).map((f) => f.id),
     ...spec.sinks.map((s) => s.id),
+    ...extraSourceIds,
+    ...extraTransformIds,
+    ...extraSinkIds,
   ];
 
-  const enabledSourceOptions = spec.sources
-    .filter((s) => s.enabled)
-    .map((s) => ({ value: s.id, label: `${s.id} (${s.type})` }));
+  const enabledSourceOptions = [
+    ...spec.sources.filter((s) => s.enabled).map((s) => ({ value: s.id, label: `${s.id} (${s.type})` })),
+    ...extraSourceIds.map((id) => ({ value: id, label: `${id} (custom)` })),
+  ];
 
   const sinkInputOptions = [
     { value: 'log_envelope', label: t('All normalized logs (log_envelope)') },
@@ -93,6 +109,7 @@ export function PipelineBuilder({
         value: f.id,
         label: f.name ? `${f.name} (${f.id})` : f.id,
       })),
+    ...extraTransformIds.map((id) => ({ value: id, label: `${id} (custom transform)` })),
   ];
 
   function updateSource(index: number, patch: Partial<PipelineSourceSpec>) {
@@ -298,6 +315,15 @@ export function PipelineBuilder({
 
   return (
     <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+      {preservedAdvancedBlocks.length > 0 && (
+        <Alert
+          type="info"
+          showIcon
+          message={t('Preserved advanced YAML sections')}
+          description={`${t('Custom Vector blocks kept from Raw YAML')}: ${preservedAdvancedBlocks.join(', ')}`}
+        />
+      )}
+
       {/* 1. SOURCES */}
       <Card
         size="small"
@@ -617,6 +643,17 @@ export function PipelineBuilder({
                       placeholder="GET /(health|metrics|readiness)"
                       value={flt.regexExclude || ''}
                       onChange={(e) => updateFilter(idx, { regexExclude: e.target.value })}
+                    />
+                  </Col>
+                  <Col xs={24}>
+                    <Typography.Text strong>{t('Custom VRL condition (optional)')}</Typography.Text>
+                    <Input
+                      disabled={disabled}
+                      aria-label={t('Custom VRL condition (optional)')}
+                      placeholder=".http_status >= 500 || exists(.trace_id)"
+                      value={flt.customVrlCondition || ''}
+                      onChange={(e) => updateFilter(idx, { customVrlCondition: e.target.value })}
+                      style={{ fontFamily: 'monospace' }}
                     />
                   </Col>
                   <Col xs={24}>

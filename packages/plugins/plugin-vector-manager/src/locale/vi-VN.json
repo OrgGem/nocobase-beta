@@ -303,5 +303,9 @@
   "Invalid history import batch": "Lô dữ liệu lịch sử nhập vào không hợp lệ",
   "Invalid legacy revision": "Phiên bản lịch sử cũ không hợp lệ",
   "Invalid legacy audit": "Bản ghi audit lịch sử cũ không hợp lệ",
-  "Invalid reconciliation sample": "Mẫu đối chiếu không hợp lệ"
+  "Invalid reconciliation sample": "Mẫu đối chiếu không hợp lệ",
+  "Custom VRL condition (optional)": "Điều kiện VRL tùy chỉnh (tùy chọn)",
+  "Preserved advanced YAML sections": "Đã bảo toàn các khối YAML nâng cao",
+  "Custom Vector blocks kept from Raw YAML": "Các khối Vector tùy chỉnh được giữ nguyên từ Raw YAML",
+  "Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first": "Không thể chuyển sang Thiết kế trực quan; hãy sửa lỗi cú pháp YAML và đảm bảo có ít nhất 1 source và 1 sink trước"
 }
