@@ -54,7 +54,7 @@ export default {
     { name: 'deployInstanceId', type: 'bigInt' },
     { name: 'deployGateMode', type: 'string', length: 32, defaultValue: 'none' },
     { name: 'gateApproverIds', type: 'json' },
-    { name: 'dbBackwardCompatible', type: 'boolean', defaultValue: true },
+    { name: 'dbBackwardCompatible', type: 'boolean', defaultValue: false },
     { name: 'promotionHalted', type: 'boolean', defaultValue: false },
     { name: 'promotionHaltReason', type: 'text' },
     { name: 'lastKnownGoodSnapshot', type: 'json' },

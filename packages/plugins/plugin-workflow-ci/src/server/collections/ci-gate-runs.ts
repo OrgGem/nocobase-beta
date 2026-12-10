@@ -16,6 +16,7 @@ export default {
   indexes: [
     { fields: ['pipelineId'] },
     { fields: ['testRunId'] },
+    { fields: ['deliveryKey'], unique: true },
     { fields: ['buildRunId'] },
     { fields: ['operationId'] },
     { fields: ['state'] },
@@ -28,6 +29,9 @@ export default {
     { name: 'tenantId', type: 'bigInt', allowNull: false },
     { name: 'testRunId', type: 'bigInt' },
     { name: 'buildRunId', type: 'bigInt' },
+    { name: 'deliveryKey', type: 'string', length: 64 },
+    { name: 'releaseConfigHash', type: 'string', length: 64 },
+    { name: 'promotionStartedAt', type: 'date' },
     { name: 'operationId', type: 'string', length: 128 },
     { name: 'gitRepositoryId', type: 'bigInt' },
     { name: 'eventType', type: 'string', length: 32, defaultValue: 'manual' },

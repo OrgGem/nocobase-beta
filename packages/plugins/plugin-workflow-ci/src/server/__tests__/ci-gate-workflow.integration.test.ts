@@ -69,6 +69,7 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
   let githubComments: Array<{ id: number; body: string }> = [];
   let failNextGithubStatus = false;
   let remoteBranchHeads: Record<string, string> = {};
+  let mergedHead = true;
 
   let dockerDaemonIdByEndpoint: Record<number, string> = { 3: 'ENGINE-SHARED-03', 9: 'ENGINE-OTHER-09' };
   let qaStackUpdates: Array<{ body: Record<string, unknown>; at: number }> = [];
@@ -110,7 +111,21 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
             return;
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ name: branch, commit: { sha } }));
+          res.end(JSON.stringify({ name: branch, protected: branch === 'main', commit: { sha } }));
+          return;
+        }
+        const mergeMatch = /^\/api\/v3\/repos\/org\/orders\/commits\/([a-f0-9]+)\/pulls$/.exec(pathname);
+        if (mergeMatch && req.method === 'GET') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify([
+              {
+                merged_at: mergedHead ? '2026-12-01T00:00:00Z' : null,
+                base: { ref: 'main' },
+                merge_commit_sha: mergeMatch[1],
+              },
+            ]),
+          );
           return;
         }
 
@@ -351,7 +366,13 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
               Id: 'qa_orders_cnt_001',
               Name: '/orders-qa-orders-1',
               Image: currentQaImageId,
-              Config: { Image: currentQaImage, Labels: { 'com.docker.compose.service': 'orders' } },
+              Config: {
+                Image: currentQaImage,
+                Env: (qaStackUpdates.at(-1)?.body.Env as Array<{ name: string; value: string }>).map(
+                  (pair) => `${pair.name}=${pair.value}`,
+                ),
+                Labels: { 'com.docker.compose.service': 'orders' },
+              },
               State: { Status: 'running', Running: true, Health: { Status: 'healthy' } },
             }),
           );
@@ -381,6 +402,7 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
     githubComments = [];
     failNextGithubStatus = false;
     remoteBranchHeads = {};
+    mergedHead = true;
     dockerDaemonIdByEndpoint = { 3: 'ENGINE-SHARED-03', 9: 'ENGINE-OTHER-09' };
     qaStackUpdates = [];
     createdContainers = [];
@@ -407,6 +429,7 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
       skipSupervisor: true,
       plugins: [
         'error-handler',
+        'workflow-manual',
         [PluginTestManagerServer, { name: 'plugin-test-manager' }],
         [PluginWorkflowCiServer, { name: 'plugin-workflow-ci' }],
       ],
@@ -505,8 +528,8 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
     try {
       const tmPlugin = app.pm.get('plugin-test-manager') as PluginTestManagerServer;
       tmPlugin.tenantSchemaService.setCustomSequelizeResolver(async () => ({
-        dialect: 'sqlite',
-        sequelize: tenantSutSqlite,
+        dialect: app.db.sequelize.getDialect() === 'postgres' ? 'postgres' : 'sqlite',
+        sequelize: app.db.sequelize.getDialect() === 'postgres' ? app.db.sequelize : tenantSutSqlite,
         ownConnection: false,
       }));
       tmPlugin.workflowService.metadataStore.setCustomMetadataDbResolver(async () => extMetadataDb);
@@ -815,7 +838,9 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
       expect(githubComments[105].body).toContain(`gateRun=${gateRunId}`);
 
       // When agent-loop-enqueue instruction IS registered and returns a valid run.id, AiTriageService sets agentDispatched=true!
-      const wfPlugin = app.pm.get('workflow') as { instructions: { register: (k: string, v: unknown) => void } };
+      const wfPlugin = app.pm.get('workflow') as unknown as {
+        instructions: { register: (k: string, v: unknown) => void };
+      };
       wfPlugin.instructions.register('agent-loop-enqueue', {
         owner: {
           triggers: {
@@ -857,8 +882,8 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
     try {
       const tmPlugin = app.pm.get('plugin-test-manager') as PluginTestManagerServer;
       tmPlugin.tenantSchemaService.setCustomSequelizeResolver(async () => ({
-        dialect: 'sqlite',
-        sequelize: tenantSutSqlite,
+        dialect: app.db.sequelize.getDialect() === 'postgres' ? 'postgres' : 'sqlite',
+        sequelize: app.db.sequelize.getDialect() === 'postgres' ? app.db.sequelize : tenantSutSqlite,
         ownConnection: false,
       }));
       tmPlugin.workflowService.metadataStore.setCustomMetadataDbResolver(async () => extMetadataDb);
@@ -1010,6 +1035,16 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
       imageIdByTag[tagA] = imgIdA;
       remoteBranchHeads.main = shaA;
       await buildOnlyPipe.update({ lastKnownSha: shaA });
+      const ci = app.pm.get('plugin-workflow-ci') as PluginWorkflowCiServer;
+      const proof = { gitRepositoryId: Number(gitRepo.get('id')), branch: 'main', expectedSha: shaA };
+      mergedHead = false;
+      expect(await ci.workflowService.gitFeedbackService.verifyMergedRelease(proof)).toBe(false);
+      mergedHead = true;
+      remoteBranchHeads.feature = shaA;
+      expect(await ci.workflowService.gitFeedbackService.verifyMergedRelease({ ...proof, branch: 'feature' })).toBe(
+        false,
+      );
+      expect(await ci.workflowService.gitFeedbackService.verifyMergedRelease(proof)).toBe(true);
 
       await app.db.getRepository(PORTAINER_PIPELINE_RUNS_COLLECTION).create({
         values: {
@@ -1172,9 +1207,28 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
         return gr?.get('state') === 'waiting_approval';
       });
 
+      mergedHead = false;
+      await expect(
+        ci.workflowService.approveDiffAndPromote(gateRunIdB, {
+          userId: Number(qaLead.get('id')),
+          username: 'qa',
+          isCiAdmin: false,
+        }),
+      ).rejects.toThrow(/merged commit/);
+      expect(promotedStacks).toHaveLength(0);
+      mergedHead = true;
+      const queuedApprovals = await qaAgent
+        .resource(CI_MANAGER_RESOURCE)
+        .listGateRuns({ pipelineId: releasePipelineId });
+      const taskId = queuedApprovals.body.data.find((run: { id: number }) => Number(run.id) === gateRunIdB)
+        ?.manualTaskId;
+      expect(Number(taskId)).toBeGreaterThan(0);
+      const taskSubmit = { filterByTk: taskId, values: { result: { _: 'ci-approve' } } };
+      const nonAssignee = await adminAgent.resource('workflowManualTasks').submit(taskSubmit);
+      expect(nonAssignee.status).toBe(403);
       const [click1, click2] = await Promise.all([
-        qaAgent.resource(CI_MANAGER_RESOURCE).approveDiffAndPromote({ values: { gateRunId: gateRunIdB } }),
-        qaAgent.resource(CI_MANAGER_RESOURCE).approveDiffAndPromote({ values: { gateRunId: gateRunIdB } }),
+        qaAgent.resource('workflowManualTasks').submit(taskSubmit),
+        qaAgent.resource('workflowManualTasks').submit(taskSubmit),
       ]);
       const statuses = [click1.status, click2.status].sort();
       expect(statuses).toEqual([200, 409]);
@@ -1205,6 +1259,7 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
           deployEnabled: false,
           appliedEnv: { IMAGE_TAG: tagC, GIT_SHORT_SHA: 'cccc333' },
           buildResult: {
+            dbBackwardCompatible: true,
             resolvedImageTag: tagC,
             imageTagEnvName: 'IMAGE_TAG',
             dockerDaemonId: 'ENGINE-SHARED-03',
@@ -1225,9 +1280,43 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
       const gateC = await app.db
         .getRepository(CI_GATE_RUNS_COLLECTION)
         .findOne({ filter: { pipelineId: releasePipelineId, commitSha: shaC } });
-      const gateRunIdC = Number(gateC?.get('id'));
-      const testRunIdC = Number(gateC?.get('testRunId'));
-      const tokenC = readEnvValueFromContainerCreate(createdContainers[2].body, 'NOCOBASE_REPORT_TOKEN');
+      const flakyGateId = Number(gateC?.get('id'));
+      const firstRunId = Number(gateC?.get('testRunId'));
+      const flakyReport = await app
+        .agent()
+        .post(`/${TEST_MANAGER_RESOURCE}:ingestResults`)
+        .set(
+          'x-test-callback-token',
+          readEnvValueFromContainerCreate(createdContainers[2].body, 'NOCOBASE_REPORT_TOKEN'),
+        )
+        .send({
+          runId: firstRunId,
+          reportId: 'flaky-rel-c',
+          sequence: 1,
+          groupFinished: true,
+          cases: [{ caseCode: 'ReleaseSuite :: health version', status: 'flaky', actualOutput: { version: '2.0' } }],
+        });
+      expect(flakyReport.status).toBe(200);
+      await waitForCondition(
+        async () =>
+          (await app.db.getRepository(CI_GATE_RUNS_COLLECTION).findOne({ filterByTk: flakyGateId }))?.get(
+            'deployOutcome',
+          ) === 'blocked',
+      );
+      expect(promotedStacks).toHaveLength(1);
+      const replay = await adminAgent
+        .resource(CI_MANAGER_RESOURCE)
+        .rerunReleaseBuild({ values: { gateRunId: flakyGateId } });
+      expect(replay.status).toBe(200);
+      const gateRunIdC = Number(replay.body.data.id);
+      expect(gateRunIdC).not.toBe(flakyGateId);
+      expect(Number(replay.body.data.buildRunId)).toBe(Number(gateC?.get('buildRunId')));
+      expect(Number((await ci.workflowService.rerunReleaseBuild(flakyGateId)).id)).toBe(gateRunIdC);
+      await waitForCondition(async () => createdContainers.length === 4);
+      const cleanC = await app.db.getRepository(CI_GATE_RUNS_COLLECTION).findOne({ filterByTk: gateRunIdC });
+      const testRunIdC = Number(cleanC?.get('testRunId'));
+      expect(testRunIdC).not.toBe(firstRunId);
+      const tokenC = readEnvValueFromContainerCreate(createdContainers[3].body, 'NOCOBASE_REPORT_TOKEN');
 
       await app
         .agent()
@@ -1260,6 +1349,12 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
       expect((settledC?.get('rollbackRecord') as { rollbackSucceeded?: boolean })?.rollbackSucceeded).toBe(true);
       expect(currentProdImage).toBe(`registry/orders:${tagB}`);
       expect(currentProdHealthy).toBe(true);
+      if (app.db.sequelize.getDialect() === 'postgres') {
+        const [schemas] = await app.db.sequelize.query('SELECT 1 FROM pg_namespace WHERE nspname IN (:schemas)', {
+          replacements: { schemas: [firstRunId, testRunIdC].map((id) => `tm_ci_orders_release_ci_${id}`) },
+        });
+        expect(schemas).toHaveLength(0);
+      }
 
       // 8. Commit D with dbBackwardCompatible=false fails rollout -> sets ops_intervention_required & promotionHalted=true!
       await app.db
@@ -1299,13 +1394,13 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
         },
       });
 
-      await waitForCondition(async () => createdContainers.length === 4);
+      await waitForCondition(async () => createdContainers.length === 5);
       const gateD = await app.db
         .getRepository(CI_GATE_RUNS_COLLECTION)
         .findOne({ filter: { pipelineId: releasePipelineId, commitSha: shaD } });
       const gateRunIdD = Number(gateD?.get('id'));
       const testRunIdD = Number(gateD?.get('testRunId'));
-      const tokenD = readEnvValueFromContainerCreate(createdContainers[3].body, 'NOCOBASE_REPORT_TOKEN');
+      const tokenD = readEnvValueFromContainerCreate(createdContainers[4].body, 'NOCOBASE_REPORT_TOKEN');
 
       await app
         .agent()

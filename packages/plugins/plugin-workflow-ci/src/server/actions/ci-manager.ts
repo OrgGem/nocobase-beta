@@ -21,7 +21,7 @@ import {
   SECRET_MASK,
   TEST_TENANTS_COLLECTION,
 } from '../../shared/constants';
-import type { CiEventType, CiGateRunRecord, CiPipelineRecord } from '../../shared/types';
+import type { CiGateRunRecord, CiPipelineRecord } from '../../shared/types';
 import type { CiGateWorkflowService } from '../services/CiGateWorkflowService';
 import {
   matchesBranchPattern,
@@ -152,7 +152,17 @@ export function createCiManagerResourceActions(app: Application, getService: () 
         sort: ['-id'],
         limit,
       })) as Model[];
-      ctx.body = rows.map((r) => r.toJSON() as CiGateRunRecord);
+      const runs = rows.map((r) => r.toJSON() as CiGateRunRecord);
+      const pending = runs.filter((r) => r.state === 'waiting_approval' && r.pendingJobId).map((r) => r.pendingJobId);
+      if (pending.length && hasCollectionSafe(app, 'workflowManualTasks')) {
+        const tasks = await app.db.getRepository('workflowManualTasks').find({
+          filter: { jobId: { $in: pending }, userId: Number(ctx.state.currentUser.id) },
+        });
+        const taskIds = new Map<number, number>();
+        for (const task of tasks) taskIds.set(Number(task.get('jobId')), Number(task.get('id')));
+        for (const run of runs) run.manualTaskId = taskIds.get(Number(run.pendingJobId)) ?? null;
+      }
+      ctx.body = runs;
       await next();
     },
 
@@ -163,7 +173,6 @@ export function createCiManagerResourceActions(app: Application, getService: () 
       const values = (ctx.action.params?.values || ctx.action.params || {}) as {
         pipelineId?: number;
         pipelineKey?: string;
-        eventType?: CiEventType;
         branch?: string;
         targetBranch?: string;
         commitSha?: string;
@@ -184,22 +193,39 @@ export function createCiManagerResourceActions(app: Application, getService: () 
       }
       const pipeline = pModel.toJSON() as CiPipelineRecord;
 
-      // Manual triggers through HTTP endpoint are strictly bound to non-promotion manual eventType unless pre_deploy_gate is internally emitted by build hook
-      const safeEventType: CiEventType =
-        values.eventType && values.eventType !== 'pre_deploy_gate' ? values.eventType : 'manual';
-
+      if (!isCiAdminContext(app, ctx)) ctx.throw(403, 'CI management permission required');
+      if (!pipeline.enabled) ctx.throw(409, 'CI pipeline is disabled');
+      const branch = values.branch?.trim() || pipeline.protectedBranches?.[0] || 'main';
+      let sha = values.commitSha?.trim();
+      if (!sha && pipeline.gitRepositoryId) {
+        const head = await getService().gitFeedbackService.verifyBranchHeadSha({
+          gitRepositoryId: pipeline.gitRepositoryId,
+          branch,
+          expectedSha: '',
+        });
+        sha = head.actualHeadSha;
+        if (!sha) ctx.throw(409, 'Cannot resolve the selected Git branch head');
+      }
       const created = await getService().enqueueGateRun({
         pipelineId: pipeline.id,
-        eventType: safeEventType,
-        branch: values.branch?.trim() || 'main',
+        eventType: 'manual',
+        branch,
         targetBranch: values.targetBranch ?? null,
-        commitSha: values.commitSha?.trim() || `manual-${Date.now()}`,
+        commitSha: sha || `manual-${Date.now()}`,
         baseSha: values.baseSha ?? null,
         commitMessage: values.commitMessage ?? null,
         mrIid: values.mrIid ? Number(values.mrIid) : null,
       });
 
       ctx.body = created;
+      await next();
+    },
+
+    async rerunReleaseBuild(ctx: Context, next: Next) {
+      if (!isCiAdminContext(app, ctx)) ctx.throw(403, 'CI management permission required');
+      const gateRunId = Number(ctx.action.params?.values?.gateRunId);
+      if (!Number.isSafeInteger(gateRunId) || gateRunId <= 0) ctx.throw(400, 'Valid gateRunId required');
+      ctx.body = await getService().rerunReleaseBuild(gateRunId);
       await next();
     },
 

@@ -22,9 +22,17 @@ export interface WorkflowCiApiLike {
 
 export type TranslateFn = (key: string, options?: Record<string, unknown>) => string;
 
+export interface WorkflowCiRouteAppLike {
+  getPublicPath?: () => string;
+  router?: {
+    getBasename?: () => string | undefined;
+  };
+}
+
 export interface WorkflowCiRuntimeContextValue {
   api: WorkflowCiApiLike;
   t: TranslateFn;
+  app?: WorkflowCiRouteAppLike | null;
 }
 
 const defaultTranslate: TranslateFn = (key, options) => {
@@ -40,9 +48,10 @@ const CiRuntimeContext = createContext<WorkflowCiRuntimeContextValue | null>(nul
 export const WorkflowCiRuntimeProvider: React.FC<{
   api: WorkflowCiApiLike;
   t?: TranslateFn;
+  app?: WorkflowCiRouteAppLike | null;
   children: React.ReactNode;
-}> = ({ api, t = defaultTranslate, children }) => {
-  const value = React.useMemo(() => ({ api, t }), [api, t]);
+}> = ({ api, t = defaultTranslate, app, children }) => {
+  const value = React.useMemo(() => ({ api, t, app }), [api, t, app]);
   return <CiRuntimeContext.Provider value={value}>{children}</CiRuntimeContext.Provider>;
 };
 

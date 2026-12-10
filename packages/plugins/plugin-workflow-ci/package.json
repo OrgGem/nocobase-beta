@@ -6,7 +6,7 @@
   "description": "Workflow-native CI orchestration bridging Git Webhooks/MRs, Test Manager, Ephemeral Portainer/Cluster Containers, Pre-Deploy Quality Gates, and Agent Failure Triage.",
   "description.zh-CN": "基于 NocoBase 工作流的 CI 持续测试编排插件：连接 Git Webhook/MR、测试中心、Portainer/Cluster 一次性容器、部署前质量门禁与 AI 故障诊断。",
   "description.vi-VN": "Điều phối luồng CI Testing trên NocoBase Workflow: kết nối Git Webhook/MR, Commit Status & Sticky Comment, One-shot Container qua Portainer/Cluster, Pre-Deploy Gate và AI Failure Triage.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [

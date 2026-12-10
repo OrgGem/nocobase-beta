@@ -9,7 +9,7 @@
 
 import { resolve } from 'node:path';
 import type { Model } from '@nocobase/database';
-import type WorkflowPlugin from '@nocobase/plugin-workflow';
+import WorkflowPlugin, { EXECUTION_STATUS, JOB_STATUS } from '@nocobase/plugin-workflow';
 import { Plugin } from '@nocobase/server';
 import {
   CI_GATE_RUNS_COLLECTION,
@@ -223,6 +223,42 @@ export class PluginWorkflowCiServer extends Plugin {
     });
 
     this.app.resourceManager.use(async (ctx, next) => {
+      // Custom CI tasks share the manual inbox. Other manual workflow forms retain their own submit handler.
+      if (
+        ctx.action?.resourceName === 'workflowManualTasks' &&
+        ctx.action.actionName === 'submit' &&
+        ctx.action.params?.values?.result?._ === 'ci-approve'
+      ) {
+        const actor = ctx.state?.currentUser;
+        if (!actor?.id) ctx.throw(401, 'Authentication required');
+        const taskId = Number(ctx.action.params.filterByTk);
+        if (!Number.isSafeInteger(taskId) || taskId <= 0) ctx.throw(400, 'Invalid approval task ID');
+        const task = await this.app.db.getRepository('workflowManualTasks').findOne({ filterByTk: taskId });
+        if (!task || Number(task.get('userId')) !== Number(actor.id)) ctx.throw(403, 'Not assigned to this task');
+        const jobId = Number(task.get('jobId'));
+        const gate = await this.app.db.getRepository(CI_GATE_RUNS_COLLECTION).findOne({
+          filter: { pendingJobId: jobId, state: 'waiting_approval', approvalState: 'pending' },
+        });
+        const job = await this.app.db.getRepository('jobs').findOne({ filterByTk: jobId });
+        const execution = await this.app.db
+          .getRepository('executions')
+          .findOne({ filterByTk: task.get('executionId') });
+        if (
+          !gate ||
+          task.get('status') !== JOB_STATUS.PENDING ||
+          job?.get('status') !== JOB_STATUS.PENDING ||
+          Number(job.get('executionId')) !== Number(gate.get('executionId')) ||
+          Number(task.get('executionId')) !== Number(gate.get('executionId')) ||
+          execution?.get('status') !== EXECUTION_STATUS.STARTED
+        )
+          ctx.throw(409, 'This CI approval is no longer pending');
+        ctx.body = await this.workflowService.approveDiffAndPromote(Number(gate.get('id')), {
+          userId: Number(actor.id),
+          username: String(actor.nickname || actor.username || actor.id),
+          isCiAdmin: false,
+        });
+        return;
+      }
       await next();
       if (ctx.action?.resourceName === CI_PIPELINES_COLLECTION && ctx.body) {
         ctx.body = maskWebhookSecretInPayload(ctx.body);
@@ -243,6 +279,7 @@ export class PluginWorkflowCiServer extends Plugin {
       'listMeta',
       'listGateRuns',
       'triggerGate',
+      'rerunReleaseBuild',
       'approveDiffAndPromote',
       'clearPromotionHalt',
       'triggerHotReloadSmoke',

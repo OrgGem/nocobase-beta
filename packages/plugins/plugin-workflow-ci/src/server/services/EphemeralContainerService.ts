@@ -43,6 +43,7 @@ export interface BuildProvenanceInput {
   buildRunId: number;
   commitSha: string;
   resolvedImageTag: string;
+  dbBackwardCompatible?: boolean;
   imageTagEnvName?: string | null;
   dockerDaemonId?: string | null;
   serviceArtifacts?: Array<{
@@ -92,7 +93,6 @@ interface ClusterOrchestratorLike {
   }>;
   readOneShotLogs?: (runnerId: string, tail?: number) => Promise<string>;
   removeOneShotRunner?: (runnerId: string) => Promise<boolean>;
-  scale?: (stack: Record<string, unknown>, replicas: number) => Promise<{ containersCreated?: string[] }>;
   getLogs?: (containerId: string, tail?: number) => Promise<string>;
   removeContainer?: (containerId: string) => Promise<void>;
 }
@@ -133,44 +133,13 @@ function demuxDockerLogs(buf: Buffer): string {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function injectLocalPullPolicyInCompose(composeText: string, repositories: string[]): string {
-  if (!composeText.trim() || repositories.length === 0) return composeText;
-  const lines = composeText.split(/\r?\n/);
-  const out: string[] = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    out.push(line);
-    const imgMatch = /^(\s*)image\s*:\s*(.+?)(?:\s+#.*)?$/.exec(line);
-    if (!imgMatch) continue;
-    const indent = imgMatch[1];
-    const expr = imgMatch[2].trim().replace(/^['"]|['"]$/g, '');
-    if (!repositories.some((repo) => expr.startsWith(`${repo}:`) || expr.startsWith(`${repo}@`) || expr === repo)) {
-      continue;
-    }
-    const nextLine = lines[i + 1] ?? '';
-    if (!/^\s*pull_policy\s*:/.test(nextLine)) {
-      out.push(`${indent}pull_policy: never`);
-    }
-  }
-  return out.join('\n');
-}
-
-function pinComposeImageDigests(composeText: string, digestByRepo: Map<string, string>): string {
-  if (!composeText.trim() || digestByRepo.size === 0) return composeText;
-  const lines = composeText.split(/\r?\n/);
-  return lines
-    .map((line) => {
-      const imgMatch = /^(\s*image\s*:\s*)(.+?)(\s+#.*)?$/.exec(line);
-      if (!imgMatch) return line;
-      const rawExpr = imgMatch[2].trim().replace(/^['"]|['"]$/g, '');
-      for (const [repo, digestRef] of digestByRepo.entries()) {
-        if (rawExpr === repo || rawExpr.startsWith(`${repo}:`) || rawExpr.startsWith(`${repo}@`)) {
-          return `${imgMatch[1]}${digestRef}${imgMatch[3] ?? ''}`;
-        }
-      }
-      return line;
-    })
-    .join('\n');
+interface TestStackRenderer {
+  e2eRunnerService?: {
+    renderCandidateStack(
+      source: string,
+      images: NonNullable<BuildProvenanceInput['serviceArtifacts']>,
+    ): { content: string; replicas: Record<string, number> };
+  };
 }
 
 export class EphemeralContainerService {
@@ -327,40 +296,7 @@ export class EphemeralContainerService {
         };
       }
 
-      if (params.pipeline.deployGateMode !== 'none') {
-        throw new Error(
-          'Cluster orchestrator does not implement isolated launchOneShotRunner(); refusing unsafe worker scale() fallback on gated pipeline',
-        );
-      }
-
-      if (!orchestrator.scale) {
-        throw new Error('Cluster Manager orchestrator adapter does not support launchOneShotRunner');
-      }
-      const scaleRes = await orchestrator.scale(
-        {
-          name: containerName,
-          adapter: orchestrator.name === 'kubernetes' ? 'kubernetes' : 'docker',
-          image,
-          ...(cmdString ? { command: cmdString } : {}),
-          envVars: envMap,
-          networks: params.pipeline.runnerNetwork ? [params.pipeline.runnerNetwork] : [],
-          volumes: [],
-          replicas: 0,
-          desiredReplicas: 1,
-          enabled: true,
-          restartPolicy: 'no',
-          dockerSecurityOpt: ['no-new-privileges:true'],
-        },
-        1,
-      );
-      const createdId = scaleRes.containersCreated?.[0] || containerName;
-      return {
-        launched: true,
-        backend: 'cluster_ephemeral',
-        containerId: createdId,
-        containerName,
-        logs: [`Launched cluster ephemeral CI container "${createdId}" using image "${image}"`],
-      };
+      throw new Error('Cluster Manager must provide an isolated one-shot runner');
     }
 
     const endpointId = Number(params.pipeline.portainerEndpointId || 0);
@@ -655,7 +591,7 @@ export class EphemeralContainerService {
         imageId: String(c.ImageID ?? ''),
         state,
         status,
-        healthy: state === 'running' && !unhealthyOrStarting,
+        healthy: state === 'running' && !unhealthyOrStarting && /\(healthy\)/i.test(status),
       };
     });
   }
@@ -669,6 +605,9 @@ export class EphemeralContainerService {
       serviceName?: string;
       imageRef?: string;
       imageId?: string | null;
+      replicas?: number;
+      architecture?: string | null;
+      os?: string | null;
       repoDigest?: string | null;
       tag?: string | null;
     }>;
@@ -695,7 +634,9 @@ export class EphemeralContainerService {
         return { ok: false, verifiedAppImages: [], reason: lastReason };
       }
 
-      if (containers.length < params.desiredReplicas) {
+      const expectedServices = new Set(params.expectedImages.map((item) => item.serviceName).filter(Boolean));
+      if (expectedServices.size) containers = containers.filter((item) => expectedServices.has(item.serviceName));
+      if (containers.length !== params.desiredReplicas) {
         lastReason = `Insufficient replicas on "${params.stackName}": found ${containers.length}/${params.desiredReplicas}`;
       } else if (containers.some((c) => !c.healthy)) {
         const bad = containers.filter((c) => !c.healthy).map((c) => `${c.name}(${c.state}:${c.status})`);
@@ -706,18 +647,43 @@ export class EphemeralContainerService {
           const matchingContainers = exp.serviceName
             ? containers.filter((c) => c.serviceName === exp.serviceName)
             : containers;
-          if (matchingContainers.length === 0) {
-            imageMismatch = `Expected service "${exp.serviceName || 'app'}" has 0 running containers`;
+          if (!matchingContainers.length || (exp.replicas && matchingContainers.length !== exp.replicas)) {
+            imageMismatch = `Expected service "${exp.serviceName || 'app'}" has an incorrect replica count`;
             break;
           }
           for (const mc of matchingContainers) {
-            if (exp.imageId && mc.imageId && mc.imageId !== exp.imageId) {
+            if (!mc.imageId || (!exp.repoDigest && exp.imageId && mc.imageId !== exp.imageId)) {
               imageMismatch = `Container "${mc.name}" is running imageId "${mc.imageId}", expected "${exp.imageId}"`;
               break;
             }
-            if (exp.repoDigest && mc.image.includes('@sha256:') && mc.image !== exp.repoDigest) {
-              imageMismatch = `Container "${mc.name}" is running digest "${mc.image}", expected "${exp.repoDigest}"`;
-              break;
+            if (exp.repoDigest) {
+              const response = await this.fetchImpl(
+                `${params.auth.baseUrl}/api/endpoints/${params.endpointId}/docker/images/${encodeURIComponent(
+                  mc.imageId,
+                )}/json`,
+                { headers: { 'X-API-Key': params.auth.apiKey }, signal: params.signal },
+              ).catch(() => null);
+              const metadata = response?.ok
+                ? ((await response.json()) as {
+                    Id?: string;
+                    RepoDigests?: string[];
+                    Architecture?: string;
+                    Os?: string;
+                  })
+                : null;
+              if (
+                !metadata?.Architecture ||
+                !metadata.Os ||
+                metadata.Id !== mc.imageId ||
+                (exp.architecture === metadata.Architecture &&
+                  exp.os === metadata.Os &&
+                  exp.imageId &&
+                  exp.imageId !== mc.imageId) ||
+                !metadata.RepoDigests?.includes(exp.repoDigest)
+              ) {
+                imageMismatch = `Unverified registry digest for ${mc.name}`;
+                break;
+              }
             }
             if (!exp.imageId && exp.tag && !mc.image.endsWith(`:${exp.tag}`) && !mc.image.includes('@sha256:')) {
               imageMismatch = `Container "${mc.name}" is running image "${mc.image}", expected tag ":${exp.tag}"`;
@@ -735,6 +701,7 @@ export class EphemeralContainerService {
               containerName: c.name,
               ...(c.serviceName ? { serviceName: c.serviceName } : {}),
               imageRef: c.image,
+              repoDigest: params.expectedImages.find((item) => item.serviceName === c.serviceName)?.repoDigest,
               imageId: c.imageId,
               healthy: c.healthy,
             })),
@@ -782,8 +749,10 @@ export class EphemeralContainerService {
         if (reqImg.imageRef.includes('@sha256:') || reqImg.repoDigest) return true;
         return images.some(
           (item) =>
-            (reqImg.imageId && item.Id === reqImg.imageId) ||
-            (Array.isArray(item.RepoTags) && item.RepoTags.includes(reqImg.imageRef)),
+            reqImg.imageId &&
+            item.Id === reqImg.imageId &&
+            Array.isArray(item.RepoTags) &&
+            item.RepoTags.includes(reqImg.imageRef),
         );
       });
     } catch {
@@ -859,6 +828,16 @@ export class EphemeralContainerService {
     const hasAllRegistryDigests = artifacts.length > 0 && artifacts.every((a) => Boolean(a.repoDigest));
     const isSameEngineLocalMode = !hasAllRegistryDigests;
 
+    if (
+      !params.buildProvenance ||
+      !artifacts.length ||
+      !artifacts.every(
+        (item) =>
+          item.serviceName && (item.repoDigest || (item.imageConfigId && params.buildProvenance?.dockerDaemonId)),
+      )
+    ) {
+      return { promoted: false, deployOutcome: 'blocked', detail: 'Application image identity is required' };
+    }
     if (isSameEngineLocalMode && params.buildProvenance?.dockerDaemonId) {
       if (!prodDaemonInfo?.id || prodDaemonInfo.id !== params.buildProvenance.dockerDaemonId) {
         return {
@@ -905,41 +884,23 @@ export class EphemeralContainerService {
       : { StackFileContent: '' };
     const currentComposeContent = filePayload.StackFileContent ?? '';
 
-    const currentRunning = await this.listRuntimeStackContainers({
-      auth,
-      endpointId,
-      stackName,
-      signal: params.signal,
-    }).catch(() => []);
-    const healthyCurrent = currentRunning.filter((c) => c.healthy);
-
-    const previousGoodSnapshot: CiLastKnownGoodSnapshot | null =
-      healthyCurrent.length > 0 && currentComposeContent.trim()
-        ? {
-            capturedAt: new Date().toISOString(),
-            stackId,
-            stackName,
-            endpointId,
-            instanceId,
-            stackFileContent: currentComposeContent,
-            env: (stackDetail.Env ?? [])
-              .filter((p): p is { name: string; value?: string } => Boolean(p?.name))
-              .map((p) => ({ name: p.name, value: String(p.value ?? '') })),
-            desiredReplicas: healthyCurrent.length,
-            dockerDaemonId: prodDaemonInfo?.id ?? null,
-            verifiedAppImages: healthyCurrent.map((c) => ({
-              containerId: c.id.slice(0, 12),
-              containerName: c.name,
-              ...(c.serviceName ? { serviceName: c.serviceName } : {}),
-              imageRef: c.image,
-              imageId: c.imageId,
-              healthy: true,
-            })),
-          }
-        : params.pipeline.lastKnownGoodSnapshot ?? null;
-
-    const desiredReplicas = Math.max(1, healthyCurrent.length || previousGoodSnapshot?.desiredReplicas || 1);
-    const resolvedTag = params.buildProvenance?.resolvedImageTag || params.gateRun.commitSha.slice(0, 7);
+    const tm = (this.app.pm.get('plugin-test-manager') || this.app.pm.get('test-manager')) as TestStackRenderer;
+    if (!tm?.e2eRunnerService?.renderCandidateStack) {
+      return { promoted: false, deployOutcome: 'blocked', detail: 'Test Manager stack renderer unavailable' };
+    }
+    const candidate = tm.e2eRunnerService.renderCandidateStack(currentComposeContent, artifacts);
+    const desiredReplicas = Object.values(candidate.replicas).reduce((total, count) => total + count, 0);
+    const saved = params.pipeline.lastKnownGoodSnapshot;
+    const previousGoodSnapshot =
+      saved &&
+      saved.stackId === stackId &&
+      saved.endpointId === endpointId &&
+      Number(saved.instanceId) === Number(instanceId) &&
+      saved.stackName === stackName &&
+      (saved.dockerDaemonId === prodDaemonInfo?.id || saved.verifiedAppImages.every((img) => img.repoDigest))
+        ? saved
+        : null;
+    const resolvedTag = params.buildProvenance.resolvedImageTag;
     const tagEnvName = params.buildProvenance?.imageTagEnvName || 'VERIFIED_IMAGE_TAG';
 
     const envMap = new Map<string, string>();
@@ -947,28 +908,14 @@ export class EphemeralContainerService {
       if (pair?.name) envMap.set(pair.name, String(pair.value ?? ''));
     }
     envMap.set('GIT_COMMIT_SHA', params.gateRun.commitSha);
-    envMap.set('GIT_SHORT_SHA', resolvedTag);
+    envMap.set('GIT_SHORT_SHA', params.gateRun.commitSha.slice(0, 8));
     envMap.set('GIT_BRANCH', params.gateRun.branch);
     envMap.set('VERIFIED_IMAGE_TAG', resolvedTag);
     if (tagEnvName && /^[A-Za-z_][A-Za-z0-9_]*$/.test(tagEnvName)) {
       envMap.set(tagEnvName, resolvedTag);
     }
 
-    let nextComposeContent = currentComposeContent;
-    if (hasAllRegistryDigests) {
-      const digestByRepo = new Map<string, string>();
-      for (const art of artifacts) {
-        if (art.repository && art.repoDigest) {
-          digestByRepo.set(art.repository, art.repoDigest);
-        }
-      }
-      nextComposeContent = pinComposeImageDigests(nextComposeContent, digestByRepo);
-    } else if (artifacts.length > 0) {
-      nextComposeContent = injectLocalPullPolicyInCompose(
-        nextComposeContent,
-        artifacts.map((a) => a.repository).filter(Boolean),
-      );
-    }
+    const nextComposeContent = candidate.content;
 
     let putErrorMsg: string | null = null;
     try {
@@ -991,16 +938,15 @@ export class EphemeralContainerService {
       putErrorMsg = `Portainer PUT connection interrupted (${error instanceof Error ? error.message : String(error)})`;
     }
 
-    const expectedImages =
-      artifacts.length > 0
-        ? artifacts.map((a) => ({
-            serviceName: a.serviceName,
-            imageRef: a.repoDigest || a.imageRef,
-            imageId: a.imageConfigId ?? null,
-            repoDigest: a.repoDigest ?? null,
-            tag: a.tag || resolvedTag,
-          }))
-        : [{ tag: resolvedTag }];
+    const expectedImages = artifacts.map((a) => ({
+      serviceName: a.serviceName,
+      replicas: candidate.replicas[String(a.serviceName)],
+      architecture: a.architecture,
+      os: a.os,
+      imageRef: a.repoDigest || a.imageRef,
+      imageId: a.imageConfigId ?? null,
+      repoDigest: a.repoDigest ?? null,
+    }));
 
     const verification = await this.waitAndVerifyStackHealthAndImages({
       auth,
@@ -1040,7 +986,8 @@ export class EphemeralContainerService {
     }
 
     const failureReason = [putErrorMsg, verification.reason].filter(Boolean).join(' — ');
-    const dbBackwardCompatible = params.pipeline.dbBackwardCompatible !== false;
+    const dbBackwardCompatible =
+      params.pipeline.dbBackwardCompatible === true && params.buildProvenance.dbBackwardCompatible === true;
     const hasRollbackSnapshot =
       Boolean(previousGoodSnapshot?.stackFileContent?.trim()) &&
       Boolean(previousGoodSnapshot && previousGoodSnapshot.verifiedAppImages.length > 0);

@@ -1,4 +1,5 @@
 {
+  "QA & CI Quality Center": "Trung tâm Kiểm thử QA & CI",
   "CI Testing & Quality Gate": "Luồng CI Kiểm thử & Quality Gate",
   "CI Testing & Quality Gate Workflows": "Luồng CI Kiểm thử & Quality Gate",
   "CI Pipelines & Webhooks": "Cấu hình CI Pipeline & Webhook",
@@ -101,5 +102,10 @@
   "Classifies failed or mismatched CI runs (code regression vs baseline change vs infra flake) and optionally triggers Agent Orchestrator.": "Phân loại nguyên nhân lỗi (lỗi hồi quy code / thay đổi dữ liệu chuẩn / lỗi môi trường chập chờn) và tùy chọn kích hoạt Agent Orchestrator.",
   "Updates GitHub/GitLab commit status, upserts a sticky Markdown summary comment on the PR/MR, and enriches pending AI Git Reviews.": "Cập nhật Commit Status trên GitHub/GitLab, tạo/sửa bình luận bảng tổng hợp trên PR/MR và bổ sung kết quả test vào AI Git Review.",
   "Pauses execution on pure baseline diff mismatches until an authorized user in gateApproverIds approves the baseline.": "Tạm dừng luồng khi chỉ có sai lệch Baseline thuần túy cho tới khi thành viên trong gateApproverIds phê duyệt.",
-  "Promotes the verified build tag to the runtime Portainer stack when tests pass, or blocks/awaits baseline approval on failure.": "Tự động đưa bản build đã vượt qua kiểm thử lên Runtime Stack trên Portainer, hoặc chặn/chờ duyệt Baseline khi có sai lệch."
+  "Promotes the verified build tag to the runtime Portainer stack when tests pass, or blocks/awaits baseline approval on failure.": "Tự động đưa bản build đã vượt qua kiểm thử lên Runtime Stack trên Portainer, hoặc chặn/chờ duyệt Baseline khi có sai lệch.",
+  "Rerun full suite on this build": "Chạy lại toàn bộ test trên bản build này",
+  "Baseline approved. Check the deployment outcome.": "Đã duyệt dữ liệu chuẩn. Hãy kiểm tra kết quả triển khai.",
+  "Rollback also requires CI_DB_BACKWARD_COMPATIBLE=true on the build and a verified previous image. The database is never rolled back.": "Để khôi phục, bản build phải có CI_DB_BACKWARD_COMPATIBLE=true và cần có image trước đã xác minh. Hệ thống không khôi phục cơ sở dữ liệu.",
+  "Execution": "Lượt chạy",
+  "Workflow Execution": "Lượt chạy Workflow"
 }

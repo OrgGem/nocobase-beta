@@ -1,4 +1,5 @@
 {
+  "QA & CI Quality Center": "测试与 CI 质量中心",
   "CI Testing & Quality Gate": "CI 持续测试与质量门禁",
   "CI Testing & Quality Gate Workflows": "CI 持续测试与质量门禁工作流",
   "CI Pipelines & Webhooks": "CI 流水线与 Webhook",
@@ -101,5 +102,10 @@
   "Classifies failed or mismatched CI runs (code regression vs baseline change vs infra flake) and optionally triggers Agent Orchestrator.": "对失败或差异用例进行根因分类（代码回归 / 预期基准变更 / 环境抖动），并按需触发 Agent 编排器深入分析。",
   "Updates GitHub/GitLab commit status, upserts a sticky Markdown summary comment on the PR/MR, and enriches pending AI Git Reviews.": "更新 GitHub/GitLab 提交检查状态、维护 PR/MR 上的汇总评论，并将测试结论注入待执行的 AI 代码审查。",
   "Pauses execution on pure baseline diff mismatches until an authorized user in gateApproverIds approves the baseline.": "当仅存在基准数据差异时挂起等待，仅允许 gateApproverIds 名单内的授权 QA 审批通过。",
-  "Promotes the verified build tag to the runtime Portainer stack when tests pass, or blocks/awaits baseline approval on failure.": "测试通过时自动将已验证镜像晋级部署至运行时 Portainer 栈；存在差异或失败时拦截部署或等待人工确认基准。"
+  "Promotes the verified build tag to the runtime Portainer stack when tests pass, or blocks/awaits baseline approval on failure.": "测试通过时自动将已验证镜像晋级部署至运行时 Portainer 栈；存在差异或失败时拦截部署或等待人工确认基准。",
+  "Rerun full suite on this build": "使用此构建重新运行完整测试套件",
+  "Baseline approved. Check the deployment outcome.": "已批准基准。请查看部署结果。",
+  "Rollback also requires CI_DB_BACKWARD_COMPATIBLE=true on the build and a verified previous image. The database is never rolled back.": "回滚还需要在构建中声明 CI_DB_BACKWARD_COMPATIBLE=true 并具备已验证的旧镜像。不会回滚数据库。",
+  "Execution": "执行",
+  "Workflow Execution": "工作流执行"
 }

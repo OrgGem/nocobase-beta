@@ -373,11 +373,13 @@ export class GitFeedbackService {
     }
   }
 
-  async verifyBranchHeadSha(params: {
-    gitRepositoryId?: number | null;
-    branch: string;
-    expectedSha: string;
-  }): Promise<{ verified: boolean; configured: boolean; actualHeadSha?: string | null; detail: string }> {
+  async verifyBranchHeadSha(params: { gitRepositoryId?: number | null; branch: string; expectedSha: string }): Promise<{
+    verified: boolean;
+    configured: boolean;
+    actualHeadSha?: string | null;
+    protected?: boolean;
+    detail: string;
+  }> {
     const auth = await this.resolveRepoAuth(params.gitRepositoryId);
     if (!auth || !auth.pat) {
       return {
@@ -404,12 +406,13 @@ export class GitFeedbackService {
             detail: `GitHub branch API returned HTTP ${resp.status} for branch "${params.branch}"`,
           };
         }
-        const data = (await resp.json()) as { commit?: { sha?: string } };
+        const data = (await resp.json()) as { commit?: { sha?: string }; protected?: boolean };
         const headSha = String(data?.commit?.sha || '').trim();
         return {
           verified: Boolean(headSha && headSha === params.expectedSha),
           configured: true,
           actualHeadSha: headSha || null,
+          protected: data.protected === true,
           detail:
             headSha === params.expectedSha
               ? `Verified GitHub branch "${params.branch}" HEAD matches ${headSha.slice(0, 12)}`
@@ -437,12 +440,13 @@ export class GitFeedbackService {
           detail: `GitLab branch API returned HTTP ${resp.status} for branch "${params.branch}"`,
         };
       }
-      const data = (await resp.json()) as { commit?: { id?: string } };
+      const data = (await resp.json()) as { commit?: { id?: string }; protected?: boolean };
       const headSha = String(data?.commit?.id || '').trim();
       return {
         verified: Boolean(headSha && headSha === params.expectedSha),
         configured: true,
         actualHeadSha: headSha || null,
+        protected: data.protected === true,
         detail:
           headSha === params.expectedSha
             ? `Verified GitLab branch "${params.branch}" HEAD matches ${headSha.slice(0, 12)}`
@@ -455,6 +459,47 @@ export class GitFeedbackService {
         detail: `Failed querying branch HEAD from Git API: ${error instanceof Error ? error.message : String(error)}`,
       };
     }
+  }
+
+  async verifyMergedRelease(params: {
+    gitRepositoryId: number;
+    branch: string;
+    expectedSha: string;
+  }): Promise<boolean> {
+    if (!/^[a-f0-9]{40}([a-f0-9]{24})?$/i.test(params.expectedSha)) return false;
+    const head = await this.verifyBranchHeadSha(params);
+    if (!head.verified || !head.protected) return false;
+    const auth = await this.resolveRepoAuth(params.gitRepositoryId);
+    if (!auth?.pat) return false;
+    const github = auth.provider === 'github';
+    const url = github
+      ? `${auth.apiBase}/repos/${auth.projectPath}/commits/${params.expectedSha}/pulls`
+      : `${auth.apiBase}/projects/${auth.encodedProject}/repository/commits/${params.expectedSha}/merge_requests`;
+    const response = await this.fetchImpl(`${url}?per_page=100`, {
+      method: 'GET',
+      headers: github
+        ? { Authorization: `Bearer ${auth.pat}`, Accept: 'application/vnd.github+json' }
+        : { 'PRIVATE-TOKEN': auth.pat, Accept: 'application/json' },
+    });
+    if (!response.ok) return false;
+    const merges: unknown = await response.json();
+    return (
+      Array.isArray(merges) &&
+      merges.some((item: unknown) => {
+        if (!isPlainRecord(item) || !item.merged_at) return false;
+        if (github) {
+          return (
+            isPlainRecord(item.base) && item.base.ref === params.branch && item.merge_commit_sha === params.expectedSha
+          );
+        }
+        const mergedSha = item.squash_commit_sha || item.merge_commit_sha || item.sha;
+        return (
+          item.state === 'merged' &&
+          item.target_branch === params.branch &&
+          (item.merge_commit_sha === params.expectedSha || mergedSha === params.expectedSha)
+        );
+      })
+    );
   }
 
   private async enqueueOutboxItem(params: {
@@ -1075,6 +1120,13 @@ export class GitFeedbackService {
       .filter(Boolean)
       .join(' ');
 
+    const appendVerdict = (original: unknown) => {
+      const instructions =
+        typeof original === 'string'
+          ? original.replace(/^\[NocoBase CI Verdict on [a-f\d]+\].*$/gim, '').trimEnd()
+          : '';
+      return [instructions, ciContextLine.replace(/[\r\n]+/g, ' ')].filter(Boolean).join('\n\n');
+    };
     let enriched = 0;
 
     if (this.hasAttr('gitCodeReviews', 'repositoryId') && this.hasAttr('gitCodeReviews', 'metadata')) {
@@ -1112,11 +1164,8 @@ export class GitFeedbackService {
             const payload = isPlainRecord(inbox.get('payload'))
               ? { ...(inbox.get('payload') as Record<string, unknown>) }
               : {};
-            const existingInst = typeof payload.instructions === 'string' ? payload.instructions : '';
-            if (!existingInst.includes('[NocoBase CI Verdict on')) {
-              payload.instructions = existingInst ? `${existingInst}\n\n${ciContextLine}` : ciContextLine;
-              await inbox.update({ payload });
-            }
+            const instructions = appendVerdict(payload.instructions);
+            if (instructions !== payload.instructions) await inbox.update({ payload: { ...payload, instructions } });
           }
         }
       }
@@ -1141,9 +1190,9 @@ export class GitFeedbackService {
         const payload = isPlainRecord(reqModel.get('payload'))
           ? { ...(reqModel.get('payload') as Record<string, unknown>) }
           : {};
-        const existingInstructions = typeof payload.instructions === 'string' ? payload.instructions : '';
-        if (existingInstructions.includes('[NocoBase CI Verdict on')) continue;
-        payload.instructions = existingInstructions ? `${existingInstructions}\n\n${ciContextLine}` : ciContextLine;
+        const instructions = appendVerdict(payload.instructions);
+        if (instructions === payload.instructions) continue;
+        payload.instructions = instructions;
         await reqModel.update({ payload });
         enriched += 1;
       }
@@ -1152,73 +1201,63 @@ export class GitFeedbackService {
     return enriched;
   }
 
-  async listOpenMergeRequests(gitRepositoryId: number): Promise<
-    Array<{
-      mrIid: number;
-      sourceBranch: string;
-      targetBranch: string;
-      headSha: string;
-      title: string;
-    }>
-  > {
+  async mergeRequestHead(gitRepositoryId: number, mrIid: number): Promise<string | null> {
     const auth = await this.resolveRepoAuth(gitRepositoryId);
-    if (!auth || !auth.pat) return [];
+    if (!auth?.pat) return null;
+    const github = auth.provider === 'github';
+    const url = github
+      ? `${auth.apiBase}/repos/${auth.projectPath}/pulls/${mrIid}`
+      : `${auth.apiBase}/projects/${auth.encodedProject}/merge_requests/${mrIid}`;
+    const response = await this.fetchImpl(url, {
+      headers: github ? { Authorization: `Bearer ${auth.pat}` } : { 'PRIVATE-TOKEN': auth.pat },
+    });
+    if (!response.ok) return null;
+    const body: unknown = await response.json();
+    if (!isPlainRecord(body)) return null;
+    const sha = github && isPlainRecord(body.head) ? body.head.sha : body.sha;
+    return typeof sha === 'string' ? sha : null;
+  }
 
-    if (auth.provider === 'github') {
-      const resp = await this.fetchImpl(
-        `${auth.apiBase}/repos/${auth.projectPath}/pulls?state=open&per_page=25&sort=updated&direction=desc`,
-        {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${auth.pat}`,
-            Accept: 'application/vnd.github.v3+json',
-          },
-        },
-      );
-      if (!resp.ok) return [];
-      const prs = (await resp.json()) as Array<{
-        number?: number;
-        title?: string;
-        head?: { ref?: string; sha?: string };
-        base?: { ref?: string };
-      }>;
-      return prs
-        .filter((pr) => Boolean(pr.number && pr.head?.sha && pr.head?.ref))
-        .map((pr) => ({
-          mrIid: Number(pr.number),
-          sourceBranch: String(pr.head?.ref || ''),
-          targetBranch: String(pr.base?.ref || 'main'),
-          headSha: String(pr.head?.sha || ''),
-          title: String(pr.title || ''),
-        }));
-    }
-
-    const resp = await this.fetchImpl(
-      `${auth.apiBase}/projects/${auth.encodedProject}/merge_requests?state=opened&per_page=25&order_by=updated_at&sort=desc`,
-      {
+  async listOpenMergeRequests(gitRepositoryId: number) {
+    const auth = await this.resolveRepoAuth(gitRepositoryId);
+    if (!auth?.pat) return [];
+    const github = auth.provider === 'github';
+    const url = github
+      ? `${auth.apiBase}/repos/${auth.projectPath}/pulls?state=open&sort=updated&direction=desc`
+      : `${auth.apiBase}/projects/${auth.encodedProject}/merge_requests?state=opened&order_by=updated_at&sort=desc`;
+    const requests = new Map<
+      number,
+      { mrIid: number; sourceBranch: string; targetBranch: string; headSha: string; title: string }
+    >();
+    for (let page = 1; ; page++) {
+      const response = await this.fetchImpl(`${url}&per_page=100&page=${page}`, {
         method: 'GET',
-        headers: {
-          'PRIVATE-TOKEN': auth.pat,
-          Accept: 'application/json',
-        },
-      },
-    );
-    if (!resp.ok) return [];
-    const mrs = (await resp.json()) as Array<{
-      iid?: number;
-      title?: string;
-      source_branch?: string;
-      target_branch?: string;
-      sha?: string;
-    }>;
-    return mrs
-      .filter((mr) => Boolean(mr.iid && mr.sha && mr.source_branch))
-      .map((mr) => ({
-        mrIid: Number(mr.iid),
-        sourceBranch: String(mr.source_branch || ''),
-        targetBranch: String(mr.target_branch || 'main'),
-        headSha: String(mr.sha || ''),
-        title: String(mr.title || ''),
-      }));
+        headers: github
+          ? { Authorization: `Bearer ${auth.pat}`, Accept: 'application/vnd.github+json' }
+          : { 'PRIVATE-TOKEN': auth.pat, Accept: 'application/json' },
+      });
+      if (!response.ok) throw new Error(`Failed to list open merge requests (HTTP ${response.status})`);
+      const items: unknown = await response.json();
+      if (!Array.isArray(items)) throw new Error('Invalid merge request list');
+      const previousSize = requests.size;
+      for (const item of items) {
+        if (!isPlainRecord(item)) continue;
+        const head = isPlainRecord(item.head) ? item.head : {};
+        const base = isPlainRecord(item.base) ? item.base : {};
+        const mrIid = Number(github ? item.number : item.iid);
+        const sourceBranch = github ? head.ref : item.source_branch;
+        const headSha = github ? head.sha : item.sha;
+        if (!mrIid || !sourceBranch || !headSha || requests.has(mrIid)) continue;
+        requests.set(mrIid, {
+          mrIid,
+          sourceBranch: String(sourceBranch),
+          headSha: String(headSha),
+          targetBranch: String((github ? base.ref : item.target_branch) || 'main'),
+          title: String(item.title || ''),
+        });
+      }
+      if (requests.size === previousSize || (items.length < 100 && !hasNextLinkHeader(response))) break;
+    }
+    return [...requests.values()];
   }
 }

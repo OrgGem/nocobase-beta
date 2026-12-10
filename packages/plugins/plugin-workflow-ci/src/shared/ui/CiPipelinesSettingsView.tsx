@@ -15,6 +15,7 @@ import {
   DeleteOutlined,
   EditOutlined,
   ExclamationCircleOutlined,
+  ExportOutlined,
   FileTextOutlined,
   PlayCircleOutlined,
   PlusOutlined,
@@ -36,7 +37,6 @@ import {
   Form,
   Input,
   InputNumber,
-  Modal,
   Popconfirm,
   Select,
   Space,
@@ -52,6 +52,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { CI_MANAGER_RESOURCE, CI_PIPELINES_COLLECTION } from '../constants';
 import { useWorkflowCiRuntime } from '../runtime-context';
 import type { CiApprovalState, CiDeployOutcome, CiGateRunRecord, CiGateRunState, CiPipelineRecord } from '../types';
+import { resolveWorkflowExecutionHref } from './workflowRoutes';
 
 interface CiMetaPayload {
   tenants: Array<{ id: number; key: string; name: string }>;
@@ -174,7 +175,7 @@ export interface CiPipelinesSettingsViewProps {
 }
 
 export const CiPipelinesSettingsView: React.FC<CiPipelinesSettingsViewProps> = ({ section = 'all' }) => {
-  const { api, t } = useWorkflowCiRuntime();
+  const { api, t, app } = useWorkflowCiRuntime();
   const [pipelines, setPipelines] = useState<CiPipelineRecord[]>([]);
   const [gateRuns, setGateRuns] = useState<CiGateRunRecord[]>([]);
   const [meta, setMeta] = useState<CiMetaPayload>({
@@ -286,7 +287,7 @@ export const CiPipelinesSettingsView: React.FC<CiPipelinesSettingsViewProps> = (
       publishPrComment: true,
       enrichGitReview: true,
       deployGateMode: 'none',
-      dbBackwardCompatible: true,
+      dbBackwardCompatible: false,
       enableAiTriage: true,
       smokeOnClusterHotReload: false,
     });
@@ -395,8 +396,21 @@ export const CiPipelinesSettingsView: React.FC<CiPipelinesSettingsViewProps> = (
       await api.request({
         url: `${CI_MANAGER_RESOURCE}:triggerGate`,
         method: 'post',
-        data: { pipelineId: pipeline.id, eventType: 'manual', branch: 'main' },
+        data: { pipelineId: pipeline.id },
       });
+      message.success(t('CI Gate run queued via workflow'));
+      await loadAll();
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const rerunReleaseBuild = async (gateRunId: number) => {
+    setBusyKey(`retest-${gateRunId}`);
+    try {
+      await api.request({ url: `${CI_MANAGER_RESOURCE}:rerunReleaseBuild`, method: 'post', data: { gateRunId } });
       message.success(t('CI Gate run queued via workflow'));
       await loadAll();
     } catch (error) {
@@ -422,15 +436,16 @@ export const CiPipelinesSettingsView: React.FC<CiPipelinesSettingsViewProps> = (
     }
   };
 
-  const handleApproveAndPromote = async (gateRunId: number) => {
+  const handleApproveAndPromote = async ({ id: gateRunId, manualTaskId }: CiGateRunRecord) => {
     setBusyKey(`approve-${gateRunId}`);
     try {
       await api.request({
-        url: `${CI_MANAGER_RESOURCE}:approveDiffAndPromote`,
+        url: manualTaskId ? 'workflowManualTasks:submit' : `${CI_MANAGER_RESOURCE}:approveDiffAndPromote`,
         method: 'post',
-        data: { gateRunId },
+        ...(manualTaskId ? { params: { filterByTk: manualTaskId } } : {}),
+        data: manualTaskId ? { result: { _: 'ci-approve' } } : { gateRunId },
       });
-      message.success(t('Approved dataset baselines and promoted deployment'));
+      message.success(t('Baseline approved. Check the deployment outcome.'));
       await loadAll();
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
@@ -601,8 +616,25 @@ export const CiPipelinesSettingsView: React.FC<CiPipelinesSettingsViewProps> = (
     {
       title: t('Gate State'),
       dataIndex: 'state',
-      width: 185,
-      render: (st: CiGateRunState) => renderGateStateTag(st),
+      width: 210,
+      render: (st: CiGateRunState, row) => (
+        <Space size={4} wrap>
+          {renderGateStateTag(st)}
+          {row.executionId != null ? (
+            <Button
+              type="link"
+              size="small"
+              style={{ padding: 0, height: 'auto' }}
+              icon={<ExportOutlined aria-hidden="true" />}
+              href={resolveWorkflowExecutionHref(row.executionId, app)}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {`${t('Execution')} #${row.executionId}`}
+            </Button>
+          ) : null}
+        </Space>
+      ),
     },
     {
       title: t('Actions'),
@@ -610,6 +642,13 @@ export const CiPipelinesSettingsView: React.FC<CiPipelinesSettingsViewProps> = (
       width: 240,
       render: (_, row) => (
         <Space size={6} wrap>
+          {row.eventType === 'pre_deploy_gate' &&
+          row.deployOutcome === 'blocked' &&
+          row.verdictReasonCode === 'FLAKY_RECOVERED' ? (
+            <Button size="small" loading={busyKey === `retest-${row.id}`} onClick={() => rerunReleaseBuild(row.id)}>
+              {t('Rerun full suite on this build')}
+            </Button>
+          ) : null}
           {row.state === 'waiting_approval' && row.approvalState === 'pending' ? (
             <Button
               size="small"
@@ -617,7 +656,7 @@ export const CiPipelinesSettingsView: React.FC<CiPipelinesSettingsViewProps> = (
               icon={<CloudUploadOutlined />}
               loading={busyKey === `approve-${row.id}`}
               onClick={() => {
-                handleApproveAndPromote(row.id).catch(() => undefined);
+                handleApproveAndPromote(row).catch(() => undefined);
               }}
             >
               {t('Approve & Promote')}
@@ -746,14 +785,24 @@ export const CiPipelinesSettingsView: React.FC<CiPipelinesSettingsViewProps> = (
         />
       ) : null}
 
-      <Modal
+      <Drawer
         open={modalOpen}
-        width={800}
+        width="min(1080px, 92vw)"
         title={editingPipeline ? t('Edit CI Pipeline') : t('Create CI Pipeline')}
-        onCancel={() => setModalOpen(false)}
-        onOk={() => {
-          handleSavePipeline().catch(() => undefined);
-        }}
+        onClose={() => setModalOpen(false)}
+        extra={
+          <Space>
+            <Button onClick={() => setModalOpen(false)}>{t('Cancel')}</Button>
+            <Button
+              type="primary"
+              onClick={() => {
+                handleSavePipeline().catch(() => undefined);
+              }}
+            >
+              {t('Save')}
+            </Button>
+          </Space>
+        }
       >
         <Form form={pipelineForm} layout="vertical">
           <Flex gap={12}>
@@ -909,7 +958,14 @@ export const CiPipelinesSettingsView: React.FC<CiPipelinesSettingsViewProps> = (
             <Form.Item style={{ flex: 1 }} name="protectedBranchesText" label={t('Protected Release Branches')}>
               <Input placeholder="main, master, release/*" />
             </Form.Item>
-            <Form.Item name="dbBackwardCompatible" label={t('Auto-Rollback Safe (DB Compat)')} valuePropName="checked">
+            <Form.Item
+              name="dbBackwardCompatible"
+              label={t('Auto-Rollback Safe (DB Compat)')}
+              valuePropName="checked"
+              extra={t(
+                'Rollback also requires CI_DB_BACKWARD_COMPATIBLE=true on the build and a verified previous image. The database is never rolled back.',
+              )}
+            >
               <Switch />
             </Form.Item>
           </Flex>
@@ -947,11 +1003,11 @@ export const CiPipelinesSettingsView: React.FC<CiPipelinesSettingsViewProps> = (
             </Form.Item>
           </Flex>
         </Form>
-      </Modal>
+      </Drawer>
 
       <Drawer
         open={Boolean(selectedRun)}
-        width={720}
+        width="min(1080px, 92vw)"
         title={selectedRun ? `${t('CI Gate Run')} #${selectedRun.id} (${selectedRun.commitSha.slice(0, 8)})` : ''}
         onClose={() => setSelectedRun(null)}
       >
@@ -976,6 +1032,17 @@ export const CiPipelinesSettingsView: React.FC<CiPipelinesSettingsViewProps> = (
               <Descriptions.Item label={t('Git Feedback Sync')}>
                 <Tag>{selectedRun.gitFeedbackSyncState || 'not_applicable'}</Tag>
               </Descriptions.Item>
+              {selectedRun.executionId != null ? (
+                <Descriptions.Item label={t('Workflow Execution')}>
+                  <Typography.Link
+                    href={resolveWorkflowExecutionHref(selectedRun.executionId, app)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <ExportOutlined aria-hidden="true" /> #{selectedRun.executionId}
+                  </Typography.Link>
+                </Descriptions.Item>
+              ) : null}
             </Descriptions>
 
             {selectedRun.approvalRecord?.approvedBy ? (

@@ -26,7 +26,7 @@ export type CiGateRunState =
   | 'failed'
   | 'canceled';
 
-export type CiApprovalState = 'not_required' | 'pending' | 'approved' | 'rejected' | 'invalidated';
+export type CiApprovalState = 'applying' | 'not_required' | 'pending' | 'approved' | 'rejected' | 'invalidated';
 
 export type CiDeployOutcome =
   | 'not_applicable'
@@ -152,6 +152,9 @@ export interface CiGateRunRecord {
   tenantId: number;
   testRunId?: number | null;
   buildRunId?: number | null;
+  deliveryKey?: string | null;
+  releaseConfigHash?: string | null;
+  promotionStartedAt?: string | null;
   operationId?: string | null;
   gitRepositoryId?: number | null;
   eventType: CiEventType;
@@ -165,6 +168,7 @@ export interface CiGateRunRecord {
   workflowId?: number | null;
   executionId?: number | null;
   pendingJobId?: number | null;
+  manualTaskId?: number | null;
   state: CiGateRunState;
   testVerdict?: string | null;
   verdictReasonCode?: string | null;

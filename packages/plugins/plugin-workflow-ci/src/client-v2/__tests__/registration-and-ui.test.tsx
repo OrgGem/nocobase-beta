@@ -30,6 +30,60 @@ describe('plugin-workflow-ci client-v2 registration & settings UI', () => {
     expect(workflow.getInstruction(CI_INSTRUCTIONS.publishGitFeedback)).toBeTruthy();
     expect(workflow.getInstruction(CI_INSTRUCTIONS.waitApproval)).toBeTruthy();
     expect(workflow.getInstruction(CI_INSTRUCTIONS.promoteDeploy)).toBeTruthy();
+
+    const sharedMenu = app.pluginSettingsManager.get('test-manager', false);
+    expect(sharedMenu?.children?.map((tab) => tab.pageKey)).toEqual(['ci-pipelines', 'ci-runs']);
+    expect(app.pluginSettingsManager.getPluginSettingsName('plugin-workflow-ci')).toBe('test-manager.ci-pipelines');
+  });
+
+  it('merges CI tabs into an existing test-manager settings menu in deterministic sort order with independent ACL', async () => {
+    const app = createMockClient();
+    app.pluginSettingsManager.addMenuItem({
+      key: 'test-manager',
+      title: 'QA & CI Quality Center',
+      icon: 'ExperimentOutlined',
+      showTabs: true,
+    });
+    app.pluginSettingsManager.addPageTabItem({
+      menuKey: 'test-manager',
+      key: 'tenants',
+      title: 'Tenants',
+      sort: 10,
+      aclSnippet: 'pm.plugin-test-manager',
+      Component: () => <div>Tenants</div>,
+    });
+    app.pluginSettingsManager.addPageTabItem({
+      menuKey: 'test-manager',
+      key: 'suites',
+      title: 'Suites',
+      sort: 20,
+      aclSnippet: 'pm.plugin-test-manager',
+      Component: () => <div>Suites</div>,
+    });
+    app.pluginSettingsManager.addPageTabItem({
+      menuKey: 'test-manager',
+      key: 'workbench',
+      title: 'Workbench',
+      sort: 30,
+      aclSnippet: 'pm.plugin-test-manager',
+      Component: () => <div>Workbench</div>,
+    });
+
+    await app.pm.add(Workflow, { name: 'workflow' });
+    await app.pm.add(PluginWorkflowCiClientV2, { name: 'plugin-workflow-ci' });
+    const plugin = app.pm.get(PluginWorkflowCiClientV2);
+    await plugin.load();
+
+    const allTabs = app.pluginSettingsManager.get('test-manager', false)?.children?.map((tab) => tab.pageKey);
+    expect(allTabs).toEqual(['tenants', 'suites', 'workbench', 'ci-pipelines', 'ci-runs']);
+
+    app.pluginSettingsManager.setAclSnippets(['!pm.plugin-test-manager']);
+    const ciOnlyTabs = app.pluginSettingsManager.get('test-manager', true)?.children?.map((tab) => tab.pageKey);
+    expect(ciOnlyTabs).toEqual(['ci-pipelines', 'ci-runs']);
+
+    app.pluginSettingsManager.setAclSnippets(['!pm.plugin-workflow-ci']);
+    const testOnlyTabs = app.pluginSettingsManager.get('test-manager', true)?.children?.map((tab) => tab.pageKey);
+    expect(testOnlyTabs).toEqual(['tenants', 'suites', 'workbench']);
   });
 
   it('renders CI Pipelines & Gate Runs tabs with 3 status axes and Approve & Promote action', async () => {

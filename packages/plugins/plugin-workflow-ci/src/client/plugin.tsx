@@ -7,7 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import { Plugin, type DataSource } from '@nocobase/client';
+import { Plugin, useApp, type DataSource } from '@nocobase/client';
 import React from 'react';
 import { allWorkflowCiCollections } from '../shared/collection-schemas';
 import { CI_MANAGER_ACL_SNIPPET, NAMESPACE } from '../shared/constants';
@@ -16,15 +16,22 @@ import { CiPipelinesSettingsView } from '../shared/ui/CiPipelinesSettingsView';
 import { useT, useV1ApiAdapter } from './locale';
 import { registerWorkflowCiInstructionsV1, type WorkflowRegistryV1Like } from './workflow';
 
-const CiSettingsPageV1: React.FC = () => {
-  const api = useV1ApiAdapter();
-  const t = useT();
-  return (
-    <WorkflowCiRuntimeProvider api={api} t={t}>
-      <CiPipelinesSettingsView section="all" />
-    </WorkflowCiRuntimeProvider>
-  );
+const createCiSettingsTabV1 = (section: 'pipelines' | 'runs'): React.FC => {
+  const TabComponent: React.FC = () => {
+    const app = useApp();
+    const api = useV1ApiAdapter();
+    const t = useT();
+    return (
+      <WorkflowCiRuntimeProvider api={api} t={t} app={app}>
+        <CiPipelinesSettingsView section={section} />
+      </WorkflowCiRuntimeProvider>
+    );
+  };
+  return TabComponent;
 };
+
+const CiPipelinesTabV1 = createCiSettingsTabV1('pipelines');
+const CiRunsTabV1 = createCiSettingsTabV1('runs');
 
 function registerCollectionsOnDataSource(dataSource: DataSource) {
   dataSource.collectionManager.addCollections(allWorkflowCiCollections);
@@ -50,10 +57,24 @@ export class PluginWorkflowCiClient extends Plugin {
       mainDataSource.addReloadCallback(syncCollections);
     }
 
-    this.app.pluginSettingsManager.add(NAMESPACE, {
-      title: this.t('CI Testing & Quality Gate'),
-      icon: 'SafetyCertificateOutlined',
-      Component: CiSettingsPageV1,
+    const sharedMenuKey = 'test-manager';
+    if (!this.app.pluginSettingsManager.getSetting(sharedMenuKey)) {
+      this.app.pluginSettingsManager.add(sharedMenuKey, {
+        title: this.t('QA & CI Quality Center'),
+        icon: 'ExperimentOutlined',
+        skipAclConfigure: true,
+      });
+    }
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.ci-pipelines`, {
+      title: this.t('CI Pipelines & Webhooks'),
+      Component: CiPipelinesTabV1,
+      sort: 40,
+      aclSnippet: CI_MANAGER_ACL_SNIPPET,
+    });
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.ci-runs`, {
+      title: this.t('CI Gate Runs & Approvals'),
+      Component: CiRunsTabV1,
+      sort: 50,
       aclSnippet: CI_MANAGER_ACL_SNIPPET,
     });
   }

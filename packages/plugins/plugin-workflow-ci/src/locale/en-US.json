@@ -1,4 +1,5 @@
 {
+  "QA & CI Quality Center": "QA & CI Quality Center",
   "CI Testing & Quality Gate": "CI Testing & Quality Gate",
   "CI Testing & Quality Gate Workflows": "CI Testing & Quality Gate Workflows",
   "CI Pipelines & Webhooks": "CI Pipelines & Webhooks",
@@ -101,5 +102,10 @@
   "Classifies failed or mismatched CI runs (code regression vs baseline change vs infra flake) and optionally triggers Agent Orchestrator.": "Classifies failed or mismatched CI runs (code regression vs baseline change vs infra flake) and optionally triggers Agent Orchestrator.",
   "Updates GitHub/GitLab commit status, upserts a sticky Markdown summary comment on the PR/MR, and enriches pending AI Git Reviews.": "Updates GitHub/GitLab commit status, upserts a sticky Markdown summary comment on the PR/MR, and enriches pending AI Git Reviews.",
   "Pauses execution on pure baseline diff mismatches until an authorized user in gateApproverIds approves the baseline.": "Pauses execution on pure baseline diff mismatches until an authorized user in gateApproverIds approves the baseline.",
-  "Promotes the verified build tag to the runtime Portainer stack when tests pass, or blocks/awaits baseline approval on failure.": "Promotes the verified build tag to the runtime Portainer stack when tests pass, or blocks/awaits baseline approval on failure."
+  "Promotes the verified build tag to the runtime Portainer stack when tests pass, or blocks/awaits baseline approval on failure.": "Promotes the verified build tag to the runtime Portainer stack when tests pass, or blocks/awaits baseline approval on failure.",
+  "Rerun full suite on this build": "Rerun full suite on this build",
+  "Baseline approved. Check the deployment outcome.": "Baseline approved. Check the deployment outcome.",
+  "Rollback also requires CI_DB_BACKWARD_COMPATIBLE=true on the build and a verified previous image. The database is never rolled back.": "Rollback also requires CI_DB_BACKWARD_COMPATIBLE=true on the build and a verified previous image. The database is never rolled back.",
+  "Execution": "Execution",
+  "Workflow Execution": "Workflow Execution"
 }
