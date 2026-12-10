@@ -20,6 +20,7 @@ import { useFlowContext } from '@nocobase/flow-engine';
 import { WorkspaceRequest, RequestDocument, TERMINAL_REQUEST_STATUSES } from '../../shared/workspace';
 import { errorMessage, unwrapData } from '../types';
 import { useT } from '../locale';
+import { extractWorkflowRouteApp, resolveWorkflowHref } from '../workflowRoutes';
 import { PayloadView, SchemaFields, schemaInput } from './WorkspaceFields';
 
 export function RequestInspector({
@@ -33,7 +34,8 @@ export function RequestInspector({
   onChange?: () => void;
   onLoaded?: (record: WorkspaceRequest) => void;
 }) {
-  const { api } = useFlowContext();
+  const ctx = useFlowContext();
+  const { api } = ctx;
   const onLoadedRef = useRef(onLoaded);
   useEffect(() => {
     onLoadedRef.current = onLoaded;
@@ -232,6 +234,15 @@ export function RequestInspector({
           </Tag>
         )}
         <Typography.Text copyable>{record.operationId || `#${id}`}</Typography.Text>
+        {record.executionId && (
+          <a
+            href={resolveWorkflowHref('execution', record.executionId, extractWorkflowRouteApp(ctx))}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <Tag color="purple">{`${t('Workflow Execution')} #${record.executionId}`}</Tag>
+          </a>
+        )}
         {record.wait && record.allowedActions?.includes('resume') && (
           <Button
             type="primary"

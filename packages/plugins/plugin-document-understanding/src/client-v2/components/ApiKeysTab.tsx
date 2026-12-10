@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import React, { useEffect, useState } from 'react';
-import { Alert, Button, Card, Input, message, Select, Space, Table, Typography } from 'antd';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Alert, Button, Card, message, Select, Space, Table, Typography } from 'antd';
 import { useFlowContext } from '@nocobase/flow-engine';
 import { useT } from '../locale';
 import { errorMessage, unwrapData } from '../types';
@@ -14,16 +14,60 @@ interface LegacyProfile {
   legacyStatus?: string;
 }
 
-export const ApiKeysTab = () => {
+interface DuRoleOption {
+  name: string;
+  title: string;
+  hasPolicy: boolean;
+  enabled: boolean;
+  tenantId: string | null;
+}
+
+export interface ApiKeysTabProps {
+  selectedRoleName?: string;
+  onRoleChange?: (roleName?: string) => void;
+  onBackToMappedRoles?: () => void;
+  onPolicyChanged?: () => void;
+}
+
+export const ApiKeysTab = ({
+  selectedRoleName,
+  onRoleChange,
+  onBackToMappedRoles,
+  onPolicyChanged,
+}: ApiKeysTabProps = {}) => {
   const { api } = useFlowContext();
   const t = useT();
-  const [roleName, setRoleName] = useState<string>();
-  const [roleInput, setRoleInput] = useState('');
+  const [roleName, setRoleName] = useState<string | undefined>(selectedRoleName);
+  const [roles, setRoles] = useState<DuRoleOption[]>([]);
+  const [loadingRoles, setLoadingRoles] = useState(false);
   const [profiles, setProfiles] = useState<LegacyProfile[]>([]);
   const [profileId, setProfileId] = useState<number>();
   const [preview, setPreview] = useState<Record<string, unknown>>();
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
+
+  useEffect(() => {
+    setRoleName(selectedRoleName);
+    setPreview(undefined);
+  }, [selectedRoleName]);
+
+  const loadRoles = useCallback(async () => {
+    setLoadingRoles(true);
+    try {
+      const response = await api.request({ url: 'docUnderstanding:listRoles' });
+      const items = unwrapData<DuRoleOption[]>(response, []);
+      setRoles(items);
+    } catch (error) {
+      message.error(errorMessage(error));
+    } finally {
+      setLoadingRoles(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    loadRoles();
+  }, [loadRoles]);
+
   useEffect(() => {
     let cancelled = false;
     api
@@ -38,6 +82,7 @@ export const ApiKeysTab = () => {
       cancelled = true;
     };
   }, [api]);
+
   const importProfile = async (dryRun: boolean) => {
     setBusy(true);
     try {
@@ -49,6 +94,8 @@ export const ApiKeysTab = () => {
       setPreview(unwrapData<Record<string, unknown>>(response, {}));
       if (!dryRun) {
         setRevision((value) => value + 1);
+        await loadRoles();
+        onPolicyChanged?.();
         message.success(t('Legacy profile imported as disabled policy.'));
       }
     } catch (error) {
@@ -57,6 +104,20 @@ export const ApiKeysTab = () => {
       setBusy(false);
     }
   };
+
+  const roleOptions = roles.map((role) => {
+    const baseLabel = role.title && role.title !== role.name ? `${role.title} (${role.name})` : role.name;
+    const statusLabel = role.hasPolicy
+      ? role.enabled
+        ? ` — ${t('DU policy enabled')}`
+        : ` — ${t('DU policy disabled')}`
+      : '';
+    return {
+      value: role.name,
+      label: `${baseLabel}${statusLabel}`,
+    };
+  });
+
   return (
     <Space direction="vertical" size="large" style={{ width: '100%' }}>
       <Alert
@@ -68,24 +129,47 @@ export const ApiKeysTab = () => {
       <Typography.Paragraph copyable code>
         {'Authorization: Bearer <NocoBase API key>'}
       </Typography.Paragraph>
-      <Card title={t('DU role policy')}>
-        <Space style={{ marginBottom: 16 }}>
-          <Input
+      <Card
+        title={t('DU role policy')}
+        extra={
+          onBackToMappedRoles && (
+            <Button size="small" onClick={onBackToMappedRoles}>
+              {t('Back to mapped roles')}
+            </Button>
+          )
+        }
+      >
+        <Space wrap style={{ marginBottom: 16 }}>
+          <Select
+            showSearch
+            allowClear
             aria-label={t('Role name')}
-            placeholder={t('Role name')}
-            value={roleInput}
-            onChange={(event) => setRoleInput(event.target.value)}
-          />
-          <Button
-            onClick={() => {
-              setRoleName(roleInput.trim());
+            placeholder={t('Select a NocoBase role')}
+            style={{ minWidth: 320 }}
+            loading={loadingRoles}
+            value={roleName}
+            optionFilterProp="label"
+            options={roleOptions}
+            onChange={(value) => {
+              const next = value || undefined;
+              setRoleName(next);
+              onRoleChange?.(next);
               setPreview(undefined);
             }}
-          >
-            {t('Load role')}
+          />
+          <Button loading={loadingRoles} onClick={loadRoles}>
+            {t('Refresh roles')}
           </Button>
         </Space>
-        <RolePolicyEditor key={`${roleName}-${revision}`} roleName={roleName} api={api} />
+        <RolePolicyEditor
+          key={`${roleName}-${revision}`}
+          roleName={roleName}
+          api={api}
+          onSaved={() => {
+            loadRoles();
+            onPolicyChanged?.();
+          }}
+        />
       </Card>
       <Card title={t('Legacy DU profiles')}>
         <Alert

@@ -4,7 +4,7 @@
   "displayName.vi-VN": "Hiểu Tài Liệu",
   "displayName.zh-CN": "文档理解",
   "description": "Asynchronous Document Understanding service & gateway (du-rework compatible) with built-in AI/parser engine, external gateway connector, pipeline orchestration on NocoBase Workflow Queue, workflow nodes, and AI tools.",
-  "version": "2.1.5",
+  "version": "2.1.6",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "files": [

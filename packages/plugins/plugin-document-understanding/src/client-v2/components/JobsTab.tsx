@@ -22,6 +22,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { EyeOutlined, ReloadOutlined, StopOutlined, CheckOutlined } from '@ant-design/icons';
 import { useFlowContext } from '@nocobase/flow-engine';
 import { useT } from '../locale';
+import { extractWorkflowRouteApp, resolveWorkflowHref } from '../workflowRoutes';
 import {
   JobRunSource,
   JobState,
@@ -436,9 +437,9 @@ export const JobsTab = ({ roleName }: { roleName?: string }) => {
                 {activeJob.workflowKey && <Tag color="blue">{activeJob.workflowKey}</Tag>}
                 {activeJob.executionId && (
                   <a
-                    href={`/admin/settings/workflow/executions/${encodeURIComponent(activeJob.executionId)}`}
+                    href={resolveWorkflowHref('execution', activeJob.executionId, extractWorkflowRouteApp(ctx))}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                   >
                     <Tag color="purple">{`${t('Workflow Execution')} #${activeJob.executionId}`}</Tag>
                   </a>

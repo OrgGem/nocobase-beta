@@ -45,6 +45,7 @@ import {
 } from '@ant-design/icons';
 import { useFlowContext } from '@nocobase/flow-engine';
 import { useT } from '../locale';
+import { extractWorkflowRouteApp, resolveWorkflowHref } from '../workflowRoutes';
 import {
   DU_WORKFLOW_TYPE_SPECS,
   DuWorkflowType,
@@ -1115,9 +1116,9 @@ export const PipelinesTab = ({ roleName }: { roleName?: string }) => {
                   {playgroundJob.workflowKey && <Tag color="geekblue">{playgroundJob.workflowKey}</Tag>}
                   {playgroundJob.executionId && (
                     <a
-                      href={`/admin/settings/workflow/executions/${encodeURIComponent(playgroundJob.executionId)}`}
+                      href={resolveWorkflowHref('execution', playgroundJob.executionId, extractWorkflowRouteApp(ctx))}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                     >
                       <Tag color="purple">{`${t('Workflow Execution')} #${playgroundJob.executionId}`}</Tag>
                     </a>

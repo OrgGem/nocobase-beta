@@ -8,6 +8,7 @@ export default {
     { type: 'string', name: 'roleName', unique: true },
     { type: 'boolean', name: 'enabled', defaultValue: false },
     { type: 'string', name: 'tenantId', length: 100 },
+    { type: 'string', name: 'description', length: 500 },
     { type: 'json', name: 'allowedBusinesses', defaultValue: [] },
     { type: 'json', name: 'allowedActions', defaultValue: [] },
     { type: 'json', name: 'allowedPipelineIds', defaultValue: [] },

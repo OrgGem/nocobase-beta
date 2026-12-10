@@ -33,6 +33,7 @@ import {
 import { useFlowContext } from '@nocobase/flow-engine';
 import { DU_BUSINESS_CATALOG, DU_OPERATION_STATES, parsePageRangeString } from '../../server/contracts/du-contracts';
 import { useT } from '../locale';
+import { extractWorkflowRouteApp, resolveWorkflowHref } from '../workflowRoutes';
 import { OperationView, UsageSummaryView, errorMessage, formatDateTime, unwrapData } from '../types';
 
 const { TextArea } = Input;
@@ -531,9 +532,9 @@ export const OperationsTab = ({ roleName }: { roleName?: string }) => {
               {activeOp.credentialFingerprint && <Tag>{activeOp.credentialFingerprint}</Tag>}
               {activeOp.executionId && (
                 <a
-                  href={`/admin/settings/workflow/executions/${encodeURIComponent(activeOp.executionId)}`}
+                  href={resolveWorkflowHref('execution', activeOp.executionId, extractWorkflowRouteApp(ctx))}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                 >
                   <Tag color="purple">{`${t('Workflow Execution')} #${activeOp.executionId}`}</Tag>
                 </a>

@@ -13,6 +13,7 @@ export class PluginDocumentUnderstandingClient extends Plugin {
   async load() {
     const context = new FlowContext();
     context.defineProperty('api', { value: this.app.apiClient });
+    context.defineProperty('app', { value: this.app });
     const Workspace = React.lazy(() => import('../client-v2/components/PluginSettings'));
     const WorkspacePage = () => (
       <FlowContextProvider context={context}>

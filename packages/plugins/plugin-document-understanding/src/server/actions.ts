@@ -85,6 +85,24 @@ export const defineActions = (plugin: DocumentUnderstandingPluginLike) => {
       await next();
     },
 
+    async listRoles(ctx: Context, next: Next) {
+      ctx.body = await service.access.listRoles();
+      await next();
+    },
+    async listRolePolicies(ctx: Context, next: Next) {
+      ctx.body = await service.access.listMappedPolicies();
+      await next();
+    },
+    async toggleRolePolicy(ctx: Context, next: Next) {
+      const values = isRecord(ctx.action.params.values) ? ctx.action.params.values : {};
+      ctx.body = await service.access.togglePolicy(String(values.roleName || ''), Boolean(values.enabled));
+      await next();
+    },
+    async deleteRolePolicy(ctx: Context, next: Next) {
+      const values = isRecord(ctx.action.params.values) ? ctx.action.params.values : {};
+      ctx.body = await service.access.deletePolicy(String(values.roleName || ctx.action.params.roleName || ''));
+      await next();
+    },
     async getRolePolicy(ctx: Context, next: Next) {
       ctx.body = await service.access.getPolicy(String(ctx.action.params.roleName || ''));
       await next();

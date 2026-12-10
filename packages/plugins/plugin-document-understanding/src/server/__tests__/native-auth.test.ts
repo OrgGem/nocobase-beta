@@ -451,6 +451,103 @@ describe('DU native API key authentication', () => {
     }
   });
 
+  it('lists existing NocoBase roles with DU policy status for admins and blocks non-admin tokens', async () => {
+    const denied = await app.agent().get('/docUnderstanding:listRoles').set('Authorization', `Bearer ${token}`);
+    expect(denied.status).toBe(403);
+
+    const rootUser = await app.db.getRepository('users').findOne({ filter: { id: 1 } });
+    const adminAgent = await app.agent().login(rootUser);
+    const response = await adminAgent.get('/docUnderstanding:listRoles');
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const rows = response.body.data as Array<{
+      name: string;
+      title: string;
+      hasPolicy: boolean;
+      enabled: boolean;
+      tenantId: string | null;
+    }>;
+    const duRoleRow = rows.find((item) => item.name === roleName);
+    expect(duRoleRow).toMatchObject({
+      name: roleName,
+      hasPolicy: true,
+      enabled: true,
+      tenantId: 'tenant-a',
+    });
+
+    // Mapped role policies table API returns ONLY mapped roles with bindings & active runtime actions
+    const deniedMapped = await app
+      .agent()
+      .get('/docUnderstanding:listRolePolicies')
+      .set('Authorization', `Bearer ${token}`);
+    expect(deniedMapped.status).toBe(403);
+
+    await app.db.getRepository('roles').create({ values: { name: 'du-temp-mapped', title: 'Temp Mapped Role' } });
+    await plugin.service.access.savePolicy({
+      roleName: 'du-temp-mapped',
+      enabled: true,
+      tenantId: 'tenant-temp',
+      description: 'Invoice RPA reader',
+      runtimeActions: ['read', 'executePipeline'],
+      allowedBusinesses: ['document-core'],
+      allowedActions: [],
+      allowedPipelineIds: [],
+      requestDefaults: {},
+      lockedFields: [],
+    });
+
+    const mappedRes = await adminAgent.get('/docUnderstanding:listRolePolicies');
+    expect(mappedRes.status, JSON.stringify(mappedRes.body)).toBe(200);
+    const mappedRows = mappedRes.body.data as Array<{
+      roleName: string;
+      roleTitle: string;
+      roleExists: boolean;
+      enabled: boolean;
+      tenantId: string;
+      description: string;
+      runtimeActions: string[];
+      userCount: number;
+      apiKeyCount: number;
+    }>;
+    expect(mappedRows.some((item) => item.roleName === 'root')).toBe(false);
+    const primaryMapped = mappedRows.find((item) => item.roleName === roleName);
+    expect(primaryMapped).toMatchObject({
+      roleName,
+      roleExists: true,
+      enabled: true,
+      tenantId: 'tenant-a',
+    });
+    expect(primaryMapped?.userCount).toBeGreaterThanOrEqual(1);
+    expect(primaryMapped?.apiKeyCount).toBeGreaterThanOrEqual(1);
+
+    const tempMapped = mappedRows.find((item) => item.roleName === 'du-temp-mapped');
+    expect(tempMapped).toMatchObject({
+      roleName: 'du-temp-mapped',
+      roleTitle: 'Temp Mapped Role',
+      roleExists: true,
+      enabled: true,
+      tenantId: 'tenant-temp',
+      description: 'Invoice RPA reader',
+    });
+    expect(tempMapped?.runtimeActions).toEqual(expect.arrayContaining(['read', 'executePipeline']));
+
+    // Quick toggle enable/disable
+    const toggleOff = await adminAgent
+      .post('/docUnderstanding:toggleRolePolicy')
+      .send({ roleName: 'du-temp-mapped', enabled: false });
+    expect(toggleOff.status, JSON.stringify(toggleOff.body)).toBe(200);
+    expect(toggleOff.body.data).toEqual({ roleName: 'du-temp-mapped', enabled: false });
+
+    // Delete mapping removes policy row AND strips DU runtime snippets from NocoBase role
+    const deleted = await adminAgent.post('/docUnderstanding:deleteRolePolicy').send({ roleName: 'du-temp-mapped' });
+    expect(deleted.status, JSON.stringify(deleted.body)).toBe(200);
+    expect(await plugin.service.access.getPolicy('du-temp-mapped')).toBeNull();
+    const cleanedRole = await app.db.getRepository('roles').findOne({ filterByTk: 'du-temp-mapped' });
+    const remainingSnippets = ((cleanedRole?.get('snippets') as string[]) || []).filter((s) =>
+      s.includes('document-understanding.runtime.'),
+    );
+    expect(remainingSnippets).toEqual([]);
+  });
+
   it('rejects revoked native credentials', async () => {
     const admin = await app.agent().login(await app.db.getRepository('users').findOne({ filterByTk: userId }));
     expect((await admin.resource('apiKeys').destroy({ filterByTk: keyId })).status).toBe(200);

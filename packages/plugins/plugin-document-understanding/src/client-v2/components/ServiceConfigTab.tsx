@@ -21,6 +21,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { SaveOutlined, LinkOutlined, CheckCircleOutlined, SyncOutlined, ApartmentOutlined } from '@ant-design/icons';
 import { useFlowContext } from '@nocobase/flow-engine';
 import { useT } from '../locale';
+import { extractWorkflowRouteApp, resolveWorkflowHref } from '../workflowRoutes';
 import {
   ClientServiceConfig,
   DU_WORKFLOW_TYPE_SPECS,
@@ -250,9 +251,9 @@ export const ServiceConfigTab = () => {
           <div style={{ fontSize: 12 }}>
             {summary?.workflowId ? (
               <a
-                href={`/admin/settings/workflow/workflows/${encodeURIComponent(String(summary.workflowId))}`}
+                href={resolveWorkflowHref('workflow', summary.workflowId, extractWorkflowRouteApp(ctx))}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
               >
                 <code>{defaultKey}</code>
                 <Tag color="geekblue" style={{ marginLeft: 6 }}>{`#${summary.workflowId}`}</Tag>

@@ -26,11 +26,33 @@ export interface DuRolePolicy {
   roleName: string;
   enabled: boolean;
   tenantId: string;
+  description?: string;
   allowedBusinesses: string[];
   allowedActions: string[];
   allowedPipelineIds: number[];
   requestDefaults: Record<string, unknown>;
   lockedFields: string[];
+}
+
+export interface DuMappedRolePolicySummary {
+  id: number;
+  roleName: string;
+  roleTitle: string;
+  roleExists: boolean;
+  enabled: boolean;
+  tenantId: string;
+  description: string;
+  runtimeActions: DuRuntimeAction[];
+  allowedBusinesses: string[];
+  allowedActions: string[];
+  allowedPipelineIds: number[];
+  allowedPipelines: Array<{ id: number; name: string }>;
+  lockedFields: string[];
+  requestDefaultsCount: number;
+  userCount: number;
+  apiKeyCount: number;
+  updatedAt: string | null;
+  createdAt: string | null;
 }
 
 export interface DuPrincipal extends DuRolePolicy {
@@ -62,6 +84,11 @@ export function normalizeRolePolicy(value: unknown): DuRolePolicy {
   };
   const roleName = typeof data.roleName === 'string' ? data.roleName.trim() : '';
   const tenantId = typeof data.tenantId === 'string' ? data.tenantId.trim() : '';
+  const rawDescription = data.description;
+  if (rawDescription !== undefined && rawDescription !== null && typeof rawDescription !== 'string') {
+    throw new Error('Invalid DU role policy');
+  }
+  const description = typeof rawDescription === 'string' ? rawDescription.trim() : '';
   const pipelines = data.allowedPipelineIds ?? [];
   const defaults = data.requestDefaults ?? {};
   const lockedFields = strings('lockedFields');
@@ -70,6 +97,7 @@ export function normalizeRolePolicy(value: unknown): DuRolePolicy {
     !tenantId ||
     tenantId === '*' ||
     tenantId.length > 100 ||
+    description.length > 500 ||
     typeof data.enabled !== 'boolean' ||
     !isRecord(defaults) ||
     !Array.isArray(pipelines) ||
@@ -81,6 +109,7 @@ export function normalizeRolePolicy(value: unknown): DuRolePolicy {
   return {
     roleName,
     tenantId,
+    description,
     enabled: data.enabled,
     allowedBusinesses: strings('allowedBusinesses'),
     allowedActions: strings('allowedActions'),
@@ -268,6 +297,174 @@ export class DuAccessService {
       fields: ['id'],
     });
     if (!row) this.fail(404, 'DU resource not found.');
+  }
+
+  async listRoles(): Promise<
+    Array<{ name: string; title: string; hasPolicy: boolean; enabled: boolean; tenantId: string | null }>
+  > {
+    const [roles, policies] = await Promise.all([
+      this.app.db.getRepository('roles').find({ fields: ['name', 'title'] }),
+      this.app.db.getRepository(DU_POLICY_COLLECTION).find({ fields: ['roleName', 'enabled', 'tenantId'] }),
+    ]);
+    const policyByRole = new Map<string, { enabled: boolean; tenantId: string | null }>();
+    for (const row of policies) {
+      const rName = String(row.get('roleName') || '');
+      if (rName) {
+        policyByRole.set(rName, {
+          enabled: row.get('enabled') === true,
+          tenantId: row.get('tenantId') ? String(row.get('tenantId')) : null,
+        });
+      }
+    }
+    return roles
+      .map((role) => {
+        const name = String(role.get('name') || '');
+        const title = String(role.get('title') || name);
+        const policy = policyByRole.get(name);
+        return {
+          name,
+          title,
+          hasPolicy: Boolean(policy),
+          enabled: policy?.enabled === true,
+          tenantId: policy?.tenantId ?? null,
+        };
+      })
+      .filter((item) => Boolean(item.name))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async listMappedPolicies(): Promise<DuMappedRolePolicySummary[]> {
+    const policies = await this.app.db.getRepository(DU_POLICY_COLLECTION).find();
+    if (policies.length === 0) return [];
+
+    const roleNames = [...new Set(policies.map((row) => String(row.get('roleName') || '')).filter(Boolean))];
+    const [roles, pipelines] = await Promise.all([
+      this.app.db.getRepository('roles').find({ filter: { name: { $in: roleNames } }, fields: ['name', 'title'] }),
+      this.app.db.getCollection('doc_understanding_pipelines')
+        ? this.app.db.getRepository('doc_understanding_pipelines').find({ fields: ['id', 'name'] })
+        : Promise.resolve([]),
+    ]);
+
+    const roleTitleByName = new Map<string, string>();
+    for (const role of roles) {
+      const name = String(role.get('name') || '');
+      if (name) roleTitleByName.set(name, String(role.get('title') || name));
+    }
+
+    const pipelineNameById = new Map<number, string>();
+    for (const pipe of pipelines) {
+      const id = Number(pipe.get('id'));
+      if (Number.isSafeInteger(id) && id > 0) {
+        pipelineNameById.set(id, String(pipe.get('name') || `#${id}`));
+      }
+    }
+
+    const countByRole = async (collectionName: string): Promise<Map<string, number>> => {
+      const counts = new Map<string, number>();
+      if (!this.app.db.getCollection(collectionName)) return counts;
+      try {
+        const rows = await this.app.db
+          .getRepository(collectionName)
+          .find({ filter: { roleName: { $in: roleNames } }, fields: ['roleName'] });
+        for (const row of rows) {
+          const rName = String(row.get('roleName') || '');
+          if (rName) counts.set(rName, (counts.get(rName) || 0) + 1);
+        }
+      } catch {
+        // Ignore optional association collections if unavailable in minimal setups.
+      }
+      return counts;
+    };
+
+    const [userCounts, apiKeyCounts] = await Promise.all([countByRole('rolesUsers'), countByRole('apiKeys')]);
+
+    return policies
+      .map((row) => {
+        const data = plain(row);
+        const roleName = String(data.roleName || '');
+        const roleExists = roleTitleByName.has(roleName);
+        const allowedPipelineIds = Array.isArray(data.allowedPipelineIds)
+          ? data.allowedPipelineIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)
+          : [];
+        const requestDefaults = isRecord(data.requestDefaults) ? data.requestDefaults : {};
+        const runtimeActions = DU_RUNTIME_ACTIONS.filter((action) =>
+          Boolean(
+            this.app.acl.can({
+              role: roleName,
+              resource: 'docUnderstandingRuntime',
+              action,
+            }),
+          ),
+        );
+        return {
+          id: Number(data.id || 0),
+          roleName,
+          roleTitle: roleTitleByName.get(roleName) || roleName,
+          roleExists,
+          enabled: data.enabled === true,
+          tenantId: String(data.tenantId || ''),
+          description: typeof data.description === 'string' ? data.description : '',
+          runtimeActions,
+          allowedBusinesses: Array.isArray(data.allowedBusinesses) ? data.allowedBusinesses.map(String) : [],
+          allowedActions: Array.isArray(data.allowedActions) ? data.allowedActions.map(String) : [],
+          allowedPipelineIds,
+          allowedPipelines: allowedPipelineIds.map((id) => ({
+            id,
+            name: pipelineNameById.get(id) || `#${id}`,
+          })),
+          lockedFields: Array.isArray(data.lockedFields) ? data.lockedFields.map(String) : [],
+          requestDefaultsCount: Object.keys(requestDefaults).length,
+          userCount: userCounts.get(roleName) || 0,
+          apiKeyCount: apiKeyCounts.get(roleName) || 0,
+          updatedAt: data.updatedAt ? String(data.updatedAt) : null,
+          createdAt: data.createdAt ? String(data.createdAt) : null,
+        };
+      })
+      .sort((a, b) => {
+        if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+        return a.roleName.localeCompare(b.roleName);
+      });
+  }
+
+  async togglePolicy(roleName: string, enabled: boolean): Promise<{ roleName: string; enabled: boolean }> {
+    const cleanName = String(roleName || '').trim();
+    if (!cleanName || typeof enabled !== 'boolean') {
+      this.fail(403, 'Invalid DU role policy.');
+    }
+    const repo = this.app.db.getRepository(DU_POLICY_COLLECTION);
+    const existing = await repo.findOne({ filter: { roleName: cleanName } });
+    if (!existing) {
+      this.fail(404, 'DU resource not found.');
+    }
+    if (enabled && !(await this.app.db.getRepository('roles').findOne({ filter: { name: cleanName } }))) {
+      this.fail(404, 'The DU role does not exist.');
+    }
+    await repo.update({ filterByTk: existing.get('id'), values: { enabled } });
+    return { roleName: cleanName, enabled };
+  }
+
+  async deletePolicy(roleName: string): Promise<{ roleName: string; deleted: boolean }> {
+    const cleanName = String(roleName || '').trim();
+    if (!cleanName) {
+      this.fail(403, 'Invalid DU role policy.');
+    }
+    const repo = this.app.db.getRepository(DU_POLICY_COLLECTION);
+    const existing = await repo.findOne({ filter: { roleName: cleanName } });
+    if (!existing) {
+      this.fail(404, 'DU resource not found.');
+    }
+    await repo.destroy({ filterByTk: existing.get('id') });
+    const role = await this.app.db.getRepository('roles').findOne({ filterByTk: cleanName });
+    if (role) {
+      const snippets = ((role.get('snippets') as string[]) || []).filter(
+        (name) => !name.startsWith('pm.document-understanding.runtime.') && !name.startsWith(DU_RUNTIME_SNIPPET_PREFIX),
+      );
+      await this.app.db.getRepository('roles').update({
+        filterByTk: cleanName,
+        values: { snippets },
+      });
+    }
+    return { roleName: cleanName, deleted: true };
   }
 
   async getPolicy(roleName: string): Promise<Record<string, unknown> | null> {

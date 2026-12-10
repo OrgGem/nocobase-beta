@@ -16,6 +16,7 @@ export interface DuPolicyApi {
 interface PolicyForm {
   enabled: boolean;
   tenantId: string;
+  description: string;
   runtimeActions: string[];
   allowedBusinesses: string[];
   allowedActions: string[];
@@ -25,7 +26,15 @@ interface PolicyForm {
 }
 const runtimeActions = ['upload', 'submit', 'read', 'download', 'cancel', 'resume', 'usage', 'executePipeline'];
 
-export function RolePolicyEditor({ roleName, api }: { roleName?: string; api: DuPolicyApi }) {
+export function RolePolicyEditor({
+  roleName,
+  api,
+  onSaved,
+}: {
+  roleName?: string;
+  api: DuPolicyApi;
+  onSaved?: () => void;
+}) {
   const t = useT();
   const [form] = Form.useForm<PolicyForm>();
   const [loading, setLoading] = useState(false);
@@ -56,6 +65,7 @@ export function RolePolicyEditor({ roleName, api }: { roleName?: string; api: Du
         form.setFieldsValue({
           enabled: policy?.enabled === true,
           tenantId: String(policy?.tenantId || ''),
+          description: String(policy?.description || ''),
           runtimeActions: (policy?.runtimeActions as string[]) || [],
           allowedBusinesses: (policy?.allowedBusinesses as string[]) || [],
           allowedActions: (policy?.allowedActions as string[]) || [],
@@ -91,6 +101,7 @@ export function RolePolicyEditor({ roleName, api }: { roleName?: string; api: Du
         },
       });
       message.success(t('Configuration saved successfully'));
+      onSaved?.();
     } catch (error) {
       message.error(errorMessage(error));
     } finally {
@@ -108,6 +119,9 @@ export function RolePolicyEditor({ roleName, api }: { roleName?: string; api: Du
         </Form.Item>
         <Form.Item name="tenantId" label={t('Tenant ID')} rules={[{ required: true }]}>
           <Input maxLength={100} />
+        </Form.Item>
+        <Form.Item name="description" label={t('Role description / purpose')}>
+          <Input maxLength={500} placeholder={t('Optional note explaining what this role is used for in DU')} />
         </Form.Item>
         <Form.Item name="runtimeActions" label={t('DU runtime permissions')}>
           <Checkbox.Group options={runtimeActions.map((value) => ({ value, label: t(`DU permission ${value}`) }))} />
