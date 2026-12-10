@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { useApp, getRouteRuntimeVersion, getV2EffectiveBasePath, stripModernClientPrefix } from '@nocobase/client-v2';
-import { getWorkflowCanvasPath } from '@nocobase/plugin-workflow/client-v2';
+import { useApp } from '@nocobase/client-v2';
 import { BranchesOutlined, LinkOutlined, ReloadOutlined, SyncOutlined } from '@ant-design/icons';
 import {
   Alert,
@@ -22,6 +21,7 @@ import {
   message,
 } from 'antd';
 import { useT } from './locale';
+import { resolveWorkflowHref } from './workflowRoutes';
 
 type ID = string | number;
 type TriggerMode = 'manual' | 'onMergeRequestCreated' | 'both';
@@ -143,17 +143,7 @@ function FlowCard({ flow, refresh }: { flow: FlowStatus; refresh: () => Promise<
     }
   };
 
-  const workflowPath = (id?: ID | null) =>
-    id == null
-      ? null
-      : getRouteRuntimeVersion() === 'modern'
-        ? getWorkflowCanvasPath(id)
-        : `/admin/settings/workflow/workflows/${id}`;
-  const base = (
-    getRouteRuntimeVersion() === 'modern'
-      ? getV2EffectiveBasePath(app)
-      : stripModernClientPrefix(window.__nocobase_public_path__ || app.getPublicPath())
-  ).replace(/\/+$/, '');
+  const workflowHref = (id?: ID | null) => (id == null ? undefined : resolveWorkflowHref('workflow', id, app));
 
   const flowTitle = flow.name || String(flow.flowId);
   const headingId = `flow-heading-${flow.flowId}`;
@@ -327,7 +317,9 @@ function FlowCard({ flow, refresh }: { flow: FlowStatus; refresh: () => Promise<
                 {flow.workflowId != null && (
                   <Button
                     icon={<LinkOutlined />}
-                    href={base + workflowPath(flow.workflowId)}
+                    href={workflowHref(flow.workflowId)}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     aria-label={`${t('Open workflow')} ${flowTitle}`}
                   >
                     {t('Open workflow')}
@@ -336,7 +328,9 @@ function FlowCard({ flow, refresh }: { flow: FlowStatus; refresh: () => Promise<
                 {flow.draftWorkflowId != null && (
                   <Button
                     icon={<LinkOutlined />}
-                    href={base + workflowPath(flow.draftWorkflowId)}
+                    href={workflowHref(flow.draftWorkflowId)}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     aria-label={`${t('Open draft revision')} ${flowTitle}`}
                   >
                     {t('Open draft revision')}
@@ -634,21 +628,36 @@ export default function Settings() {
                 dataSource={[
                   ...(cutover.quarantined ?? []).map((item) => ({
                     key: `request-${item.requestId}`,
-                    label: `${t('Review')} ${item.reviewId}${
-                      item.executionId == null ? '' : ` / ${t('Execution')} ${item.executionId}`
-                    } — ${t(item.reason)}`,
+                    content: (
+                      <Space size={6} wrap>
+                        <span>
+                          {`${t('Review')} ${item.reviewId}`}
+                          {item.executionId == null ? '' : ' / '}
+                        </span>
+                        {item.executionId != null && (
+                          <Typography.Link
+                            href={resolveWorkflowHref('execution', item.executionId, app)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {`${t('Execution')} ${item.executionId}`}
+                          </Typography.Link>
+                        )}
+                        <span>{`— ${t(item.reason)}`}</span>
+                      </Space>
+                    ),
                     target: { requestId: item.requestId, executionId: item.executionId },
                     canWrite: item.canWrite,
                   })),
                   ...(cutover.legacyRunningReviews ?? []).map((item) => ({
                     key: `legacy-${item.legacyReviewId}`,
-                    label: `${t('Legacy review')} ${item.legacyReviewId}`,
+                    content: `${t('Legacy review')} ${item.legacyReviewId}`,
                     target: { legacyReviewId: item.legacyReviewId },
                     canWrite: item.canWrite,
                   })),
                   ...(cutover.orphaned ?? []).map((item) => ({
                     key: `orphaned-${item.inboxId}`,
-                    label: `${t('Review')} ${item.reviewId} / ${t('Queue item')} ${item.inboxId}`,
+                    content: `${t('Review')} ${item.reviewId} / ${t('Queue item')} ${item.inboxId}`,
                     target: { inboxId: item.inboxId },
                     canWrite: item.canWrite,
                   })),
@@ -672,7 +681,7 @@ export default function Settings() {
                           ]
                     }
                   >
-                    {item.label}
+                    {item.content}
                   </List.Item>
                 )}
               />

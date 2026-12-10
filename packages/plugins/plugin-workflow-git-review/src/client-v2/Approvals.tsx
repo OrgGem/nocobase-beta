@@ -11,6 +11,7 @@ import {
 } from '@nocobase/plugin-workflow/client-v2';
 import { Alert, Button, Card, Modal, Popconfirm, Space, Spin, Tag, Typography, message, theme } from 'antd';
 import { tExpr, useT } from './locale';
+import { resolveWorkflowHref } from './workflowRoutes';
 
 type ApprovalDecision = 'approve' | 'reject' | null;
 
@@ -19,6 +20,7 @@ type ApprovalDetail = {
   pending?: boolean;
   decision?: ApprovalDecision;
   status?: number;
+  executionId?: string | number | null;
   markdown: string;
   fingerprint: string;
 };
@@ -179,10 +181,22 @@ function ApprovalDetailView() {
     );
 
   const isPending = detail.pending !== false;
+  const executionId =
+    detail.executionId ??
+    (typeof record.executionId === 'string' || typeof record.executionId === 'number' ? record.executionId : null);
   return (
     <Space direction="vertical" style={{ width: '100%' }}>
       <Space wrap>
         {renderStatusTag(detail, t)}
+        {executionId != null && (
+          <Typography.Link
+            href={resolveWorkflowHref('execution', executionId, app)}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <Tag color="purple">{`${t('Execution')} #${executionId}`}</Tag>
+          </Typography.Link>
+        )}
         <Typography.Text>
           {t('Review fingerprint')}: <Typography.Text code>{detail.fingerprint}</Typography.Text>
         </Typography.Text>
