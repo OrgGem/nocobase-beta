@@ -1,28 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React, { useState } from 'react';
-import { Table, Button, Modal, Form, Input, Select, Switch, Space, message, Popconfirm } from 'antd';
-import { PlusOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
+import { Table, Button, Modal, Form, Input, Select, Switch, Space, message, Popconfirm, Tag, Tooltip } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import { PlusOutlined, EditOutlined, DeleteOutlined, ApiOutlined } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
 import { useRequest } from 'ahooks';
+import { useCurrentInstance, type N8nInstanceItem } from '../context/InstanceContext';
 import { useT } from '../locale';
+import { ConnectionDiagnosticView, type ConnectionDiagnosticResult } from './InstanceStatusBar';
+import { formatVersionLabel, getApiErrorMessage, unwrapListPayload } from './utils';
+
+interface InstanceFormValues extends Partial<N8nInstanceItem> {
+  apiKey?: string;
+}
 
 export const InstanceManager: React.FC = () => {
   const t = useT();
   const api = useApp().apiClient;
+  const { refreshInstances, refreshOverview } = useCurrentInstance();
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
-  const [form] = Form.useForm();
+  const [testingModal, setTestingModal] = useState(false);
+  const [modalDiag, setModalDiag] = useState<ConnectionDiagnosticResult | null>(null);
+  const [rowTestingId, setRowTestingId] = useState<number | null>(null);
+  const [rowDiagTitle, setRowDiagTitle] = useState('');
+  const [rowDiag, setRowDiag] = useState<ConnectionDiagnosticResult | null>(null);
+  const [form] = Form.useForm<InstanceFormValues>();
 
   const { data, loading, refresh } = useRequest(() => api.resource('n8nInstances').list({ pageSize: 100 }));
-
-  const body = data?.data;
-  const instances = Array.isArray(body) ? body : Array.isArray(body?.data) ? body.data : [];
+  const instances = unwrapListPayload<N8nInstanceItem>(data?.data);
 
   const handleSave = async () => {
     try {
-      const values = await form.validateFields();
-      // Don't send empty apiKey on edit (keep existing)
+      const values = { ...(await form.validateFields()) };
       if (editingId && !values.apiKey) {
         delete values.apiKey;
       }
@@ -34,10 +45,56 @@ export const InstanceManager: React.FC = () => {
       message.success(t('Saved'));
       setModalOpen(false);
       setEditingId(null);
+      setModalDiag(null);
       form.resetFields();
       refresh();
-    } catch (err: any) {
-      message.error(err?.response?.data?.errors?.[0]?.message || err.message || t('Failed'));
+      refreshInstances();
+      refreshOverview();
+    } catch (err: unknown) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    }
+  };
+
+  const handleTestDraftConnection = async () => {
+    setTestingModal(true);
+    setModalDiag(null);
+    try {
+      const rawValues = form.getFieldsValue();
+      const res = await api.request({
+        url: 'n8nMonitoring:testConnection',
+        method: 'post',
+        params: editingId ? { instanceId: editingId } : undefined,
+        data: { values: { ...rawValues, id: editingId || undefined } },
+      });
+      const result = (res?.data?.data ?? res?.data) as ConnectionDiagnosticResult;
+      setModalDiag(result);
+      if (result.ok) {
+        message.success(t('Connection test succeeded'));
+      } else {
+        message.warning(t('Connection test reported issues'));
+      }
+    } catch (err: unknown) {
+      message.error(getApiErrorMessage(err, t('Connection test failed')));
+    } finally {
+      setTestingModal(false);
+    }
+  };
+
+  const handleRowTestConnection = async (record: N8nInstanceItem) => {
+    setRowTestingId(record.id);
+    try {
+      const res = await api.request({
+        url: 'n8nMonitoring:testConnection',
+        method: 'post',
+        params: { instanceId: record.id },
+      });
+      const result = (res?.data?.data ?? res?.data) as ConnectionDiagnosticResult;
+      setRowDiagTitle(`${t('Connection Diagnostics')}: ${record.name}`);
+      setRowDiag(result);
+    } catch (err: unknown) {
+      message.error(getApiErrorMessage(err, t('Connection test failed')));
+    } finally {
+      setRowTestingId(null);
     }
   };
 
@@ -46,58 +103,89 @@ export const InstanceManager: React.FC = () => {
       await api.resource('n8nInstances').destroy({ filterByTk: id });
       message.success(t('Deleted'));
       refresh();
-    } catch (err: any) {
-      message.error(err?.response?.data?.errors?.[0]?.message || err.message || t('Failed'));
+      refreshInstances();
+      refreshOverview();
+    } catch (err: unknown) {
+      message.error(getApiErrorMessage(err, t('Failed')));
     }
   };
 
-  const handleEdit = (record: any) => {
+  const handleEdit = (record: N8nInstanceItem) => {
     setEditingId(record.id);
+    setModalDiag(null);
     form.setFieldsValue(record);
     setModalOpen(true);
   };
 
-  const columns = [
-    { title: t('Name'), dataIndex: 'name', key: 'name' },
+  const columns: ColumnsType<N8nInstanceItem> = [
+    {
+      title: t('Name'),
+      dataIndex: 'name',
+      key: 'name',
+      render: (name: string, record: N8nInstanceItem) => (
+        <Space size={6}>
+          <span>{name}</span>
+          {record.n8nVersion ? <Tag color="purple">{formatVersionLabel(record.n8nVersion)}</Tag> : null}
+        </Space>
+      ),
+    },
     { title: t('URL'), dataIndex: 'baseUrl', key: 'baseUrl', ellipsis: true },
+    {
+      title: t('Readonly Embed'),
+      dataIndex: 'previewUrl',
+      key: 'previewUrl',
+      ellipsis: true,
+      render: (v?: string | null) => (v ? <Tag color="geekblue">{v}</Tag> : '-'),
+    },
     {
       title: t('Environment'),
       dataIndex: 'environment',
       key: 'environment',
-      render: (v: string) => <span style={{ textTransform: 'capitalize' }}>{v}</span>,
+      width: 110,
+      render: (v?: string) => <span style={{ textTransform: 'capitalize' }}>{v || ''}</span>,
+    },
+    {
+      title: t('Health'),
+      dataIndex: 'lastHealthStatus',
+      key: 'lastHealthStatus',
+      width: 100,
+      render: (status?: string | null) => (
+        <Tag color={status === 'healthy' ? 'success' : status === 'unhealthy' ? 'error' : 'default'}>
+          {t(status || 'unknown')}
+        </Tag>
+      ),
     },
     {
       title: t('Default'),
       dataIndex: 'isDefault',
       key: 'isDefault',
-      render: (v: boolean) => (v ? '✓' : ''),
-    },
-    {
-      title: t('Metrics'),
-      dataIndex: 'metricsEnabled',
-      key: 'metricsEnabled',
-      render: (v: boolean) => (v ? '✓' : ''),
-    },
-    {
-      title: t('Collector'),
-      dataIndex: 'collectEnabled',
-      key: 'collectEnabled',
-      render: (v: boolean, record: any) => (v ? `✓ (${record.collectIntervalSeconds || 60}s)` : ''),
+      width: 80,
+      render: (v?: boolean) => (v ? '✓' : ''),
     },
     {
       title: t('Enabled'),
       dataIndex: 'enabled',
       key: 'enabled',
-      render: (v: boolean) => (v ? '✓' : ''),
+      width: 80,
+      render: (v?: boolean) => (v ? '✓' : '✗'),
     },
     {
       title: t('Actions'),
       key: 'actions',
-      render: (_: any, record: any) => (
-        <Space>
-          <Button type="link" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
-          <Popconfirm title={t('Delete this instance?')} onConfirm={() => handleDelete(record.id)}>
-            <Button type="link" danger icon={<DeleteOutlined />} />
+      width: 150,
+      render: (_, record) => (
+        <Space size={4}>
+          <Tooltip title={t('Test Connection')}>
+            <Button
+              size="small"
+              icon={<ApiOutlined />}
+              loading={rowTestingId === record.id}
+              onClick={() => handleRowTestConnection(record)}
+            />
+          </Tooltip>
+          <Button size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+          <Popconfirm title={t('Delete instance?')} onConfirm={() => handleDelete(record.id)}>
+            <Button size="small" danger icon={<DeleteOutlined />} />
           </Popconfirm>
         </Space>
       ),
@@ -112,6 +200,7 @@ export const InstanceManager: React.FC = () => {
           icon={<PlusOutlined />}
           onClick={() => {
             setEditingId(null);
+            setModalDiag(null);
             form.resetFields();
             setModalOpen(true);
           }}
@@ -120,6 +209,21 @@ export const InstanceManager: React.FC = () => {
         </Button>
       </div>
       <Table columns={columns} dataSource={instances} rowKey="id" loading={loading} pagination={false} />
+
+      <Modal
+        title={rowDiagTitle}
+        open={!!rowDiag}
+        onCancel={() => setRowDiag(null)}
+        footer={[
+          <Button key="close" type="primary" onClick={() => setRowDiag(null)}>
+            {t('Close')}
+          </Button>,
+        ]}
+        width={620}
+      >
+        {rowDiag ? <ConnectionDiagnosticView result={rowDiag} /> : null}
+      </Modal>
+
       <Modal
         title={editingId ? t('Edit Instance') : t('Add Instance')}
         open={modalOpen}
@@ -127,8 +231,28 @@ export const InstanceManager: React.FC = () => {
         onCancel={() => {
           setModalOpen(false);
           setEditingId(null);
+          setModalDiag(null);
         }}
         destroyOnClose
+        width={640}
+        footer={[
+          <Button key="test" icon={<ApiOutlined />} loading={testingModal} onClick={handleTestDraftConnection}>
+            {t('Test Connection')}
+          </Button>,
+          <Button
+            key="cancel"
+            onClick={() => {
+              setModalOpen(false);
+              setEditingId(null);
+              setModalDiag(null);
+            }}
+          >
+            {t('Cancel')}
+          </Button>,
+          <Button key="save" type="primary" onClick={handleSave}>
+            {t('Save')}
+          </Button>,
+        ]}
       >
         <Form
           form={form}
@@ -145,7 +269,7 @@ export const InstanceManager: React.FC = () => {
             <Input />
           </Form.Item>
           <Form.Item name="baseUrl" label={t('Base URL')} rules={[{ required: true }]}>
-            <Input placeholder="https://n8n.example.com" />
+            <Input placeholder="http://localhost:5678" />
           </Form.Item>
           <Form.Item name="apiKey" label={t('API Key')} rules={editingId ? [] : [{ required: true }]}>
             <Input.Password placeholder={editingId ? t('Leave blank to keep current') : ''} />
@@ -160,7 +284,21 @@ export const InstanceManager: React.FC = () => {
             />
           </Form.Item>
           <Form.Item name="internalUrl" label={t('Internal URL')}>
-            <Input placeholder={t('Optional, for metrics behind firewall')} />
+            <Input placeholder={t('Optional, e.g. http://n8n:5678 for Docker network')} />
+          </Form.Item>
+          <Form.Item
+            name="previewUrl"
+            label={t('Preview Server URL (Readonly Embed)')}
+            extra={t('Optional n8n N8N_PREVIEW_MODE=true URL (e.g. http://localhost:5679) for embedded readonly view')}
+          >
+            <Input placeholder="http://localhost:5679" />
+          </Form.Item>
+          <Form.Item
+            name="previewInternalUrl"
+            label={t('Preview Internal URL')}
+            extra={t('Optional Docker internal URL for Readonly Preview health check (e.g. http://n8n-preview:5678)')}
+          >
+            <Input placeholder="http://n8n-preview:5678" />
           </Form.Item>
           <Form.Item name="isDefault" label={t('Default Instance')} valuePropName="checked">
             <Switch />
@@ -168,6 +306,8 @@ export const InstanceManager: React.FC = () => {
           <Form.Item name="metricsEnabled" label={t('Metrics Enabled')} valuePropName="checked">
             <Switch />
           </Form.Item>
+
+          {modalDiag ? <ConnectionDiagnosticView result={modalDiag} /> : null}
 
           <div style={{ marginTop: 24, marginBottom: 8, fontWeight: 500 }}>{t('Monitoring Collector')}</div>
           <Form.Item name="collectEnabled" label={t('Collector Enabled')} valuePropName="checked">

@@ -8,25 +8,8 @@
  */
 
 import type { PluginN8nServer } from '../plugin';
-import { N8nApiClient } from './N8nApiClient';
+import { N8nApiClient, type N8nMetricsSnapshotData } from './N8nApiClient';
 import { runWithDistributedLock } from './ha-lock';
-
-export interface MetricsSnapshot {
-  timestamp: number;
-  cpu: number;
-  memoryRss: number;
-  heapUsed: number;
-  heapTotal: number;
-  eventLoopLag: number;
-  eventLoopP99: number;
-  activeHandles: number;
-  activeRequests: number;
-  queueWaiting: number;
-  queueActive: number;
-  queueCompleted: number;
-  queueFailed: number;
-  activeWorkflows: number;
-}
 
 interface N8nExecutionItem {
   id: string | number;
@@ -52,6 +35,11 @@ interface NormalizedExecution {
   durationMs: number;
 }
 
+interface PreviewHealthResult {
+  status: 'healthy' | 'unhealthy' | 'unconfigured';
+  latencyMs: number;
+}
+
 const SCHEDULER_TICK_MS = 15_000;
 const WORKFLOW_SYNC_EVERY_N_INTERVALS = 5;
 const WORKFLOW_SYNC_MIN_GAP_MS = 5 * 60_000;
@@ -61,7 +49,19 @@ const HOURLY_RETENTION_DAYS = 90;
 const DEFAULT_INTERVAL_SECONDS = 60;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_PENDING_RECONCILE_PER_SYNC = 50;
-const CUMULATIVE_METRICS = new Set(['cpu', 'queueCompleted', 'queueFailed']);
+const CUMULATIVE_METRICS = new Set([
+  'cpu',
+  'queueCompleted',
+  'queueFailed',
+  'workflowExecCount',
+  'workflowExecFailedCount',
+  'workflowExecDurationSum',
+  'httpRequestsTotal',
+  'httpErrorsTotal',
+  'aiToolCallsTotal',
+  'aiTokensTotal',
+  'aiCostUsdTotal',
+]);
 
 function isNotFoundError(error: unknown): boolean {
   return error instanceof Error && error.message.startsWith('n8n API error 404');
@@ -69,7 +69,6 @@ function isNotFoundError(error: unknown): boolean {
 
 function normalizeStatus(status: string): string {
   if (status === 'success' || status === 'running' || status === 'waiting') return status;
-  // error, canceled, crashed, new → grouped as error for monitoring purposes
   return 'error';
 }
 
@@ -82,14 +81,114 @@ function hourBucketOf(date: Date): Date {
 function counterRate(current: number, previous: number | null, dtSec: number): number {
   if (previous == null || dtSec <= 0) return 0;
   const delta = current - previous;
-  // Counter reset on n8n restart → treat as 0 instead of a negative spike
   return delta > 0 ? delta / dtSec : 0;
+}
+
+function evaluateOperator(value: number, operator: string, threshold: number): boolean {
+  switch (operator) {
+    case '>':
+      return value > threshold;
+    case '<':
+      return value < threshold;
+    case '>=':
+      return value >= threshold;
+    case '<=':
+      return value <= threshold;
+    case '==':
+      return value === threshold;
+    default:
+      return false;
+  }
+}
+
+export interface PreviewProbeOptions {
+  previewUrl?: string | null;
+  previewInternalUrl?: string | null;
+  internalUrl?: string | null;
+}
+
+function normalizePreviewBaseUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const clean = raw
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/workflows\/demo(?:\/diff)?$/, '');
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return clean;
+  } catch {
+    return null;
+  }
+}
+
+export function resolvePreviewProbeCandidates(opts: PreviewProbeOptions): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (url: string | null) => {
+    if (url && !candidates.includes(url)) candidates.push(url);
+  };
+
+  const explicitInternal = normalizePreviewBaseUrl(opts.previewInternalUrl);
+  const publicPreview = normalizePreviewBaseUrl(opts.previewUrl);
+  const engineInternal = normalizePreviewBaseUrl(opts.internalUrl);
+
+  pushUnique(explicitInternal);
+  pushUnique(publicPreview);
+
+  if (!explicitInternal && publicPreview && engineInternal) {
+    try {
+      const pub = new URL(publicPreview);
+      const eng = new URL(engineInternal);
+      const pubIsLoopback = pub.hostname === 'localhost' || pub.hostname === '127.0.0.1';
+      const engIsLoopback = eng.hostname === 'localhost' || eng.hostname === '127.0.0.1';
+      if (pubIsLoopback && !engIsLoopback) {
+        pushUnique(`${eng.protocol}//${eng.hostname}-preview${eng.port ? `:${eng.port}` : ''}`);
+      }
+    } catch {
+      // Ignore malformed URL during fallback derivation.
+    }
+  }
+
+  return candidates;
+}
+
+export async function checkPreviewServerHealth(
+  previewUrl: string | null | undefined,
+  opts?: Omit<PreviewProbeOptions, 'previewUrl'>,
+): Promise<PreviewHealthResult> {
+  const candidates = resolvePreviewProbeCandidates({
+    previewUrl,
+    previewInternalUrl: opts?.previewInternalUrl,
+    internalUrl: opts?.internalUrl,
+  });
+  if (candidates.length === 0) {
+    return { status: 'unconfigured', latencyMs: 0 };
+  }
+
+  let lastLatencyMs = 0;
+  for (const candidate of candidates) {
+    const start = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(`${candidate}/healthz`, { signal: controller.signal });
+      lastLatencyMs = Date.now() - start;
+      if (res.ok) {
+        return { status: 'healthy', latencyMs: lastLatencyMs };
+      }
+    } catch {
+      lastLatencyMs = Date.now() - start;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { status: 'unhealthy', latencyMs: lastLatencyMs };
 }
 
 /**
  * Background collector: the only component that talks to the n8n API on a
  * schedule. All monitoring UI reads from the local collections it maintains:
- * n8nMetricsSnapshots, n8nExecutionHistory, n8nExecutionHourly, n8nWorkflowStats.
+ * n8nMetricsSnapshots, n8nExecutionHistory, n8nExecutionHourly, n8nWorkflowStats, n8nAlertEvents.
  */
 export class N8nCollector {
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -131,12 +230,11 @@ export class N8nCollector {
     const id = Number(model.get('id'));
     if (!id) return;
     try {
-      await Promise.all([
-        this.db.getRepository('n8nMetricsSnapshots').destroy({ filter: { instanceId: id } }),
-        this.db.getRepository('n8nExecutionHistory').destroy({ filter: { instanceId: id } }),
-        this.db.getRepository('n8nExecutionHourly').destroy({ filter: { instanceId: id } }),
-        this.db.getRepository('n8nWorkflowStats').destroy({ filter: { instanceId: id } }),
-      ]);
+      await this.db.getRepository('n8nMetricsSnapshots').destroy({ filter: { instanceId: id } });
+      await this.db.getRepository('n8nExecutionHistory').destroy({ filter: { instanceId: id } });
+      await this.db.getRepository('n8nExecutionHourly').destroy({ filter: { instanceId: id } });
+      await this.db.getRepository('n8nWorkflowStats').destroy({ filter: { instanceId: id } });
+      await this.db.getRepository('n8nAlertEvents').destroy({ filter: { instanceId: id } });
     } catch (err) {
       this.logger.warn(`[plugin-n8n] failed to clean up data for deleted instance ${id}: ${err}`);
     }
@@ -187,80 +285,133 @@ export class N8nCollector {
     if (!instance) return;
 
     const baseUrl = (instance.get('internalUrl') || instance.get('baseUrl')) as string;
+    const internalUrl = instance.get('internalUrl') as string | null | undefined;
     const apiKey = instance.get('apiKey') as string;
+    const previewUrl = instance.get('previewUrl') as string | null | undefined;
+    const previewInternalUrl = instance.get('previewInternalUrl') as string | null | undefined;
     if (!baseUrl || !apiKey) return;
 
     const client = new N8nApiClient(baseUrl, apiKey);
     const now = new Date();
 
-    const health = await client.healthCheck();
+    const [health, previewHealth] = await Promise.all([
+      client.healthCheck(),
+      checkPreviewServerHealth(previewUrl, { previewInternalUrl, internalUrl }),
+    ]);
 
     let snapshot: Record<string, unknown> | null = null;
+    let metricsMeta: Pick<N8nMetricsSnapshotData, 'n8nVersion' | 'nodeVersion' | 'instanceRole'> = {
+      n8nVersion: null,
+      nodeVersion: null,
+      instanceRole: null,
+    };
+
     if (instance.get('metricsEnabled')) {
       try {
-        snapshot = await this.collectMetrics(instanceId, client, health);
+        const collected = await this.collectMetrics(instanceId, client, health, previewHealth);
+        snapshot = collected.values;
+        metricsMeta = collected.meta;
       } catch (err) {
         // A missing or broken /metrics endpoint must not stop health, execution and workflow collection.
         this.logger.warn(`[plugin-n8n] metrics collection failed for instance ${instanceId}: ${err}`);
       }
     }
     if (!snapshot) {
-      // Health-only snapshot so uptime history works without Prometheus metrics
-      await this.db.getRepository('n8nMetricsSnapshots').create({
-        values: { instanceId, timestamp: now, healthStatus: health.status, healthLatency: health.latencyMs },
-      });
+      const fallbackValues: Record<string, unknown> = {
+        instanceId,
+        timestamp: now,
+        healthStatus: health.status,
+        healthLatency: health.latencyMs,
+        previewStatus: previewHealth.status,
+        previewLatency: previewHealth.latencyMs,
+      };
+      await this.db.getRepository('n8nMetricsSnapshots').create({ values: fallbackValues });
+      snapshot = fallbackValues;
     }
 
-    await this.syncExecutions(instanceId, client);
-    await this.maybeSyncWorkflows(instanceId, client, instance);
+    if (health.status === 'healthy') {
+      await this.syncExecutions(instanceId, client);
+      await this.maybeSyncWorkflows(instanceId, client, instance);
+    }
     await this.checkWorkers(instanceId, instance);
     await this.prune(instanceId, Number(instance.get('retentionDays')) || 7);
 
+    const instanceUpdate: Record<string, unknown> = {
+      lastCollectedAt: now,
+      lastHealthStatus: health.status,
+      lastHealthLatency: health.latencyMs,
+      lastPreviewStatus: previewHealth.status,
+      lastPreviewLatency: previewHealth.latencyMs,
+    };
+    if (metricsMeta.n8nVersion) instanceUpdate.n8nVersion = metricsMeta.n8nVersion;
+    if (metricsMeta.nodeVersion) instanceUpdate.nodeVersion = metricsMeta.nodeVersion;
+    if (metricsMeta.instanceRole) instanceUpdate.instanceRole = metricsMeta.instanceRole;
+
     await instanceRepo.update({
       filter: { id: instanceId },
-      values: {
-        lastCollectedAt: now,
-        lastHealthStatus: health.status,
-        lastHealthLatency: health.latencyMs,
-      },
+      values: instanceUpdate,
     });
 
-    if (snapshot) {
-      await this.evaluateAlerts(instanceId, snapshot);
-    }
+    await this.evaluateAlerts(instanceId, snapshot);
   }
 
   private async collectMetrics(
     instanceId: number,
     client: N8nApiClient,
     health: { status: string; latencyMs: number },
-  ): Promise<Record<string, unknown>> {
-    const metrics: MetricsSnapshot = await client.getMetricsSnapshot();
+    previewHealth: PreviewHealthResult,
+  ): Promise<{
+    values: Record<string, unknown>;
+    meta: Pick<N8nMetricsSnapshotData, 'n8nVersion' | 'nodeVersion' | 'instanceRole'>;
+  }> {
+    const metrics = await client.getMetricsSnapshot();
     const snapRepo = this.db.getRepository('n8nMetricsSnapshots');
-
     const prev = await snapRepo.findOne({ filter: { instanceId }, sort: ['-timestamp'] });
 
     let cpuRate = 0;
     let queueThroughput = 0;
     let queueFailRate = 0;
+    let workflowExecRate = 0;
+    let workflowFailRate = 0;
+    let httpRequestRate = 0;
+    let httpErrorRate = 0;
+
     if (prev) {
       const dtSec = (metrics.timestamp - new Date(prev.get('timestamp') as Date).getTime()) / 1000;
       cpuRate = counterRate(metrics.cpu, prev.get('cpu') as number | null, dtSec);
       queueThroughput = counterRate(metrics.queueCompleted, prev.get('queueCompleted') as number | null, dtSec);
       queueFailRate = counterRate(metrics.queueFailed, prev.get('queueFailed') as number | null, dtSec);
+      workflowExecRate = counterRate(metrics.workflowExecCount, prev.get('workflowExecCount') as number | null, dtSec);
+      workflowFailRate = counterRate(
+        metrics.workflowExecFailedCount,
+        prev.get('workflowExecFailedCount') as number | null,
+        dtSec,
+      );
+      httpRequestRate = counterRate(metrics.httpRequestsTotal, prev.get('httpRequestsTotal') as number | null, dtSec);
+      httpErrorRate = counterRate(metrics.httpErrorsTotal, prev.get('httpErrorsTotal') as number | null, dtSec);
     }
 
+    const { n8nVersion, nodeVersion, instanceRole, ...numericMetrics } = metrics;
     const values: Record<string, unknown> = {
-      ...metrics,
+      ...numericMetrics,
       instanceId,
       cpuRate,
       queueThroughput,
       queueFailRate,
+      workflowExecRate,
+      workflowFailRate,
+      httpRequestRate,
+      httpErrorRate,
       healthStatus: health.status,
       healthLatency: health.latencyMs,
+      previewStatus: previewHealth.status,
+      previewLatency: previewHealth.latencyMs,
     };
     await snapRepo.create({ values });
-    return values;
+    return {
+      values,
+      meta: { n8nVersion, nodeVersion, instanceRole },
+    };
   }
 
   private normalizeExecution(instanceId: number, e: N8nExecutionItem): NormalizedExecution {
@@ -297,11 +448,6 @@ export class N8nCollector {
     };
   }
 
-  /**
-   * Incrementally sync executions (newest first). Stops paging as soon as an
-   * execution is reached that is already mirrored unchanged — everything older
-   * is already in sync.
-   */
   private async syncExecutions(instanceId: number, client: N8nApiClient) {
     const execRepo = this.db.getRepository('n8nExecutionHistory');
     let cursor: string | undefined;
@@ -309,7 +455,7 @@ export class N8nCollector {
 
     for (let page = 0; page < MAX_EXEC_PAGES_PER_SYNC; page++) {
       const res = await client.listExecutions({ limit: EXEC_PAGE_SIZE, cursor, includeData: false });
-      const items: N8nExecutionItem[] = res?.data || [];
+      const items = (res?.data || []) as unknown as N8nExecutionItem[];
       if (items.length === 0) break;
 
       const ids = items.map((e) => String(e.id));
@@ -360,16 +506,12 @@ export class N8nCollector {
     await this.reconcilePendingExecutions(instanceId, client);
   }
 
-  /**
-   * The newest-first scan above stops at the first unchanged execution, so an older execution that was still
-   * running when mirrored is never revisited by it. Re-read those pending rows one by one until they settle.
-   */
   private async reconcilePendingExecutions(instanceId: number, client: N8nApiClient) {
     const execRepo = this.db.getRepository('n8nExecutionHistory');
     const filter = { instanceId, status: { $in: ['running', 'waiting'] } };
     const pendingCount = await execRepo.count({ filter });
     if (pendingCount === 0) return;
-    // Rotate through the pending rows so long-waiting executions (Wait nodes) cannot starve newer ones.
+
     let offset = this.pendingOffsets.get(instanceId) ?? 0;
     if (offset >= pendingCount) offset = 0;
     this.pendingOffsets.set(instanceId, offset + MAX_PENDING_RECONCILE_PER_SYNC);
@@ -384,10 +526,9 @@ export class N8nCollector {
       const executionId = String(row.get('executionId'));
       let item: N8nExecutionItem;
       try {
-        item = await client.getExecution(executionId);
+        item = (await client.getExecution(executionId, false)) as unknown as N8nExecutionItem;
       } catch (err) {
         if (isNotFoundError(err)) {
-          // Deleted in n8n: drop it from the mirror so it stops counting as running.
           const oldExec = this.rowToExecution(row);
           await this.applyRollupDelta(instanceId, oldExec, -1);
           await this.applyWorkflowStatsDelta(instanceId, oldExec, -1, true);
@@ -483,22 +624,15 @@ export class N8nCollector {
     await repo.update({ filter: { id: row.get('id') }, values });
   }
 
-  private async maybeSyncWorkflows(
-    instanceId: number,
-    client: N8nApiClient,
-    instance: { get: (key: string) => unknown },
-  ) {
-    const intervalSec = Number(instance.get('collectIntervalSeconds')) || DEFAULT_INTERVAL_SECONDS;
-    const gap = Math.max(WORKFLOW_SYNC_MIN_GAP_MS, intervalSec * WORKFLOW_SYNC_EVERY_N_INTERVALS * 1000);
-    const last = instance.get('lastWorkflowSyncAt') as string | Date | null;
-    if (last && Date.now() - new Date(last).getTime() < gap) return;
-
-    const workflows: Array<{ id: string | number; name?: string; active?: boolean }> =
-      (await client.listAllWorkflows()) || [];
+  async syncWorkflowCatalog(instanceId: number, client: N8nApiClient) {
+    const [workflows, edition] = await Promise.all([
+      client.listAllWorkflows() as Promise<Array<{ id: string | number; name?: string; active?: boolean }>>,
+      client.detectEdition(),
+    ]);
     const statsRepo = this.db.getRepository('n8nWorkflowStats');
     let activeCount = 0;
 
-    for (const wf of workflows) {
+    for (const wf of workflows || []) {
       const workflowId = String(wf.id);
       if (wf.active) activeCount++;
       const row = await statsRepo.findOne({ filter: { instanceId, workflowId } });
@@ -514,10 +648,31 @@ export class N8nCollector {
       }
     }
 
+    const updateValues: Record<string, unknown> = {
+      totalWorkflows: (workflows || []).length,
+      activeWorkflows: activeCount,
+      lastWorkflowSyncAt: new Date(),
+    };
+    if (edition !== 'unknown') {
+      updateValues.edition = edition;
+    }
+
     await this.db.getRepository('n8nInstances').update({
       filter: { id: instanceId },
-      values: { totalWorkflows: workflows.length, activeWorkflows: activeCount, lastWorkflowSyncAt: new Date() },
+      values: updateValues,
     });
+  }
+
+  private async maybeSyncWorkflows(
+    instanceId: number,
+    client: N8nApiClient,
+    instance: { get: (key: string) => unknown },
+  ) {
+    const intervalSec = Number(instance.get('collectIntervalSeconds')) || DEFAULT_INTERVAL_SECONDS;
+    const gap = Math.max(WORKFLOW_SYNC_MIN_GAP_MS, intervalSec * WORKFLOW_SYNC_EVERY_N_INTERVALS * 1000);
+    const last = instance.get('lastWorkflowSyncAt') as string | Date | null;
+    if (Boolean(instance.get('edition')) && last && Date.now() - new Date(last).getTime() < gap) return;
+    await this.syncWorkflowCatalog(instanceId, client);
   }
 
   private async checkWorkers(instanceId: number, instance: { get: (key: string) => unknown }) {
@@ -564,69 +719,171 @@ export class N8nCollector {
     await this.db
       .getRepository('n8nExecutionHourly')
       .destroy({ filter: { instanceId, hourBucket: { $lt: hourlyCutoff } } });
+    await this.db
+      .getRepository('n8nAlertEvents')
+      .destroy({ filter: { instanceId, triggeredAt: { $lt: hourlyCutoff } } });
+  }
+
+  private async buildAlertMetricContext(instanceId: number, snapshot: Record<string, unknown>) {
+    const derived: Record<string, number> = {};
+    for (const [key, val] of Object.entries(snapshot)) {
+      if (typeof val === 'number') {
+        derived[key] = val;
+      }
+    }
+
+    derived.healthUnhealthy = snapshot.healthStatus === 'healthy' ? 0 : 1;
+    derived.healthLatency = Number(snapshot.healthLatency || 0);
+    derived.previewUnhealthy =
+      snapshot.previewStatus && snapshot.previewStatus !== 'unconfigured'
+        ? snapshot.previewStatus === 'healthy'
+          ? 0
+          : 1
+        : 0;
+
+    const hourAgo = new Date(Date.now() - 60 * 60_000);
+    const execRepo = this.db.getRepository('n8nExecutionHistory');
+    const [totalRecent, errorRecent] = await Promise.all([
+      execRepo.count({ filter: { instanceId, startedAt: { $gte: hourAgo } } }),
+      execRepo.count({ filter: { instanceId, status: 'error', startedAt: { $gte: hourAgo } } }),
+    ]);
+    derived.errorRatePct = totalRecent > 0 ? Math.round((errorRecent / totalRecent) * 1000) / 10 : 0;
+    derived.recentErrorCount = errorRecent;
+
+    return derived;
   }
 
   private async evaluateAlerts(instanceId: number, snapshot: Record<string, unknown>) {
     const repo = this.db.getRepository('n8nAlertRules');
+    const eventRepo = this.db.getRepository('n8nAlertEvents');
     const rules = await repo.find({ filter: { instanceId, enabled: true } });
+    if (rules.length === 0) return;
+
+    const metrics = await this.buildAlertMetricContext(instanceId, snapshot);
 
     for (const rule of rules) {
-      const metric = rule.get('metric') as string;
-      const operator = rule.get('operator') as string;
-      const threshold = rule.get('threshold') as number;
-      const windowMinutes = rule.get('windowMinutes') as number;
+      const metric = String(rule.get('metric') || '');
+      const operator = String(rule.get('operator') || '>');
+      const threshold = Number(rule.get('threshold') ?? 0);
+      const windowMinutes = Math.max(1, Number(rule.get('windowMinutes') ?? 60));
+      const severity = String(rule.get('severity') || 'warning');
+      const prevStatus = String(rule.get('status') || 'ok');
       const lastTriggered = rule.get('lastTriggeredAt') as Date | null;
-
-      if (lastTriggered) {
-        const elapsed = (Date.now() - new Date(lastTriggered).getTime()) / 60000;
-        if (elapsed < windowMinutes) continue;
-      }
 
       // Cumulative counters only grow, so a threshold on them fires forever; rules must use the *Rate metrics.
       if (CUMULATIVE_METRICS.has(metric)) continue;
-      const value = snapshot[metric];
+
+      let value = metrics[metric];
+      if (metric === 'recentErrorCount' && windowMinutes !== 60) {
+        const since = new Date(Date.now() - windowMinutes * 60_000);
+        value = await this.db
+          .getRepository('n8nExecutionHistory')
+          .count({ filter: { instanceId, status: 'error', startedAt: { $gte: since } } });
+      }
       if (typeof value !== 'number') continue;
 
-      let breached = false;
-      switch (operator) {
-        case '>':
-          breached = value > threshold;
-          break;
-        case '<':
-          breached = value < threshold;
-          break;
-        case '>=':
-          breached = value >= threshold;
-          break;
-        case '<=':
-          breached = value <= threshold;
-          break;
-        case '==':
-          breached = value === threshold;
-          break;
+      const breached = evaluateOperator(value, operator, threshold);
+      const now = new Date();
+
+      if (!breached) {
+        if (prevStatus === 'firing') {
+          const resolvedMsg = `[n8n Alert Resolved] ${String(
+            rule.get('name'),
+          )}: ${metric} = ${value} (threshold ${operator} ${threshold})`;
+          await repo.update({
+            filter: { id: rule.get('id') },
+            values: { status: 'ok', lastResolvedAt: now, lastValue: value },
+          });
+          await eventRepo.create({
+            values: {
+              ruleId: rule.get('id'),
+              instanceId,
+              ruleName: rule.get('name'),
+              severity,
+              eventType: 'resolved',
+              metric,
+              operator,
+              threshold,
+              measuredValue: value,
+              notifyChannel: String(rule.get('notifyChannel') || 'log'),
+              deliveryStatus: 'logged',
+              message: resolvedMsg,
+              triggeredAt: now,
+            },
+          });
+        } else {
+          await repo.update({ filter: { id: rule.get('id') }, values: { lastValue: value } });
+        }
+        continue;
       }
 
-      if (!breached) continue;
+      if (lastTriggered) {
+        const elapsed = (Date.now() - new Date(lastTriggered).getTime()) / 60000;
+        if (elapsed < windowMinutes) {
+          await repo.update({ filter: { id: rule.get('id') }, values: { status: 'firing', lastValue: value } });
+          continue;
+        }
+      }
 
-      const alertMsg = `[n8n Alert] ${rule.get('name')}: ${metric} ${operator} ${threshold} (current: ${value})`;
-      const channel = rule.get('notifyChannel') as string;
+      const alertMsg = `[n8n Alert] ${String(
+        rule.get('name'),
+      )}: ${metric} ${operator} ${threshold} (current: ${value})`;
+      const channel = String(rule.get('notifyChannel') || 'log');
+      let deliveryStatus: 'logged' | 'delivered' | 'failed' = 'logged';
 
       if (channel === 'webhook') {
-        const webhookUrl = rule.get('webhookUrl') as string;
+        const webhookUrl = String(rule.get('webhookUrl') || '').trim();
         if (webhookUrl) {
-          fetch(webhookUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ alert: rule.get('name'), metric, value, threshold, operator, instanceId }),
-          }).catch((err) => {
+          try {
+            const resp = await fetch(webhookUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                event: 'n8n.alert.firing',
+                severity,
+                alert: rule.get('name'),
+                metric,
+                value,
+                threshold,
+                operator,
+                instanceId,
+                timestamp: now.toISOString(),
+              }),
+            });
+            deliveryStatus = resp.ok ? 'delivered' : 'failed';
+          } catch (err) {
+            deliveryStatus = 'failed';
             this.logger.warn(`[plugin-n8n] Alert webhook failed: ${err}`);
-          });
+          }
+        } else {
+          deliveryStatus = 'failed';
         }
       } else {
         this.logger.warn(alertMsg);
       }
 
-      await repo.update({ filter: { id: rule.get('id') }, values: { lastTriggeredAt: new Date() } });
+      await repo.update({
+        filter: { id: rule.get('id') },
+        values: { status: 'firing', lastTriggeredAt: now, lastValue: value },
+      });
+
+      await eventRepo.create({
+        values: {
+          ruleId: rule.get('id'),
+          instanceId,
+          ruleName: rule.get('name'),
+          severity,
+          eventType: 'firing',
+          metric,
+          operator,
+          threshold,
+          measuredValue: value,
+          notifyChannel: channel,
+          deliveryStatus,
+          message: alertMsg,
+          triggeredAt: now,
+        },
+      });
     }
   }
 }

@@ -24,7 +24,7 @@ interface N8nNode {
   type: string;
   typeVersion?: number;
   position: [number, number];
-  parameters?: any;
+  parameters?: Record<string, unknown>;
 }
 
 interface N8nConnection {
@@ -36,6 +36,11 @@ interface N8nConnection {
 interface N8nWorkflowData {
   nodes?: N8nNode[];
   connections?: Record<string, { main?: N8nConnection[][] }>;
+  activeVersion?: {
+    nodes?: N8nNode[];
+    connections?: Record<string, { main?: N8nConnection[][] }>;
+  };
+  data?: N8nWorkflowData;
 }
 
 interface Edge {
@@ -85,7 +90,9 @@ function edgePath(x1: number, y1: number, x2: number, y2: number): string {
 
 // ── Component ────────────────────────────────────────
 
-export const WorkflowCanvas: React.FC<{ workflow: any }> = ({ workflow }) => {
+export const WorkflowCanvas: React.FC<{ workflow: N8nWorkflowData | Record<string, unknown> | null }> = ({
+  workflow,
+}) => {
   const t = useT();
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -98,8 +105,8 @@ export const WorkflowCanvas: React.FC<{ workflow: any }> = ({ workflow }) => {
   // Parse workflow data
   const wfData: N8nWorkflowData = useMemo(() => {
     if (!workflow) return { nodes: [], connections: {} };
-    // Handle nested data structure
-    const d = workflow.data || workflow;
+    const raw = workflow as N8nWorkflowData;
+    const d = raw.data || raw;
     return {
       nodes: d.activeVersion?.nodes || d.nodes || [],
       connections: d.activeVersion?.connections || d.connections || {},

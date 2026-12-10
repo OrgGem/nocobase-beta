@@ -1,76 +1,152 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React from 'react';
-import { Tabs, Select, Space, Typography } from 'antd';
+import { Badge, Space, Tabs } from 'antd';
+import {
+  BellOutlined,
+  ClusterOutlined,
+  CloudServerOutlined,
+  DashboardOutlined,
+  HistoryOutlined,
+  KeyOutlined,
+  LineChartOutlined,
+  PartitionOutlined,
+  SettingOutlined,
+} from '@ant-design/icons';
 import { InstanceProvider, useCurrentInstance } from '../context/InstanceContext';
-import { useT } from '../locale';
-import { InstanceManager } from './InstanceManager';
+import { InstanceStatusBar } from './InstanceStatusBar';
+import { Dashboard } from './Dashboard';
 import { WorkflowList } from './WorkflowList';
 import { ExecutionList } from './ExecutionList';
-import { VariableManager } from './VariableManager';
 import { CredentialManager } from './CredentialManager';
-import { Dashboard } from './Dashboard';
+import { VariableManager } from './VariableManager';
 import { MetricsPanel } from './MetricsPanel';
 import { WorkerStatus } from './WorkerStatus';
 import { AlertManager } from './AlertManager';
+import { InstanceManager } from './InstanceManager';
+import { useT } from '../locale';
 
-const InstanceSelector: React.FC = () => {
-  const { instanceId, setInstanceId, instances, loading } = useCurrentInstance();
+const SettingsContent: React.FC = () => {
   const t = useT();
-
-  if (instances.length <= 1) return null;
-  return (
-    <Space style={{ marginBottom: 16 }}>
-      <Typography.Text strong>{t('Instance')}:</Typography.Text>
-      <Select
-        value={instanceId}
-        onChange={setInstanceId}
-        loading={loading}
-        style={{ minWidth: 200 }}
-        options={instances.map((i: any) => ({
-          label: `${i.name} (${i.environment})`,
-          value: i.id,
-        }))}
-      />
-    </Space>
-  );
-};
-
-const N8nSettingsContent: React.FC = () => {
-  const t = useT();
+  const { activeTab, setActiveTab, overview, currentInstance } = useCurrentInstance();
 
   const items = [
-    { key: 'dashboard', label: t('Dashboard'), children: <Dashboard /> },
-    { key: 'workflows', label: t('Workflows'), children: <WorkflowList /> },
-    { key: 'executions', label: t('Executions'), children: <ExecutionList /> },
-    { key: 'variables', label: t('Variables'), children: <VariableManager /> },
-    { key: 'credentials', label: t('Credentials'), children: <CredentialManager /> },
     {
-      key: 'monitoring',
-      label: t('Metrics & Workers'),
-      children: (
-        <>
-          <MetricsPanel />
-          <WorkerStatus />
-        </>
+      key: 'dashboard',
+      label: (
+        <Space size={6}>
+          <DashboardOutlined />
+          <span>{t('Dashboard')}</span>
+        </Space>
       ),
+      children: <Dashboard />,
     },
-    { key: 'alerts', label: t('Alerts'), children: <AlertManager /> },
-    { key: 'instances', label: t('Instances'), children: <InstanceManager /> },
+    {
+      key: 'workflows',
+      label: (
+        <Space size={6}>
+          <PartitionOutlined />
+          <span>{t('Workflows')}</span>
+          {currentInstance?.totalWorkflows ? (
+            <Badge
+              count={currentInstance.totalWorkflows}
+              size="small"
+              overflowCount={999}
+              style={{ backgroundColor: '#1677ff' }}
+            />
+          ) : null}
+        </Space>
+      ),
+      children: <WorkflowList />,
+    },
+    {
+      key: 'executions',
+      label: (
+        <Space size={6}>
+          <HistoryOutlined />
+          <span>{t('Executions')}</span>
+          {overview?.recentErrors24h ? (
+            <Badge count={overview.recentErrors24h} size="small" overflowCount={99} />
+          ) : null}
+        </Space>
+      ),
+      children: <ExecutionList />,
+    },
+    {
+      key: 'metrics',
+      label: (
+        <Space size={6}>
+          <LineChartOutlined />
+          <span>{t('System Metrics')}</span>
+        </Space>
+      ),
+      children: <MetricsPanel />,
+    },
+    {
+      key: 'workers',
+      label: (
+        <Space size={6}>
+          <ClusterOutlined />
+          <span>{t('Workers')}</span>
+        </Space>
+      ),
+      children: <WorkerStatus />,
+    },
+    {
+      key: 'credentials',
+      label: (
+        <Space size={6}>
+          <KeyOutlined />
+          <span>{t('Credentials')}</span>
+        </Space>
+      ),
+      children: <CredentialManager />,
+    },
+    {
+      key: 'variables',
+      label: (
+        <Space size={6}>
+          <SettingOutlined />
+          <span>{t('Variables')}</span>
+        </Space>
+      ),
+      children: <VariableManager />,
+    },
+    {
+      key: 'alerts',
+      label: (
+        <Space size={6}>
+          <BellOutlined />
+          <span>{t('Alerts')}</span>
+          {overview?.firingAlertsCount ? (
+            <Badge count={overview.firingAlertsCount} size="small" overflowCount={99} />
+          ) : null}
+        </Space>
+      ),
+      children: <AlertManager />,
+    },
+    {
+      key: 'instances',
+      label: (
+        <Space size={6}>
+          <CloudServerOutlined />
+          <span>{t('Instances')}</span>
+        </Space>
+      ),
+      children: <InstanceManager />,
+    },
   ];
 
   return (
     <div>
-      <InstanceSelector />
-      <Tabs items={items} />
+      <InstanceStatusBar />
+      <Tabs activeKey={activeTab} onChange={setActiveTab} items={items} destroyInactiveTabPane={false} />
     </div>
   );
 };
 
-export const N8nSettingsPage: React.FC = () => {
-  return (
-    <InstanceProvider>
-      <N8nSettingsContent />
-    </InstanceProvider>
-  );
-};
+export const N8nSettingsPage: React.FC = () => (
+  <InstanceProvider>
+    <SettingsContent />
+  </InstanceProvider>
+);

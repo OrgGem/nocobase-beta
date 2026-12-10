@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { CollectionOptions } from '@nocobase/database';
 
 export default {
@@ -15,7 +24,11 @@ export default {
     { name: 'enabled', type: 'boolean', defaultValue: true },
     { name: 'notifyChannel', type: 'string', length: 20, defaultValue: 'log' },
     { name: 'webhookUrl', type: 'string', length: 500 },
+    { name: 'severity', type: 'string', length: 20, defaultValue: 'warning' },
+    { name: 'status', type: 'string', length: 20, defaultValue: 'ok' },
+    { name: 'lastValue', type: 'float' },
     { name: 'lastTriggeredAt', type: 'date' },
+    { name: 'lastResolvedAt', type: 'date' },
     { name: 'createdAt', type: 'date' },
     { name: 'updatedAt', type: 'date' },
   ],

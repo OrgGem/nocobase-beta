@@ -1,5 +1,16 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Context, Next } from '@nocobase/actions';
 import type { PluginN8nServer } from '../plugin';
+import { N8nApiClient } from '../services/N8nApiClient';
+import { resolvePreviewProbeCandidates } from '../services/N8nCollector';
 
 function handleError(ctx: Context, error: unknown) {
   const message = error instanceof Error ? error.message : 'Unknown error';
@@ -37,6 +48,47 @@ function dayBucketOf(date: Date): Date {
   return d;
 }
 
+function assertHttpUrl(raw: string, fieldName: string): string {
+  const clean = raw.trim().replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw new Error(`Invalid ${fieldName} URL: "${raw}"`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${fieldName} must use http or https protocol.`);
+  }
+  return clean;
+}
+
+function serializeInstanceMeta(instance: { get: (k: string) => unknown }) {
+  return {
+    id: Number(instance.get('id')),
+    name: String(instance.get('name') || ''),
+    baseUrl: String(instance.get('baseUrl') || ''),
+    internalUrl: (instance.get('internalUrl') as string | null) || null,
+    previewUrl: (instance.get('previewUrl') as string | null) || null,
+    previewInternalUrl: (instance.get('previewInternalUrl') as string | null) || null,
+    environment: String(instance.get('environment') || 'production'),
+    isDefault: Boolean(instance.get('isDefault')),
+    metricsEnabled: Boolean(instance.get('metricsEnabled')),
+    collectEnabled: Boolean(instance.get('collectEnabled')),
+    collectIntervalSeconds: Number(instance.get('collectIntervalSeconds') || 60),
+    n8nVersion: (instance.get('n8nVersion') as string | null) || null,
+    nodeVersion: (instance.get('nodeVersion') as string | null) || null,
+    instanceRole: (instance.get('instanceRole') as string | null) || null,
+    edition: (instance.get('edition') as string | null) || null,
+    lastCollectedAt: instance.get('lastCollectedAt') || null,
+    lastHealthStatus: (instance.get('lastHealthStatus') as string | null) || 'unknown',
+    lastHealthLatency: Number(instance.get('lastHealthLatency') || 0),
+    lastPreviewStatus: (instance.get('lastPreviewStatus') as string | null) || 'unconfigured',
+    lastPreviewLatency: Number(instance.get('lastPreviewLatency') || 0),
+    totalWorkflows: Number(instance.get('totalWorkflows') || 0),
+    activeWorkflows: Number(instance.get('activeWorkflows') || 0),
+  };
+}
+
 export function createMonitoringActions(plugin: PluginN8nServer) {
   const resolveInstanceId = async (instanceId?: number | string): Promise<number | null> => {
     return instanceId ? Number(instanceId) : await plugin.getDefaultInstanceId();
@@ -51,7 +103,286 @@ export function createMonitoringActions(plugin: PluginN8nServer) {
         ctx.body = {
           status: instance?.get('lastHealthStatus') || 'unknown',
           latencyMs: instance?.get('lastHealthLatency') || 0,
+          previewStatus: instance?.get('lastPreviewStatus') || 'unconfigured',
+          previewLatencyMs: instance?.get('lastPreviewLatency') || 0,
           lastCollectedAt: instance?.get('lastCollectedAt') || null,
+        };
+      } catch (error) {
+        handleError(ctx, error);
+      }
+      await next();
+    },
+
+    /** Combined active instance summary for global status bar. */
+    overview: async (ctx: Context, next: Next) => {
+      try {
+        const resolvedId = await resolveInstanceId(ctx.action.params.instanceId);
+        if (!resolvedId) {
+          ctx.body = { instance: null, firingAlertsCount: 0, recentErrors24h: 0, totalExecutions24h: 0 };
+          await next();
+          return;
+        }
+        const instance = await plugin.db.getRepository('n8nInstances').findOne({ filter: { id: resolvedId } });
+        if (!instance) {
+          ctx.body = { instance: null, firingAlertsCount: 0, recentErrors24h: 0, totalExecutions24h: 0 };
+          await next();
+          return;
+        }
+        const since24h = new Date(Date.now() - DAY_MS);
+        const [firingAlertsCount, recentErrors24h, totalExecutions24h] = await Promise.all([
+          plugin.db
+            .getRepository('n8nAlertRules')
+            .count({ filter: { instanceId: resolvedId, enabled: true, status: 'firing' } }),
+          plugin.db
+            .getRepository('n8nExecutionHistory')
+            .count({ filter: { instanceId: resolvedId, status: 'error', startedAt: { $gte: since24h } } }),
+          plugin.db
+            .getRepository('n8nExecutionHistory')
+            .count({ filter: { instanceId: resolvedId, startedAt: { $gte: since24h } } }),
+        ]);
+
+        ctx.body = {
+          instance: serializeInstanceMeta(instance),
+          firingAlertsCount,
+          recentErrors24h,
+          totalExecutions24h,
+        };
+      } catch (error) {
+        handleError(ctx, error);
+      }
+      await next();
+    },
+
+    /** 3-layer connectivity probe (REST API + Prometheus /metrics + Readonly Embed /workflows/demo). */
+    testConnection: async (ctx: Context, next: Next) => {
+      try {
+        const params = ctx.action.params as {
+          instanceId?: number | string;
+          values?: {
+            id?: number | string;
+            baseUrl?: string;
+            internalUrl?: string;
+            previewUrl?: string;
+            previewInternalUrl?: string;
+            apiKey?: string;
+          };
+        };
+        const draft = params.values || {};
+        const targetId = draft.id || params.instanceId;
+        const stored = targetId
+          ? await plugin.db.getRepository('n8nInstances').findOne({ filter: { id: Number(targetId) } })
+          : null;
+
+        const baseUrl = String(draft.baseUrl || stored?.get('baseUrl') || '').trim();
+        const internalUrl = String(draft.internalUrl || stored?.get('internalUrl') || '').trim();
+        const previewUrl = String(draft.previewUrl ?? stored?.get('previewUrl') ?? '').trim();
+        const previewInternalUrl = String(draft.previewInternalUrl ?? stored?.get('previewInternalUrl') ?? '').trim();
+        const apiKey = String(draft.apiKey || stored?.get('apiKey') || '').trim();
+
+        const effectiveUrl = assertHttpUrl(internalUrl || baseUrl, 'Base/Internal URL');
+        if (!apiKey) {
+          throw new Error('API Key is required to test n8n connection.');
+        }
+
+        const client = new N8nApiClient(effectiveUrl, apiKey);
+
+        // 1. REST API & Auth probe
+        const apiStart = Date.now();
+        let apiResult: {
+          ok: boolean;
+          latencyMs: number;
+          workflowCount?: number;
+          edition?: 'enterprise' | 'community' | 'unknown';
+          error?: string;
+        };
+        try {
+          const [health, wfRes, edition] = await Promise.all([
+            client.healthCheck(),
+            client.listWorkflows(undefined, 5),
+            client.detectEdition(),
+          ]);
+          apiResult = {
+            ok: health.status === 'healthy',
+            latencyMs: Date.now() - apiStart,
+            workflowCount: Array.isArray(wfRes?.data) ? wfRes.data.length : 0,
+            edition,
+          };
+        } catch (err) {
+          apiResult = {
+            ok: false,
+            latencyMs: Date.now() - apiStart,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+
+        // 2. Prometheus /metrics probe
+        const metricsStart = Date.now();
+        let metricsResult: {
+          ok: boolean;
+          latencyMs: number;
+          n8nVersion?: string | null;
+          nodeVersion?: string | null;
+          instanceRole?: string | null;
+          activeWorkflows?: number;
+          memoryMb?: number;
+          error?: string;
+        };
+        try {
+          const snap = await client.getMetricsSnapshot();
+          metricsResult = {
+            ok: true,
+            latencyMs: Date.now() - metricsStart,
+            n8nVersion: snap.n8nVersion,
+            nodeVersion: snap.nodeVersion,
+            instanceRole: snap.instanceRole,
+            activeWorkflows: snap.activeWorkflows,
+            memoryMb: snap.memoryRss > 0 ? Math.round(snap.memoryRss / 1024 / 1024) : 0,
+          };
+        } catch (err) {
+          metricsResult = {
+            ok: false,
+            latencyMs: Date.now() - metricsStart,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+
+        // 3. Embedded Readonly Preview Server probe (/workflows/demo)
+        let previewResult: {
+          configured: boolean;
+          ok: boolean;
+          latencyMs: number;
+          resolvedUrl?: string;
+          xFrameOptions?: string | null;
+          error?: string;
+        } = {
+          configured: false,
+          ok: false,
+          latencyMs: 0,
+        };
+        if (previewUrl || previewInternalUrl) {
+          if (previewUrl) assertHttpUrl(previewUrl, 'Preview Server URL');
+          if (previewInternalUrl) assertHttpUrl(previewInternalUrl, 'Preview Internal URL');
+          const candidates = resolvePreviewProbeCandidates({ previewUrl, previewInternalUrl, internalUrl });
+          for (const candidate of candidates) {
+            const prevStart = Date.now();
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 5000);
+            try {
+              const resp = await fetch(`${candidate}/workflows/demo`, { signal: controller.signal });
+              const xFrame = resp.headers.get('x-frame-options');
+              previewResult = {
+                configured: true,
+                ok: resp.ok && !xFrame,
+                latencyMs: Date.now() - prevStart,
+                resolvedUrl: candidate,
+                xFrameOptions: xFrame,
+                ...(resp.ok
+                  ? xFrame
+                    ? { error: `Blocked by X-Frame-Options: ${xFrame}` }
+                    : {}
+                  : { error: `HTTP ${resp.status}` }),
+              };
+              break;
+            } catch (err) {
+              previewResult = {
+                configured: true,
+                ok: false,
+                latencyMs: Date.now() - prevStart,
+                resolvedUrl: candidate,
+                error: err instanceof Error ? err.message : String(err),
+              };
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+        }
+
+        ctx.body = {
+          ok: apiResult.ok,
+          api: apiResult,
+          metrics: metricsResult,
+          preview: previewResult,
+        };
+      } catch (error) {
+        handleError(ctx, error);
+      }
+      await next();
+    },
+
+    /** Send a manual test notification for an alert rule and record an incident event. */
+    testAlert: async (ctx: Context, next: Next) => {
+      try {
+        const params = ctx.action.params as { ruleId?: number | string; filterByTk?: number | string };
+        const ruleId = Number(params.ruleId || params.filterByTk);
+        if (!Number.isFinite(ruleId) || ruleId <= 0) {
+          throw new Error('Valid ruleId is required.');
+        }
+        const rule = await plugin.db.getRepository('n8nAlertRules').findOne({ filter: { id: ruleId } });
+        if (!rule) {
+          throw new Error(`Alert rule #${ruleId} not found.`);
+        }
+
+        const now = new Date();
+        const channel = String(rule.get('notifyChannel') || 'log');
+        const metric = String(rule.get('metric') || '');
+        const operator = String(rule.get('operator') || '>');
+        const threshold = Number(rule.get('threshold') ?? 0);
+        const testMsg = `[n8n Alert Test] ${String(
+          rule.get('name'),
+        )}: test notification for ${metric} ${operator} ${threshold}`;
+        let deliveryStatus: 'logged' | 'delivered' | 'failed' = 'logged';
+
+        if (channel === 'webhook') {
+          const webhookUrl = String(rule.get('webhookUrl') || '').trim();
+          if (!webhookUrl) {
+            throw new Error('Webhook URL is missing on this alert rule.');
+          }
+          assertHttpUrl(webhookUrl, 'Webhook URL');
+          try {
+            const resp = await fetch(webhookUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                event: 'n8n.alert.test',
+                severity: rule.get('severity') || 'warning',
+                alert: rule.get('name'),
+                metric,
+                operator,
+                threshold,
+                instanceId: rule.get('instanceId'),
+                timestamp: now.toISOString(),
+              }),
+            });
+            deliveryStatus = resp.ok ? 'delivered' : 'failed';
+          } catch {
+            deliveryStatus = 'failed';
+          }
+        } else {
+          plugin.app.logger.warn(testMsg);
+        }
+
+        const created = await plugin.db.getRepository('n8nAlertEvents').create({
+          values: {
+            ruleId: rule.get('id'),
+            instanceId: rule.get('instanceId'),
+            ruleName: rule.get('name'),
+            severity: String(rule.get('severity') || 'warning'),
+            eventType: 'test',
+            metric,
+            operator,
+            threshold,
+            measuredValue: threshold,
+            notifyChannel: channel,
+            deliveryStatus,
+            message: testMsg,
+            triggeredAt: now,
+          },
+        });
+
+        ctx.body = {
+          success: deliveryStatus !== 'failed',
+          deliveryStatus,
+          event: created.toJSON(),
         };
       } catch (error) {
         handleError(ctx, error);
@@ -150,7 +481,7 @@ export function createMonitoringActions(plugin: PluginN8nServer) {
         const bucketMs = bucket === 'hour' ? HOUR_MS : DAY_MS;
         const firstBucket = bucket === 'hour' ? hourBucketOf(since) : dayBucketOf(since);
 
-        const [hourlyRows, snapshots, recentFailureRows, workflowStatsRows] = await Promise.all([
+        const [hourlyRows, snapshots, recentFailureRows, workflowStatsRows, firingAlertsCount] = await Promise.all([
           plugin.db
             .getRepository('n8nExecutionHourly')
             .find({ filter: { instanceId: resolvedId, hourBucket: { $gte: firstBucket } } }),
@@ -163,9 +494,11 @@ export function createMonitoringActions(plugin: PluginN8nServer) {
             limit: 10,
           }),
           plugin.db.getRepository('n8nWorkflowStats').find({ filter: { instanceId: resolvedId } }),
+          plugin.db
+            .getRepository('n8nAlertRules')
+            .count({ filter: { instanceId: resolvedId, enabled: true, status: 'firing' } }),
         ]);
 
-        // Pre-populate buckets so empty periods render as zeros
         const buckets = new Map<number, { label: string; success: number; error: number; running: number }>();
         for (let t = firstBucket.getTime(); t <= Date.now(); t += bucketMs) {
           const d = new Date(t);
@@ -232,16 +565,20 @@ export function createMonitoringActions(plugin: PluginN8nServer) {
             };
           })
           .sort((a, b) => {
-            const ta = a.lastRunAt ? new Date(a.lastRunAt).getTime() : 0;
-            const tb = b.lastRunAt ? new Date(b.lastRunAt).getTime() : 0;
+            const ta = a.lastRunAt ? new Date(a.lastRunAt as string).getTime() : 0;
+            const tb = b.lastRunAt ? new Date(b.lastRunAt as string).getTime() : 0;
             return tb - ta;
           })
           .slice(0, 200);
 
         ctx.body = {
+          instance: serializeInstanceMeta(instance),
+          firingAlertsCount,
           health: {
             status: instance.get('lastHealthStatus') || 'unknown',
             latencyMs: instance.get('lastHealthLatency') || 0,
+            previewStatus: instance.get('lastPreviewStatus') || 'unconfigured',
+            previewLatencyMs: instance.get('lastPreviewLatency') || 0,
           },
           collector: {
             lastCollectedAt: instance.get('lastCollectedAt'),
@@ -270,6 +607,8 @@ export function createMonitoringActions(plugin: PluginN8nServer) {
                 active: Number(latestSnapshot.get('queueActive')) || 0,
                 throughput: Number(latestSnapshot.get('queueThroughput')) || 0,
                 failRate: Number(latestSnapshot.get('queueFailRate')) || 0,
+                workflowExecRate: Number(latestSnapshot.get('workflowExecRate')) || 0,
+                httpRequestRate: Number(latestSnapshot.get('httpRequestRate')) || 0,
               }
             : null,
           bucket,

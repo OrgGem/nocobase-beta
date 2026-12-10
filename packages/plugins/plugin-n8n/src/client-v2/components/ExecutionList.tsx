@@ -1,39 +1,52 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useState, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Table,
-  Select,
-  Button,
   Badge,
-  Drawer,
-  Space,
-  message,
-  Popconfirm,
+  Button,
   Card,
+  Collapse,
+  Drawer,
+  Empty,
+  Input,
+  Popconfirm,
+  Segmented,
+  Select,
+  Space,
+  Switch,
+  Table,
   Tag,
   Timeline,
-  Collapse,
-  Empty,
+  Typography,
+  message,
 } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import {
-  ReloadOutlined,
-  EyeOutlined,
-  RedoOutlined,
-  StopOutlined,
   CheckCircleOutlined,
-  CloseCircleOutlined,
   ClockCircleOutlined,
-  PlayCircleOutlined,
+  CloseCircleOutlined,
+  CopyOutlined,
+  DeleteOutlined,
+  DesktopOutlined,
+  ExportOutlined,
+  EyeOutlined,
   FileTextOutlined,
   NodeIndexOutlined,
+  PartitionOutlined,
+  PlayCircleOutlined,
+  RedoOutlined,
+  ReloadOutlined,
   SearchOutlined,
+  StopOutlined,
 } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
+import { WorkflowCanvas } from './WorkflowCanvas';
+import { N8nEmbeddedPreview } from './N8nEmbeddedPreview';
+import { buildN8nOpenExecutionPreviewCommand, normalizeN8nPreviewDemoUrl } from '../../shared/embed-preview';
 import { useN8nRequest } from '../hooks/useN8nRequest';
 import { useCurrentInstance } from '../context/InstanceContext';
 import { useT } from '../locale';
-import { Input } from 'antd';
+import { formatDuration, getApiErrorMessage, unwrapListPayload } from './utils';
 
 const statusColors: Record<string, string> = {
   success: 'green',
@@ -50,22 +63,68 @@ const statusIcons: Record<string, React.ReactNode> = {
   waiting: <ClockCircleOutlined style={{ color: '#faad14' }} />,
 };
 
-function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-  return `${(ms / 60000).toFixed(1)}m`;
+interface ExecutionRunNodeEntry {
+  startTime?: number;
+  executionTime?: number;
+  executionStatus?: string;
+  error?: { message?: string; description?: string };
+  data?: {
+    main?: Array<Array<Record<string, unknown>> | null>;
+  };
 }
 
-// Execution Detail component with node timeline
-const ExecutionDetail: React.FC<{ detail: any }> = ({ detail }) => {
-  const t = useT();
-  const [view, setView] = useState<'timeline' | 'json'>('timeline');
+export interface ExecutionDetailRecord {
+  id: string;
+  executionId?: string;
+  workflowId?: string;
+  workflowName?: string;
+  status?: string;
+  mode?: string;
+  startedAt?: string;
+  stoppedAt?: string;
+  durationMs?: number;
+  workflowData?: {
+    id?: string;
+    name?: string;
+    nodes?: Array<Record<string, unknown>>;
+    connections?: Record<string, unknown>;
+  };
+  data?: {
+    resultData?: {
+      runData?: Record<string, ExecutionRunNodeEntry[]>;
+      error?: { message?: string };
+      lastNodeExecuted?: string;
+    };
+    data?: {
+      resultData?: {
+        runData?: Record<string, ExecutionRunNodeEntry[]>;
+        error?: { message?: string };
+      };
+    };
+  };
+}
 
-  const data = detail?.data || detail;
+interface WorkflowOptionItem {
+  id: string | number;
+  name: string;
+}
+
+export const ExecutionDetail: React.FC<{
+  detail: ExecutionDetailRecord | null;
+  previewUrl?: string | null;
+  baseUrl?: string | null;
+  onRetry?: (id: string) => void;
+}> = ({ detail, previewUrl, baseUrl, onRetry }) => {
+  const t = useT();
+  const hasEmbeddedPreview = Boolean(normalizeN8nPreviewDemoUrl(previewUrl));
+  const [view, setView] = useState<'embed' | 'canvas' | 'timeline' | 'json'>(hasEmbeddedPreview ? 'embed' : 'timeline');
+  const [errorsOnly, setErrorsOnly] = useState(false);
+  const [nodeSearch, setNodeSearch] = useState('');
+
+  const data = detail?.data;
   const runData = data?.resultData?.runData || data?.data?.resultData?.runData;
   const globalError = data?.resultData?.error || data?.data?.resultData?.error;
 
-  // Parse node executions from runData
   const nodeExecutions = useMemo(() => {
     if (!runData) return [];
     const nodes: Array<{
@@ -75,13 +134,13 @@ const ExecutionDetail: React.FC<{ detail: any }> = ({ detail }) => {
       executionTime: number;
       error?: string;
       itemCount: number;
-      outputData?: any;
+      outputData?: unknown;
     }> = [];
 
-    for (const [nodeName, runs] of Object.entries(runData as Record<string, any[]>)) {
+    for (const [nodeName, runs] of Object.entries(runData)) {
       if (!Array.isArray(runs)) continue;
       for (const run of runs) {
-        const items = run.data?.main?.flatMap((m: any[]) => m || []) || [];
+        const items = run.data?.main?.flatMap((m) => m || []) || [];
         nodes.push({
           name: nodeName,
           status: run.error ? 'error' : 'success',
@@ -97,82 +156,207 @@ const ExecutionDetail: React.FC<{ detail: any }> = ({ detail }) => {
     return nodes.sort((a, b) => a.startTime - b.startTime);
   }, [runData]);
 
+  const filteredNodeExecutions = useMemo(() => {
+    const q = nodeSearch.trim().toLowerCase();
+    return nodeExecutions.filter((n) => {
+      if (errorsOnly && n.status !== 'error') return false;
+      if (q && !n.name.toLowerCase().includes(q) && !(n.error || '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [nodeExecutions, errorsOnly, nodeSearch]);
+
+  const embedCommand = useMemo(() => (detail ? buildN8nOpenExecutionPreviewCommand(detail) : null), [detail]);
+
+  const externalExecutionUrl = useMemo(() => {
+    if (!baseUrl || !detail?.workflowId || !detail?.id) return null;
+    return `${baseUrl.replace(/\/+$/, '')}/workflow/${encodeURIComponent(
+      String(detail.workflowId),
+    )}/executions/${encodeURIComponent(String(detail.id))}`;
+  }, [baseUrl, detail?.id, detail?.workflowId]);
+
+  const copyJson = async (payload: unknown) => {
+    try {
+      await navigator.clipboard?.writeText(JSON.stringify(payload, null, 2));
+      message.success(t('Copied to clipboard'));
+    } catch {
+      message.warning(t('Copy failed'));
+    }
+  };
+
+  if (!detail) return null;
+
   const executionStatus = detail.status || 'unknown';
   const workflowName = detail.workflowData?.name || detail.workflowName || `#${detail.workflowId || ''}`;
   const startedAt = detail.startedAt ? new Date(detail.startedAt).toLocaleString() : '-';
-  const stoppedAt = detail.stoppedAt ? new Date(detail.stoppedAt).toLocaleString() : '-';
   const duration =
     detail.startedAt && detail.stoppedAt
       ? formatDuration(new Date(detail.stoppedAt).getTime() - new Date(detail.startedAt).getTime())
-      : '-';
+      : detail.durationMs
+        ? formatDuration(detail.durationMs)
+        : '-';
+
+  const effectiveView = view === 'embed' && !hasEmbeddedPreview ? 'timeline' : view;
 
   return (
     <div>
-      {/* Header Info */}
       <Card size="small" style={{ marginBottom: 16 }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 24, alignItems: 'center' }}>
-          <div>
-            {statusIcons[executionStatus] || statusIcons.waiting}
-            <Tag color={statusColors[executionStatus]} style={{ marginLeft: 8, textTransform: 'capitalize' }}>
-              {executionStatus}
-            </Tag>
-          </div>
-          <div>
-            <span style={{ color: '#999', fontSize: 12 }}>{t('Workflow')}</span>
-            <div style={{ fontWeight: 600 }}>{workflowName}</div>
-          </div>
-          <div>
-            <span style={{ color: '#999', fontSize: 12 }}>{t('Started')}</span>
-            <div>{startedAt}</div>
-          </div>
-          <div>
-            <span style={{ color: '#999', fontSize: 12 }}>{t('Duration')}</span>
-            <div style={{ fontWeight: 600 }}>{duration}</div>
-          </div>
-          {detail.mode && (
+        <div
+          style={{ display: 'flex', flexWrap: 'wrap', gap: 20, alignItems: 'center', justifyContent: 'space-between' }}
+        >
+          <Space wrap size={20}>
             <div>
-              <span style={{ color: '#999', fontSize: 12 }}>{t('Mode')}</span>
-              <div>{detail.mode}</div>
+              {statusIcons[executionStatus] || statusIcons.waiting}
+              <Tag color={statusColors[executionStatus]} style={{ marginLeft: 8, textTransform: 'capitalize' }}>
+                {executionStatus}
+              </Tag>
             </div>
-          )}
+            <div>
+              <span style={{ color: '#999', fontSize: 12 }}>{t('Workflow')}</span>
+              <div style={{ fontWeight: 600 }}>{workflowName}</div>
+            </div>
+            <div>
+              <span style={{ color: '#999', fontSize: 12 }}>{t('Started')}</span>
+              <div>{startedAt}</div>
+            </div>
+            <div>
+              <span style={{ color: '#999', fontSize: 12 }}>{t('Duration')}</span>
+              <div style={{ fontWeight: 600 }}>{duration}</div>
+            </div>
+            {detail.mode ? (
+              <div>
+                <span style={{ color: '#999', fontSize: 12 }}>{t('Mode')}</span>
+                <div>{detail.mode}</div>
+              </div>
+            ) : null}
+          </Space>
+          <Space>
+            {executionStatus === 'error' && onRetry ? (
+              <Popconfirm title={t('Retry this execution?')} onConfirm={() => onRetry(detail.id)}>
+                <Button size="small" type="primary" icon={<RedoOutlined />}>
+                  {t('Retry')}
+                </Button>
+              </Popconfirm>
+            ) : null}
+            {externalExecutionUrl ? (
+              <Button
+                size="small"
+                icon={<ExportOutlined />}
+                href={externalExecutionUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {t('Open in n8n')}
+              </Button>
+            ) : null}
+          </Space>
         </div>
       </Card>
 
-      {/* Global Error */}
-      {globalError && (
+      {globalError ? (
         <Card size="small" style={{ marginBottom: 16, borderColor: '#ffccc7', backgroundColor: '#fff2f0' }}>
           <div style={{ color: '#cf1322', fontWeight: 600, marginBottom: 4 }}>
             <CloseCircleOutlined /> {t('Error')}
           </div>
           <div style={{ color: '#cf1322', fontSize: 13 }}>{globalError.message || JSON.stringify(globalError)}</div>
         </Card>
+      ) : null}
+
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 8,
+          marginBottom: 12,
+        }}
+      >
+        <Space wrap>
+          {hasEmbeddedPreview ? (
+            <Button
+              type={effectiveView === 'embed' ? 'primary' : 'default'}
+              size="small"
+              icon={<DesktopOutlined />}
+              onClick={() => setView('embed')}
+            >
+              {t('Embedded Execution (Readonly)')}
+            </Button>
+          ) : null}
+          <Button
+            type={effectiveView === 'timeline' ? 'primary' : 'default'}
+            size="small"
+            icon={<NodeIndexOutlined />}
+            onClick={() => setView('timeline')}
+          >
+            {t('Node Timeline')} ({nodeExecutions.length})
+          </Button>
+          {detail.workflowData ? (
+            <Button
+              type={effectiveView === 'canvas' ? 'primary' : 'default'}
+              size="small"
+              icon={<PartitionOutlined />}
+              onClick={() => setView('canvas')}
+            >
+              {t('Flow')}
+            </Button>
+          ) : null}
+          <Button
+            type={effectiveView === 'json' ? 'primary' : 'default'}
+            size="small"
+            icon={<FileTextOutlined />}
+            onClick={() => setView('json')}
+          >
+            JSON
+          </Button>
+        </Space>
+
+        {effectiveView === 'timeline' ? (
+          <Space wrap>
+            <Input
+              size="small"
+              allowClear
+              prefix={<SearchOutlined />}
+              placeholder={t('Filter nodes...')}
+              value={nodeSearch}
+              onChange={(e) => setNodeSearch(e.target.value)}
+              style={{ width: 170 }}
+            />
+            <Space size={4}>
+              <Switch size="small" checked={errorsOnly} onChange={setErrorsOnly} />
+              <Typography.Text style={{ fontSize: 12 }}>{t('Errors Only')}</Typography.Text>
+            </Space>
+          </Space>
+        ) : null}
+
+        {effectiveView === 'json' ? (
+          <Button size="small" icon={<CopyOutlined />} onClick={() => copyJson(detail)}>
+            {t('Copy JSON')}
+          </Button>
+        ) : null}
+      </div>
+
+      {effectiveView === 'embed' && (
+        <div style={{ border: '1px solid #f0f0f0', borderRadius: 6, overflow: 'hidden', height: 560 }}>
+          <N8nEmbeddedPreview
+            previewUrl={previewUrl}
+            command={embedCommand}
+            externalUrl={externalExecutionUrl}
+            height={515}
+            title={`${t('Execution')} #${detail.id}`}
+          />
+        </div>
       )}
 
-      {/* View Toggle */}
-      <Space style={{ marginBottom: 12 }}>
-        <Button
-          type={view === 'timeline' ? 'primary' : 'default'}
-          size="small"
-          icon={<NodeIndexOutlined />}
-          onClick={() => setView('timeline')}
-        >
-          {t('Node Timeline')}
-        </Button>
-        <Button
-          type={view === 'json' ? 'primary' : 'default'}
-          size="small"
-          icon={<FileTextOutlined />}
-          onClick={() => setView('json')}
-        >
-          JSON
-        </Button>
-      </Space>
+      {effectiveView === 'canvas' && detail.workflowData && (
+        <div style={{ border: '1px solid #f0f0f0', borderRadius: 6, overflow: 'hidden', height: 520 }}>
+          <WorkflowCanvas workflow={detail.workflowData} />
+        </div>
+      )}
 
-      {/* Timeline View */}
-      {view === 'timeline' &&
-        (nodeExecutions.length > 0 ? (
+      {effectiveView === 'timeline' &&
+        (filteredNodeExecutions.length > 0 ? (
           <Timeline
-            items={nodeExecutions.map((node, idx) => ({
+            items={filteredNodeExecutions.map((node) => ({
               color: node.status === 'error' ? 'red' : 'green',
               dot:
                 node.status === 'error' ? (
@@ -184,12 +368,23 @@ const ExecutionDetail: React.FC<{ detail: any }> = ({ detail }) => {
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
                     <span style={{ fontWeight: 600, fontSize: 13 }}>{node.name}</span>
-                    <span style={{ fontSize: 11, color: '#999' }}>
-                      {node.executionTime}ms
-                      {node.itemCount > 0 && ` · ${node.itemCount} items`}
-                    </span>
+                    <Space size={8}>
+                      <span style={{ fontSize: 11, color: '#999' }}>
+                        {node.executionTime}ms
+                        {node.itemCount > 0 ? ` · ${node.itemCount} items` : ''}
+                      </span>
+                      {node.outputData ? (
+                        <Button
+                          type="text"
+                          size="small"
+                          aria-label={t('Copy JSON')}
+                          icon={<CopyOutlined />}
+                          onClick={() => copyJson(node.outputData)}
+                        />
+                      ) : null}
+                    </Space>
                   </div>
-                  {node.error && (
+                  {node.error ? (
                     <div
                       style={{
                         marginTop: 4,
@@ -203,8 +398,8 @@ const ExecutionDetail: React.FC<{ detail: any }> = ({ detail }) => {
                     >
                       {node.error}
                     </div>
-                  )}
-                  {node.outputData && (
+                  ) : null}
+                  {node.outputData ? (
                     <Collapse
                       size="small"
                       ghost
@@ -230,7 +425,7 @@ const ExecutionDetail: React.FC<{ detail: any }> = ({ detail }) => {
                         },
                       ]}
                     />
-                  )}
+                  ) : null}
                 </div>
               ),
             }))}
@@ -239,8 +434,7 @@ const ExecutionDetail: React.FC<{ detail: any }> = ({ detail }) => {
           <Empty description={t('No node execution data available')} />
         ))}
 
-      {/* JSON View */}
-      {view === 'json' && (
+      {effectiveView === 'json' && (
         <pre style={{ fontSize: 12, overflow: 'auto', maxHeight: 'calc(100vh - 300px)', margin: 0 }}>
           {JSON.stringify(detail, null, 2)}
         </pre>
@@ -249,84 +443,249 @@ const ExecutionDetail: React.FC<{ detail: any }> = ({ detail }) => {
   );
 };
 
-export const ExecutionList: React.FC = () => {
+export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaultWorkflowId }) => {
   const t = useT();
   const api = useApp().apiClient;
-  const { instanceId } = useCurrentInstance();
+  const { instanceId, currentInstance, executionWorkflowFilter, setExecutionWorkflowFilter } = useCurrentInstance();
+
+  const [sourceMode, setSourceMode] = useState<'live' | 'history'>('live');
   const [statusFilter, setStatusFilter] = useState<string | undefined>();
-  const [workflowFilter, setWorkflowFilter] = useState<string | undefined>();
+  const [workflowFilter, setWorkflowFilter] = useState<string | undefined>(defaultWorkflowId);
+  const [modeFilter, setModeFilter] = useState<string | undefined>();
+  const [minDurationMs, setMinDurationMs] = useState<number>(0);
   const [searchText, setSearchText] = useState('');
+
+  // Live cursor pagination state
+  const [liveItems, setLiveItems] = useState<ExecutionDetailRecord[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [liveLoading, setLiveLoading] = useState(false);
+
+  // History DB pagination state
+  const [historyItems, setHistoryItems] = useState<ExecutionDetailRecord[]>([]);
+  const [historyTotal, setHistoryTotal] = useState(0);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyLoading, setHistoryLoading] = useState(false);
+
+  const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
-  const [detail, setDetail] = useState<any>(null);
+  const [detail, setDetail] = useState<ExecutionDetailRecord | null>(null);
 
-  const filter: any = {};
-  if (statusFilter) filter.status = statusFilter;
-  if (workflowFilter) filter.workflowId = workflowFilter;
+  useEffect(() => {
+    if (executionWorkflowFilter) {
+      setWorkflowFilter(executionWorkflowFilter);
+      setExecutionWorkflowFilter(undefined);
+    }
+  }, [executionWorkflowFilter, setExecutionWorkflowFilter]);
 
-  const { data, loading, refresh } = useN8nRequest('n8nExecutions', 'list', { filter });
   const { data: workflowsData } = useN8nRequest('n8nWorkflows', 'list');
+  const workflows: WorkflowOptionItem[] = useMemo(
+    () => unwrapListPayload<WorkflowOptionItem>(workflowsData),
+    [workflowsData],
+  );
 
-  const executions = React.useMemo(() => data?.data || data || [], [data]);
-  const workflows = workflowsData?.data || workflowsData || [];
+  const workflowNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    workflows.forEach((w) => map.set(String(w.id), w.name));
+    return map;
+  }, [workflows]);
 
-  const filteredExecutions = React.useMemo(() => {
-    let res = executions;
-    if (searchText) {
-      const q = searchText.toLowerCase();
-      res = res.filter(
-        (e: any) =>
-          String(e.id).includes(q) ||
-          e.workflowData?.name?.toLowerCase().includes(q) ||
-          String(e.workflowId).includes(q),
-      );
+  const fetchLive = useCallback(
+    async (cursor?: string) => {
+      if (!instanceId) return;
+      setLiveLoading(true);
+      try {
+        const filter: Record<string, unknown> = { limit: 25 };
+        if (statusFilter) filter.status = statusFilter;
+        if (workflowFilter) filter.workflowId = workflowFilter;
+        if (cursor) filter.cursor = cursor;
+
+        const res = await api.request({
+          url: 'n8nExecutions:list',
+          params: { instanceId, filter },
+        });
+        const body = (res?.data?.data ?? res?.data) as
+          | { data?: ExecutionDetailRecord[]; nextCursor?: string }
+          | undefined;
+        const rows = Array.isArray(body?.data) ? body.data : unwrapListPayload<ExecutionDetailRecord>(body);
+        setLiveItems((prev) => (cursor ? [...prev, ...rows] : rows));
+        setNextCursor(body?.nextCursor || null);
+      } catch (err) {
+        message.error(getApiErrorMessage(err, t('Failed')));
+      } finally {
+        setLiveLoading(false);
+      }
+    },
+    [api, instanceId, statusFilter, t, workflowFilter],
+  );
+
+  const fetchHistory = useCallback(
+    async (targetPage = historyPage) => {
+      if (!instanceId) return;
+      setHistoryLoading(true);
+      try {
+        const filter: Record<string, unknown> = {};
+        if (statusFilter) filter.status = statusFilter;
+        if (workflowFilter) filter.workflowId = workflowFilter;
+        if (modeFilter) filter.mode = modeFilter;
+        if (minDurationMs > 0) filter.minDurationMs = minDurationMs;
+        if (searchText.trim()) filter.search = searchText.trim();
+
+        const res = await api.request({
+          url: 'n8nExecutions:history',
+          params: { instanceId, page: targetPage, pageSize: 20, filter },
+        });
+        const body = (res?.data?.data ?? res?.data) as {
+          data?: ExecutionDetailRecord[];
+          meta?: { count?: number };
+        };
+        const rows = Array.isArray(body?.data) ? body.data : unwrapListPayload<ExecutionDetailRecord>(body);
+        setHistoryItems(rows);
+        setHistoryTotal(Number(body?.meta?.count ?? rows.length));
+      } catch (err) {
+        message.error(getApiErrorMessage(err, t('Failed')));
+      } finally {
+        setHistoryLoading(false);
+      }
+    },
+    [api, historyPage, instanceId, minDurationMs, modeFilter, searchText, statusFilter, t, workflowFilter],
+  );
+
+  useEffect(() => {
+    setSelectedRowKeys([]);
+    if (sourceMode === 'live') {
+      fetchLive();
+    } else {
+      fetchHistory(historyPage);
+    }
+  }, [fetchHistory, fetchLive, historyPage, sourceMode]);
+
+  const filteredLiveExecutions = useMemo(() => {
+    let res = liveItems;
+    if (modeFilter) {
+      res = res.filter((e) => e.mode === modeFilter);
+    }
+    if (minDurationMs > 0) {
+      res = res.filter((e) => {
+        if (!e.startedAt || !e.stoppedAt) return false;
+        return new Date(e.stoppedAt).getTime() - new Date(e.startedAt).getTime() >= minDurationMs;
+      });
+    }
+    if (searchText.trim()) {
+      const q = searchText.trim().toLowerCase();
+      res = res.filter((e) => {
+        const wfLabel = e.workflowData?.name || workflowNameById.get(String(e.workflowId || '')) || '';
+        return String(e.id).includes(q) || wfLabel.toLowerCase().includes(q) || String(e.workflowId || '').includes(q);
+      });
     }
     return res;
-  }, [executions, searchText]);
+  }, [liveItems, minDurationMs, modeFilter, searchText, workflowNameById]);
+
+  const refreshActiveList = useCallback(() => {
+    if (sourceMode === 'live') {
+      fetchLive();
+    } else {
+      fetchHistory(historyPage);
+    }
+  }, [fetchHistory, fetchLive, historyPage, sourceMode]);
 
   const handleRetry = async (id: string) => {
     try {
-      await api.request({ url: 'n8nExecutions:retry', params: { instanceId, filterByTk: id } });
+      await api.request({ url: 'n8nExecutions:retry', method: 'post', params: { instanceId, filterByTk: id } });
       message.success(t('Retry initiated'));
-      refresh();
-    } catch (err: any) {
-      message.error(err?.response?.data?.errors?.[0]?.message || err.message || t('Failed'));
+      refreshActiveList();
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
     }
   };
 
   const handleStop = async (id: string) => {
     try {
-      await api.request({ url: 'n8nExecutions:stop', params: { instanceId, filterByTk: id } });
+      await api.request({ url: 'n8nExecutions:stop', method: 'post', params: { instanceId, filterByTk: id } });
       message.success(t('Execution stopped'));
-      refresh();
-    } catch (err: any) {
-      message.error(err?.response?.data?.errors?.[0]?.message || err.message || t('Failed'));
+      refreshActiveList();
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    }
+  };
+
+  const handleDestroy = async (id: string) => {
+    try {
+      await api.request({ url: 'n8nExecutions:destroy', method: 'post', params: { instanceId, filterByTk: id } });
+      message.success(t('Deleted'));
+      refreshActiveList();
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    }
+  };
+
+  const handleBulkAction = async (action: 'retry' | 'destroy') => {
+    if (selectedRowKeys.length === 0) return;
+    setBulkBusy(true);
+    try {
+      const res = await api.request({
+        url: 'n8nExecutions:bulkAction',
+        method: 'post',
+        params: { instanceId },
+        data: { action, ids: selectedRowKeys.map(String) },
+      });
+      const out = (res?.data?.data ?? res?.data) as { succeeded?: string[]; failed?: Array<{ id: string }> };
+      message.success(
+        `${t('Completed')}: ${out.succeeded?.length ?? 0}${
+          out.failed?.length ? ` · ${t('Failed')}: ${out.failed.length}` : ''
+        }`,
+      );
+      setSelectedRowKeys([]);
+      refreshActiveList();
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    } finally {
+      setBulkBusy(false);
     }
   };
 
   const handleViewDetail = async (id: string) => {
     try {
       const res = await api.request({ url: 'n8nExecutions:get', params: { instanceId, filterByTk: id } });
-      setDetail(res?.data);
+      const payload = (res?.data?.data ?? res?.data) as ExecutionDetailRecord | null;
+      setDetail(payload);
       setDetailOpen(true);
-    } catch (err: any) {
-      message.error(err?.response?.data?.errors?.[0]?.message || err.message || t('Failed'));
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
     }
   };
 
-  const columns = [
-    { title: 'ID', dataIndex: 'id', key: 'id', width: 100 },
+  const columns: ColumnsType<ExecutionDetailRecord> = [
+    {
+      title: 'ID',
+      dataIndex: 'id',
+      key: 'id',
+      width: 90,
+      render: (id: string) => <Typography.Link onClick={() => handleViewDetail(id)}>#{id}</Typography.Link>,
+    },
     {
       title: t('Workflow'),
       dataIndex: 'workflowId',
       key: 'workflowId',
-      render: (wfId: string, record: any) => record.workflowData?.name || `#${wfId}`,
+      render: (wfId: string | undefined, record: ExecutionDetailRecord) =>
+        record.workflowData?.name ||
+        record.workflowName ||
+        (wfId ? workflowNameById.get(String(wfId)) : null) ||
+        `#${wfId || ''}`,
+    },
+    {
+      title: t('Mode'),
+      dataIndex: 'mode',
+      key: 'mode',
+      width: 100,
+      render: (mode?: string) => (mode ? <Tag>{mode}</Tag> : '-'),
     },
     {
       title: t('Status'),
       dataIndex: 'status',
       key: 'status',
-      width: 100,
-      render: (status: string) => (
+      width: 110,
+      render: (status = 'unknown') => (
         <span>
           {statusIcons[status]} <Badge color={statusColors[status] || 'default'} text={status} />
         </span>
@@ -337,13 +696,16 @@ export const ExecutionList: React.FC = () => {
       dataIndex: 'startedAt',
       key: 'startedAt',
       width: 180,
-      render: (v: string) => (v ? new Date(v).toLocaleString() : ''),
+      render: (v?: string) => (v ? new Date(v).toLocaleString() : ''),
     },
     {
       title: t('Duration'),
       key: 'duration',
       width: 100,
-      render: (_: any, record: any) => {
+      render: (_val: unknown, record: ExecutionDetailRecord) => {
+        if (typeof record.durationMs === 'number' && record.durationMs > 0) {
+          return formatDuration(record.durationMs);
+        }
         if (!record.startedAt || !record.stoppedAt) return '-';
         const ms = new Date(record.stoppedAt).getTime() - new Date(record.startedAt).getTime();
         return formatDuration(ms);
@@ -353,77 +715,194 @@ export const ExecutionList: React.FC = () => {
       title: t('Actions'),
       key: 'actions',
       width: 150,
-      render: (_: any, record: any) => (
-        <Space>
-          <Button type="link" size="small" icon={<EyeOutlined />} onClick={() => handleViewDetail(record.id)} />
-          {record.status === 'error' && (
+      render: (_val: unknown, record: ExecutionDetailRecord) => (
+        <Space size={2}>
+          <Button
+            type="link"
+            size="small"
+            aria-label={t('Execution')}
+            icon={<EyeOutlined />}
+            onClick={() => handleViewDetail(record.id)}
+          />
+          {record.status === 'error' ? (
             <Popconfirm title={t('Retry this execution?')} onConfirm={() => handleRetry(record.id)}>
-              <Button type="link" size="small" icon={<RedoOutlined />} />
+              <Button type="link" size="small" aria-label={t('Retry')} icon={<RedoOutlined />} />
             </Popconfirm>
-          )}
-          {(record.status === 'running' || record.status === 'waiting') && (
+          ) : null}
+          {record.status === 'running' || record.status === 'waiting' ? (
             <Popconfirm title={t('Stop this execution?')} onConfirm={() => handleStop(record.id)}>
-              <Button type="link" size="small" danger icon={<StopOutlined />} />
+              <Button type="link" size="small" danger aria-label={t('Stop')} icon={<StopOutlined />} />
             </Popconfirm>
-          )}
+          ) : null}
+          <Popconfirm title={t('Delete this execution?')} onConfirm={() => handleDestroy(record.id)}>
+            <Button type="link" size="small" danger aria-label={t('Delete')} icon={<DeleteOutlined />} />
+          </Popconfirm>
         </Space>
       ),
     },
   ];
 
+  const dataSource = sourceMode === 'live' ? filteredLiveExecutions : historyItems;
+
   return (
     <div>
-      <Space style={{ marginBottom: 16 }}>
-        <Select
-          placeholder={t('Status')}
-          allowClear
-          onChange={setStatusFilter}
-          style={{ width: 150 }}
-          options={[
-            { label: t('Success'), value: 'success' },
-            { label: t('Error'), value: 'error' },
-            { label: t('Running'), value: 'running' },
-            { label: t('Waiting'), value: 'waiting' },
-          ]}
-        />
-        <Select
-          placeholder={t('Workflow')}
-          allowClear
-          showSearch
-          optionFilterProp="label"
-          onChange={setWorkflowFilter}
-          style={{ width: 250 }}
-          options={workflows.map((w: any) => ({ label: w.name, value: String(w.id) }))}
-        />
-        <Input.Search
-          placeholder={t('Search ID or Workflow...')}
-          allowClear
-          onSearch={setSearchText}
-          onChange={(e) => {
-            if (!e.target.value) setSearchText('');
-          }}
-          style={{ width: 220 }}
-          prefix={<SearchOutlined />}
-        />
-        <Button icon={<ReloadOutlined />} onClick={() => refresh()}>
-          {t('Refresh')}
-        </Button>
-      </Space>
-      <Table
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 10,
+          marginBottom: 14,
+        }}
+      >
+        <Space wrap>
+          <Segmented
+            value={sourceMode}
+            onChange={(val) => setSourceMode(val as 'live' | 'history')}
+            options={[
+              { label: t('Live API'), value: 'live' },
+              { label: t('History Search (DB)'), value: 'history' },
+            ]}
+          />
+          <Select
+            placeholder={t('Status')}
+            allowClear
+            value={statusFilter}
+            onChange={(v) => {
+              setStatusFilter(v);
+              setHistoryPage(1);
+            }}
+            style={{ width: 130 }}
+            options={[
+              { label: t('Success'), value: 'success' },
+              { label: t('Error'), value: 'error' },
+              { label: t('Running'), value: 'running' },
+              { label: t('Waiting'), value: 'waiting' },
+            ]}
+          />
+          <Select
+            placeholder={t('Workflow')}
+            allowClear
+            showSearch
+            optionFilterProp="label"
+            value={workflowFilter}
+            onChange={(v) => {
+              setWorkflowFilter(v);
+              setHistoryPage(1);
+            }}
+            style={{ width: 220 }}
+            options={workflows.map((w) => ({ label: w.name, value: String(w.id) }))}
+          />
+          <Select
+            placeholder={t('Mode')}
+            allowClear
+            value={modeFilter}
+            onChange={(v) => {
+              setModeFilter(v);
+              setHistoryPage(1);
+            }}
+            style={{ width: 120 }}
+            options={[
+              { label: 'webhook', value: 'webhook' },
+              { label: 'trigger', value: 'trigger' },
+              { label: 'manual', value: 'manual' },
+              { label: 'integrated', value: 'integrated' },
+            ]}
+          />
+          <Select
+            value={minDurationMs}
+            onChange={(v) => {
+              setMinDurationMs(v);
+              setHistoryPage(1);
+            }}
+            style={{ width: 140 }}
+            options={[
+              { label: t('Any duration'), value: 0 },
+              { label: `${t('Slow')} >= 500ms`, value: 500 },
+              { label: `${t('Slow')} >= 2s`, value: 2000 },
+              { label: `${t('Slow')} >= 10s`, value: 10000 },
+            ]}
+          />
+          <Input.Search
+            placeholder={t('Search ID or Workflow...')}
+            allowClear
+            value={searchText}
+            onSearch={(v) => {
+              setSearchText(v);
+              setHistoryPage(1);
+            }}
+            onChange={(e) => {
+              setSearchText(e.target.value);
+              if (!e.target.value) setHistoryPage(1);
+            }}
+            style={{ width: 200 }}
+            prefix={<SearchOutlined />}
+          />
+        </Space>
+
+        <Space wrap>
+          {selectedRowKeys.length > 0 ? (
+            <>
+              <Button size="small" icon={<RedoOutlined />} loading={bulkBusy} onClick={() => handleBulkAction('retry')}>
+                {t('Bulk Retry')} ({selectedRowKeys.length})
+              </Button>
+              <Popconfirm title={t('Delete selected executions?')} onConfirm={() => handleBulkAction('destroy')}>
+                <Button size="small" danger icon={<DeleteOutlined />} loading={bulkBusy}>
+                  {t('Bulk Delete')} ({selectedRowKeys.length})
+                </Button>
+              </Popconfirm>
+            </>
+          ) : null}
+          <Button icon={<ReloadOutlined />} onClick={refreshActiveList}>
+            {t('Refresh')}
+          </Button>
+        </Space>
+      </div>
+
+      <Table<ExecutionDetailRecord>
         columns={columns}
-        dataSource={filteredExecutions}
-        rowKey="id"
-        loading={loading}
-        pagination={{ pageSize: 20 }}
+        dataSource={dataSource}
+        rowKey={(r) => String(r.id)}
+        loading={sourceMode === 'live' ? liveLoading : historyLoading}
+        rowSelection={{
+          selectedRowKeys,
+          onChange: setSelectedRowKeys,
+        }}
+        pagination={
+          sourceMode === 'live'
+            ? { pageSize: 25, showSizeChanger: false }
+            : {
+                current: historyPage,
+                pageSize: 20,
+                total: historyTotal,
+                onChange: (p) => setHistoryPage(p),
+                showTotal: (total) => `${total} executions`,
+              }
+        }
         size="small"
       />
+
+      {sourceMode === 'live' && nextCursor ? (
+        <div style={{ marginTop: 12, textAlign: 'center' }}>
+          <Button loading={liveLoading} onClick={() => fetchLive(nextCursor)}>
+            {t('Load More')}
+          </Button>
+        </div>
+      ) : null}
+
       <Drawer
         title={`${t('Execution')} #${detail?.id || ''}`}
         open={detailOpen}
         onClose={() => setDetailOpen(false)}
-        width={720}
+        width="min(1140px, 92vw)"
       >
-        <ExecutionDetail detail={detail} />
+        <ExecutionDetail
+          detail={detail}
+          previewUrl={currentInstance?.previewUrl}
+          baseUrl={currentInstance?.baseUrl}
+          onRetry={handleRetry}
+        />
       </Drawer>
     </div>
   );

@@ -1,179 +1,582 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useState } from 'react';
-import { Table, Button, Modal, Form, Input, Select, InputNumber, Switch, Space, message, Popconfirm } from 'antd';
-import { PlusOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
-import { useApp } from '@nocobase/client-v2';
+import React, { useState, useCallback, useMemo } from 'react';
+import {
+  Table,
+  Tag,
+  Typography,
+  Button,
+  Space,
+  Modal,
+  Form,
+  Input,
+  Select,
+  InputNumber,
+  Switch,
+  Popconfirm,
+  Alert,
+  Badge,
+  Segmented,
+  Tooltip,
+  message,
+} from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import {
+  ReloadOutlined,
+  PlusOutlined,
+  DeleteOutlined,
+  EditOutlined,
+  BellOutlined,
+  SendOutlined,
+  HistoryOutlined,
+} from '@ant-design/icons';
 import { useRequest } from 'ahooks';
+import { useApp } from '@nocobase/client-v2';
 import { useCurrentInstance } from '../context/InstanceContext';
 import { useT } from '../locale';
+import { getApiErrorMessage, unwrapListPayload } from './utils';
 
-const METRICS = [
-  { label: 'CPU (cores)', value: 'cpuRate' },
-  { label: 'Memory RSS', value: 'memoryRss' },
-  { label: 'Heap Used', value: 'heapUsed' },
-  { label: 'Event Loop Lag', value: 'eventLoopLag' },
-  { label: 'Queue Waiting', value: 'queueWaiting' },
-  { label: 'Queue Active', value: 'queueActive' },
-  { label: 'Queue Fail Rate (/s)', value: 'queueFailRate' },
-  { label: 'Active Workflows', value: 'activeWorkflows' },
-];
+interface AlertRule {
+  id: number;
+  name: string;
+  instanceId: number;
+  metric: string;
+  operator: string;
+  threshold: number;
+  windowMinutes: number;
+  enabled: boolean;
+  severity?: 'critical' | 'warning' | 'info';
+  status?: 'ok' | 'firing' | 'unknown';
+  lastValue?: number | null;
+  notifyChannel: string;
+  webhookUrl?: string;
+  lastTriggeredAt?: string;
+  lastResolvedAt?: string;
+}
 
-const OPERATORS = [
-  { label: '>', value: '>' },
-  { label: '<', value: '<' },
-  { label: '>=', value: '>=' },
-  { label: '<=', value: '<=' },
-  { label: '==', value: '==' },
-];
+interface AlertEvent {
+  id: number;
+  ruleId: number;
+  instanceId: number;
+  ruleName: string;
+  severity: string;
+  eventType: 'firing' | 'resolved' | 'test';
+  metric: string;
+  operator: string;
+  threshold: number;
+  measuredValue: number;
+  notifyChannel: string;
+  deliveryStatus: string;
+  message: string;
+  triggeredAt: string;
+}
+
+const SEVERITY_COLORS: Record<string, string> = {
+  critical: 'red',
+  warning: 'orange',
+  info: 'blue',
+};
+
+const EVENT_COLORS: Record<string, string> = {
+  firing: 'error',
+  resolved: 'success',
+  test: 'processing',
+};
 
 export const AlertManager: React.FC = () => {
-  const t = useT();
   const api = useApp().apiClient;
-  const { instanceId, instances } = useCurrentInstance();
+  const { instanceId, refreshOverview } = useCurrentInstance();
+  const t = useT();
+
+  const [view, setView] = useState<'rules' | 'history'>('rules');
   const [modalOpen, setModalOpen] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
+  const [editing, setEditing] = useState<AlertRule | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [testingRuleId, setTestingRuleId] = useState<number | null>(null);
   const [form] = Form.useForm();
+  const notifyChannel = Form.useWatch('notifyChannel', form);
 
-  const { data, loading, refresh } = useRequest(() => api.resource('n8nAlertRules').list({ pageSize: 100 }));
+  const metricOptions = useMemo(
+    () => [
+      { label: t('Execution Error Rate (%)'), value: 'errorRatePct' },
+      { label: t('Failed Executions in Window'), value: 'recentErrorCount' },
+      { label: t('API Health Unhealthy (1=Down)'), value: 'healthUnhealthy' },
+      { label: t('API Health Latency (ms)'), value: 'healthLatency' },
+      { label: t('Preview Server Unhealthy (1=Down)'), value: 'previewUnhealthy' },
+      { label: t('Workflow Executions (/s)'), value: 'workflowExecRate' },
+      { label: t('Workflow Failures (/s)'), value: 'workflowFailRate' },
+      { label: t('HTTP Errors (/s)'), value: 'httpErrorRate' },
+      { label: t('CPU Rate (cores/s)'), value: 'cpuRate' },
+      { label: t('Event Loop Lag (s)'), value: 'eventLoopLag' },
+      { label: t('Heap Used (MB)'), value: 'heapUsed' },
+      { label: t('Queue Waiting Jobs'), value: 'queueWaiting' },
+      { label: t('Queue Fail Rate (/s)'), value: 'queueFailRate' },
+    ],
+    [t],
+  );
 
-  const body = data?.data;
-  const rules = Array.isArray(body) ? body : Array.isArray(body?.data) ? body.data : [];
-
-  const handleSave = async () => {
-    const values = await form.validateFields();
-    if (editingId) {
-      await api.resource('n8nAlertRules').update({ filterByTk: editingId, values });
-    } else {
-      await api.resource('n8nAlertRules').create({ values });
+  const metricLabels = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const opt of metricOptions) {
+      map[opt.value] = opt.label;
     }
-    message.success(t('Saved'));
-    setModalOpen(false);
-    setEditingId(null);
-    form.resetFields();
-    refresh();
-  };
+    return map;
+  }, [metricOptions]);
 
-  const handleDelete = async (id: number) => {
-    await api.resource('n8nAlertRules').destroy({ filterByTk: id });
-    message.success(t('Deleted'));
-    refresh();
-  };
-
-  const columns = [
-    { title: t('Name'), dataIndex: 'name', key: 'name' },
-    {
-      title: t('Instance'),
-      dataIndex: 'instanceId',
-      key: 'instanceId',
-      render: (id: number) => instances.find((i: any) => i.id === id)?.name || `#${id}`,
+  const {
+    data: rulesData,
+    loading: rulesLoading,
+    refresh: refreshRules,
+  } = useRequest(
+    async () => {
+      if (!instanceId) return [];
+      const res = await api.resource('n8nAlertRules').list({
+        filter: { instanceId },
+        pageSize: 100,
+        sort: ['-id'],
+      });
+      return unwrapListPayload<AlertRule>(res?.data);
     },
-    { title: t('Metric'), dataIndex: 'metric', key: 'metric' },
+    { refreshDeps: [instanceId] },
+  );
+
+  const {
+    data: eventsData,
+    loading: eventsLoading,
+    refresh: refreshEvents,
+  } = useRequest(
+    async () => {
+      if (!instanceId) return [];
+      const res = await api.resource('n8nAlertEvents').list({
+        filter: { instanceId },
+        pageSize: 100,
+        sort: ['-triggeredAt', '-id'],
+      });
+      return unwrapListPayload<AlertEvent>(res?.data);
+    },
+    { refreshDeps: [instanceId] },
+  );
+
+  const rules: AlertRule[] = rulesData || [];
+  const events: AlertEvent[] = eventsData || [];
+  const firingCount = rules.filter((r) => r.enabled && r.status === 'firing').length;
+
+  const openCreate = () => {
+    setEditing(null);
+    form.resetFields();
+    form.setFieldsValue({
+      metric: 'errorRatePct',
+      operator: '>',
+      threshold: 10,
+      windowMinutes: 60,
+      severity: 'warning',
+      notifyChannel: 'log',
+      enabled: true,
+    });
+    setModalOpen(true);
+  };
+
+  const openEdit = (record: AlertRule) => {
+    setEditing(record);
+    form.setFieldsValue({
+      ...record,
+      severity: record.severity || 'warning',
+    });
+    setModalOpen(true);
+  };
+
+  const handleSave = useCallback(async () => {
+    if (!instanceId) return;
+    try {
+      const values = await form.validateFields();
+      setSaving(true);
+      if (editing) {
+        await api.resource('n8nAlertRules').update({
+          filterByTk: editing.id,
+          values: { ...values, instanceId },
+        });
+        message.success(t('Alert rule updated'));
+      } else {
+        await api.resource('n8nAlertRules').create({
+          values: { ...values, instanceId, status: 'ok' },
+        });
+        message.success(t('Alert rule created'));
+      }
+      setModalOpen(false);
+      refreshRules();
+      refreshOverview();
+    } catch (err: unknown) {
+      if (typeof err === 'object' && err !== null && 'errorFields' in err) return;
+      message.error(getApiErrorMessage(err, t('Failed to save alert rule')));
+    } finally {
+      setSaving(false);
+    }
+  }, [api, instanceId, form, editing, refreshRules, refreshOverview, t]);
+
+  const handleDelete = useCallback(
+    async (id: number) => {
+      try {
+        await api.resource('n8nAlertRules').destroy({ filterByTk: id });
+        message.success(t('Alert rule deleted'));
+        refreshRules();
+        refreshOverview();
+      } catch (err: unknown) {
+        message.error(getApiErrorMessage(err, t('Failed to delete alert rule')));
+      }
+    },
+    [api, refreshRules, refreshOverview, t],
+  );
+
+  const handleToggle = useCallback(
+    async (record: AlertRule, enabled: boolean) => {
+      try {
+        await api.resource('n8nAlertRules').update({
+          filterByTk: record.id,
+          values: { enabled },
+        });
+        refreshRules();
+        refreshOverview();
+      } catch (err: unknown) {
+        message.error(getApiErrorMessage(err, t('Failed to update rule')));
+      }
+    },
+    [api, refreshRules, refreshOverview, t],
+  );
+
+  const handleTestAlert = useCallback(
+    async (record: AlertRule) => {
+      setTestingRuleId(record.id);
+      try {
+        const res = await api.request({
+          url: 'n8nMonitoring:testAlert',
+          method: 'post',
+          params: { instanceId, ruleId: record.id },
+        });
+        const payload = (res?.data?.data ?? res?.data) as { deliveryStatus?: string } | undefined;
+        message.success(`${t('Test alert sent')}: ${payload?.deliveryStatus || 'logged'}`);
+        refreshEvents();
+      } catch (err: unknown) {
+        message.error(getApiErrorMessage(err, t('Failed to send test alert')));
+      } finally {
+        setTestingRuleId(null);
+      }
+    },
+    [api, instanceId, refreshEvents, t],
+  );
+
+  if (!instanceId) {
+    return (
+      <Alert
+        type="info"
+        showIcon
+        message={t('No n8n instance selected')}
+        description={t('Please configure an n8n instance in the Instances tab.')}
+      />
+    );
+  }
+
+  const ruleColumns: ColumnsType<AlertRule> = [
+    {
+      title: t('Rule Name'),
+      dataIndex: 'name',
+      key: 'name',
+      render: (text: string) => (
+        <Space>
+          <BellOutlined />
+          <Typography.Text strong>{text}</Typography.Text>
+        </Space>
+      ),
+    },
+    {
+      title: t('Severity'),
+      dataIndex: 'severity',
+      key: 'severity',
+      width: 100,
+      render: (sev?: string) => <Tag color={SEVERITY_COLORS[sev || 'warning'] || 'default'}>{t(sev || 'warning')}</Tag>,
+    },
+    {
+      title: t('Status'),
+      dataIndex: 'status',
+      key: 'status',
+      width: 110,
+      render: (status: string | undefined, r: AlertRule) => {
+        if (!r.enabled) return <Badge status="default" text={t('Paused')} />;
+        if (status === 'firing') return <Badge status="processing" color="red" text={t('Firing')} />;
+        return <Badge status="success" text={t('OK')} />;
+      },
+    },
     {
       title: t('Condition'),
       key: 'condition',
-      render: (_: any, r: any) => `${r.operator} ${r.threshold}`,
+      render: (_: unknown, r: AlertRule) => (
+        <Space size={4} wrap>
+          <Tag color="blue">{metricLabels[r.metric] || r.metric}</Tag>
+          <Typography.Text code>
+            {r.operator} {r.threshold}
+          </Typography.Text>
+          {r.lastValue !== null && r.lastValue !== undefined && (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              ({t('Last')}: {Number(r.lastValue).toFixed(2)})
+            </Typography.Text>
+          )}
+        </Space>
+      ),
+    },
+    {
+      title: t('Channel'),
+      dataIndex: 'notifyChannel',
+      key: 'notifyChannel',
+      width: 110,
+      render: (ch: string) => <Tag color={ch === 'webhook' ? 'purple' : 'default'}>{ch}</Tag>,
     },
     {
       title: t('Enabled'),
       dataIndex: 'enabled',
       key: 'enabled',
-      render: (v: boolean) => (v ? '✓' : ''),
+      width: 85,
+      render: (val: boolean, r: AlertRule) => (
+        <Switch size="small" checked={val} onChange={(c) => handleToggle(r, c)} />
+      ),
     },
-    { title: t('Channel'), dataIndex: 'notifyChannel', key: 'notifyChannel' },
     {
       title: t('Last Triggered'),
       dataIndex: 'lastTriggeredAt',
       key: 'lastTriggeredAt',
-      render: (v: string) => (v ? new Date(v).toLocaleString() : t('Never')),
+      width: 170,
+      render: (d: string) => (d ? new Date(d).toLocaleString() : t('Never')),
     },
     {
       title: t('Actions'),
       key: 'actions',
-      render: (_: any, record: any) => (
-        <Space>
-          <Button
-            type="link"
-            icon={<EditOutlined />}
-            onClick={() => {
-              setEditingId(record.id);
-              form.setFieldsValue(record);
-              setModalOpen(true);
-            }}
-          />
-          <Popconfirm title={t('Delete this alert?')} onConfirm={() => handleDelete(record.id)}>
-            <Button type="link" danger icon={<DeleteOutlined />} />
+      width: 150,
+      render: (_: unknown, r: AlertRule) => (
+        <Space size={4}>
+          <Tooltip title={t('Test Alert')}>
+            <Button
+              size="small"
+              icon={<SendOutlined />}
+              loading={testingRuleId === r.id}
+              onClick={() => handleTestAlert(r)}
+            />
+          </Tooltip>
+          <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(r)} />
+          <Popconfirm title={t('Delete this alert rule?')} onConfirm={() => handleDelete(r.id)}>
+            <Button size="small" danger icon={<DeleteOutlined />} />
           </Popconfirm>
         </Space>
       ),
     },
   ];
 
+  const eventColumns: ColumnsType<AlertEvent> = [
+    {
+      title: t('Time'),
+      dataIndex: 'triggeredAt',
+      key: 'triggeredAt',
+      width: 170,
+      render: (d: string) => (d ? new Date(d).toLocaleString() : '-'),
+    },
+    {
+      title: t('Event'),
+      dataIndex: 'eventType',
+      key: 'eventType',
+      width: 100,
+      render: (ev: string) => <Tag color={EVENT_COLORS[ev] || 'default'}>{ev}</Tag>,
+    },
+    {
+      title: t('Severity'),
+      dataIndex: 'severity',
+      key: 'severity',
+      width: 95,
+      render: (sev: string) => <Tag color={SEVERITY_COLORS[sev] || 'default'}>{sev}</Tag>,
+    },
+    {
+      title: t('Rule'),
+      dataIndex: 'ruleName',
+      key: 'ruleName',
+      render: (name: string) => <Typography.Text strong>{name}</Typography.Text>,
+    },
+    {
+      title: t('Measured'),
+      key: 'measured',
+      width: 180,
+      render: (_: unknown, e: AlertEvent) => (
+        <Typography.Text code>
+          {Number(e.measuredValue ?? 0).toFixed(2)} ({e.operator} {e.threshold})
+        </Typography.Text>
+      ),
+    },
+    {
+      title: t('Delivery'),
+      dataIndex: 'deliveryStatus',
+      key: 'deliveryStatus',
+      width: 110,
+      render: (status: string) => (
+        <Tag color={status === 'failed' ? 'error' : status === 'delivered' ? 'success' : 'default'}>{status}</Tag>
+      ),
+    },
+    {
+      title: t('Message'),
+      dataIndex: 'message',
+      key: 'message',
+      ellipsis: true,
+    },
+  ];
+
   return (
     <div>
-      <div style={{ marginBottom: 16 }}>
-        <Button
-          type="primary"
-          icon={<PlusOutlined />}
-          onClick={() => {
-            setEditingId(null);
-            form.resetFields();
-            form.setFieldsValue({ instanceId, windowMinutes: 60, enabled: true, notifyChannel: 'log' });
-            setModalOpen(true);
-          }}
-        >
-          {t('Add Alert Rule')}
-        </Button>
+      {firingCount > 0 && (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message={`${firingCount} ${t('alert rule(s) currently firing on this instance')}`}
+        />
+      )}
+
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          marginBottom: 16,
+          flexWrap: 'wrap',
+          gap: 12,
+        }}
+      >
+        <Space wrap size={12}>
+          <Typography.Title level={5} style={{ margin: 0 }}>
+            {t('Monitoring Alerts')} ({rules.length})
+          </Typography.Title>
+          <Segmented
+            size="small"
+            value={view}
+            onChange={(v) => setView(v as 'rules' | 'history')}
+            options={[
+              {
+                label: (
+                  <Space size={4}>
+                    <BellOutlined />
+                    <span>
+                      {t('Alert Rules')} ({rules.length})
+                    </span>
+                  </Space>
+                ),
+                value: 'rules',
+              },
+              {
+                label: (
+                  <Space size={4}>
+                    <HistoryOutlined />
+                    <span>
+                      {t('Incident History')} ({events.length})
+                    </span>
+                  </Space>
+                ),
+                value: 'history',
+              },
+            ]}
+          />
+        </Space>
+        <Space>
+          {view === 'rules' && (
+            <Button size="small" type="primary" icon={<PlusOutlined />} onClick={openCreate}>
+              {t('Create Alert Rule')}
+            </Button>
+          )}
+          <Button
+            size="small"
+            icon={<ReloadOutlined />}
+            onClick={() => {
+              refreshRules();
+              refreshEvents();
+              refreshOverview();
+            }}
+            loading={rulesLoading || eventsLoading}
+          >
+            {t('Refresh')}
+          </Button>
+        </Space>
       </div>
-      <Table columns={columns} dataSource={rules} rowKey="id" loading={loading} pagination={false} />
+
+      {view === 'rules' ? (
+        <Table
+          dataSource={rules}
+          columns={ruleColumns}
+          rowKey="id"
+          loading={rulesLoading}
+          size="middle"
+          locale={{ emptyText: t('No alert rules configured. Create one to get notified on failures or downtime.') }}
+        />
+      ) : (
+        <Table
+          dataSource={events}
+          columns={eventColumns}
+          rowKey="id"
+          loading={eventsLoading}
+          size="small"
+          pagination={{ pageSize: 20, showSizeChanger: true }}
+          locale={{ emptyText: t('No alert incidents recorded yet') }}
+        />
+      )}
+
       <Modal
-        title={editingId ? t('Edit Alert Rule') : t('Add Alert Rule')}
+        title={editing ? `${t('Edit Alert Rule')}: ${editing.name}` : t('Create Alert Rule')}
         open={modalOpen}
         onOk={handleSave}
-        onCancel={() => {
-          setModalOpen(false);
-          setEditingId(null);
-        }}
-        destroyOnClose
+        onCancel={() => setModalOpen(false)}
+        confirmLoading={saving}
       >
         <Form form={form} layout="vertical">
-          <Form.Item name="name" label={t('Name')} rules={[{ required: true }]}>
-            <Input />
+          <Form.Item name="name" label={t('Rule Name')} rules={[{ required: true }]}>
+            <Input placeholder="e.g. High Failure Rate / API Down" />
           </Form.Item>
-          <Form.Item name="instanceId" label={t('Instance')} rules={[{ required: true }]}>
-            <Select options={instances.map((i: any) => ({ label: i.name, value: i.id }))} />
-          </Form.Item>
-          <Form.Item name="metric" label={t('Metric')} rules={[{ required: true }]}>
-            <Select options={METRICS} />
-          </Form.Item>
-          <Space>
-            <Form.Item name="operator" label={t('Operator')} rules={[{ required: true }]}>
-              <Select options={OPERATORS} style={{ width: 80 }} />
+          <Space style={{ display: 'flex' }} align="start">
+            <Form.Item name="severity" label={t('Severity')} style={{ minWidth: 160 }}>
+              <Select
+                options={[
+                  { label: t('critical'), value: 'critical' },
+                  { label: t('warning'), value: 'warning' },
+                  { label: t('info'), value: 'info' },
+                ]}
+              />
             </Form.Item>
-            <Form.Item name="threshold" label={t('Threshold')} rules={[{ required: true }]}>
-              <InputNumber style={{ width: 150 }} />
+            <Form.Item name="windowMinutes" label={t('Window (minutes)')} style={{ flex: 1 }}>
+              <InputNumber min={1} max={1440} style={{ width: '100%' }} />
             </Form.Item>
           </Space>
-          <Form.Item name="windowMinutes" label={t('Cooldown (minutes)')}>
-            <InputNumber min={1} style={{ width: 150 }} />
+          <Form.Item name="metric" label={t('Metric')} rules={[{ required: true }]}>
+            <Select options={metricOptions} />
           </Form.Item>
-          <Form.Item name="notifyChannel" label={t('Notify Channel')}>
+          <Space style={{ display: 'flex' }} align="start">
+            <Form.Item name="operator" label={t('Operator')} rules={[{ required: true }]} style={{ width: 120 }}>
+              <Select
+                options={[
+                  { label: '>', value: '>' },
+                  { label: '>=', value: '>=' },
+                  { label: '<', value: '<' },
+                  { label: '<=', value: '<=' },
+                  { label: '==', value: '==' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item name="threshold" label={t('Threshold')} rules={[{ required: true }]} style={{ flex: 1 }}>
+              <InputNumber style={{ width: '100%' }} />
+            </Form.Item>
+          </Space>
+          <Form.Item name="notifyChannel" label={t('Notification Channel')}>
             <Select
               options={[
-                { label: t('Log'), value: 'log' },
-                { label: t('Webhook'), value: 'webhook' },
+                { label: t('Server Log & Incident History'), value: 'log' },
+                { label: t('Webhook POST'), value: 'webhook' },
               ]}
             />
           </Form.Item>
-          <Form.Item noStyle shouldUpdate={(prev, cur) => prev.notifyChannel !== cur.notifyChannel}>
-            {({ getFieldValue }) =>
-              getFieldValue('notifyChannel') === 'webhook' ? (
-                <Form.Item name="webhookUrl" label={t('Webhook URL')} rules={[{ required: true }]}>
-                  <Input placeholder="https://..." />
-                </Form.Item>
-              ) : null
-            }
-          </Form.Item>
+          {notifyChannel === 'webhook' && (
+            <Form.Item name="webhookUrl" label={t('Webhook URL')} rules={[{ required: true }]}>
+              <Input placeholder="https://hooks.slack.com/services/..." />
+            </Form.Item>
+          )}
           <Form.Item name="enabled" label={t('Enabled')} valuePropName="checked">
             <Switch />
           </Form.Item>

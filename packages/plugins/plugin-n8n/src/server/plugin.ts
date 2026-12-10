@@ -23,7 +23,7 @@ import { createN8nTools } from './tools/n8n-tools';
 export class PluginN8nServer extends Plugin {
   collector: N8nCollector;
 
-  async getApiClient(instanceId?: number | string): Promise<N8nApiClient> {
+  async resolveInstanceModel(instanceId?: number | string) {
     const repo = this.db.getRepository('n8nInstances');
     let instance;
 
@@ -44,6 +44,11 @@ export class PluginN8nServer extends Plugin {
     if (!instance) {
       throw new Error('No n8n instance configured. Please add an n8n instance first.');
     }
+    return instance;
+  }
+
+  async getApiClient(instanceId?: number | string): Promise<N8nApiClient> {
+    const instance = await this.resolveInstanceModel(instanceId);
 
     // Prefer internalUrl for server-to-server calls, fall back to baseUrl
     const internalUrl = instance.get('internalUrl') as string;
@@ -86,6 +91,7 @@ export class PluginN8nServer extends Plugin {
       actions: [
         'n8nInstances:*',
         'n8nAlertRules:*',
+        'n8nAlertEvents:*',
         'n8nWorkflows:*',
         'n8nExecutions:*',
         'n8nVariables:*',
@@ -111,7 +117,11 @@ export class PluginN8nServer extends Plugin {
 
   private registerAITools() {
     try {
-      const aiManager = (this.app as any).aiManager;
+      const aiManager = (
+        this.app as unknown as {
+          aiManager?: { toolsManager?: { registerTools: (tools: unknown[]) => void } };
+        }
+      ).aiManager;
       if (!aiManager?.toolsManager) {
         this.app.logger.info('[plugin-n8n] plugin-ai not available, skipping AI tool registration.');
         return;

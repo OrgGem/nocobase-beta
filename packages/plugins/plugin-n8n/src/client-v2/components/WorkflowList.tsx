@@ -1,24 +1,62 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useState, useMemo } from 'react';
-import { Table, Switch, Input, Tag, Button, Drawer, message, Space, Tree, Select, Empty, Spin, Badge } from 'antd';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ReloadOutlined,
-  EyeOutlined,
-  FolderOutlined,
-  TagOutlined,
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Drawer,
+  Input,
+  Modal,
+  Popconfirm,
+  Segmented,
+  Select,
+  Space,
+  Spin,
+  Switch,
+  Table,
+  Tag,
+  Tree,
+  Typography,
+  Upload,
+  message,
+} from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import {
   AppstoreOutlined,
-  ProjectOutlined,
-  SearchOutlined,
-  PartitionOutlined,
+  CopyOutlined,
+  DeleteOutlined,
+  DesktopOutlined,
+  DiffOutlined,
+  DownloadOutlined,
+  ExperimentOutlined,
+  EyeOutlined,
   FileTextOutlined,
+  FolderOutlined,
+  ImportOutlined,
+  PartitionOutlined,
+  PlusOutlined,
+  ProjectOutlined,
+  ReloadOutlined,
+  SearchOutlined,
+  SendOutlined,
+  TagOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
 import { WorkflowCanvas } from './WorkflowCanvas';
+import { N8nEmbeddedPreview } from './N8nEmbeddedPreview';
+import {
+  buildN8nOpenDiffCommand,
+  buildN8nOpenWorkflowCommand,
+  extractWorkflowWebhooks,
+  normalizeN8nPreviewDemoUrl,
+} from '../../shared/embed-preview';
 import { useApp } from '@nocobase/client-v2';
 import { useN8nRequest } from '../hooks/useN8nRequest';
 import { useCurrentInstance } from '../context/InstanceContext';
 import { useT } from '../locale';
+import { getApiErrorMessage, unwrapListPayload } from './utils';
 
 interface ProjectItem {
   id: string;
@@ -30,7 +68,14 @@ interface TagItem {
   name: string;
 }
 
-interface WorkflowItem {
+interface WorkflowNodeSummary {
+  id?: string;
+  name?: string;
+  type?: string;
+  parameters?: Record<string, unknown>;
+}
+
+export interface WorkflowItem {
   id: string;
   name: string;
   active: boolean;
@@ -39,40 +84,125 @@ interface WorkflowItem {
   projectName?: string;
   createdAt?: string;
   updatedAt?: string;
-  data?: any;
-  nodes?: any[];
-  activeVersion?: any;
+  connections?: Record<string, unknown>;
+  settings?: Record<string, unknown>;
+  data?: {
+    name?: string;
+    nodes?: WorkflowNodeSummary[];
+    connections?: Record<string, unknown>;
+    activeVersion?: { nodes?: WorkflowNodeSummary[]; connections?: Record<string, unknown> };
+  };
+  nodes?: WorkflowNodeSummary[];
+  activeVersion?: {
+    nodes?: WorkflowNodeSummary[];
+    connections?: Record<string, unknown>;
+  };
+}
+
+interface ProvisionTestRunnerResult {
+  workflowId: string;
+  name: string;
+  active: boolean;
+  webhookPath: string;
+  webhookUrl?: string | null;
+}
+
+interface WebhookInvokeResponse {
+  ok: boolean;
+  status: number;
+  durationMs: number;
+  contentType: string;
+  body: unknown;
 }
 
 type TreeFilter = { type: 'all' } | { type: 'project'; id: string } | { type: 'tag'; id: string };
+type StatusFilterKey = 'all' | 'active' | 'inactive';
+type TriggerFilterKey = 'all' | 'webhook' | 'schedule' | 'manual';
+
+function getWorkflowNodes(record: WorkflowItem): WorkflowNodeSummary[] {
+  const rawData = record.data ?? record;
+  return record.activeVersion?.nodes ?? record.nodes ?? rawData?.activeVersion?.nodes ?? rawData?.nodes ?? [];
+}
+
+function downloadWorkflowJson(workflow: WorkflowItem) {
+  const blob = new Blob([JSON.stringify(workflow, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  const safeName = (workflow.name || `workflow-${workflow.id}`).replace(/[^a-zA-Z0-9_-]+/g, '-');
+  link.href = url;
+  link.download = `${safeName}.json`;
+  link.click();
+  URL.revokeObjectURL(url);
+}
 
 export const WorkflowList: React.FC = () => {
   const t = useT();
   const api = useApp().apiClient;
-  const { instanceId } = useCurrentInstance();
+  const {
+    instanceId,
+    currentInstance,
+    openExecutionsForWorkflow,
+    refreshOverview,
+    inspectWorkflowId,
+    setInspectWorkflowId,
+  } = useCurrentInstance();
 
+  const hasEmbeddedPreview = Boolean(normalizeN8nPreviewDemoUrl(currentInstance?.previewUrl));
   const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilterKey>('all');
+  const [triggerFilter, setTriggerFilter] = useState<TriggerFilterKey>('all');
   const [treeFilter, setTreeFilter] = useState<TreeFilter>({ type: 'all' });
+
   const [detailOpen, setDetailOpen] = useState(false);
-  const [detail, setDetail] = useState<any>(null);
-  const [detailView, setDetailView] = useState<'canvas' | 'json'>('canvas');
+  const [detail, setDetail] = useState<WorkflowItem | null>(null);
+  const [detailView, setDetailView] = useState<'embed' | 'canvas' | 'webhook' | 'diff' | 'json'>('embed');
+  const [provisioningRunner, setProvisioningRunner] = useState(false);
+  const [provisionedInfo, setProvisionedInfo] = useState<ProvisionTestRunnerResult | null>(null);
+
+  // Import JSON + optional Visual Diff state
+  const [importOpen, setImportOpen] = useState(false);
+  const [importJsonText, setImportJsonText] = useState('');
+  const [importNameOverride, setImportNameOverride] = useState('');
+  const [importTargetWfId, setImportTargetWfId] = useState<string | undefined>();
+  const [importTargetWfRaw, setImportTargetWfRaw] = useState<WorkflowItem | null>(null);
+  const [importActivate, setImportActivate] = useState(false);
+  const [importTab, setImportTab] = useState<'json' | 'diff'>('json');
+  const [importing, setImporting] = useState(false);
+
+  // Tag management modal
+  const [newTagName, setNewTagName] = useState('');
+  const [creatingTag, setCreatingTag] = useState(false);
+  const [tagModalWf, setTagModalWf] = useState<WorkflowItem | null>(null);
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [savingTags, setSavingTags] = useState(false);
+
+  // Diff comparison state inside Workflow Drawer
+  const [compareWfId, setCompareWfId] = useState<string | undefined>();
+  const [compareWfRaw, setCompareWfRaw] = useState<WorkflowItem | null>(null);
+
+  // Webhook Tester state inside Workflow Drawer
+  const [webhookPath, setWebhookPath] = useState('');
+  const [webhookMethod, setWebhookMethod] = useState('POST');
+  const [webhookTestMode, setWebhookTestMode] = useState(false);
+  const [webhookHeadersText, setWebhookHeadersText] = useState('{}');
+  const [webhookPayloadText, setWebhookPayloadText] = useState('{\n  "source": "nocobase"\n}');
+  const [webhookBusy, setWebhookBusy] = useState(false);
+  const [webhookResult, setWebhookResult] = useState<WebhookInvokeResponse | null>(null);
 
   const { data: wfData, loading: wfLoading, refresh: refreshWf } = useN8nRequest('n8nWorkflows', 'list');
   const { data: projectsData, loading: projLoading } = useN8nRequest('n8nProjects', 'list');
-  const { data: tagsData, loading: tagsLoading } = useN8nRequest('n8nTags', 'list');
+  const { data: tagsData, loading: tagsLoading, refresh: refreshTags } = useN8nRequest('n8nTags', 'list');
 
-  const workflows: WorkflowItem[] = useMemo(() => wfData?.data || wfData || [], [wfData]);
-  const projects: ProjectItem[] = useMemo(() => projectsData?.data || projectsData || [], [projectsData]);
-  const tags: TagItem[] = useMemo(() => tagsData?.data || tagsData || [], [tagsData]);
+  const workflows: WorkflowItem[] = useMemo(() => unwrapListPayload<WorkflowItem>(wfData), [wfData]);
+  const projects: ProjectItem[] = useMemo(() => unwrapListPayload<ProjectItem>(projectsData), [projectsData]);
+  const tags: TagItem[] = useMemo(() => unwrapListPayload<TagItem>(tagsData), [tagsData]);
 
-  // Build project name lookup
   const projectMap = useMemo(() => {
     const map = new Map<string, string>();
     projects.forEach((p) => map.set(p.id, p.name));
     return map;
   }, [projects]);
 
-  // Count workflows per project & tag
   const projectCounts = useMemo(() => {
     const counts = new Map<string, number>();
     workflows.forEach((w) => {
@@ -92,7 +222,6 @@ export const WorkflowList: React.FC = () => {
     return counts;
   }, [workflows]);
 
-  // Filter workflows by tree selection + search
   const filteredWorkflows = useMemo(() => {
     let filtered = workflows;
 
@@ -102,8 +231,26 @@ export const WorkflowList: React.FC = () => {
       filtered = filtered.filter((w) => w.tags?.some((tag) => (tag.id || tag.name) === treeFilter.id));
     }
 
-    if (search) {
-      const q = search.toLowerCase();
+    if (statusFilter === 'active') {
+      filtered = filtered.filter((w) => w.active);
+    } else if (statusFilter === 'inactive') {
+      filtered = filtered.filter((w) => !w.active);
+    }
+
+    if (triggerFilter !== 'all') {
+      filtered = filtered.filter((w) => {
+        const nodes = getWorkflowNodes(w);
+        return nodes.some((n) => {
+          const typeLower = (n.type || '').toLowerCase();
+          if (triggerFilter === 'webhook') return typeLower.includes('webhook');
+          if (triggerFilter === 'schedule') return typeLower.includes('schedule') || typeLower.includes('cron');
+          return typeLower.includes('manualtrigger');
+        });
+      });
+    }
+
+    if (search.trim()) {
+      const q = search.trim().toLowerCase();
       filtered = filtered.filter(
         (w) =>
           w.name?.toLowerCase().includes(q) ||
@@ -116,9 +263,8 @@ export const WorkflowList: React.FC = () => {
     }
 
     return filtered;
-  }, [workflows, treeFilter, search, projectMap]);
+  }, [workflows, treeFilter, statusFilter, triggerFilter, search, projectMap]);
 
-  // Build tree data
   const treeData = useMemo(() => {
     const projectChildren = projects.map((p) => ({
       key: `project:${p.id}`,
@@ -135,7 +281,6 @@ export const WorkflowList: React.FC = () => {
       icon: <FolderOutlined />,
     }));
 
-    // Add unassigned if any workflows have no projectId
     const unassignedCount = projectCounts.get('_unassigned') || 0;
     if (unassignedCount > 0) {
       projectChildren.push({
@@ -196,33 +341,269 @@ export const WorkflowList: React.FC = () => {
     if (!key || key === 'all') {
       setTreeFilter({ type: 'all' });
     } else if (key.startsWith('project:')) {
-      const id = key.replace('project:', '');
-      setTreeFilter({ type: 'project', id });
+      setTreeFilter({ type: 'project', id: key.replace('project:', '') });
     } else if (key.startsWith('tag:')) {
-      const id = key.replace('tag:', '');
-      setTreeFilter({ type: 'tag', id });
+      setTreeFilter({ type: 'tag', id: key.replace('tag:', '') });
     }
   };
 
   const handleToggleActive = async (id: string, active: boolean) => {
     try {
       const action = active ? 'activate' : 'deactivate';
-      await api.request({ url: `n8nWorkflows:${action}`, params: { instanceId, filterByTk: id } });
+      await api.request({ url: `n8nWorkflows:${action}`, method: 'post', params: { instanceId, filterByTk: id } });
       message.success(t(active ? 'Activated' : 'Deactivated'));
       refreshWf();
-    } catch (err: any) {
-      message.error(err.message || t('Failed'));
+      refreshOverview();
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
     }
   };
 
   const handleViewDetail = async (id: string) => {
-    const res = await api.request({ url: 'n8nWorkflows:get', params: { instanceId, filterByTk: id } });
-    setDetail(res?.data);
-    setDetailOpen(true);
+    try {
+      const res = await api.request({ url: 'n8nWorkflows:get', params: { instanceId, filterByTk: id } });
+      const payload = (res?.data?.data ?? res?.data) as WorkflowItem | null;
+      setDetail(payload);
+      setWebhookResult(null);
+      setCompareWfId(undefined);
+      setCompareWfRaw(null);
+
+      const hooks = payload ? extractWorkflowWebhooks(payload) : [];
+      if (hooks.length > 0) {
+        setWebhookPath(hooks[0].path);
+        setWebhookMethod(hooks[0].httpMethod);
+      } else {
+        setWebhookPath('');
+        setWebhookMethod('POST');
+      }
+
+      setDetailView(hasEmbeddedPreview ? 'embed' : 'canvas');
+      setDetailOpen(true);
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    }
   };
 
-  const refresh = () => {
-    refreshWf();
+  useEffect(() => {
+    if (inspectWorkflowId && instanceId) {
+      const targetId = inspectWorkflowId;
+      setInspectWorkflowId(null);
+      handleViewDetail(targetId);
+    }
+  }, [inspectWorkflowId, instanceId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleExportWorkflow = async (id: string) => {
+    try {
+      const res = await api.request({ url: 'n8nWorkflows:get', params: { instanceId, filterByTk: id } });
+      const payload = (res?.data?.data ?? res?.data) as WorkflowItem | null;
+      if (payload) {
+        downloadWorkflowJson(payload);
+      }
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    }
+  };
+
+  const handleCloneWorkflow = async (id: string) => {
+    try {
+      await api.request({ url: 'n8nWorkflows:clone', method: 'post', params: { instanceId, filterByTk: id } });
+      message.success(t('Cloned workflow'));
+      refreshWf();
+      refreshOverview();
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    }
+  };
+
+  const handleDeleteWorkflow = async (id: string) => {
+    try {
+      await api.request({ url: 'n8nWorkflows:destroy', method: 'post', params: { instanceId, filterByTk: id } });
+      message.success(t('Deleted'));
+      refreshWf();
+      refreshOverview();
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    }
+  };
+
+  const handleProvisionTestRunner = async () => {
+    setProvisioningRunner(true);
+    try {
+      const res = await api.request({
+        url: 'n8nWorkflows:provisionTestRunner',
+        method: 'post',
+        params: { instanceId },
+      });
+      const info = (res?.data?.data ?? res?.data) as ProvisionTestRunnerResult;
+      refreshWf();
+      refreshOverview();
+      setProvisionedInfo(info);
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    } finally {
+      setProvisioningRunner(false);
+    }
+  };
+
+  const handleSelectImportTarget = async (targetId?: string) => {
+    setImportTargetWfId(targetId);
+    if (!targetId) {
+      setImportTargetWfRaw(null);
+      return;
+    }
+    try {
+      const res = await api.request({ url: 'n8nWorkflows:get', params: { instanceId, filterByTk: targetId } });
+      setImportTargetWfRaw((res?.data?.data ?? res?.data) as WorkflowItem | null);
+    } catch {
+      setImportTargetWfRaw(null);
+    }
+  };
+
+  const parsedImportWorkflow = useMemo(() => {
+    if (!importJsonText.trim()) return null;
+    try {
+      return JSON.parse(importJsonText) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  }, [importJsonText]);
+
+  const importDiffCommand = useMemo(() => {
+    if (!parsedImportWorkflow) return null;
+    return buildN8nOpenDiffCommand(importTargetWfRaw, parsedImportWorkflow, false);
+  }, [importTargetWfRaw, parsedImportWorkflow]);
+
+  const handleImportSubmit = async () => {
+    if (!parsedImportWorkflow) {
+      message.error(t('Please enter valid workflow JSON'));
+      return;
+    }
+    setImporting(true);
+    try {
+      await api.request({
+        url: 'n8nWorkflows:importJson',
+        method: 'post',
+        params: { instanceId },
+        data: {
+          workflow: parsedImportWorkflow,
+          ...(importTargetWfId ? { targetWorkflowId: importTargetWfId } : {}),
+          ...(importNameOverride.trim() ? { name: importNameOverride.trim() } : {}),
+          activate: importActivate,
+        },
+      });
+      message.success(importTargetWfId ? t('Updated workflow from JSON') : t('Imported new workflow'));
+      setImportOpen(false);
+      setImportJsonText('');
+      setImportNameOverride('');
+      setImportTargetWfId(undefined);
+      setImportTargetWfRaw(null);
+      setImportActivate(false);
+      refreshWf();
+      refreshOverview();
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleCreateTag = async () => {
+    if (!newTagName.trim()) return;
+    setCreatingTag(true);
+    try {
+      await api.request({
+        url: 'n8nTags:create',
+        method: 'post',
+        params: { instanceId },
+        data: { name: newTagName.trim() },
+      });
+      setNewTagName('');
+      message.success(t('Created tag'));
+      refreshTags();
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    } finally {
+      setCreatingTag(false);
+    }
+  };
+
+  const handleSaveWorkflowTags = async () => {
+    if (!tagModalWf) return;
+    setSavingTags(true);
+    try {
+      await api.request({
+        url: 'n8nWorkflows:updateTags',
+        method: 'post',
+        params: { instanceId, filterByTk: tagModalWf.id },
+        data: { tagIds: selectedTagIds },
+      });
+      message.success(t('Saved'));
+      setTagModalWf(null);
+      refreshWf();
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    } finally {
+      setSavingTags(false);
+    }
+  };
+
+  const handleSelectCompareWorkflow = async (wfId?: string) => {
+    setCompareWfId(wfId);
+    if (!wfId) {
+      setCompareWfRaw(null);
+      return;
+    }
+    try {
+      const res = await api.request({ url: 'n8nWorkflows:get', params: { instanceId, filterByTk: wfId } });
+      setCompareWfRaw((res?.data?.data ?? res?.data) as WorkflowItem | null);
+    } catch {
+      setCompareWfRaw(null);
+    }
+  };
+
+  const handleInvokeWebhook = async () => {
+    if (!webhookPath.trim()) {
+      message.error(t('Webhook path is required'));
+      return;
+    }
+    let parsedHeaders: Record<string, string> = {};
+    let parsedPayload: unknown;
+    try {
+      parsedHeaders = webhookHeadersText.trim() ? (JSON.parse(webhookHeadersText) as Record<string, string>) : {};
+    } catch {
+      message.error(t('Headers must be valid JSON'));
+      return;
+    }
+    if (webhookMethod !== 'GET' && webhookPayloadText.trim()) {
+      try {
+        parsedPayload = JSON.parse(webhookPayloadText);
+      } catch {
+        parsedPayload = webhookPayloadText;
+      }
+    }
+
+    setWebhookBusy(true);
+    try {
+      const res = await api.request({
+        url: 'n8nWorkflows:triggerWebhook',
+        method: 'post',
+        params: { instanceId },
+        data: {
+          path: webhookPath.trim(),
+          method: webhookMethod,
+          headers: parsedHeaders,
+          payload: parsedPayload,
+          testMode: webhookTestMode,
+        },
+      });
+      const out = (res?.data?.data ?? res?.data) as WebhookInvokeResponse;
+      setWebhookResult(out);
+      message.success(`${t('Webhook returned HTTP')} ${out.status}`);
+    } catch (err) {
+      message.error(getApiErrorMessage(err, t('Failed')));
+    } finally {
+      setWebhookBusy(false);
+    }
   };
 
   const selectedTreeKey = useMemo(() => {
@@ -232,30 +613,35 @@ export const WorkflowList: React.FC = () => {
     return ['all'];
   }, [treeFilter]);
 
-  const columns = [
+  const embedCommand = useMemo(() => (detail ? buildN8nOpenWorkflowCommand(detail) : null), [detail]);
+  const detailDiffCommand = useMemo(() => {
+    if (!detail) return null;
+    return buildN8nOpenDiffCommand(compareWfRaw ?? null, detail, false);
+  }, [compareWfRaw, detail]);
+  const detectedWebhooks = useMemo(() => (detail ? extractWorkflowWebhooks(detail) : []), [detail]);
+  const externalWorkflowUrl = useMemo(() => {
+    if (!detail?.id || !currentInstance?.baseUrl) return null;
+    return `${currentInstance.baseUrl.replace(/\/+$/, '')}/workflow/${encodeURIComponent(String(detail.id))}`;
+  }, [currentInstance?.baseUrl, detail?.id]);
+
+  const effectiveDetailView =
+    (detailView === 'embed' || detailView === 'diff') && !hasEmbeddedPreview ? 'canvas' : detailView;
+
+  const columns: ColumnsType<WorkflowItem> = [
     {
       title: t('Name'),
       dataIndex: 'name',
       key: 'name',
       render: (name: string, record: WorkflowItem) => (
-        <div style={{ whiteSpace: 'normal', wordWrap: 'break-word', minWidth: 150 }}>
-          <span style={{ fontWeight: 500 }}>{name}</span>
-          {record.projectId && projectMap.has(record.projectId) && (
-            <Tag
-              color="purple"
-              style={{
-                marginLeft: 8,
-                fontSize: 11,
-                borderRadius: 12,
-                border: '1px solid #d3adf7',
-                whiteSpace: 'normal',
-                height: 'auto',
-                padding: '2px 8px',
-              }}
-            >
+        <div style={{ whiteSpace: 'normal', wordWrap: 'break-word', minWidth: 160 }}>
+          <Typography.Link strong onClick={() => handleViewDetail(record.id)}>
+            {name}
+          </Typography.Link>
+          {record.projectId && projectMap.has(record.projectId) ? (
+            <Tag color="purple" style={{ marginLeft: 8, fontSize: 11, borderRadius: 12 }}>
               {projectMap.get(record.projectId)}
             </Tag>
-          )}
+          ) : null}
         </div>
       ),
     },
@@ -263,7 +649,7 @@ export const WorkflowList: React.FC = () => {
       title: t('Active'),
       dataIndex: 'active',
       key: 'active',
-      width: 80,
+      width: 75,
       render: (active: boolean, record: WorkflowItem) => (
         <Switch checked={active} onChange={(checked) => handleToggleActive(record.id, checked)} size="small" />
       ),
@@ -272,62 +658,55 @@ export const WorkflowList: React.FC = () => {
       title: t('Tags'),
       dataIndex: 'tags',
       key: 'tags',
-      width: 200,
-      render: (wfTags: TagItem[]) => (
-        <Space size={[0, 4]} wrap>
+      width: 210,
+      render: (wfTags: TagItem[] | undefined, record: WorkflowItem) => (
+        <Space size={[4, 4]} wrap>
           {wfTags?.map((tag) => (
             <Tag
               key={tag.id || tag.name}
               color="blue"
-              style={{
-                cursor: 'pointer',
-                borderRadius: 12,
-                border: '1px solid #91d5ff',
-                whiteSpace: 'normal',
-                height: 'auto',
-                padding: '2px 8px',
-              }}
+              style={{ cursor: 'pointer', borderRadius: 12 }}
               onClick={() => setTreeFilter({ type: 'tag', id: tag.id || tag.name })}
             >
               {tag.name}
             </Tag>
           ))}
+          <Button
+            type="text"
+            size="small"
+            aria-label={t('Manage Tags')}
+            icon={<TagOutlined />}
+            onClick={() => {
+              setTagModalWf(record);
+              setSelectedTagIds((record.tags || []).map((tg) => String(tg.id)));
+            }}
+          />
         </Space>
       ),
     },
     {
       title: t('Triggers / Types'),
       key: 'triggers',
-      width: 250,
-      render: (_: any, record: any) => {
-        // Attempt to find nodes from raw data or meta
-        const rawData = record.data ?? record;
-        const dNodes =
-          record.activeVersion?.nodes ?? record.nodes ?? rawData?.activeVersion?.nodes ?? rawData?.nodes ?? [];
+      width: 220,
+      render: (_val: unknown, record: WorkflowItem) => {
+        const dNodes = getWorkflowNodes(record);
         if (!dNodes.length) return null;
 
         const triggerNodes = dNodes.filter(
-          (n: any) => n.type?.toLowerCase().includes('trigger') || n.type?.toLowerCase().includes('webhook'),
+          (n) => n.type?.toLowerCase().includes('trigger') || n.type?.toLowerCase().includes('webhook'),
         );
 
         return (
           <Space size={[4, 4]} wrap>
-            {triggerNodes.map((n: any) => {
-              const shortTypeName = n.type.replace(/^n8n-nodes-base\./, '').replace(/^@[^.]+\./, '');
-              const isSchedule = n.type.toLowerCase().includes('schedule');
+            {triggerNodes.map((n, idx) => {
+              const nodeType = n.type || '';
+              const shortTypeName = nodeType.replace(/^n8n-nodes-base\./, '').replace(/^@[^.]+\./, '');
+              const isSchedule = nodeType.toLowerCase().includes('schedule');
               const color = isSchedule ? '#faad14' : '#fa541c';
               return (
                 <Tag
-                  key={n.id}
-                  style={{
-                    borderColor: color,
-                    color,
-                    borderRadius: 12,
-                    backgroundColor: 'transparent',
-                    whiteSpace: 'normal',
-                    height: 'auto',
-                    padding: '2px 8px',
-                  }}
+                  key={n.id || `${shortTypeName}-${idx}`}
+                  style={{ borderColor: color, color, borderRadius: 12, backgroundColor: 'transparent' }}
                 >
                   <ThunderboltOutlined style={{ marginRight: 4 }} />
                   {shortTypeName}
@@ -342,15 +721,40 @@ export const WorkflowList: React.FC = () => {
       title: t('Updated'),
       dataIndex: 'updatedAt',
       key: 'updatedAt',
-      width: 160,
-      render: (v: string) => (v ? new Date(v).toLocaleString() : ''),
+      width: 165,
+      render: (v?: string) => (v ? new Date(v).toLocaleString() : ''),
     },
     {
       title: t('Actions'),
       key: 'actions',
-      width: 60,
-      render: (_: any, record: WorkflowItem) => (
-        <Button type="link" icon={<EyeOutlined />} onClick={() => handleViewDetail(record.id)} />
+      width: 155,
+      render: (_val: unknown, record: WorkflowItem) => (
+        <Space size={2}>
+          <Button
+            type="link"
+            size="small"
+            aria-label={t('Workflow Detail')}
+            icon={<EyeOutlined />}
+            onClick={() => handleViewDetail(record.id)}
+          />
+          <Button
+            type="link"
+            size="small"
+            aria-label={t('Export JSON')}
+            icon={<DownloadOutlined />}
+            onClick={() => handleExportWorkflow(record.id)}
+          />
+          <Button
+            type="link"
+            size="small"
+            aria-label={t('Clone Workflow')}
+            icon={<CopyOutlined />}
+            onClick={() => handleCloneWorkflow(record.id)}
+          />
+          <Popconfirm title={t('Delete this workflow?')} onConfirm={() => handleDeleteWorkflow(record.id)}>
+            <Button type="link" size="small" danger aria-label={t('Delete')} icon={<DeleteOutlined />} />
+          </Popconfirm>
+        </Space>
       ),
     },
   ];
@@ -382,21 +786,60 @@ export const WorkflowList: React.FC = () => {
             blockNode
           />
         )}
+        <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #f0f0f0' }}>
+          <Space.Compact size="small" style={{ width: '100%' }}>
+            <Input
+              aria-label={t('New tag name')}
+              placeholder={t('New tag...')}
+              value={newTagName}
+              onChange={(e) => setNewTagName(e.target.value)}
+              onPressEnter={handleCreateTag}
+            />
+            <Button
+              aria-label={t('Create Tag')}
+              icon={<PlusOutlined />}
+              loading={creatingTag}
+              onClick={handleCreateTag}
+            />
+          </Space.Compact>
+        </div>
       </div>
 
       {/* Main Content */}
       <div style={{ flex: 1, minWidth: 0 }}>
-        <Space style={{ marginBottom: 16, width: '100%', justifyContent: 'space-between' }} align="center">
-          <Space>
+        <Space style={{ marginBottom: 14, width: '100%', justifyContent: 'space-between' }} align="center" wrap>
+          <Space wrap>
             <Input.Search
               placeholder={t('Search workflows...')}
               onSearch={(v) => setSearch(v)}
-              onChange={(e) => !e.target.value && setSearch('')}
+              onChange={(e) => setSearch(e.target.value)}
               allowClear
-              style={{ width: 300 }}
+              style={{ width: 240 }}
               prefix={<SearchOutlined />}
             />
-            {treeFilter.type !== 'all' && (
+            <Segmented
+              size="small"
+              value={statusFilter}
+              onChange={(v) => setStatusFilter(v as StatusFilterKey)}
+              options={[
+                { label: t('All'), value: 'all' },
+                { label: t('Active'), value: 'active' },
+                { label: t('Inactive'), value: 'inactive' },
+              ]}
+            />
+            <Select
+              size="small"
+              value={triggerFilter}
+              onChange={(v) => setTriggerFilter(v as TriggerFilterKey)}
+              style={{ width: 130 }}
+              options={[
+                { label: t('All Triggers'), value: 'all' },
+                { label: 'Webhook', value: 'webhook' },
+                { label: 'Schedule', value: 'schedule' },
+                { label: 'Manual', value: 'manual' },
+              ]}
+            />
+            {treeFilter.type !== 'all' ? (
               <Tag
                 closable
                 onClose={() => setTreeFilter({ type: 'all' })}
@@ -408,11 +851,24 @@ export const WorkflowList: React.FC = () => {
                     }`
                   : `${t('Tag')}: ${tags.find((tg) => (tg.id || tg.name) === treeFilter.id)?.name || treeFilter.id}`}
               </Tag>
-            )}
+            ) : null}
           </Space>
-          <Button icon={<ReloadOutlined />} onClick={refresh}>
-            {t('Refresh')}
-          </Button>
+          <Space wrap>
+            <Button icon={<ImportOutlined />} onClick={() => setImportOpen(true)}>
+              {t('Import JSON')}
+            </Button>
+            <Button
+              icon={<ExperimentOutlined />}
+              loading={provisioningRunner}
+              disabled={!instanceId}
+              onClick={handleProvisionTestRunner}
+            >
+              {t('Provision Test Runner')}
+            </Button>
+            <Button icon={<ReloadOutlined />} onClick={() => refreshWf()}>
+              {t('Refresh')}
+            </Button>
+          </Space>
         </Space>
 
         <Table
@@ -425,13 +881,39 @@ export const WorkflowList: React.FC = () => {
         />
       </div>
 
+      {/* Workflow Detail Drawer */}
       <Drawer
         title={
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span>{detail?.name || detail?.data?.name || t('Workflow Detail')}</span>
-            <Space size={4} style={{ marginRight: 32 }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+            }}
+          >
+            <Space wrap>
+              <span>{detail?.name || detail?.data?.name || t('Workflow Detail')}</span>
+              {detail?.id ? (
+                <Button size="small" onClick={() => openExecutionsForWorkflow(String(detail.id))}>
+                  {t('View Executions')}
+                </Button>
+              ) : null}
+            </Space>
+            <Space size={4} wrap style={{ marginRight: 24 }}>
+              {hasEmbeddedPreview ? (
+                <Button
+                  type={effectiveDetailView === 'embed' ? 'primary' : 'default'}
+                  size="small"
+                  icon={<DesktopOutlined />}
+                  onClick={() => setDetailView('embed')}
+                >
+                  {t('Embedded n8n')}
+                </Button>
+              ) : null}
               <Button
-                type={detailView === 'canvas' ? 'primary' : 'default'}
+                type={effectiveDetailView === 'canvas' ? 'primary' : 'default'}
                 size="small"
                 icon={<PartitionOutlined />}
                 onClick={() => setDetailView('canvas')}
@@ -439,7 +921,25 @@ export const WorkflowList: React.FC = () => {
                 {t('Flow')}
               </Button>
               <Button
-                type={detailView === 'json' ? 'primary' : 'default'}
+                type={effectiveDetailView === 'webhook' ? 'primary' : 'default'}
+                size="small"
+                icon={<SendOutlined />}
+                onClick={() => setDetailView('webhook')}
+              >
+                {t('Webhook Tester')}
+              </Button>
+              {hasEmbeddedPreview ? (
+                <Button
+                  type={effectiveDetailView === 'diff' ? 'primary' : 'default'}
+                  size="small"
+                  icon={<DiffOutlined />}
+                  onClick={() => setDetailView('diff')}
+                >
+                  {t('Visual Diff')}
+                </Button>
+              ) : null}
+              <Button
+                type={effectiveDetailView === 'json' ? 'primary' : 'default'}
                 size="small"
                 icon={<FileTextOutlined />}
                 onClick={() => setDetailView('json')}
@@ -452,18 +952,301 @@ export const WorkflowList: React.FC = () => {
         open={detailOpen}
         onClose={() => {
           setDetailOpen(false);
-          setDetailView('canvas');
+          setDetailView(hasEmbeddedPreview ? 'embed' : 'canvas');
         }}
-        width={800}
-        styles={{ body: { padding: detailView === 'canvas' ? 0 : 24, height: 'calc(100vh - 55px)' } }}
+        width="min(1160px, 94vw)"
+        styles={{
+          body: {
+            padding: effectiveDetailView === 'embed' || effectiveDetailView === 'canvas' ? 0 : 20,
+            height: 'calc(100vh - 55px)',
+          },
+        }}
       >
-        {detail && detailView === 'canvas' && <WorkflowCanvas workflow={detail} />}
-        {detail && detailView === 'json' && (
-          <pre style={{ fontSize: 12, overflow: 'auto', height: '100%', margin: 0 }}>
-            {JSON.stringify(detail, null, 2)}
-          </pre>
-        )}
+        {detail && effectiveDetailView === 'embed' ? (
+          <N8nEmbeddedPreview
+            previewUrl={currentInstance?.previewUrl}
+            command={embedCommand}
+            externalUrl={externalWorkflowUrl}
+            height="calc(100vh - 105px)"
+            title={detail.name || t('Workflow Detail')}
+          />
+        ) : null}
+
+        {detail && effectiveDetailView === 'canvas' ? <WorkflowCanvas workflow={detail} /> : null}
+
+        {detail && effectiveDetailView === 'webhook' ? (
+          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+            {detectedWebhooks.length > 0 ? (
+              <Alert
+                type="info"
+                showIcon
+                message={t('Detected Webhook Triggers')}
+                description={
+                  <Space wrap style={{ marginTop: 4 }}>
+                    {detectedWebhooks.map((wh) => (
+                      <Tag
+                        key={wh.nodeId}
+                        color="blue"
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => {
+                          setWebhookPath(wh.path);
+                          setWebhookMethod(wh.httpMethod);
+                        }}
+                      >
+                        {wh.httpMethod} /{wh.path} ({wh.nodeName})
+                      </Tag>
+                    ))}
+                  </Space>
+                }
+              />
+            ) : (
+              <Alert type="warning" showIcon message={t('No Webhook trigger node detected; enter a path manually.')} />
+            )}
+            <Space wrap>
+              <Select
+                value={webhookMethod}
+                onChange={setWebhookMethod}
+                style={{ width: 100 }}
+                options={['POST', 'GET', 'PUT', 'PATCH', 'DELETE'].map((m) => ({ label: m, value: m }))}
+              />
+              <Input
+                addonBefore={webhookTestMode ? '/webhook-test/' : '/webhook/'}
+                value={webhookPath}
+                onChange={(e) => setWebhookPath(e.target.value)}
+                placeholder="nocobase-test-runner"
+                style={{ width: 340 }}
+              />
+              <Space size={4}>
+                <Switch size="small" checked={webhookTestMode} onChange={setWebhookTestMode} />
+                <Typography.Text>{t('Test URL (/webhook-test)')}</Typography.Text>
+              </Space>
+              <Button type="primary" icon={<SendOutlined />} loading={webhookBusy} onClick={handleInvokeWebhook}>
+                {t('Send Request')}
+              </Button>
+            </Space>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+              <Card size="small" title={t('Request Headers (JSON)')}>
+                <Input.TextArea
+                  rows={8}
+                  value={webhookHeadersText}
+                  onChange={(e) => setWebhookHeadersText(e.target.value)}
+                  style={{ fontFamily: 'monospace', fontSize: 12 }}
+                />
+              </Card>
+              <Card size="small" title={t('Request Body (JSON)')}>
+                <Input.TextArea
+                  rows={8}
+                  value={webhookPayloadText}
+                  onChange={(e) => setWebhookPayloadText(e.target.value)}
+                  style={{ fontFamily: 'monospace', fontSize: 12 }}
+                />
+              </Card>
+            </div>
+            {webhookResult ? (
+              <Card
+                size="small"
+                title={
+                  <Space>
+                    <Tag color={webhookResult.ok ? 'success' : 'error'}>HTTP {webhookResult.status}</Tag>
+                    <Typography.Text type="secondary">{webhookResult.durationMs}ms</Typography.Text>
+                  </Space>
+                }
+                extra={
+                  detail.id ? (
+                    <Button size="small" type="link" onClick={() => openExecutionsForWorkflow(String(detail.id))}>
+                      {t('Open Executions')}
+                    </Button>
+                  ) : null
+                }
+              >
+                <pre style={{ margin: 0, maxHeight: 240, overflow: 'auto', fontSize: 12 }}>
+                  {typeof webhookResult.body === 'string'
+                    ? webhookResult.body
+                    : JSON.stringify(webhookResult.body, null, 2)}
+                </pre>
+              </Card>
+            ) : null}
+          </Space>
+        ) : null}
+
+        {detail && effectiveDetailView === 'diff' ? (
+          <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 105px)', gap: 12 }}>
+            <Space wrap>
+              <Typography.Text strong>{t('Compare against baseline workflow')}:</Typography.Text>
+              <Select
+                allowClear
+                showSearch
+                optionFilterProp="label"
+                placeholder={t('Empty baseline (all nodes added)')}
+                value={compareWfId}
+                onChange={handleSelectCompareWorkflow}
+                style={{ minWidth: 280 }}
+                options={workflows
+                  .filter((w) => String(w.id) !== String(detail.id))
+                  .map((w) => ({ label: w.name, value: String(w.id) }))}
+              />
+            </Space>
+            <div style={{ flex: 1, border: '1px solid #f0f0f0', borderRadius: 6, overflow: 'hidden' }}>
+              <N8nEmbeddedPreview
+                previewUrl={currentInstance?.previewUrl}
+                mode="diff"
+                command={detailDiffCommand}
+                height="100%"
+                title={`${detail.name} Diff`}
+              />
+            </div>
+          </div>
+        ) : null}
+
+        {detail && effectiveDetailView === 'json' ? (
+          <div>
+            <Space style={{ marginBottom: 10 }}>
+              <Button size="small" icon={<DownloadOutlined />} onClick={() => downloadWorkflowJson(detail)}>
+                {t('Download JSON')}
+              </Button>
+            </Space>
+            <pre style={{ fontSize: 12, overflow: 'auto', maxHeight: 'calc(100vh - 150px)', margin: 0 }}>
+              {JSON.stringify(detail, null, 2)}
+            </pre>
+          </div>
+        ) : null}
       </Drawer>
+
+      {/* Import JSON + Visual Diff Modal */}
+      <Modal
+        title={t('Import Workflow JSON')}
+        open={importOpen}
+        width="min(960px, 92vw)"
+        onOk={handleImportSubmit}
+        confirmLoading={importing}
+        okText={importTargetWfId ? t('Update Workflow') : t('Create Workflow')}
+        onCancel={() => setImportOpen(false)}
+        destroyOnClose
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Space wrap style={{ width: '100%', justifyContent: 'space-between' }}>
+            <Upload
+              accept=".json,application/json"
+              showUploadList={false}
+              beforeUpload={(file) => {
+                file
+                  .text()
+                  .then((txt) => setImportJsonText(txt))
+                  .catch(() => undefined);
+                return false;
+              }}
+            >
+              <Button icon={<ImportOutlined />}>{t('Load .json File')}</Button>
+            </Upload>
+            {hasEmbeddedPreview ? (
+              <Segmented
+                value={importTab}
+                onChange={(v) => setImportTab(v as 'json' | 'diff')}
+                options={[
+                  { label: t('JSON & Options'), value: 'json' },
+                  { label: t('Visual Diff Preview'), value: 'diff', disabled: !importDiffCommand },
+                ]}
+              />
+            ) : null}
+          </Space>
+
+          {importTab === 'json' ? (
+            <>
+              <Space wrap>
+                <Select
+                  allowClear
+                  showSearch
+                  optionFilterProp="label"
+                  placeholder={t('Create new workflow (or pick existing to overwrite)')}
+                  value={importTargetWfId}
+                  onChange={handleSelectImportTarget}
+                  style={{ width: 320 }}
+                  options={workflows.map((w) => ({ label: `${w.name} (#${w.id})`, value: String(w.id) }))}
+                />
+                <Input
+                  placeholder={t('Optional override workflow name')}
+                  value={importNameOverride}
+                  onChange={(e) => setImportNameOverride(e.target.value)}
+                  style={{ width: 240 }}
+                />
+                <Space size={6}>
+                  <Switch checked={importActivate} onChange={setImportActivate} />
+                  <Typography.Text>{t('Activate after import')}</Typography.Text>
+                </Space>
+              </Space>
+              <Input.TextArea
+                rows={12}
+                placeholder='{"name": "My Workflow", "nodes": [...], "connections": {...}}'
+                value={importJsonText}
+                onChange={(e) => setImportJsonText(e.target.value)}
+                style={{ fontFamily: 'monospace', fontSize: 12 }}
+              />
+            </>
+          ) : (
+            <div style={{ height: 480, border: '1px solid #f0f0f0', borderRadius: 6, overflow: 'hidden' }}>
+              <N8nEmbeddedPreview
+                previewUrl={currentInstance?.previewUrl}
+                mode="diff"
+                command={importDiffCommand}
+                height={435}
+                title={t('Import Diff Preview')}
+              />
+            </div>
+          )}
+        </Space>
+      </Modal>
+
+      {/* Assign Workflow Tags Modal */}
+      <Modal
+        title={`${t('Manage Tags')}: ${tagModalWf?.name || ''}`}
+        open={Boolean(tagModalWf)}
+        onOk={handleSaveWorkflowTags}
+        confirmLoading={savingTags}
+        onCancel={() => setTagModalWf(null)}
+        destroyOnClose
+      >
+        <Select
+          mode="multiple"
+          style={{ width: '100%' }}
+          placeholder={t('Select tags')}
+          value={selectedTagIds}
+          onChange={(vals) => setSelectedTagIds(vals.map(String))}
+          options={tags.map((tg) => ({ label: tg.name, value: String(tg.id) }))}
+        />
+      </Modal>
+
+      {/* Provisioned Test Runner Summary Modal */}
+      <Modal
+        title={t('Test Runner Workflow Ready')}
+        open={Boolean(provisionedInfo)}
+        onCancel={() => setProvisionedInfo(null)}
+        footer={[
+          <Button key="close" type="primary" onClick={() => setProvisionedInfo(null)}>
+            {t('Close')}
+          </Button>,
+        ]}
+        width={580}
+      >
+        {provisionedInfo ? (
+          <Space direction="vertical" size={8} style={{ width: '100%', marginTop: 8 }}>
+            <div>
+              <Typography.Text type="secondary">{t('Workflow')}: </Typography.Text>
+              <Typography.Text strong>{provisionedInfo.name}</Typography.Text>{' '}
+              <Tag color="green">#{provisionedInfo.workflowId}</Tag>
+            </div>
+            {provisionedInfo.webhookUrl ? (
+              <div>
+                <Typography.Text type="secondary">
+                  {t('Runner Webhook URL (for Test Manager Outbound Webhook)')}:
+                </Typography.Text>
+                <Typography.Paragraph copyable code style={{ marginBottom: 0, marginTop: 4 }}>
+                  {provisionedInfo.webhookUrl}
+                </Typography.Paragraph>
+              </div>
+            ) : null}
+          </Space>
+        ) : null}
+      </Modal>
     </div>
   );
 };
