@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { hasGitConfigurationSnippet } from './configuration-access';
+
 const REPOSITORY_ID_ACTIONS = new Set([
   'clone',
   'pull',
@@ -73,7 +75,7 @@ export interface RepositoryPermissionChecker {
     resource: string;
     action: string;
   }): Promise<RepositoryPermissionResult> | RepositoryPermissionResult;
-  getRole?(name: string): { getResource(name: string): unknown } | undefined;
+  getRole?(name: string): { getResource(name: string): unknown; snippetAllowed?(path: string): boolean } | undefined;
 }
 
 type RepositoryLookup = {
@@ -695,6 +697,15 @@ export async function enforceRepositoryCollectionAccess(
     await next();
     return;
   }
+  if (
+    ctx.action?.resourceName === collectionName &&
+    ((collectionName === 'gitAccounts' && STANDARD_COLLECTION_ACTIONS.has(actionName)) ||
+      (collectionName === 'gitRepositories' && ['create', 'update', 'destroy'].includes(actionName))) &&
+    hasGitConfigurationSnippet(ctx)
+  ) {
+    await next();
+    return;
+  }
   const repositoryPermission = await ctx.app.acl.can({
     roles,
     resource: 'gitRepositories',
@@ -731,11 +742,10 @@ export async function enforceRepositoryCollectionAccess(
   rejectScopedRepositoryCredentialAssociationRead(ctx, actionName);
   rejectScopedBulkMutationValues(ctx, actionName);
 
-  const mergeParams = ctx.action?.mergeParams;
-  if (!mergeParams) {
+  if (!ctx.action?.mergeParams) {
     ctx.throw(403, 'Permission denied');
   }
-  mergeParams({ filter: collectionFilter(collectionName, scope.ids) });
+  ctx.action.mergeParams({ filter: collectionFilter(collectionName, scope.ids) });
 
   if (actionName === 'create' && collectionName === 'gitRepositories') {
     ctx.throw(403, 'Permission denied');

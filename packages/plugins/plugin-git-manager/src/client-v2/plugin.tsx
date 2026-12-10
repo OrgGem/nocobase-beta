@@ -24,10 +24,10 @@ export class PluginGitManagerClient extends Plugin<Record<string, never>, Applic
     if (aiManager) await registerGitWorkContexts(this.app, aiManager);
     this.app.pm.get<PluginAclClientV2>('acl')?.settingsUI.addPermissionsTab({
       key: 'git-manager',
-      label: this.t('Git Manager'),
+      label: String(this.t('Git Manager')),
       sort: 25,
       componentLoader: () =>
-        import('../client/components/RepositoryPermissions').then(({ RepositoryPermissions }) => ({
+        import('../shared/RepositoryPermissions').then(({ RepositoryPermissions }) => ({
           default: ({ activeRole }: PermissionTabProps) =>
             activeRole ? <RepositoryPermissions key={activeRole.name} activeRole={activeRole} /> : null,
         })),

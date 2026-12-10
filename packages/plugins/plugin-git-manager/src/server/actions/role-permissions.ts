@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Database, Model } from '@nocobase/database';
+import type { Context } from '@nocobase/actions';
+import type { Transaction } from 'sequelize';
+import { uid } from '@nocobase/utils';
+import type { RoleActionParams } from '@nocobase/acl';
+import { GIT_CONFIGURATION_ACTIONS } from '../configuration-access';
 
 function getRecordValue(record: unknown, key: string) {
   if (!record || typeof record !== 'object') return undefined;
@@ -161,10 +166,68 @@ export async function syncScopedActions(
   resource: Model,
   actionNames: readonly string[],
   ids: Array<number | string>,
-  options: { unrestricted?: boolean } = {},
+  options: { unrestricted?: boolean; dataSource?: boolean; transaction?: Transaction; generateId?: () => string } = {},
 ) {
   const rolesResourceId = getRecordValue(resource, 'id');
-  const actionsRepo = db.getRepository('rolesResourcesActions');
+  const actionsRepo = db.getRepository(
+    options.dataSource ? 'dataSourcesRolesResourcesActions' : 'rolesResourcesActions',
+  );
+  if (options.dataSource) {
+    for (const name of actionNames) {
+      const action = await actionsRepo.findOne({
+        filter: { rolesResourceId, name },
+        appends: ['scope'],
+        transaction: options.transaction,
+      });
+      const scopesRepo = db.getRepository('dataSourcesRolesResourcesScopes');
+      const key = `git-manager-${rolesResourceId}-${name}`;
+      let scope = action?.get('scope') as Model | undefined;
+      const scopeJson = { $and: [{ id: { $in: ids } }] };
+      const privateScope =
+        scope?.get('key') === key &&
+        (await actionsRepo.count({
+          filter: { scopeId: scope.get('id') },
+          transaction: options.transaction,
+        })) === 1;
+      if (privateScope) {
+        await scopesRepo.update({
+          filterByTk: scope.get('id'),
+          values: { scope: scopeJson },
+          transaction: options.transaction,
+          hooks: false,
+        });
+      } else {
+        // Do not mutate shared or independently configured scopes.
+        scope = await scopesRepo.create({
+          values: {
+            id: options.generateId(),
+            key,
+            dataSourceKey: 'main',
+            resourceName: resource.get('name'),
+            scope: scopeJson,
+          },
+          transaction: options.transaction,
+          hooks: false,
+        });
+      }
+      const values = { rolesResourceId, name, scopeId: scope.get('id') };
+      if (action) {
+        await actionsRepo.update({
+          filterByTk: action.get('id'),
+          values,
+          transaction: options.transaction,
+          hooks: false,
+        });
+      } else {
+        await actionsRepo.create({
+          values: { ...values, fields: null, id: options.generateId() },
+          transaction: options.transaction,
+          hooks: false,
+        });
+      }
+    }
+    return;
+  }
   for (const storedActionName of actionNames) {
     const action = await actionsRepo.findOne({
       filter: { rolesResourceId, name: storedActionName },
@@ -179,7 +242,7 @@ export async function syncScopedActions(
       const actionData = action.toJSON() as Record<string, unknown>;
       const actionScopeId =
         getRecordValue(actionData.scope, 'id') || actionData.scopeId || getRecordValue(action, 'scopeId');
-      if (actionScopeId) {
+      if (typeof actionScopeId === 'number' || typeof actionScopeId === 'string') {
         await db.getRepository('rolesResourcesScopes').update({
           filterByTk: actionScopeId,
           values: { scope: scopeJson },
@@ -204,122 +267,189 @@ export async function syncScopedActions(
   }
 }
 
-/**
- * GET gitManager:rolePermissions
- * Returns parsed repository access permissions for a specific role.
- */
-export async function rolePermissions(ctx: any, _next: () => Promise<void>) {
-  const currentRoles = Array.isArray(ctx.state?.currentRoles) ? ctx.state.currentRoles : [];
-  if (!currentRoles.includes('root')) {
-    const canAccessRoles = await ctx.app.acl.can({ roles: currentRoles, resource: 'roles', action: 'update' });
-    if (!canAccessRoles) return ctx.throw(403, 'Permission denied');
+export async function preserveConfigurationActions(
+  db: Database,
+  resource: Model,
+  permissions: Array<{ name: string; params?: RoleActionParams }>,
+  transaction: Transaction,
+  generateId: () => string,
+) {
+  const repository = db.getRepository('dataSourcesRolesResourcesActions');
+  for (const { name, params = {} } of permissions) {
+    const rolesResourceId = resource.get('id');
+    if (await repository.findOne({ filter: { rolesResourceId, name }, transaction })) continue;
+    let scopeId: string | null = null;
+    if (params.filter || params.own) {
+      const scope = await db.getRepository('dataSourcesRolesResourcesScopes').create({
+        values: {
+          id: generateId(),
+          key: params.own ? 'own' : uid(),
+          dataSourceKey: 'main',
+          resourceName: resource.get('name'),
+          scope: params.filter || {},
+        },
+        transaction,
+        hooks: false,
+      });
+      scopeId = scope.get('id');
+    }
+    await repository.create({
+      values: {
+        id: generateId(),
+        rolesResourceId,
+        name,
+        scopeId,
+        fields: params.fields || params.whitelist || null,
+      },
+      transaction,
+      hooks: false,
+    });
   }
-
-  const roleName = ctx.action.params.roleName;
-  if (!roleName) return ctx.throw(400, 'roleName is required');
-
-  const resource = await ctx.db.getRepository('rolesResources').findOne({
-    filter: { roleName, name: 'gitRepositories' },
-  });
-  if (!resource) {
-    ctx.body = { data: { read: [], write: [] } };
-    return;
-  }
-  const actions = await ctx.db.getRepository('rolesResourcesActions').find({
-    filter: { rolesResourceId: getRecordValue(resource, 'id') },
-    appends: ['scope'],
-  });
-  const gitManagerResource = await ctx.db.getRepository('rolesResources').findOne({
-    filter: { roleName, name: 'gitManager' },
-  });
-  const gitManagerActions = gitManagerResource
-    ? await ctx.db.getRepository('rolesResourcesActions').find({
-        filter: { rolesResourceId: getRecordValue(gitManagerResource, 'id') },
-        appends: ['scope'],
-      })
-    : [];
-
-  const readScope = getRepositoryPermissionScope(actions, [...REPOSITORY_READ_ACTIONS, 'read']);
-  const gitWriteScope = getRepositoryPermissionScope(gitManagerActions, GIT_WRITE_ACTIONS);
-  const repositoryWriteScope = getRepositoryPermissionScope(actions, ['write']);
-  const requiresRepositoryList =
-    readScope.unrestricted || gitWriteScope.unrestricted || repositoryWriteScope.unrestricted;
-  const repositoryIds = requiresRepositoryList
-    ? (await ctx.db.getRepository('gitRepositories').find({ fields: ['id'] })).map((repository: Model) =>
-        getRecordValue(repository, 'id'),
-      )
-    : [];
-  const result = {
-    read: repositoryPermissionIdsForDisplay(readScope, repositoryIds),
-    write: [
-      ...new Set([
-        ...repositoryPermissionIdsForDisplay(gitWriteScope, repositoryIds),
-        ...repositoryPermissionIdsForDisplay(repositoryWriteScope, repositoryIds),
-      ]),
-    ],
-  };
-  ctx.body = result;
 }
 
-/**
- * POST gitManager:updateRolePermissions
- * Update Data Scopes in rolesResourcesActions for gitRepositories.
- */
-export async function updateRolePermissions(ctx: any, _next: () => Promise<void>) {
-  const currentRoles = Array.isArray(ctx.state?.currentRoles) ? ctx.state.currentRoles : [];
-  if (!currentRoles.includes('root')) {
-    const canAccessRoles = await ctx.app.acl.can({ roles: currentRoles, resource: 'roles', action: 'update' });
-    if (!canAccessRoles) return ctx.throw(403, 'Permission denied');
-  }
+export function canManageRepositoryPermissions(ctx: Context): boolean {
+  const roles: string[] = ctx.state.currentRoles || [];
+  return Boolean(ctx.state.currentUser && ctx.app.acl.can({ roles, resource: 'roles', action: 'update' }));
+}
 
-  const payload = ctx.action.params.values || ctx.request.body || {};
+function requirePermissionManager(ctx: Context) {
+  if (!canManageRepositoryPermissions(ctx)) ctx.throw(403, ctx.t('Permission denied'));
+}
+
+/** Metadata for the permission editor is independent of the editor's own repository scope. */
+export async function rolePermissions(ctx: Context, _next: () => Promise<void>) {
+  requirePermissionManager(ctx);
+  const roleName = ctx.action.params.roleName;
+  if (typeof roleName !== 'string' || !roleName) {
+    ctx.throw(400, ctx.t('roleName is required', { ns: 'plugin-git-manager' }));
+  }
+  const resources = await ctx.db.getRepository('dataSourcesRolesResources').find({
+    filter: { roleName, dataSourceKey: 'main', name: ['gitRepositories', 'gitManager'] },
+    appends: ['actions', 'actions.scope'],
+  });
+  const repositoryResource = resources.find((resource) => resource.get('name') === 'gitRepositories');
+  const gitResource = resources.find((resource) => resource.get('name') === 'gitManager');
+  const repositories = await ctx.db.getRepository('gitRepositories').find({ fields: ['id', 'name', 'repoUrl'] });
+  const repositoryIds = repositories.map((repository) => repository.get('id') as number | string);
+  const readScope = getRepositoryPermissionScope(
+    (repositoryResource?.get('actions') || []) as Model[],
+    REPOSITORY_READ_ACTIONS,
+  );
+  const writeScope = getRepositoryPermissionScope((gitResource?.get('actions') || []) as Model[], GIT_WRITE_ACTIONS);
+  ctx.body = {
+    read: repositoryPermissionIdsForDisplay(readScope, repositoryIds),
+    write: repositoryPermissionIdsForDisplay(writeScope, repositoryIds),
+    repositories: repositories.map((repository) => ({
+      id: repository.get('id'),
+      name: repository.get('name'),
+      repoUrl: repository.get('repoUrl'),
+    })),
+  };
+}
+
+function permissionIds(ctx: Context, value: unknown): Array<number | string> {
+  if (
+    !Array.isArray(value) ||
+    !value.every(
+      (id) =>
+        (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) ||
+        (typeof id === 'string' && /^\d+$/.test(id) && !/^0+$/.test(id)),
+    )
+  ) {
+    ctx.throw(400, ctx.t('Invalid repository permissions', { ns: 'plugin-git-manager' }));
+  }
+  return [...new Map(value.map((id: number | string) => [String(id), id])).values()];
+}
+
+export async function updateRolePermissions(ctx: Context, _next: () => Promise<void>) {
+  requirePermissionManager(ctx);
+  const payload = (ctx.action.params.values || ctx.request.body || {}) as {
+    roleName?: unknown;
+    values?: { read?: unknown; write?: unknown };
+  };
   const roleName = payload.roleName || ctx.action.params.roleName;
-  const permissions = payload.values || {};
-  if (!roleName) return ctx.throw(400, 'roleName is required');
-
-  const resourceRepo = ctx.db.getRepository('rolesResources');
-  let resource = await resourceRepo.findOne({ filter: { roleName, name: 'gitRepositories' } });
-  if (!resource) {
-    resource = await resourceRepo.create({
-      values: { roleName, name: 'gitRepositories', usingActionsConfig: true },
-    });
-  } else if (!getRecordValue(resource, 'usingActionsConfig')) {
-    await resource.update({ usingActionsConfig: true });
+  if (typeof roleName !== 'string' || !roleName) {
+    ctx.throw(400, ctx.t('roleName is required', { ns: 'plugin-git-manager' }));
   }
-
-  const actionsRepo = ctx.db.getRepository('rolesResourcesActions');
-  const readIds = permissions.read || [];
-  const writeIds = permissions.write || [];
-  const effectiveReadIds = [...new Set([...readIds, ...writeIds])];
-  await syncScopedActions(ctx.db, resource, REPOSITORY_READ_ACTIONS, effectiveReadIds);
-
-  let gitManagerResource = await resourceRepo.findOne({ filter: { roleName, name: 'gitManager' } });
-  if (!gitManagerResource) {
-    gitManagerResource = await resourceRepo.create({
-      values: { roleName, name: 'gitManager', usingActionsConfig: true },
-    });
-  } else if (!getRecordValue(gitManagerResource, 'usingActionsConfig')) {
-    await gitManagerResource.update({ usingActionsConfig: true });
-  }
-  await syncScopedActions(ctx.db, gitManagerResource, GIT_READ_ACTIONS, effectiveReadIds);
-  await syncScopedActions(ctx.db, gitManagerResource, GIT_WRITE_ACTIONS, writeIds);
-
-  const legacyReadAction = await actionsRepo.findOne({
-    filter: { rolesResourceId: getRecordValue(resource, 'id'), name: 'read' },
-  });
-  if (legacyReadAction) await legacyReadAction.destroy();
-  const legacyWriteAction = await actionsRepo.findOne({
-    filter: { rolesResourceId: getRecordValue(resource, 'id'), name: 'write' },
-  });
-  if (legacyWriteAction) await legacyWriteAction.destroy();
-
-  // Force reload the ACL cache in memory for this resource
-  try {
-    await resource.writeToACL({ acl: ctx.app.acl });
-    await gitManagerResource.writeToACL({ acl: ctx.app.acl });
-  } catch (e) {
-    ctx.logger?.warn?.('[git-manager] Failed to write resource to ACL memory cache:', e);
-  }
-
+  const readIds = permissionIds(ctx, payload.values?.read);
+  const writeIds = permissionIds(ctx, payload.values?.write);
+  const effectiveReadIds = [...new Map([...readIds, ...writeIds].map((id) => [String(id), id])).values()];
+  await ctx.app.lockManager.runExclusive(
+    `git-manager:role-permissions:${roleName}`,
+    async () => {
+      const resourceIds = await ctx.db.sequelize.transaction(async (transaction) => {
+        const role = await ctx.db.getModel('roles').findOne({
+          where: { name: roleName },
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+        if (!role) ctx.throw(404, ctx.t('Role not found', { ns: 'plugin-git-manager' }));
+        const repositories = await ctx.db.getRepository('gitRepositories').find({
+          filter: { id: effectiveReadIds },
+          fields: ['id'],
+          transaction,
+        });
+        if (repositories.length !== effectiveReadIds.length) {
+          ctx.throw(400, ctx.t('Invalid repository permissions', { ns: 'plugin-git-manager' }));
+        }
+        await ctx.db.getRepository('dataSourcesRoles').firstOrCreate({
+          filterKeys: ['roleName', 'dataSourceKey'],
+          values: { id: uid(), roleName, dataSourceKey: 'main', strategy: role.get('strategy') },
+          transaction,
+          hooks: false,
+        });
+        const ids: Array<number | string> = [];
+        for (const name of ['gitRepositories', 'gitManager'] as const) {
+          const resource = await ctx.db.getRepository('dataSourcesRolesResources').firstOrCreate({
+            filterKeys: ['roleName', 'dataSourceKey', 'name'],
+            values: {
+              id: ctx.app.snowflakeIdGenerator.generate().toString(),
+              roleName,
+              dataSourceKey: 'main',
+              name,
+              usingActionsConfig: true,
+            },
+            transaction,
+            hooks: false,
+          });
+          const options = {
+            dataSource: true,
+            transaction,
+            generateId: () => ctx.app.snowflakeIdGenerator.generate().toString(),
+          };
+          // Capture only permissions that were already effective; an absent explicit action remains denied.
+          const permissions = GIT_CONFIGURATION_ACTIONS[name].flatMap((action) => {
+            const permission = ctx.app.acl.can({ role: roleName, resource: name, action });
+            return permission ? [{ name: action, params: permission.params }] : [];
+          });
+          await preserveConfigurationActions(ctx.db, resource, permissions, transaction, options.generateId);
+          await syncScopedActions(
+            ctx.db,
+            resource,
+            name === 'gitRepositories' ? REPOSITORY_READ_ACTIONS : GIT_READ_ACTIONS,
+            effectiveReadIds,
+            options,
+          );
+          if (name === 'gitManager') await syncScopedActions(ctx.db, resource, GIT_WRITE_ACTIONS, writeIds, options);
+          await ctx.db.getRepository('dataSourcesRolesResources').update({
+            filterByTk: resource.get('id'),
+            values: { usingActionsConfig: true },
+            transaction,
+            hooks: false,
+          });
+          ids.push(resource.get('id'));
+        }
+        return ids;
+      });
+      // The official hook reloads the complete resource and broadcasts syncRoleResource after persistence.
+      for (const id of resourceIds) {
+        await ctx.db.getRepository('dataSourcesRolesResources').update({
+          filterByTk: id,
+          values: { usingActionsConfig: true },
+        });
+      }
+    },
+    60_000,
+  );
   ctx.body = { data: 'ok' };
 }

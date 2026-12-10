@@ -99,7 +99,7 @@ export class PluginGitManagerClient extends Plugin {
         sort: 25,
         children: (
           <TabLayout>
-            <RepositoryPermissions activeRole={activeRole} />
+            <RepositoryPermissions key={activeRole?.name} activeRole={activeRole} />
           </TabLayout>
         ),
       }));

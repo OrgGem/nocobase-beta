@@ -165,6 +165,11 @@ export class PluginGitManagerServer extends Plugin {
     this.app.acl.allow('gitManager', 'chatContextOptions', 'loggedIn');
     this.app.acl.allow('gitManager', 'chatContextContent', 'loggedIn');
     this.app.acl.allow('gitManager', ['subtreeApprovals', 'subtreeApproval'], 'loggedIn');
+    this.app.acl.allow(
+      'gitManager',
+      ['rolePermissions', 'updateRolePermissions'],
+      rolePermissionsActions.canManageRepositoryPermissions,
+    );
 
     const legacyApprovalAction = this.app.acl.getAvailableAction('reviewApprovePost');
     const priorAliases = legacyApprovalAction?.options?.aliases;
