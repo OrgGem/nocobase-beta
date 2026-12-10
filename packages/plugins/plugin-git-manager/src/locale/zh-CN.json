@@ -258,5 +258,6 @@
   "Write (Clone, Pull, Push, Review)": "写入（克隆、拉取、推送、审查）",
   "Read access to {{name}}": "读取 {{name}} 的权限",
   "Write access to {{name}}": "写入 {{name}} 的权限",
-  "Configure repository permissions for {{role}}": "配置 {{role}} 的仓库权限"
+  "Configure repository permissions for {{role}}": "配置 {{role}} 的仓库权限",
+  "CI & Deployment": "CI 与部署"
 }

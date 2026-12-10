@@ -484,5 +484,6 @@
   "Role not found": "Không tìm thấy role",
   "Read access to {{name}}": "Quyền đọc {{name}}",
   "Write access to {{name}}": "Quyền ghi {{name}}",
-  "Configure repository permissions for {{role}}": "Cấu hình quyền repository cho {{role}}"
+  "Configure repository permissions for {{role}}": "Cấu hình quyền repository cho {{role}}",
+  "CI & Deployment": "CI & Triển khai"
 }

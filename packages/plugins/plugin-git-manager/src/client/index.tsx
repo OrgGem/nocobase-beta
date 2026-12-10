@@ -47,43 +47,51 @@ export class PluginGitManagerClient extends Plugin {
     }
     registerSubtreeWorkflowClientV1(this.app.pm.get<WorkflowClientV1Like>('workflow'));
 
-    // Parent group with no direct component — acts as a category in settings
-    this.app.pluginSettingsManager.add('git-manager', {
-      title: (this as any).t('Git Manager'),
-      icon: 'BranchesOutlined',
+    const sharedMenuKey = 'ci-deployment';
+    if (!this.app.pluginSettingsManager.getSetting?.(sharedMenuKey)) {
+      this.app.pluginSettingsManager.add(sharedMenuKey, {
+        title: this.t('CI & Deployment'),
+        icon: 'CloudServerOutlined',
+        skipAclConfigure: true,
+      });
+    }
+
+    // Full management — requires full plugin permission
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.manage`, {
+      title: this.t('Manage'),
+      Component: GitManagerSettings,
+      sort: 10,
+      aclSnippet: 'pm.plugin-git-manager.manage',
     });
 
     // Repositories config — separate group for ACL-granular access
-    this.app.pluginSettingsManager.add('git-manager.repositories', {
-      title: (this as any).t('Repositories'),
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.repositories`, {
+      title: this.t('Repositories'),
       Component: RepositoryConfig,
-      aclSnippet: `pm.plugin-git-manager.repositories`,
+      sort: 20,
+      aclSnippet: 'pm.plugin-git-manager.repositories',
     });
 
     // Git Accounts — separate group for managing shared credentials
-    this.app.pluginSettingsManager.add('git-manager.accounts', {
-      title: (this as any).t('Git Accounts'),
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.accounts`, {
+      title: this.t('Git Accounts'),
       Component: GitAccounts,
-      aclSnippet: `pm.plugin-git-manager.repositories`,
+      sort: 30,
+      aclSnippet: 'pm.plugin-git-manager.repositories',
     });
 
-    this.app.pluginSettingsManager.add('git-manager.subtree-splits', {
-      title: (this as any).t('Subtree Splits'),
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.subtree-splits`, {
+      title: this.t('Subtree Splits'),
       Component: SubtreeSplits,
-      aclSnippet: `pm.plugin-git-manager.write`,
+      sort: 40,
+      aclSnippet: 'pm.plugin-git-manager.write',
     });
 
-    this.app.pluginSettingsManager.add('git-manager.review-flows', {
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.review-flows`, {
       title: this.t('Review Flows'),
       Component: ReviewFlowsSettings,
+      sort: 50,
       aclSnippet: 'pm.plugin-git-manager.read',
-    });
-
-    // Full management — requires full plugin permission
-    this.app.pluginSettingsManager.add('git-manager.manage', {
-      title: (this as any).t('Manage'),
-      Component: GitManagerSettings,
-      aclSnippet: `pm.plugin-git-manager.manage`,
     });
 
     const aiManager = this.app.pm.get<PluginAIClientV2>('ai')?.aiManager;

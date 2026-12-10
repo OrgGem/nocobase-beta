@@ -28,7 +28,7 @@ export function reviewApprovalHref(app: App) {
 
 export function gitManagerManageHref(app: App, repositoryId?: string | number) {
   const base = getRouteRuntimeVersion() === 'modern' ? getV2EffectiveBasePath(app) : legacyBase(app);
-  const path = join(base, '/admin/settings/git-manager/manage');
+  const path = join(base, '/admin/settings/ci-deployment/manage');
   return repositoryId == null ? path : `${path}?repositoryId=${encodeURIComponent(String(repositoryId))}`;
 }
 

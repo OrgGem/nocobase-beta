@@ -231,6 +231,6 @@ describe('Git Manager UI — Cluster Manager compatibility, branch reset, and Ma
     render(<RepositoryConfigSettings />);
 
     const link = await screen.findByRole('link', { name: 'test-pretext' });
-    expect(link).toHaveAttribute('href', '/admin/settings/git-manager/manage?repositoryId=1');
+    expect(link).toHaveAttribute('href', '/admin/settings/ci-deployment/manage?repositoryId=1');
   });
 });

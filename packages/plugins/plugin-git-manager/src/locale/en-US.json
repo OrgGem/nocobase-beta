@@ -496,5 +496,6 @@
   "Role not found": "Role not found",
   "Read access to {{name}}": "Read access to {{name}}",
   "Write access to {{name}}": "Write access to {{name}}",
-  "Configure repository permissions for {{role}}": "Configure repository permissions for {{role}}"
+  "Configure repository permissions for {{role}}": "Configure repository permissions for {{role}}",
+  "CI & Deployment": "CI & Deployment"
 }
