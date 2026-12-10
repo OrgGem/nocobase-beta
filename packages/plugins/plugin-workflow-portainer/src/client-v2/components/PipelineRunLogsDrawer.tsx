@@ -14,6 +14,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { PORTAINER_RESOURCE } from '../../shared/constants';
 import type { PortainerPipelineRunLogsResponse, PortainerStageLiveLogs } from '../../shared/types';
 import { useT } from '../locale';
+import { resolveWorkflowExecutionHref } from '../workflowRoutes';
 
 export interface PipelineRunLogsDrawerProps {
   open: boolean;
@@ -24,7 +25,8 @@ export interface PipelineRunLogsDrawerProps {
 
 export function PipelineRunLogsDrawer({ open, runId, pipelineName, onClose }: PipelineRunLogsDrawerProps) {
   const t = useT();
-  const api = useApp().apiClient;
+  const app = useApp();
+  const api = app.apiClient;
 
   const [data, setData] = useState<PortainerPipelineRunLogsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -257,6 +259,17 @@ export function PipelineRunLogsDrawer({ open, runId, pipelineName, onClose }: Pi
       }
       extra={
         <Space size="small" wrap>
+          {run?.executionId != null ? (
+            <Button
+              size="small"
+              type="link"
+              href={resolveWorkflowExecutionHref(run.executionId, app)}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {`${t('Execution')} #${run.executionId}`}
+            </Button>
+          ) : null}
           <Space size={6}>
             <Switch
               size="small"

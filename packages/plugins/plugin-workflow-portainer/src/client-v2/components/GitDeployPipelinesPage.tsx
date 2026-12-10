@@ -73,6 +73,7 @@ import type {
   PortainerStackSummary,
 } from '../../shared/types';
 import { useT } from '../locale';
+import { resolveWorkflowExecutionHref } from '../workflowRoutes';
 import { PipelineRunLogsDrawer } from './PipelineRunLogsDrawer';
 import { PortainerImagesPanel } from './PortainerImagesPage';
 import { formatBytes } from './StackDetailDrawer';
@@ -316,7 +317,8 @@ function StackTargetGroup({
 
 export function GitDeployPipelinesPage() {
   const t = useT();
-  const api = useApp().apiClient;
+  const app = useApp();
+  const api = app.apiClient;
   const [form] = Form.useForm<PipelineFormValues>();
   const tableHeadingId = useId();
   const runsHeadingId = useId();
@@ -906,7 +908,9 @@ export function GitDeployPipelinesPage() {
               type="link"
               size="small"
               style={{ padding: 0, height: 'auto' }}
-              href={`/admin/settings/workflow/executions/${encodeURIComponent(String(run.executionId))}`}
+              href={resolveWorkflowExecutionHref(run.executionId, app)}
+              target="_blank"
+              rel="noopener noreferrer"
             >
               {`${t('Execution')} #${run.executionId}`}
             </Button>
