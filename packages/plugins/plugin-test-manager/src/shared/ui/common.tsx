@@ -11,7 +11,7 @@ import { ExportOutlined } from '@ant-design/icons';
 import { Button, Input, Space, Tag, Typography } from 'antd';
 import type { Rule } from 'antd/es/form';
 import React from 'react';
-import type { TranslateFn } from '../runtime-context';
+import { useOptionalTestManagerRuntime, type TranslateFn } from '../runtime-context';
 import { formatJson, resolveWorkflowCanvasHref, type RunnerWorkflowMetaItem } from './utils';
 
 export interface JsonTextAreaProps {
@@ -83,13 +83,18 @@ export const WorkflowBadge: React.FC<{
   workflowByKey: Map<string, RunnerWorkflowMetaItem>;
   t: TranslateFn;
 }> = ({ workflowKey, workflowByKey, t }) => {
+  const runtime = useOptionalTestManagerRuntime();
   if (!workflowKey) return null;
   const meta = workflowByKey.get(workflowKey);
   return (
     <Space size={4} wrap>
       <Tag color="purple">{meta?.title || workflowKey}</Tag>
       {meta ? (
-        <Typography.Link href={resolveWorkflowCanvasHref(meta.id)} target="_blank">
+        <Typography.Link
+          href={resolveWorkflowCanvasHref(meta.id, runtime?.app)}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
           <ExportOutlined /> {t('Open Workflow')}
         </Typography.Link>
       ) : (

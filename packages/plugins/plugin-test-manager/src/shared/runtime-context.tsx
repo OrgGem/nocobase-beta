@@ -22,9 +22,17 @@ export interface TestManagerApiLike {
 
 export type TranslateFn = (key: string, options?: Record<string, unknown>) => string;
 
+export interface TestManagerRouteAppLike {
+  getPublicPath?: () => string;
+  router?: {
+    getBasename?: () => string | undefined;
+  };
+}
+
 export interface TestManagerRuntimeContextValue {
   api: TestManagerApiLike;
   t: TranslateFn;
+  app?: TestManagerRouteAppLike | null;
 }
 
 const defaultTranslate: TranslateFn = (key, options) => {
@@ -40,11 +48,16 @@ const RuntimeContext = createContext<TestManagerRuntimeContextValue | null>(null
 export const TestManagerRuntimeProvider: React.FC<{
   api: TestManagerApiLike;
   t?: TranslateFn;
+  app?: TestManagerRouteAppLike | null;
   children: React.ReactNode;
-}> = ({ api, t = defaultTranslate, children }) => {
-  const value = React.useMemo(() => ({ api, t }), [api, t]);
+}> = ({ api, t = defaultTranslate, app, children }) => {
+  const value = React.useMemo(() => ({ api, t, app }), [api, t, app]);
   return <RuntimeContext.Provider value={value}>{children}</RuntimeContext.Provider>;
 };
+
+export function useOptionalTestManagerRuntime(): TestManagerRuntimeContextValue | null {
+  return useContext(RuntimeContext);
+}
 
 export function useTestManagerRuntime(): TestManagerRuntimeContextValue {
   const ctx = useContext(RuntimeContext);

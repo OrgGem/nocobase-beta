@@ -12,8 +12,9 @@ import { Alert, Button, Col, Descriptions, Drawer, Popconfirm, Row, Space, Stati
 import React from 'react';
 import { useTestManagerRuntime } from '../runtime-context';
 import type { TestRunRecord } from '../types';
+import { N8nExecutionEmbedCard, extractN8nExecutionRef } from './N8nExecutionEmbedCard';
 import { TestDiffInspectorView } from './TestDiffInspectorView';
-import { formatDateTime, formatDuration, resolveWorkflowCanvasHref } from './utils';
+import { formatDateTime, formatDuration, resolveWorkflowCanvasHref, resolveWorkflowExecutionHref } from './utils';
 import { canRerunFailedRun, isRunActive, renderVerdictTag } from './verdict';
 
 export interface RunDetailDrawerProps {
@@ -33,9 +34,10 @@ export const RunDetailDrawer: React.FC<RunDetailDrawerProps> = ({
   onCancelRun,
   onRerunFailed,
 }) => {
-  const { t } = useTestManagerRuntime();
+  const { t, app } = useTestManagerRuntime();
   if (!run) return <Drawer open={false} onClose={onClose} />;
   const m = run.summaryMetrics;
+  const n8nRef = extractN8nExecutionRef(run, null);
 
   return (
     <Drawer
@@ -144,13 +146,28 @@ export const RunDetailDrawer: React.FC<RunDetailDrawerProps> = ({
           <Descriptions.Item label={t('Duration')}>{formatDuration(run.durationMs ?? m?.durationMs)}</Descriptions.Item>
           <Descriptions.Item label={t('Runner Workflow')}>
             {run.workflowId ? (
-              <Typography.Link href={resolveWorkflowCanvasHref(run.workflowId)} target="_blank">
+              <Typography.Link
+                href={resolveWorkflowCanvasHref(run.workflowId, app)}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
                 <ExportOutlined /> {run.workflowKey || `#${run.workflowId}`}
               </Typography.Link>
             ) : (
               run.workflowKey || '-'
             )}
           </Descriptions.Item>
+          {run.executionId != null ? (
+            <Descriptions.Item label={t('Workflow Execution')}>
+              <Typography.Link
+                href={resolveWorkflowExecutionHref(run.executionId, app)}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <ExportOutlined /> #{run.executionId}
+              </Typography.Link>
+            </Descriptions.Item>
+          ) : null}
           <Descriptions.Item label={t('Report Format')}>{run.reportFormat || '-'}</Descriptions.Item>
           <Descriptions.Item label={t('Retry')}>
             {run.retryAttempt ?? 0}
@@ -165,6 +182,8 @@ export const RunDetailDrawer: React.FC<RunDetailDrawerProps> = ({
             <Descriptions.Item label={t('Selected cases')}>{run.onlyCaseIds.length}</Descriptions.Item>
           ) : null}
         </Descriptions>
+
+        {n8nRef ? <N8nExecutionEmbedCard reference={n8nRef} height={440} /> : null}
 
         {tenantKey ? <TestDiffInspectorView tenantKey={tenantKey} runId={run.id} /> : null}
       </Space>

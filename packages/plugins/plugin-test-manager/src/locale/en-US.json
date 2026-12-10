@@ -1,4 +1,5 @@
 {
+  "QA & CI Quality Center": "QA & CI Quality Center",
   "QA & E2E Test Manager": "QA & E2E Test Manager",
   "Tenants & Postgres Schema": "Tenants & Postgres Schema",
   "Suites, Cases & Datasets": "Suites, Cases & Datasets",
@@ -353,5 +354,11 @@
   "Breakdown": "Breakdown",
   "vs previous run": "vs previous run",
   "Total cases": "Total cases",
-  "Quarantine watch": "Quarantine watch"
+  "Quarantine watch": "Quarantine watch",
+  "n8n Execution (Readonly)": "n8n Execution (Readonly)",
+  "Reload Preview": "Reload Preview",
+  "Open in n8n": "Open in n8n",
+  "Loading n8n execution preview...": "Loading n8n execution preview...",
+  "Configure Preview Server URL on the n8n instance to enable readonly embedded view.": "Configure Preview Server URL on the n8n instance to enable readonly embedded view.",
+  "Workflow Execution": "Workflow Execution"
 }

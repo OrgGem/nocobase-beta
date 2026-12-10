@@ -23,7 +23,7 @@ export default class HardenTestManagerV060Migration extends Migration {
 
     const ensureColumns = async (
       collectionName: string,
-      specs: Array<{ name: string; definition: Record<string, unknown> }>,
+      specs: Array<{ name: string; definition: Parameters<typeof qi.addColumn>[2] }>,
     ) => {
       const tableName = `${prefix}${collectionName}`;
       const exists = await qi.tableExists(tableName).catch(() => false);

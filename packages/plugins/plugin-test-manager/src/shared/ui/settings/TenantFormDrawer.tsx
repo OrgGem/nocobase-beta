@@ -243,7 +243,7 @@ export const TenantFormDrawer: React.FC<TenantFormDrawerProps> = ({
   return (
     <Drawer
       open={open}
-      width={760}
+      width="min(1040px, 92vw)"
       destroyOnClose={false}
       title={isEdit ? `${t('Edit Tenant')}: ${tenant?.name}` : t('Create Tenant')}
       onClose={onClose}

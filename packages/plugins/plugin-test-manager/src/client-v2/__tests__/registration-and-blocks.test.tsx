@@ -41,6 +41,10 @@ describe('plugin-test-manager client-v2 registration & UI blocks', () => {
     expect(workflow.getInstruction(WORKFLOW_STAGE_INSTRUCTIONS.evaluateDiff)).toBeTruthy();
     expect(workflow.getInstruction(WORKFLOW_STAGE_INSTRUCTIONS.submitResults)).toBeTruthy();
     expect(workflow.getInstruction(WORKFLOW_INSTRUCTION_TYPE)).toBeTruthy();
+
+    const sharedMenu = app.pluginSettingsManager.get('test-manager', false);
+    expect(sharedMenu?.children?.map((tab) => tab.pageKey)).toEqual(['tenants', 'suites', 'workbench']);
+    expect(app.pluginSettingsManager.getPluginSettingsName('plugin-test-manager')).toBe('test-manager.tenants');
   });
 
   it('renders Pipeline Monitor, Report Overview, and Diff Inspector views with telemetry data', async () => {

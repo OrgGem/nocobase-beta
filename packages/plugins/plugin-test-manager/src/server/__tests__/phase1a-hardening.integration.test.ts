@@ -7,10 +7,13 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import { randomBytes } from 'node:crypto';
 import { Database } from '@nocobase/database';
 import { getApp } from '@nocobase/plugin-workflow-test';
 import type { MockServer } from '@nocobase/test';
 import { Sequelize } from 'sequelize';
+import { parse } from 'yaml';
+import { renderCandidateStack } from '../services/compose-candidate';
 import {
   TEST_CASE_RESULTS_COLLECTION,
   TEST_CASES_COLLECTION,
@@ -29,6 +32,35 @@ import {
   ReportParseError,
 } from '../services/ReportParserService';
 
+function createMetadataFixture(app: MockServer) {
+  const schema = `test_ci_meta_${randomBytes(8).toString('hex')}`;
+  const postgres = app.db.sequelize.getDialect() === 'postgres';
+  const db = postgres
+    ? new Database({
+        dialect: 'postgres',
+        host: process.env.DB_HOST,
+        port: Number(process.env.DB_PORT || 5432),
+        database: process.env.DB_DATABASE,
+        username: process.env.DB_USER,
+        password: process.env.DB_PASSWORD,
+        schema,
+        define: { schema },
+        logging: false,
+      })
+    : new Database({ dialect: 'sqlite', storage: ':memory:', logging: false });
+  return {
+    db,
+    schema,
+    async dispose() {
+      try {
+        if (postgres) await db.sequelize.dropSchema(schema, {});
+      } finally {
+        await db.close();
+      }
+    },
+  };
+}
+
 async function waitForCondition(predicate: () => Promise<boolean>, timeoutMs = 12_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -41,6 +73,32 @@ async function waitForCondition(predicate: () => Promise<boolean>, timeoutMs = 1
 }
 
 describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser accuracy, zero false-green & callback v2', () => {
+  it('pins only the declared service, its replicas and the application database schema', () => {
+    const source = [
+      'services:',
+      '  api:',
+      '    image: orders:old',
+      '    environment: [KEEP=yes, DB_SCHEMA=wrong]',
+      '    deploy: { replicas: 2 }',
+      '  sidecar:',
+      '    image: proxy:stable',
+    ].join('\n');
+    const artifact = { serviceName: 'api', imageRef: 'orders:build', repoDigest: `orders@sha256:${'a'.repeat(64)}` };
+    const rendered = renderCandidateStack(source, [artifact], { schema: 'tm_ci_orders_91', runId: 91 });
+    expect(rendered.replicas).toEqual({ api: 2 });
+    expect(parse(rendered.content).services).toEqual({
+      api: {
+        image: artifact.repoDigest,
+        pull_policy: 'always',
+        deploy: { replicas: 2 },
+        environment: ['KEEP=yes', 'DB_SCHEMA=tm_ci_orders_91', 'PG_SCHEMA=tm_ci_orders_91', 'TEST_RUN_ID=91'],
+      },
+      sidecar: { image: 'proxy:stable' },
+    });
+    expect(() => renderCandidateStack(source, [artifact, artifact])).toThrow(/exactly one/);
+    expect(() => renderCandidateStack(source, [{ ...artifact, serviceName: 'missing' }])).toThrow(/exactly one/);
+  });
+
   describe('Parser edge-case regressions (JUnit file paths, CTRF failed+flaky, Playwright expectedStatus)', () => {
     it('parses JUnit XML testcases containing forward slashes in file/classname and nested testsuites without dropping cases', () => {
       const xml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -171,8 +229,30 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
       await sutSqlite?.close();
     });
 
+    it('keeps a QA stack exclusively leased until the owning run releases it or the lease expires', async () => {
+      const { e2eRunnerService: runner } = app.pm.get('plugin-test-manager') as PluginTestManagerServer;
+      const stack = { instanceId: 1, endpointId: 4, stackId: 8 };
+      const { leaseKey } = await runner.acquireQaStackLease({ ...stack, runId: 91 });
+      await runner.releaseQaStackLease(92);
+      await runner.renewQaStackLease(91);
+      const abort = new AbortController();
+      const pending = runner.acquireQaStackLease({ ...stack, runId: 92, signal: abort.signal });
+      const timer = setTimeout(() => abort.abort(), 150);
+      try {
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      } finally {
+        clearTimeout(timer);
+      }
+      await app.db.getModel('testQaStackLeases').update({ expiresAt: new Date(0) }, { where: { leaseKey } });
+      await runner.acquireQaStackLease({ ...stack, runId: 92 });
+      await expect(runner.renewQaStackLease(91)).rejects.toThrow(/expired/);
+      await runner.releaseQaStackLease(91);
+      await runner.renewQaStackLease(92);
+      await runner.releaseQaStackLease(92);
+    });
+
     it('halts tenant metadata migration on target conflict/error without deleting main DB source rows, then completes after conflict resolution', async () => {
-      const extDb = new Database({ dialect: 'sqlite', storage: ':memory:', logging: false });
+      const { db: extDb, schema, dispose } = createMetadataFixture(app);
       try {
         const plugin = app.pm.get('plugin-test-manager') as PluginTestManagerServer;
         plugin.workflowService.metadataStore.setCustomMetadataDbResolver(async () => extDb);
@@ -183,7 +263,7 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
             name: 'Safe Migration Tenant',
             enabled: true,
             isolationMode: 'postgres_schema',
-            postgresSchema: 'test_safe_mig',
+            postgresSchema: schema,
             schemaInitialized: true,
             externalStoreVerified: false,
           },
@@ -202,18 +282,18 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
         });
         const suiteId = Number(srcSuite.get('id'));
 
-        // Pre-seed a conflicting row with the same ID in extDb (different key/name)
+        // Identical ID, key and name but a different persisted execution setting must block cutover.
         const tenantSnapshot = tenantModel.toJSON();
         await plugin.workflowService.metadataStore.auditTenantStoreIntegrity(tenantId);
         await extDb.getRepository(TEST_SUITES_COLLECTION).create({
           values: {
             id: suiteId,
             tenantId,
-            key: 'corrupted-conflicting-suite',
-            name: 'Conflicting Target Row',
-            kind: 'unit',
+            key: 'core-api',
+            name: 'Core API Suite',
+            kind: 'api',
             runnerMode: 'webhook_ingest',
-            enabled: true,
+            enabled: false,
           },
         });
 
@@ -249,12 +329,12 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
         expect(audit.healthy).toBe(true);
         expect(audit.externalStoreVerified).toBe(true);
       } finally {
-        await extDb.close();
+        await dispose();
       }
     });
 
     it('recovers unmaterialized 2-DB outbox run across transient external DB outage with a single complete run history', async () => {
-      const extDb = new Database({ dialect: 'sqlite', storage: ':memory:', logging: false });
+      const { db: extDb, schema, dispose } = createMetadataFixture(app);
       try {
         const plugin = app.pm.get('plugin-test-manager') as PluginTestManagerServer;
         let simulateExtOutage = false;
@@ -275,7 +355,7 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
             name: 'Outbox Recovery QA',
             enabled: true,
             isolationMode: 'postgres_schema',
-            postgresSchema: 'test_outbox_recovery',
+            postgresSchema: schema,
             schemaInitialized: false,
             callbackToken: 'legacy-obs-token',
           },
@@ -305,7 +385,7 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
         });
 
         // Pause workflow execution momentarily to simulate crash right between main DB commit & external DB write
-        const wfPlugin = app.pm.get('workflow') as { serving: () => boolean };
+        const wfPlugin = app.pm.get('workflow') as unknown as { serving: () => boolean };
         const origServing = wfPlugin.serving.bind(wfPlugin);
         wfPlugin.serving = () => false;
         simulateExtOutage = true;
@@ -362,7 +442,7 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
         expect(cleanedOutbox?.get('pendingRunSpec')).toBeNull();
         expect(cleanedOutbox?.get('materializedAt')).toBeTruthy();
       } finally {
-        await extDb.close();
+        await dispose();
       }
     });
 
@@ -546,12 +626,13 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
         });
       expect(legacyRejected.status).toBe(401);
 
-      const tokenGroupA = await plugin.workflowService.mintScopedCallbackToken({
-        tenant,
-        runId: gatedRun.id,
-        groupId: 'ingest:api-group-a',
-        attempt: 1,
+      const manifestA = await adminAgent.resource(TEST_MANAGER_RESOURCE).issueRunnerManifest({
+        values: { runId: gatedRun.id, groupId: 'ingest:api-group-a' },
       });
+      expect(manifestA.status).toBe(200);
+      expect(manifestA.body.data.cases).toMatchObject([{ caseCode: 'TC-GRP-A1' }]);
+      const tokenGroupA = manifestA.body.data.scopedCallbackToken;
+      expect(tokenGroupA).toBeTruthy();
       const tokenGroupB = await plugin.workflowService.mintScopedCallbackToken({
         tenant,
         runId: gatedRun.id,
@@ -573,6 +654,29 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
           cases: [{ caseCode: 'TC-GRP-B1', status: 'passed' }],
         });
       expect(crossGroupRejected.status).toBe(401);
+
+      const invalidReport = {
+        runId: gatedRun.id,
+        groupId: 'ingest:api-group-a',
+        attempt: 1,
+        reportId: 'rejected',
+        sequence: 1,
+        groupFinished: true,
+        cases: [{ caseCode: 'TC-GRP-A1', status: 'passed' as const }],
+      };
+      await expect(plugin.workflowService.ingestExternalResults({ ...invalidReport, sequence: 2 })).rejects.toThrow(
+        /does not follow/,
+      );
+      await expect(
+        plugin.workflowService.ingestExternalResults({
+          ...invalidReport,
+          cases: [...invalidReport.cases, { caseCode: 'TC-GRP-B1', status: 'passed' }],
+        }),
+      ).rejects.toThrow(/outside the assigned group/);
+      expect(await app.db.getRepository(TEST_CASE_RESULTS_COLLECTION).count({ filter: { runId: gatedRun.id } })).toBe(
+        0,
+      );
+      expect((await plugin.workflowService.getRunById(gatedRun.id))?.ingestReceipts ?? []).toHaveLength(0);
 
       // Group B reports FIRST (reverse order) -> run MUST remain in waiting_callback!
       const groupBResp = await app

@@ -7,6 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import { SaxesParser } from 'saxes';
 import { isPlainRecord } from '../../shared/diff';
 import type {
   CaseArtifactBundle,
@@ -35,270 +36,6 @@ export interface NormalizedIngestReport {
 function sanitizeCaseCode(raw: string): string {
   const cleaned = raw.trim().replace(/\s+/g, ' ').slice(0, 180);
   return cleaned || 'unnamed-case';
-}
-
-function decodeXmlEntities(text: string): string {
-  const unwrapped = text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
-  return unwrapped
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_m, code) => String.fromCodePoint(Number(code)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&amp;/g, '&');
-}
-
-function parseXmlAttributes(attrText: string): Record<string, string> {
-  const attrs: Record<string, string> = {};
-  let i = 0;
-  const len = attrText.length;
-
-  while (i < len) {
-    while (i < len && /\s/.test(attrText[i])) i += 1;
-    if (i >= len) break;
-
-    const keyStart = i;
-    while (i < len && /[a-zA-Z0-9_.:-]/.test(attrText[i])) i += 1;
-    const key = attrText.slice(keyStart, i);
-    if (!key) {
-      throw new ReportParseError(`Unexpected character "${attrText[i]}" in XML attribute list`);
-    }
-
-    while (i < len && /\s/.test(attrText[i])) i += 1;
-    if (attrText[i] !== '=') {
-      attrs[key] = '';
-      continue;
-    }
-    i += 1;
-    while (i < len && /\s/.test(attrText[i])) i += 1;
-    const quote = attrText[i];
-    if (quote !== '"' && quote !== "'") {
-      throw new ReportParseError(`Unquoted attribute value for "${key}" in XML`);
-    }
-    i += 1;
-    const valStart = i;
-    while (i < len && attrText[i] !== quote) i += 1;
-    if (i >= len) {
-      throw new ReportParseError(`Unterminated XML attribute quote for "${key}"`);
-    }
-    attrs[key] = decodeXmlEntities(attrText.slice(valStart, i));
-    i += 1;
-  }
-
-  return attrs;
-}
-
-interface ScannedXmlElement {
-  attrs: Record<string, string>;
-  innerXml: string;
-}
-
-function scanTopLevelElementsByTag(xml: string, targetTag: string, skipSubtreeTags?: Set<string>): ScannedXmlElement[] {
-  const results: ScannedXmlElement[] = [];
-  const lowerTarget = targetTag.toLowerCase();
-  const len = xml.length;
-  let i = 0;
-
-  const findTagOpenClose = (startIdx: number): { endIdx: number; selfClosing: boolean; attrRaw: string } => {
-    let pos = startIdx;
-    let inQuote: string | null = null;
-    while (pos < len) {
-      const ch = xml[pos];
-      if (inQuote) {
-        if (ch === inQuote) inQuote = null;
-        pos += 1;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        inQuote = ch;
-        pos += 1;
-        continue;
-      }
-      if (ch === '>') {
-        const rawSlice = xml.slice(startIdx, pos);
-        const trimmed = rawSlice.trimEnd();
-        const selfClosing = trimmed.endsWith('/');
-        const attrRaw = selfClosing ? trimmed.slice(0, -1) : rawSlice;
-        return { endIdx: pos + 1, selfClosing, attrRaw };
-      }
-      pos += 1;
-    }
-    throw new ReportParseError(`Unterminated opening <${targetTag}> tag in XML`);
-  };
-
-  while (i < len) {
-    const openAngle = xml.indexOf('<', i);
-    if (openAngle === -1) break;
-
-    if (xml.startsWith('<!--', openAngle)) {
-      const closeComment = xml.indexOf('-->', openAngle + 4);
-      if (closeComment === -1) throw new ReportParseError('Unterminated XML comment');
-      i = closeComment + 3;
-      continue;
-    }
-    if (xml.startsWith('<![CDATA[', openAngle)) {
-      const closeCdata = xml.indexOf(']]>', openAngle + 9);
-      if (closeCdata === -1) throw new ReportParseError('Unterminated XML CDATA section');
-      i = closeCdata + 3;
-      continue;
-    }
-    if (xml.startsWith('<?', openAngle)) {
-      const closePi = xml.indexOf('?>', openAngle + 2);
-      if (closePi === -1) throw new ReportParseError('Unterminated XML processing instruction');
-      i = closePi + 2;
-      continue;
-    }
-
-    let nameEnd = openAngle + 1;
-    if (xml[nameEnd] === '/') {
-      const closeBracket = xml.indexOf('>', nameEnd);
-      if (closeBracket === -1) throw new ReportParseError('Unterminated closing XML tag');
-      i = closeBracket + 1;
-      continue;
-    }
-
-    while (nameEnd < len && /[a-zA-Z0-9_.:-]/.test(xml[nameEnd])) {
-      nameEnd += 1;
-    }
-    const tagName = xml.slice(openAngle + 1, nameEnd).toLowerCase();
-    const afterChar = xml[nameEnd] || '';
-
-    if (tagName !== lowerTarget || (afterChar && !/[\s/>]/.test(afterChar))) {
-      const skipHeader = findTagOpenClose(nameEnd);
-      if (!skipHeader.selfClosing && skipSubtreeTags?.has(tagName) && (!afterChar || /[\s/>]/.test(afterChar))) {
-        let skipDepth = 1;
-        let skipCursor = skipHeader.endIdx;
-        while (skipCursor < len && skipDepth > 0) {
-          const nextAng = xml.indexOf('<', skipCursor);
-          if (nextAng === -1) break;
-          if (xml.startsWith('<!--', nextAng)) {
-            const cc = xml.indexOf('-->', nextAng + 4);
-            if (cc === -1) throw new ReportParseError('Unterminated XML comment');
-            skipCursor = cc + 3;
-            continue;
-          }
-          if (xml.startsWith('<![CDATA[', nextAng)) {
-            const cd = xml.indexOf(']]>', nextAng + 9);
-            if (cd === -1) throw new ReportParseError('Unterminated XML CDATA section');
-            skipCursor = cd + 3;
-            continue;
-          }
-          if (xml[nextAng + 1] === '/') {
-            let cEnd = nextAng + 2;
-            while (cEnd < len && /[a-zA-Z0-9_.:-]/.test(xml[cEnd])) cEnd += 1;
-            const cName = xml.slice(nextAng + 2, cEnd).toLowerCase();
-            const cb = xml.indexOf('>', cEnd);
-            if (cb === -1) throw new ReportParseError(`Unterminated </${cName}> tag in XML`);
-            if (cName === tagName) skipDepth -= 1;
-            skipCursor = cb + 1;
-            continue;
-          }
-          let chEnd = nextAng + 1;
-          while (chEnd < len && /[a-zA-Z0-9_.:-]/.test(xml[chEnd])) chEnd += 1;
-          const chName = xml.slice(nextAng + 1, chEnd).toLowerCase();
-          const chAfter = xml[chEnd] || '';
-          const chHdr = findTagOpenClose(chEnd);
-          if (chName === tagName && (!chAfter || /[\s/>]/.test(chAfter)) && !chHdr.selfClosing) {
-            skipDepth += 1;
-          }
-          skipCursor = chHdr.endIdx;
-        }
-        i = skipCursor;
-        continue;
-      }
-      i = skipHeader.endIdx;
-      continue;
-    }
-
-    const openHeader = findTagOpenClose(nameEnd);
-    const attrs = parseXmlAttributes(openHeader.attrRaw);
-    if (openHeader.selfClosing) {
-      results.push({ attrs, innerXml: '' });
-      i = openHeader.endIdx;
-      continue;
-    }
-
-    // Scan until matching </targetTag> accounting for nested same-name elements, comments, and CDATA
-    let depth = 1;
-    let cursor = openHeader.endIdx;
-    let bodyEnd = -1;
-    let afterCloseIdx = -1;
-
-    while (cursor < len && depth > 0) {
-      const nextAngle = xml.indexOf('<', cursor);
-      if (nextAngle === -1) break;
-
-      if (xml.startsWith('<!--', nextAngle)) {
-        const closeComment = xml.indexOf('-->', nextAngle + 4);
-        if (closeComment === -1) throw new ReportParseError('Unterminated XML comment');
-        cursor = closeComment + 3;
-        continue;
-      }
-      if (xml.startsWith('<![CDATA[', nextAngle)) {
-        const closeCdata = xml.indexOf(']]>', nextAngle + 9);
-        if (closeCdata === -1) throw new ReportParseError('Unterminated XML CDATA section');
-        cursor = closeCdata + 3;
-        continue;
-      }
-
-      if (xml[nextAngle + 1] === '/') {
-        let closeNameEnd = nextAngle + 2;
-        while (closeNameEnd < len && /[a-zA-Z0-9_.:-]/.test(xml[closeNameEnd])) {
-          closeNameEnd += 1;
-        }
-        const closeName = xml.slice(nextAngle + 2, closeNameEnd).toLowerCase();
-        const closeBracket = xml.indexOf('>', closeNameEnd);
-        if (closeBracket === -1) throw new ReportParseError(`Unterminated </${closeName}> tag in XML`);
-        if (closeName === lowerTarget) {
-          depth -= 1;
-          if (depth === 0) {
-            bodyEnd = nextAngle;
-            afterCloseIdx = closeBracket + 1;
-            break;
-          }
-        }
-        cursor = closeBracket + 1;
-        continue;
-      }
-
-      let childNameEnd = nextAngle + 1;
-      while (childNameEnd < len && /[a-zA-Z0-9_.:-]/.test(xml[childNameEnd])) {
-        childNameEnd += 1;
-      }
-      const childTag = xml.slice(nextAngle + 1, childNameEnd).toLowerCase();
-      const childChar = xml[childNameEnd] || '';
-      const childHeader = findTagOpenClose(childNameEnd);
-      if (childTag === lowerTarget && (!childChar || /[\s/>]/.test(childChar)) && !childHeader.selfClosing) {
-        depth += 1;
-      }
-      cursor = childHeader.endIdx;
-    }
-
-    if (depth !== 0 || bodyEnd === -1 || afterCloseIdx === -1) {
-      throw new ReportParseError(`Unclosed <${targetTag}> element in JUnit XML`);
-    }
-
-    results.push({
-      attrs,
-      innerXml: xml.slice(openHeader.endIdx, bodyEnd),
-    });
-    i = afterCloseIdx;
-  }
-
-  return results;
-}
-
-function extractFirstChildElement(
-  innerXml: string,
-  tagName: string,
-): { attrs: Record<string, string>; body: string } | null {
-  const matches = scanTopLevelElementsByTag(innerXml, tagName);
-  if (matches.length === 0) return null;
-  return {
-    attrs: matches[0].attrs,
-    body: decodeXmlEntities(matches[0].innerXml).trim(),
-  };
 }
 
 function inferSuiteKind(toolOrSuiteName: string | undefined, fallback?: TestSuiteKind): TestSuiteKind {
@@ -580,25 +317,50 @@ export function parseJUnitXmlReport(
 
   const cases: ExternalIngestCasePayload[] = [];
 
-  const collectTestCasesFromNodes = (caseNodes: ScannedXmlElement[], suiteName?: string, suiteFile?: string): void => {
-    for (const node of caseNodes) {
-      const attrs = node.attrs;
-      const inner = node.innerXml;
+  const suites: Array<{ name?: string; file?: string }> = [];
+  type Evidence = { attrs: Record<string, string>; body: string };
+  let active: { attrs: Record<string, string>; children: Map<string, Evidence> } | undefined;
+  let child: Evidence | undefined;
+  const parser = new SaxesParser({ xmlns: false });
+  parser.on('opentag', ({ name, attributes }) => {
+    if (name === 'testsuite' || name === 'testsuites') {
+      const parent = suites[suites.length - 1];
+      suites.push({
+        name: attributes.name || parent?.name,
+        file: attributes.file || attributes.filepath || parent?.file,
+      });
+    } else if (name === 'testcase') {
+      if (active) throw new ReportParseError('Nested JUnit testcase');
+      active = { attrs: attributes, children: new Map() };
+    } else if (active && !child) {
+      child = { attrs: attributes, body: '' };
+      active.children.set(name, child);
+    }
+  });
+  const appendText = (value: string) => {
+    if (child) child.body += value;
+  };
+  parser.on('text', appendText);
+  parser.on('cdata', appendText);
+  parser.on('closetag', ({ name }) => {
+    if (name === 'testsuite' || name === 'testsuites') {
+      suites.pop();
+    } else if (name === 'testcase' && active) {
+      const { attrs, children } = active;
+      const { name: suiteName, file: suiteFile } = suites[suites.length - 1] ?? {};
+      active = undefined;
       const rawName = (attrs.name || '').trim() || 'testcase';
       const classname = (attrs.classname || suiteName || '').trim();
       const filePath = (attrs.file || attrs.filepath || suiteFile || '').trim() || undefined;
       const timeSec = Number.parseFloat(attrs.time || '0');
       const durationMs = Number.isFinite(timeSec) && timeSec > 0 ? Math.round(timeSec * 1000) : 0;
 
-      const failureEl = extractFirstChildElement(inner, 'failure');
-      const errorEl = extractFirstChildElement(inner, 'error');
-      const skippedEl = extractFirstChildElement(inner, 'skipped');
-      const flakyEl =
-        extractFirstChildElement(inner, 'flakyFailure') ||
-        extractFirstChildElement(inner, 'flakyError') ||
-        extractFirstChildElement(inner, 'rerunFailure');
-      const sysOut = extractFirstChildElement(inner, 'system-out');
-      const sysErr = extractFirstChildElement(inner, 'system-err');
+      const failureEl = children.get('failure');
+      const errorEl = children.get('error');
+      const skippedEl = children.get('skipped');
+      const flakyEl = children.get('flakyFailure') || children.get('flakyError') || children.get('rerunFailure');
+      const sysOut = children.get('system-out');
+      const sysErr = children.get('system-err');
 
       let status: ExternalIngestCasePayload['status'] = 'passed';
       let errorMessage: string | undefined;
@@ -636,43 +398,14 @@ export function parseJUnitXmlReport(
         stackTrace,
         ...(logs.length > 0 ? { artifacts: { logs } } : {}),
       });
+    } else if (active?.children.get(name) === child) {
+      child = undefined;
     }
-  };
-
-  const NESTED_SUITE_SKIP = new Set(['testsuite']);
-  const visitSuiteElements = (suiteElements: ScannedXmlElement[], inheritedFile?: string): void => {
-    for (const suiteEl of suiteElements) {
-      const suiteName = suiteEl.attrs.name;
-      const suiteFile = suiteEl.attrs.file || suiteEl.attrs.filepath || inheritedFile;
-      const directCases = scanTopLevelElementsByTag(suiteEl.innerXml, 'testcase', NESTED_SUITE_SKIP);
-      collectTestCasesFromNodes(directCases, suiteName, suiteFile);
-
-      const nestedSuites = scanTopLevelElementsByTag(suiteEl.innerXml, 'testsuite');
-      if (nestedSuites.length > 0) {
-        visitSuiteElements(nestedSuites, suiteFile);
-      }
-    }
-  };
-
-  const rootTestSuitesWrappers = scanTopLevelElementsByTag(xml, 'testsuites');
-  if (rootTestSuitesWrappers.length > 0) {
-    for (const wrapper of rootTestSuitesWrappers) {
-      const suitesInWrapper = scanTopLevelElementsByTag(wrapper.innerXml, 'testsuite');
-      if (suitesInWrapper.length > 0) {
-        visitSuiteElements(suitesInWrapper, wrapper.attrs.file);
-      } else {
-        const directCases = scanTopLevelElementsByTag(wrapper.innerXml, 'testcase');
-        collectTestCasesFromNodes(directCases, wrapper.attrs.name, wrapper.attrs.file);
-      }
-    }
-  } else {
-    const topSuites = scanTopLevelElementsByTag(xml, 'testsuite');
-    if (topSuites.length > 0) {
-      visitSuiteElements(topSuites);
-    } else {
-      const bareCases = scanTopLevelElementsByTag(xml, 'testcase');
-      collectTestCasesFromNodes(bareCases);
-    }
+  });
+  try {
+    parser.write(xml).close();
+  } catch (error) {
+    throw new ReportParseError(`Invalid JUnit XML: ${error instanceof Error ? error.message : String(error)}`);
   }
 
   return { format: 'junit_xml', cases };

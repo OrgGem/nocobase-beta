@@ -27,7 +27,9 @@ import {
 } from './blocks/schemaSettings';
 import {
   TestDiffInspectorBlock,
-  TestManagerSettingsPageV1,
+  TestManagerSuitesTabV1,
+  TestManagerTenantsTabV1,
+  TestManagerWorkbenchTabV1,
   TestPipelineMonitorBlock,
   TestReportOverviewBlock,
 } from './blocks/wrappers';
@@ -70,10 +72,30 @@ export class PluginTestManagerClient extends Plugin {
       mainDataSource.addReloadCallback(syncCollections);
     }
 
-    this.app.pluginSettingsManager.add(NAMESPACE, {
-      title: this.t('QA & E2E Test Manager'),
-      icon: 'ExperimentOutlined',
-      Component: TestManagerSettingsPageV1,
+    const sharedMenuKey = 'test-manager';
+    if (!this.app.pluginSettingsManager.getSetting(sharedMenuKey)) {
+      this.app.pluginSettingsManager.add(sharedMenuKey, {
+        title: this.t('QA & CI Quality Center'),
+        icon: 'ExperimentOutlined',
+        skipAclConfigure: true,
+      });
+    }
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.tenants`, {
+      title: this.t('Tenants & Postgres Schema'),
+      Component: TestManagerTenantsTabV1,
+      sort: 10,
+      aclSnippet: TEST_MANAGER_ACL_SNIPPET,
+    });
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.suites`, {
+      title: this.t('Suites, Cases & Datasets'),
+      Component: TestManagerSuitesTabV1,
+      sort: 20,
+      aclSnippet: TEST_MANAGER_ACL_SNIPPET,
+    });
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.workbench`, {
+      title: this.t('Runs & Diff Workbench'),
+      Component: TestManagerWorkbenchTabV1,
+      sort: 30,
       aclSnippet: TEST_MANAGER_ACL_SNIPPET,
     });
 

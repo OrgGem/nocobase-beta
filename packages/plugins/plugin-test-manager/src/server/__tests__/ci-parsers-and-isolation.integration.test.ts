@@ -8,7 +8,7 @@
  */
 
 import { Database } from '@nocobase/database';
-import { Instruction } from '@nocobase/plugin-workflow';
+import WorkflowPlugin, { Instruction } from '@nocobase/plugin-workflow';
 import { getApp } from '@nocobase/plugin-workflow-test';
 import type { MockServer } from '@nocobase/test';
 import { Sequelize } from 'sequelize';
@@ -272,7 +272,7 @@ describe('plugin-test-manager CI parsers, ephemeral schema, superseded runs & fl
       expect(discoveredCases.length).toBeGreaterThanOrEqual(1);
     });
 
-    it('auto-retries failed workflow case when flakyAutoRetryCount=1 and upgrades parent verdict to passed (flaky)', async () => {
+    it('auto-retries failed workflow case when flakyAutoRetryCount=2 and upgrades parent verdict to passed (flaky)', async () => {
       const plugin = app.pm.get('plugin-test-manager') as PluginTestManagerServer;
 
       const tenantModel = await app.db.getRepository(TEST_TENANTS_COLLECTION).create({
@@ -283,14 +283,14 @@ describe('plugin-test-manager CI parsers, ephemeral schema, superseded runs & fl
           isolationMode: 'postgres_schema',
           postgresSchema: 'test_flaky_guard',
           schemaInitialized: true,
-          flakyAutoRetryCount: 1,
+          flakyAutoRetryCount: 2,
         },
       });
       const tenantId = Number(tenantModel.get('id'));
 
-      // Create a runner workflow that fails on attempt 1 and passes on attempt 2
+      // Create a runner workflow that fails twice and recovers on the final permitted retry
       let invocationCount = 0;
-      const wfPlugin = app.pm.get('workflow');
+      const wfPlugin = app.pm.get<WorkflowPlugin>('workflow');
       class MockFlakyStepInstruction extends Instruction {
         async run(
           _node: unknown,
@@ -305,8 +305,8 @@ describe('plugin-test-manager CI parsers, ephemeral schema, superseded runs & fl
               cases: [
                 {
                   caseCode: 'TC-FLAKY-01',
-                  status: invocationCount === 1 ? 'failed' : 'passed',
-                  errorMessage: invocationCount === 1 ? 'Transient socket hang up' : undefined,
+                  status: invocationCount < 3 ? 'failed' : 'passed',
+                  errorMessage: invocationCount < 3 ? 'Transient socket hang up' : undefined,
                 },
               ],
               finished: true,
@@ -371,13 +371,14 @@ describe('plugin-test-manager CI parsers, ephemeral schema, superseded runs & fl
 
       await waitForCondition(async () => {
         const refreshed = await app.db.getRepository(TEST_RUNS_COLLECTION).findOne({ filterByTk: initialRun.id });
-        return refreshed?.get('verdict') === 'passed' && invocationCount >= 2;
+        return refreshed?.get('verdict') === 'passed' && invocationCount === 3;
       });
 
       const settledParent = await app.db.getRepository(TEST_RUNS_COLLECTION).findOne({ filterByTk: initialRun.id });
       const summary = settledParent?.get('summaryMetrics') as { flaky?: number; failed?: number };
       expect(settledParent?.get('verdict')).toBe('passed');
       expect(settledParent?.get('verdictReasonCode')).toBe('FLAKY_RECOVERED');
+      expect(settledParent?.get('environmentSnapshot')).toMatchObject({ flakyRetryPending: false });
       expect(summary.flaky).toBe(1);
       expect(summary.failed).toBe(0);
 

@@ -94,7 +94,22 @@ export interface E2EStepExecutionTrace {
   screenshotUrl?: string;
 }
 
-export interface CaseArtifactBundle {
+export interface N8nExecutionReference {
+  n8nInstanceId?: number | null;
+  n8nWorkflowId?: string | null;
+  n8nWorkflowName?: string | null;
+  n8nExecutionId?: string | null;
+}
+
+export interface UiAssertion {
+  path: string;
+  passed: boolean;
+  expected?: unknown;
+  actual?: unknown;
+}
+
+export interface CaseArtifactBundle extends N8nExecutionReference {
+  uiAssertions?: UiAssertion[];
   screenshots?: string[];
   traceUrl?: string | null;
   videoUrl?: string | null;
@@ -257,6 +272,7 @@ export interface FrozenRunManifest {
   requiredCaseIds: number[];
   requiredCaseCodes: string[];
   runnerGroups: TestRunnerGroupSpec[];
+  catalogDigest?: string;
   datasetBaselineVersions: Record<string, number>;
   requireScopedToken?: boolean;
   externalLauncherBackend?: string | null;
@@ -334,6 +350,7 @@ export interface TestRunSummaryMetrics {
 }
 
 export interface TestRunRecord {
+  cleanupPending?: boolean;
   id: number;
   tenantId: number;
   runKind?: TestRunKind;
@@ -480,11 +497,12 @@ export interface ExternalIngestCasePayload {
   durationMs?: number;
   actualOutput?: unknown;
   artifacts?: CaseArtifactBundle;
+  uiAssertions?: UiAssertion[];
   errorMessage?: string;
   stackTrace?: string;
 }
 
-export interface ExternalIngestRunPayload {
+export interface ExternalIngestRunPayload extends N8nExecutionReference {
   runId: number;
   callbackToken?: string;
   groupId?: string;

@@ -16,6 +16,7 @@ export default {
   indexes: [
     { fields: ['tenantId'] },
     { fields: ['verdict'] },
+    { fields: ['cleanupPending', 'stage'] },
     { fields: ['portainerPipelineRunId'] },
     { fields: ['gitRepositoryId', 'mrIid'] },
     { fields: ['gitCommitSha'] },
@@ -52,6 +53,7 @@ export default {
     { name: 'materializedAt', type: 'date' },
     { name: 'pendingRunSpec', type: 'json' },
     { name: 'frozenManifest', type: 'json' },
+    { name: 'cleanupPending', type: 'boolean', defaultValue: false },
     { name: 'ingestReceipts', type: 'json' },
     { name: 'onlyCaseIds', type: 'json' },
     { name: 'summaryMetrics', type: 'json' },

@@ -12,6 +12,7 @@ import {
   CloudServerOutlined,
   DatabaseOutlined,
   DownOutlined,
+  ExportOutlined,
   EyeOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
@@ -22,13 +23,13 @@ import {
   Alert,
   Button,
   Card,
+  Drawer,
   Dropdown,
   Empty,
   Flex,
   Form,
   Input,
   InputNumber,
-  Modal,
   Popconfirm,
   Select,
   Space,
@@ -52,7 +53,7 @@ import type {
   TestTenantRecord,
 } from '../types';
 import { RunDetailDrawer } from './RunDetailDrawer';
-import { errorText, formatDateTime, formatDuration, unwrapBody } from './utils';
+import { errorText, formatDateTime, formatDuration, resolveWorkflowExecutionHref, unwrapBody } from './utils';
 import { canRerunFailedRun, isRunActive, renderVerdictTag } from './verdict';
 
 export { renderVerdictTag } from './verdict';
@@ -70,7 +71,7 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
   branchFilter,
   autoRefreshSec = 15,
 }) => {
-  const { api, t } = useTestManagerRuntime();
+  const { api, t, app } = useTestManagerRuntime();
   const [tenants, setTenants] = useState<TestTenantRecord[]>([]);
   const [selectedTenantKey, setSelectedTenantKey] = useState<string>(lockedTenantKey || '');
   const [monitor, setMonitor] = useState<PipelineMonitorPayload | null>(null);
@@ -330,6 +331,19 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
               onClick={() => setDetailRunId(row.id)}
             />
           </Tooltip>
+          {row.executionId != null ? (
+            <Tooltip title={`${t('Workflow Execution')} #${row.executionId}`}>
+              <Button
+                size="small"
+                type="text"
+                aria-label={`${t('Workflow Execution')} #${row.executionId}`}
+                icon={<ExportOutlined />}
+                href={resolveWorkflowExecutionHref(row.executionId, app)}
+                target="_blank"
+                rel="noopener noreferrer"
+              />
+            </Tooltip>
+          ) : null}
           {isRunActive(row.verdict) ? (
             <Popconfirm title={t('Cancel this run?')} onConfirm={() => cancelRun(row)}>
               <Tooltip title={t('Cancel run')}>
@@ -561,16 +575,25 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
         </Space>
       )}
 
-      <Modal
+      <Drawer
         open={customOpen}
+        width="min(840px, 92vw)"
         title={t('Custom run')}
-        okText={t('Dispatch')}
-        cancelText={t('Cancel')}
-        confirmLoading={actionBusy === 'custom'}
-        onCancel={() => setCustomOpen(false)}
-        onOk={() => {
-          submitCustomRun().catch(() => undefined);
-        }}
+        onClose={() => setCustomOpen(false)}
+        extra={
+          <Space>
+            <Button onClick={() => setCustomOpen(false)}>{t('Cancel')}</Button>
+            <Button
+              type="primary"
+              loading={actionBusy === 'custom'}
+              onClick={() => {
+                submitCustomRun().catch(() => undefined);
+              }}
+            >
+              {t('Dispatch')}
+            </Button>
+          </Space>
+        }
       >
         <Form form={customForm} layout="vertical">
           <Form.Item name="suiteId" label={t('Suite')} tooltip={t('Leave empty to run every enabled suite.')}>
@@ -599,7 +622,7 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
             </Form.Item>
           </Flex>
         </Form>
-      </Modal>
+      </Drawer>
 
       <RunDetailDrawer
         run={detailRun}

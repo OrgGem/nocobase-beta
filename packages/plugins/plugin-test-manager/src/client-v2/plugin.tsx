@@ -7,7 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import { Application, ExtendCollectionsProvider, Plugin } from '@nocobase/client-v2';
+import { Application, ExtendCollectionsProvider, Plugin, useApp } from '@nocobase/client-v2';
 import React from 'react';
 import { allTestManagerCollections } from '../shared/collection-schemas';
 import { NAMESPACE, TEST_MANAGER_ACL_SNIPPET } from '../shared/constants';
@@ -21,13 +21,14 @@ import {
 import { useT, useV2ApiAdapter } from './locale';
 import { registerTestWorkflowInstructionV2, type WorkflowRegistryV2Like } from './workflow';
 
-const MENU_KEY = 'test-manager';
+const SHARED_MENU_KEY = 'test-manager';
 
 const SettingsSectionTab: React.FC<{ section: 'tenants' | 'suites' | 'workbench' }> = ({ section }) => {
+  const app = useApp();
   const api = useV2ApiAdapter();
   const t = useT();
   return (
-    <TestManagerRuntimeProvider api={api} t={t}>
+    <TestManagerRuntimeProvider api={api} t={t} app={app}>
       <TestManagerSettingsView section={section} />
     </TestManagerRuntimeProvider>
   );
@@ -54,17 +55,20 @@ export class PluginTestManagerClientV2 extends Plugin<Record<string, never>, App
       registerTestWorkflowInstructionV2(workflow);
     }
 
-    this.pluginSettingsManager.addMenuItem({
-      key: MENU_KEY,
-      title: this.t('QA & E2E Test Manager'),
-      icon: 'ExperimentOutlined',
-      aclSnippet: TEST_MANAGER_ACL_SNIPPET,
-    });
+    if (!this.pluginSettingsManager.has(SHARED_MENU_KEY)) {
+      this.pluginSettingsManager.addMenuItem({
+        key: SHARED_MENU_KEY,
+        title: this.t('QA & CI Quality Center'),
+        icon: 'ExperimentOutlined',
+        showTabs: true,
+      });
+    }
 
     this.pluginSettingsManager.addPageTabItem({
-      menuKey: MENU_KEY,
+      menuKey: SHARED_MENU_KEY,
       key: 'tenants',
       title: this.t('Tenants & Postgres Schema'),
+      sort: 10,
       aclSnippet: TEST_MANAGER_ACL_SNIPPET,
       componentLoader: async () => ({
         default: () => <SettingsSectionTab section="tenants" />,
@@ -72,9 +76,10 @@ export class PluginTestManagerClientV2 extends Plugin<Record<string, never>, App
     });
 
     this.pluginSettingsManager.addPageTabItem({
-      menuKey: MENU_KEY,
+      menuKey: SHARED_MENU_KEY,
       key: 'suites',
       title: this.t('Suites, Cases & Datasets'),
+      sort: 20,
       aclSnippet: TEST_MANAGER_ACL_SNIPPET,
       componentLoader: async () => ({
         default: () => <SettingsSectionTab section="suites" />,
@@ -82,16 +87,17 @@ export class PluginTestManagerClientV2 extends Plugin<Record<string, never>, App
     });
 
     this.pluginSettingsManager.addPageTabItem({
-      menuKey: MENU_KEY,
+      menuKey: SHARED_MENU_KEY,
       key: 'workbench',
       title: this.t('Runs & Diff Workbench'),
+      sort: 30,
       aclSnippet: TEST_MANAGER_ACL_SNIPPET,
       componentLoader: async () => ({
         default: () => <SettingsSectionTab section="workbench" />,
       }),
     });
 
-    this.pluginSettingsManager.setPluginSettingsLink?.(pluginName, MENU_KEY);
+    this.pluginSettingsManager.setPluginSettingsLink?.(pluginName, `${SHARED_MENU_KEY}.tenants`);
   }
 }
 

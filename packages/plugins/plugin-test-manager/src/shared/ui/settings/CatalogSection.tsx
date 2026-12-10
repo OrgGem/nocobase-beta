@@ -27,7 +27,6 @@ import {
   Flex,
   Form,
   Input,
-  Modal,
   Popconfirm,
   Select,
   Space,
@@ -818,7 +817,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({ tenant, integrat
       />
       <Drawer
         open={Boolean(viewDataset)}
-        width={720}
+        width="min(1040px, 92vw)"
         title={viewDataset?.name}
         onClose={() => setViewDataset(null)}
         extra={
@@ -855,7 +854,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({ tenant, integrat
               ] as Array<[string, unknown]>
             ).map(([label, value]) => (
               <Descriptions.Item key={label} label={t(label)}>
-                <pre style={{ margin: 0, fontSize: 12, maxHeight: 240, overflow: 'auto', whiteSpace: 'pre-wrap' }}>
+                <pre style={{ margin: 0, fontSize: 12, maxHeight: 360, overflow: 'auto', whiteSpace: 'pre-wrap' }}>
                   {typeof value === 'string' ? value : formatJson(value) || '-'}
                 </pre>
               </Descriptions.Item>
@@ -926,17 +925,25 @@ const SuiteEditorModal: React.FC<{
   };
 
   return (
-    <Modal
+    <Drawer
       open={state.open}
       title={editing ? `${t('Edit Suite')}: ${editing.name}` : t('Add Suite')}
-      width={640}
-      okText={t('Save')}
-      cancelText={t('Cancel')}
-      confirmLoading={saving}
-      onCancel={onClose}
-      onOk={() => {
-        handleOk().catch(() => undefined);
-      }}
+      width="min(920px, 92vw)"
+      onClose={onClose}
+      extra={
+        <Space>
+          <Button onClick={onClose}>{t('Cancel')}</Button>
+          <Button
+            type="primary"
+            loading={saving}
+            onClick={() => {
+              handleOk().catch(() => undefined);
+            }}
+          >
+            {t('Save')}
+          </Button>
+        </Space>
+      }
     >
       <Form form={form} layout="vertical" requiredMark="optional">
         <Flex gap={12}>
@@ -1029,7 +1036,7 @@ const SuiteEditorModal: React.FC<{
           <Switch />
         </Form.Item>
       </Form>
-    </Modal>
+    </Drawer>
   );
 };
 
@@ -1085,17 +1092,25 @@ const CaseEditorModal: React.FC<{
   };
 
   return (
-    <Modal
+    <Drawer
       open={state.open}
       title={editing ? `${t('Edit Case')}: ${editing.code}` : t('Add Case')}
-      width={680}
-      okText={t('Save')}
-      cancelText={t('Cancel')}
-      confirmLoading={saving}
-      onCancel={onClose}
-      onOk={() => {
-        handleOk().catch(() => undefined);
-      }}
+      width="min(960px, 92vw)"
+      onClose={onClose}
+      extra={
+        <Space>
+          <Button onClick={onClose}>{t('Cancel')}</Button>
+          <Button
+            type="primary"
+            loading={saving}
+            onClick={() => {
+              handleOk().catch(() => undefined);
+            }}
+          >
+            {t('Save')}
+          </Button>
+        </Space>
+      }
     >
       <Form form={form} layout="vertical" requiredMark="optional">
         <Flex gap={12}>
@@ -1203,7 +1218,7 @@ const CaseEditorModal: React.FC<{
           </Form.Item>
         </Flex>
       </Form>
-    </Modal>
+    </Drawer>
   );
 };
 
@@ -1257,7 +1272,7 @@ const DatasetEditorDrawer: React.FC<{
   return (
     <Drawer
       open={state.open}
-      width={760}
+      width="min(1040px, 92vw)"
       title={editing ? `${t('Edit Dataset')}: ${editing.name}` : t('Add Dataset')}
       onClose={onClose}
       extra={

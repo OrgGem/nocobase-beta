@@ -8,6 +8,7 @@
  */
 
 import { RESERVED_PG_SCHEMAS } from '../constants';
+import type { TestManagerRouteAppLike } from '../runtime-context';
 import type { TestTenantRecord } from '../types';
 
 export function unwrapBody<T>(resp: { data: { data?: T } | T }): T {
@@ -41,14 +42,111 @@ export function parseJsonText<T>(raw: unknown, fallback: T): T {
   return JSON.parse(raw) as T;
 }
 
-export function resolveWorkflowCanvasHref(workflowId: number): string {
-  if (typeof window !== 'undefined' && window.location?.pathname) {
-    const pathname = window.location.pathname;
-    if (pathname === '/v' || pathname.startsWith('/v/')) {
-      return `/v/admin/settings/workflow/workflows/${workflowId}`;
-    }
+type NocoBaseRuntimeWindow = Window & {
+  __nocobase_modern_client_prefix__?: string;
+  __nocobase_public_path__?: string;
+};
+
+function getRuntimeWindow(): NocoBaseRuntimeWindow | undefined {
+  return typeof window !== 'undefined' ? (window as NocoBaseRuntimeWindow) : undefined;
+}
+
+function normalizeRootRelativePath(value = '/'): string {
+  const normalized = `/${String(value || '/').trim() || '/'}`.replace(/\/{2,}/g, '/');
+  return normalized !== '/' && normalized.endsWith('/') ? normalized.replace(/\/+$/g, '') : normalized;
+}
+
+function normalizePublicPath(value = '/'): string {
+  const normalized = normalizeRootRelativePath(value);
+  return normalized.endsWith('/') ? normalized : `${normalized}/`;
+}
+
+function isPathnameInsideBasePath(pathname: string, basePath: string): boolean {
+  const normalizedPathname = normalizeRootRelativePath(pathname);
+  const trimmedBasePath = normalizePublicPath(basePath).replace(/\/+$/g, '') || '/';
+  if (trimmedBasePath === '/') {
+    return true;
   }
-  return `/admin/settings/workflow/workflows/${workflowId}`;
+  return normalizedPathname === trimmedBasePath || normalizedPathname.startsWith(`${trimmedBasePath}/`);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function getInjectedModernPrefix(): string {
+  const raw = getRuntimeWindow()?.__nocobase_modern_client_prefix__?.trim();
+  return raw ? raw.replace(/^\/+|\/+$/g, '') : '';
+}
+
+function stripModernPrefix(publicPath?: string): string {
+  const normalized = normalizePublicPath(publicPath);
+  const prefix = getInjectedModernPrefix() || 'v';
+  const suffixPattern = new RegExp(`/${escapeRegExp(prefix)}/?$`);
+  return normalizePublicPath(normalized.replace(suffixPattern, '/'));
+}
+
+function joinBaseAndPath(base: string, path: string): string {
+  const normalizedBase = base.replace(/\/+$/, '');
+  const normalizedPath = `/${path.replace(/^\/+/, '')}`;
+  return normalizedBase ? `${normalizedBase}${normalizedPath}` : normalizedPath;
+}
+
+function isModernWorkflowRuntime(app?: TestManagerRouteAppLike | null): boolean {
+  const win = getRuntimeWindow();
+  const prefix = getInjectedModernPrefix();
+  if (!win) {
+    return Boolean(prefix);
+  }
+  const pathname = win.location?.pathname ?? '';
+  if (typeof win.__nocobase_public_path__ === 'string') {
+    if (!prefix || !pathname) {
+      return false;
+    }
+    const configuredPublicPath = win.__nocobase_public_path__.trim();
+    if (configuredPublicPath && normalizePublicPath(configuredPublicPath).endsWith(`/${prefix}/`)) {
+      return isPathnameInsideBasePath(pathname, configuredPublicPath);
+    }
+    return false;
+  }
+  if (prefix) {
+    return Boolean(pathname) && isPathnameInsideBasePath(pathname, normalizePublicPath(prefix));
+  }
+  const basename = app?.router?.getBasename?.();
+  if (basename === '/v' || basename?.startsWith('/v/')) {
+    return true;
+  }
+  return pathname === '/v' || pathname.startsWith('/v/');
+}
+
+export function resolveWorkflowHref(
+  type: 'workflow' | 'execution',
+  id: string | number,
+  app?: TestManagerRouteAppLike | null,
+): string {
+  const encodedId = encodeURIComponent(String(id));
+  const segment = type === 'workflow' ? 'workflows' : 'executions';
+  const win = getRuntimeWindow();
+  if (isModernWorkflowRuntime(app)) {
+    const prefix = getInjectedModernPrefix() || 'v';
+    const base =
+      app?.router?.getBasename?.() || app?.getPublicPath?.() || win?.__nocobase_public_path__ || `/${prefix}/`;
+    return joinBaseAndPath(normalizePublicPath(base), `/admin/workflow/${segment}/${encodedId}`);
+  }
+  const configuredPublicPath = win?.__nocobase_public_path__;
+  const base = stripModernPrefix(configuredPublicPath || app?.getPublicPath?.() || '/');
+  return joinBaseAndPath(base, `/admin/settings/workflow/${segment}/${encodedId}`);
+}
+
+export function resolveWorkflowCanvasHref(workflowId: number | string, app?: TestManagerRouteAppLike | null): string {
+  return resolveWorkflowHref('workflow', workflowId, app);
+}
+
+export function resolveWorkflowExecutionHref(
+  executionId: number | string,
+  app?: TestManagerRouteAppLike | null,
+): string {
+  return resolveWorkflowHref('execution', executionId, app);
 }
 
 export const IDENTIFIER_PATTERN = /^[a-z][a-z0-9_]*$/;

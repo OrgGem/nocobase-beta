@@ -7,6 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import type { Transaction } from 'sequelize';
 import type { Model } from '@nocobase/database';
 import type WorkflowPlugin from '@nocobase/plugin-workflow';
 import {
@@ -359,6 +360,23 @@ export class TestManagerSubmitResultsInstruction extends Instruction {
       };
     }
 
+    const context = processor.execution.context;
+    const manifest = isPlainRecord(context) && isPlainRecord(context.data) ? context.data : {};
+    const scope = {
+      groupId:
+        typeof manifest.groupId === 'string'
+          ? manifest.groupId
+          : typeof parsed.groupId === 'string'
+            ? parsed.groupId.trim()
+            : undefined,
+      attempt: typeof manifest.attempt === 'number' ? manifest.attempt : undefined,
+      reportId:
+        typeof parsed.reportId === 'string' && parsed.reportId.trim()
+          ? parsed.reportId.trim()
+          : `workflow-${processor.execution.id}-${node.id}`,
+      sequence: typeof parsed.sequence === 'number' ? parsed.sequence : 1,
+    };
+    const strict = isPlainRecord(manifest.frozenManifest) && manifest.frozenManifest.requireScopedToken === true;
     let cases: ExternalIngestCasePayload[] = [];
     let rawCasesInput = parsed?.cases;
     if (typeof rawCasesInput === 'string' && rawCasesInput.trim()) {
@@ -382,7 +400,11 @@ export class TestManagerSubmitResultsInstruction extends Instruction {
           caseCode: String(item.caseCode),
           caseTitle: item.caseTitle ? String(item.caseTitle) : undefined,
           status:
-            item.status === 'failed' || item.status === 'flaky' || item.status === 'skipped' ? item.status : 'passed',
+            item.status === 'failed' || item.status === 'flaky' || item.status === 'skipped'
+              ? item.status
+              : strict && item.status !== 'passed'
+                ? 'failed'
+                : 'passed',
           durationMs: typeof item.durationMs === 'number' ? item.durationMs : 0,
           actualOutput: item.actualOutput,
           artifacts: isPlainRecord(item.artifacts) ? (item.artifacts as CaseArtifactBundle) : undefined,
@@ -403,7 +425,9 @@ export class TestManagerSubmitResultsInstruction extends Instruction {
       const statusVal =
         parsed.status === 'failed' || parsed.status === 'flaky' || parsed.status === 'skipped'
           ? parsed.status
-          : 'passed';
+          : strict && parsed.status !== 'passed'
+            ? 'failed'
+            : 'passed';
       cases = [
         {
           caseCode: parsed.caseCode.trim(),
@@ -420,6 +444,7 @@ export class TestManagerSubmitResultsInstruction extends Instruction {
       await this.service.ingestExternalResults(
         {
           runId,
+          ...scope,
           cases: [],
           finished: true,
           runnerError: forbiddenMsg,
@@ -446,8 +471,7 @@ export class TestManagerSubmitResultsInstruction extends Instruction {
     await this.service.ingestExternalResults(
       {
         runId,
-        ...(typeof parsed?.groupId === 'string' && parsed.groupId.trim() ? { groupId: parsed.groupId.trim() } : {}),
-        ...(typeof parsed?.reportId === 'string' && parsed.reportId.trim() ? { reportId: parsed.reportId.trim() } : {}),
+        ...scope,
         ...(reportFormat ? { format: reportFormat } : {}),
         ...(parsed?.report !== undefined ? { report: parsed.report } : {}),
         ...(typeof parsed?.xml === 'string' ? { xml: parsed.xml } : {}),
@@ -884,7 +908,6 @@ export class TestWorkflowService {
     if (this.activeTasks.size > 0) {
       await Promise.allSettled([...this.activeTasks]);
     }
-    this.e2eRunnerService.releaseAllQaStackLeases();
     await this.metadataStore.closeAll();
   }
 
@@ -920,7 +943,20 @@ export class TestWorkflowService {
       throw unavailableErr;
     }
 
+    const assertRunIdentity = (model: Model) => {
+      const spec = outboxModel.get('pendingRunSpec');
+      if (
+        Number(model.get('tenantId')) !== Number(tenant.id) ||
+        (isPlainRecord(spec) &&
+          ['gitCommitSha', 'portainerPipelineRunId', 'runKind', 'ephemeralSchemaName'].some(
+            (field) => String(spec[field] ?? '') !== String(model.get(field) ?? ''),
+          ))
+      ) {
+        throw new Error(`TENANT_STORE_UNAVAILABLE: Conflicting external history for run #${runId}`);
+      }
+    };
     if (extRunModel) {
+      assertRunIdentity(extRunModel);
       if (
         !options?.allowDeferOutboxClear &&
         (!outboxModel.get('materializedAt') || outboxModel.get('pendingRunSpec') != null)
@@ -962,6 +998,7 @@ export class TestWorkflowService {
       }
     }
 
+    assertRunIdentity(extRunModel);
     const extDb = await this.metadataStore.getTenantDb(tenant);
     await this.metadataStore.bumpPostgresIdSequence(extDb, tenant.postgresSchema, TEST_RUNS_COLLECTION);
     if (!options?.allowDeferOutboxClear) {
@@ -1384,6 +1421,7 @@ export class TestWorkflowService {
         'stage',
         'verdict',
         'verdictReasonCode',
+        'cleanupPending',
       ]) {
         if (k in values) {
           outboxPatch[k] = values[k];
@@ -1485,6 +1523,10 @@ export class TestWorkflowService {
       const tagSet = new Set(tenant.autoRunSuiteTags);
       suites = suites.filter((s) => Array.isArray(s.tags) && s.tags.some((tag) => tagSet.has(tag)));
     }
+    if (run.triggerSource === 'cluster_hot_reload') {
+      suites = suites.filter((suite) => suite.tags?.some((tag) => tag.toLowerCase() === 'smoke'));
+      if (!suites.length) throw new Error('Hot reload requires an enabled suite tagged smoke');
+    }
     const suiteMap = new Map<number, TestSuiteRecord>(suites.map((s) => [s.id, s]));
 
     const suiteIds = [...suiteMap.keys()];
@@ -1516,7 +1558,36 @@ export class TestWorkflowService {
       }),
     );
 
+    if (
+      run.frozenManifest?.catalogDigest &&
+      run.frozenManifest.catalogDigest !== this.catalogDigest(cases, datasetMap)
+    ) {
+      throw new Error('The required test cases or baseline changed after preparation. Start a new run.');
+    }
     return { suiteMap, cases, datasetMap };
+  }
+
+  private catalogDigest(cases: TestCaseRecord[], datasets: Map<number, TestDatasetRecord>): string {
+    return computePayloadSha256(
+      cases
+        .filter((item) => !item.autoDiscovered)
+        .map((item) => {
+          const dataset = item.datasetId ? datasets.get(item.datasetId) : null;
+          return {
+            id: item.id,
+            code: item.code,
+            suiteId: item.suiteId,
+            requiredLayers: item.requiredLayers,
+            runnerMode: item.runnerMode,
+            datasetId: item.datasetId,
+            input: dataset?.inputPayload,
+            version: dataset?.baselineVersion,
+            output: dataset?.expectedOutput,
+            database: dataset?.expectedDbState,
+            rules: dataset?.diffRules,
+          };
+        }),
+    );
   }
 
   private computeRunnerGroupsForManifest(params: {
@@ -1648,6 +1719,7 @@ export class TestWorkflowService {
         externalLauncherBackend,
       }),
       datasetBaselineVersions,
+      catalogDigest: this.catalogDigest(params.cases, params.datasetMap),
       requireScopedToken: Boolean(snap.requireScopedToken),
       externalLauncherBackend,
       externalLauncherContext: isPlainRecord(snap.externalLauncherContext) ? snap.externalLauncherContext : null,
@@ -1724,7 +1796,10 @@ export class TestWorkflowService {
       groupId && run.frozenManifest
         ? (() => {
             const matchedGrp = run.frozenManifest.runnerGroups.find((g) => g.groupId === groupId);
-            if (!matchedGrp || matchedGrp.suiteIds.length === 0) return cases;
+            if (!matchedGrp) throw new CallbackConflictError('CALLBACK_UNKNOWN_GROUP', 'Unknown manifest group');
+            if (matchedGrp.requiredCaseIds.length)
+              return cases.filter((c) => matchedGrp.requiredCaseIds.includes(c.id));
+            if (matchedGrp.suiteIds.length === 0) return cases;
             return cases.filter((c) => matchedGrp.suiteIds.includes(c.suiteId));
           })()
         : cases;
@@ -1795,8 +1870,12 @@ export class TestWorkflowService {
     const { suiteMap, cases, datasetMap } = await this.resolveActiveCatalogForRun(run, tenant);
     const frozenManifest = run.frozenManifest ?? this.buildFrozenManifest({ run, tenant, suiteMap, cases, datasetMap });
 
+    if (frozenManifest.requireScopedToken && frozenManifest.buildRunId && !run.ephemeralSchemaName) {
+      throw new Error('The release candidate requires an isolated per-run schema');
+    }
     let qaLockWaitMs = 0;
     const qaBinding = frozenManifest.qaStackBinding;
+    await this.updateRunRecord(runCtx, { frozenManifest });
     if (qaBinding && qaBinding.endpointId > 0 && qaBinding.stackId > 0) {
       const lease = await this.e2eRunnerService.acquireQaStackLease({
         runId: run.id,
@@ -1872,7 +1951,7 @@ export class TestWorkflowService {
         ...seedSummary,
       };
     } catch (error) {
-      this.e2eRunnerService.releaseQaStackLease(run.id);
+      if (qaBinding) await this.e2eRunnerService.releaseQaStackLease(run.id);
       throw error;
     }
   }
@@ -1892,6 +1971,8 @@ export class TestWorkflowService {
     const frozenManifest = run.frozenManifest ?? this.buildFrozenManifest({ run, tenant, suiteMap, cases, datasetMap });
     const prevSnap = isPlainRecord(run.environmentSnapshot) ? run.environmentSnapshot : {};
     const attempt = Math.max(1, Number(run.retryAttempt ?? 0) + 1);
+
+    if (frozenManifest.qaStackBinding) await this.e2eRunnerService.renewQaStackLease(run.id);
 
     // 1. If a RunnerBackendLauncher (e.g. portainer_ephemeral / cluster_ephemeral from plugin-workflow-ci) is bound,
     // launch the runner ONLY NOW (after prepareEnv + QA stack readiness/image check have succeeded!)
@@ -2103,6 +2184,7 @@ export class TestWorkflowService {
 
     let waitingForContainerExit = false;
     let stackName: string | null = null;
+    let dispatchedN8nExecution: Record<string, unknown> | null = null;
 
     if (portainerItems.length > 0) {
       const groupId = 'portainer:playwright';
@@ -2147,6 +2229,9 @@ export class TestWorkflowService {
         signal: meta.signal,
       });
       dispatchLogs.push(...hookRes.logs);
+      if (hookRes.n8nExecution) {
+        dispatchedN8nExecution = { ...hookRes.n8nExecution };
+      }
     }
 
     for (const [wfKey, group] of workflowGroups.entries()) {
@@ -2193,6 +2278,7 @@ export class TestWorkflowService {
       await this.updateRunRecord(freshCtx, {
         environmentSnapshot: {
           ...(isPlainRecord(freshCtx.run.environmentSnapshot) ? freshCtx.run.environmentSnapshot : {}),
+          ...(dispatchedN8nExecution ? { n8nExecution: dispatchedN8nExecution } : {}),
           waitingMode: waitingForContainerExit ? 'portainer_container_exit' : 'connector_callback',
           stackName,
           dispatchedPlaywrightCaseIds: portainerItems.map((c) => c.caseId),
@@ -2202,6 +2288,16 @@ export class TestWorkflowService {
           logs: dispatchLogs,
         },
       });
+    } else if (freshCtx && dispatchedN8nExecution) {
+      const existingSnap = isPlainRecord(freshCtx.run.environmentSnapshot) ? freshCtx.run.environmentSnapshot : {};
+      if (!isPlainRecord(existingSnap.n8nExecution)) {
+        await this.updateRunRecord(freshCtx, {
+          environmentSnapshot: {
+            ...existingSnap,
+            n8nExecution: dispatchedN8nExecution,
+          },
+        });
+      }
     }
 
     if (waitingForContainerExit && stackName) {
@@ -2260,6 +2356,7 @@ export class TestWorkflowService {
 
     if (launchedBackend && launchedResourceId) {
       const launcher = this.runnerLaunchers.get(launchedBackend);
+      containerCleaned = false;
       if (launcher) {
         if (typeof launcher.collectEvidence === 'function') {
           const ev = await launcher
@@ -2284,6 +2381,7 @@ export class TestWorkflowService {
         }
       }
       if (containerCleaned) {
+        delete snap.pendingRunnerCleanup;
         snap.cleanedRunnerResourceId = launchedResourceId;
         snap.launchedResourceId = null;
       } else {
@@ -2301,6 +2399,7 @@ export class TestWorkflowService {
         .dropEphemeralSchema(tenant, run.ephemeralSchemaName)
         .catch(() => false);
       if (schemaCleaned) {
+        delete snap.pendingSchemaCleanup;
         snap.ephemeralSchemaCleaned = true;
         snap.ephemeralSchemaActive = false;
       } else {
@@ -2313,10 +2412,11 @@ export class TestWorkflowService {
       snap.runnerEvidenceLogs = [...prevLogs, ...collectedLogs].slice(-200);
     }
 
-    // Always release exclusive QA stack lease BEFORE any downstream manual approval wait!
-    this.e2eRunnerService.releaseQaStackLease(run.id);
-
-    await this.updateRunRecord(runCtx, { environmentSnapshot: snap });
+    await this.updateRunRecord(runCtx, {
+      environmentSnapshot: snap,
+      cleanupPending: !containerCleaned || !schemaCleaned,
+    });
+    if (run.frozenManifest?.qaStackBinding) await this.e2eRunnerService.releaseQaStackLease(run.id);
     return { containerCleaned, schemaCleaned, collectedLogs };
   }
 
@@ -2388,6 +2488,13 @@ export class TestWorkflowService {
       });
     }
 
+    const parentSnapshot = isPlainRecord(parentRun.environmentSnapshot) ? parentRun.environmentSnapshot : {};
+    await this.updateRunRecord(parentCtx, {
+      environmentSnapshot: { ...parentSnapshot, flakyRetryPending: false, flakyRetryRunId: retryRun.id },
+    });
+    if (parentRun.parentRunId) {
+      return this.reconcileFlakyRetryOutcome(parentCtx.runModel.toJSON() as TestRunRecord);
+    }
     return Number(parentRun.id);
   }
 
@@ -2399,8 +2506,10 @@ export class TestWorkflowService {
       return { runId, skippedForRunKind: kind };
     }
 
+    if (run.frozenManifest?.qaStackBinding) await this.e2eRunnerService.renewQaStackLease(run.id);
     await this.updateRunRecord(runCtx, { stage: 'evaluating_diff', pendingJobId: null });
 
+    if (run.frozenManifest?.catalogDigest) await this.resolveActiveCatalogForRun(run, tenant);
     const dsRepo = await this.metadataStore.getRepo(tenant, TEST_DATASETS_COLLECTION);
     const caseRepo = await this.metadataStore.getRepo(tenant, TEST_CASES_COLLECTION);
     const datasetModels = (await dsRepo.find({
@@ -2446,6 +2555,26 @@ export class TestWorkflowService {
           (m) => m.layer === 'ui',
         );
 
+        for (const assertion of rec.artifacts?.uiAssertions ?? []) {
+          if (!assertion.passed)
+            existingUiMismatches.push({
+              layer: 'ui',
+              path: assertion.path,
+              reason: 'value_mismatch',
+              expected: assertion.expected ?? true,
+              actual: assertion.actual ?? false,
+            });
+        }
+        for (const step of rec.artifacts?.steps ?? []) {
+          if (step.passed === false)
+            existingUiMismatches.push({
+              layer: 'ui',
+              path: step.name,
+              reason: 'value_mismatch',
+              expected: true,
+              actual: step.errorMessage ?? false,
+            });
+        }
         let actualDbState: Record<string, Array<Record<string, unknown>>> | null = rec.actualDbState ?? null;
         if (
           !actualDbState &&
@@ -2462,22 +2591,20 @@ export class TestWorkflowService {
 
         // Verify required evidence layers when case did not hard-fail before producing output
         const requiredLayers = new Set<'output' | 'database' | 'ui'>(caseSpec?.requiredLayers ?? []);
-        if (dataset?.expectedOutput !== undefined) requiredLayers.add('output');
+        if (dataset?.expectedOutput != null) requiredLayers.add('output');
         if (Array.isArray(dataset?.expectedDbState) && dataset.expectedDbState.length > 0) {
           requiredLayers.add('database');
         }
 
         if (rec.status !== 'failed' && rec.status !== 'skipped') {
+          if (requiredLayers.has('output') && rec.actualOutput == null) missingEvidenceCount += 1;
           if (requiredLayers.has('database') && !actualDbState) {
             missingEvidenceCount += 1;
           }
           if (requiredLayers.has('ui')) {
             const art = rec.artifacts;
             const hasUiEvidence = Boolean(
-              (Array.isArray(art?.screenshots) && art.screenshots.length > 0) ||
-                art?.traceUrl ||
-                art?.videoUrl ||
-                (Array.isArray(art?.steps) && art.steps.length > 0),
+              art?.uiAssertions?.length || art?.steps?.some((step) => typeof step.passed === 'boolean'),
             );
             if (!hasUiEvidence) {
               missingEvidenceCount += 1;
@@ -2513,7 +2640,7 @@ export class TestWorkflowService {
           actualDbState,
           diffReport,
         });
-        if (finalStatus !== 'skipped' && rec.caseId > 0) {
+        if (rec.caseId > 0) {
           executedNonSkippedCaseIds.add(rec.caseId);
         }
         if (finalStatus === 'failed' && rec.caseId > 0) {
@@ -2561,7 +2688,7 @@ export class TestWorkflowService {
           missingIds.length
         } required test case(s) [${missingIds.join(', ')}]`;
       } else if (finalReasonCode === 'MISSING_LAYER_EVIDENCE') {
-        effectiveErrorMessage = `MISSING_LAYER_EVIDENCE: ${missingEvidenceCount} case(s) omitted required DB or UI evidence`;
+        effectiveErrorMessage = `MISSING_LAYER_EVIDENCE: ${missingEvidenceCount} case(s) omitted required API, DB or UI evidence`;
       }
     }
 
@@ -2570,7 +2697,6 @@ export class TestWorkflowService {
     let retryUnsupportedReason: string | null = null;
 
     if (
-      !latestRun.parentRunId &&
       finalVerdict === 'failed' &&
       summary.diffMismatch === 0 &&
       Number(latestRun.retryAttempt ?? 0) < maxFlakyRetries &&
@@ -2630,7 +2756,7 @@ export class TestWorkflowService {
 
     const completedRun = refreshedCtx.runModel.toJSON() as TestRunRecord;
 
-    if (completedRun.parentRunId) {
+    if (completedRun.parentRunId && !scheduleFlakyRetryCaseIds) {
       const parentRunId = await this.reconcileFlakyRetryOutcome(completedRun);
       return {
         runId,
@@ -2663,7 +2789,8 @@ export class TestWorkflowService {
   private async enqueueScheduledFlakyRetry(parentRunId: number, caseIds: number[]): Promise<void> {
     const parentCtx = await this.loadRunAndTenant(parentRunId);
     const { run, tenant } = parentCtx;
-    const retryRun = await this.enqueueRun({
+    const snapshot = isPlainRecord(run.environmentSnapshot) ? run.environmentSnapshot : {};
+    await this.enqueueRun({
       tenantId: tenant.id,
       suiteId: run.suiteId ?? null,
       onlyCaseIds: caseIds,
@@ -2677,6 +2804,8 @@ export class TestWorkflowService {
       gitCommitSha: run.gitCommitSha ?? null,
       mrIid: run.mrIid ?? null,
       buildRunId: run.frozenManifest?.buildRunId ?? null,
+      resolvedImageTag: typeof snapshot.resolvedImageTag === 'string' ? snapshot.resolvedImageTag : null,
+      imageTagEnvName: typeof snapshot.imageTagEnvName === 'string' ? snapshot.imageTagEnvName : null,
       expectedServiceImages: run.frozenManifest?.expectedServiceImages ?? null,
       qaStackBinding: run.frozenManifest?.qaStackBinding ?? null,
       requireScopedToken: run.frozenManifest?.requireScopedToken,
@@ -2685,13 +2814,6 @@ export class TestWorkflowService {
       retryAttempt: Number(run.retryAttempt ?? 0) + 1,
       parentRunId: run.id,
       cancelSuperseded: false,
-    });
-    await this.updateRunRecord(parentCtx, {
-      environmentSnapshot: {
-        ...(isPlainRecord(run.environmentSnapshot) ? run.environmentSnapshot : {}),
-        flakyRetryPending: false,
-        flakyRetryRunId: retryRun.id,
-      },
     });
   }
 
@@ -2775,8 +2897,14 @@ export class TestWorkflowService {
       const code = this.extractReasonCodeFromError(error);
       await this.markRunFailed(runId, msg, { skipEmit: true, reasonCode: code });
       await this.settleJobExclusively(meta.jobId, JOB_STATUS.FAILED, { runId, error: msg, verdictReasonCode: code });
-      await this.emitCompletedById(runId);
+      await this.notifyFailedRun(runId);
     }
+  }
+
+  private async notifyFailedRun(runId: number) {
+    const run = await this.getRunById(runId);
+    const rootId = run?.parentRunId ? await this.reconcileFlakyRetryOutcome(run) : null;
+    await this.emitCompletedById(rootId ?? runId);
   }
 
   private extractReasonCodeFromError(error: unknown): TestVerdictReasonCode {
@@ -2802,14 +2930,13 @@ export class TestWorkflowService {
     errorMessage: string,
     options: { skipEmit?: boolean; reasonCode?: TestVerdictReasonCode } = {},
   ): Promise<void> {
-    this.e2eRunnerService.releaseQaStackLease(runId);
     const runCtx = await this.loadRunAndTenant(runId).catch(() => null);
     if (!runCtx) return;
 
     await this.cleanupRunResources(runCtx).catch(() => undefined);
 
     const refreshed = await this.loadRunAndTenant(runId).catch(() => runCtx);
-    const { runModel, run, tenant } = refreshed;
+    const { run } = refreshed;
 
     const startedAt = run.startedAt ? new Date(run.startedAt).getTime() : Date.now();
     await this.updateRunRecord(refreshed, {
@@ -2823,15 +2950,25 @@ export class TestWorkflowService {
     });
 
     if (!options.skipEmit) {
-      await this.emitRunCompleted(runModel.toJSON() as TestRunRecord, tenant);
+      await this.notifyFailedRun(runId);
     }
   }
 
   async cancelRun(runId: number, reason = 'Canceled by user or superseded commit'): Promise<TestRunRecord | null> {
-    this.e2eRunnerService.releaseQaStackLease(runId);
     const runCtx = await this.loadRunAndTenant(runId).catch(() => null);
     if (!runCtx) return null;
-    if (runCtx.run.stage === 'completed') return runCtx.run;
+    if (runCtx.run.stage === 'completed') {
+      const snapshot = runCtx.run.environmentSnapshot;
+      if (isPlainRecord(snapshot) && snapshot.flakyRetryPending) {
+        const repo = await this.metadataStore.getRepo(runCtx.tenant, TEST_RUNS_COLLECTION);
+        const child = await repo.findOne({
+          filter: { tenantId: runCtx.tenant.id, parentRunId: runId, triggeredByUser: 'flaky-guard' },
+          sort: ['-id'],
+        });
+        if (child) await this.cancelRun(Number(child.get('id')), reason);
+      }
+      return runCtx.run;
+    }
 
     await this.cleanupRunResources(runCtx).catch(() => undefined);
     const refreshed = await this.loadRunAndTenant(runId).catch(() => runCtx);
@@ -2857,7 +2994,8 @@ export class TestWorkflowService {
     }
 
     const updated = runModel.toJSON() as TestRunRecord;
-    await this.emitRunCompleted(updated, tenant);
+    if (run.parentRunId) await this.notifyFailedRun(runId);
+    else await this.emitRunCompleted(updated, tenant);
     return updated;
   }
 
@@ -2907,81 +3045,88 @@ export class TestWorkflowService {
 
     const parentRun = await this.getRunById(result.runId);
     if (
-      parentRun &&
-      (parentRun.verdict === 'error' || parentRun.verdict === 'failed' || parentRun.stage !== 'completed')
+      !parentRun ||
+      Number(parentRun.tenantId) !== Number(params.tenant.id) ||
+      parentRun.frozenManifest?.pipelineId ||
+      parentRun.verdict !== 'diff_mismatch' ||
+      parentRun.summaryMetrics?.flaky
     ) {
-      throw new BaselineApprovalError(
-        'BASELINE_RUN_NOT_ELIGIBLE',
-        `Cannot approve baseline from run #${parentRun.id} with verdict="${parentRun.verdict}" (${String(
-          parentRun.verdictReasonCode || '',
-        )})`,
+      throw new BaselineApprovalError('BASELINE_RUN_NOT_ELIGIBLE', 'Use the assigned CI approval for a gated run');
+    }
+    const db = await this.metadataStore.getTenantDb(params.tenant);
+    return db.sequelize.transaction(async (transaction) => {
+      const dsModel = await db.getModel(TEST_DATASETS_COLLECTION).findOne({
+        where: { tenantId: params.tenant.id, id: result.datasetId },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!dsModel) {
+        const err = new Error('Linked dataset not found') as Error & { status?: number };
+        err.status = 404;
+        throw err;
+      }
+      const ds = dsModel.toJSON() as TestDatasetRecord;
+
+      const frozenBaselineVer = parentRun?.frozenManifest?.datasetBaselineVersions?.[String(ds.id)];
+      if (frozenBaselineVer !== undefined && Number(ds.baselineVersion ?? 1) !== Number(frozenBaselineVer)) {
+        throw new BaselineApprovalError(
+          'BASELINE_VERSION_STALE',
+          `Dataset #${ds.id} baselineVersion changed (${String(frozenBaselineVer)} -> ${String(
+            ds.baselineVersion,
+          )}) since run #${result.runId} started`,
+        );
+      }
+
+      const updatedDbSpecs =
+        Array.isArray(ds.expectedDbState) && isPlainRecord(result.actualDbState)
+          ? ds.expectedDbState.map((spec) => ({
+              ...spec,
+              expectedRows: Array.isArray(result.actualDbState?.[spec.table])
+                ? result.actualDbState[spec.table]
+                : spec.expectedRows,
+            }))
+          : ds.expectedDbState;
+
+      const newExpectedOutput =
+        result.actualOutput !== null && result.actualOutput !== undefined ? result.actualOutput : ds.expectedOutput;
+      const nextVersion = Number(ds.baselineVersion || 1) + 1;
+      const nowIso = new Date().toISOString();
+      const diffHash = computePayloadSha256(result.diffReport ?? {});
+
+      const revRepo = await this.metadataStore.getRepo(params.tenant, TEST_DATASET_REVISIONS_COLLECTION);
+      await revRepo.create({
+        transaction,
+        values: {
+          tenantId: params.tenant.id,
+          datasetId: ds.id,
+          baselineVersion: nextVersion,
+          runId: result.runId,
+          resultId: result.id,
+          gitCommitSha: parentRun?.gitCommitSha ?? null,
+          originalDiffHash: diffHash,
+          previousExpectedOutput: ds.expectedOutput ?? null,
+          newExpectedOutput: newExpectedOutput ?? null,
+          previousExpectedDbState: ds.expectedDbState ?? null,
+          newExpectedDbState: updatedDbSpecs ?? null,
+          approvedBy: params.approvedBy,
+          approvedByUserId: params.approvedByUserId ?? null,
+          approvedAt: nowIso,
+        },
+      });
+
+      await dsModel.update(
+        {
+          expectedOutput: newExpectedOutput,
+          expectedDbState: updatedDbSpecs,
+          baselineVersion: nextVersion,
+          lastApprovedBy: params.approvedBy,
+          lastApprovedAt: nowIso,
+        },
+        { transaction },
       );
-    }
 
-    const dsRepo = await this.metadataStore.getRepo(params.tenant, TEST_DATASETS_COLLECTION);
-    const dsModel = (await dsRepo.findOne({ filterByTk: result.datasetId })) as Model | null;
-    if (!dsModel) {
-      const err = new Error('Linked dataset not found') as Error & { status?: number };
-      err.status = 404;
-      throw err;
-    }
-    const ds = dsModel.toJSON() as TestDatasetRecord;
-
-    const frozenBaselineVer = parentRun?.frozenManifest?.datasetBaselineVersions?.[String(ds.id)];
-    if (frozenBaselineVer !== undefined && Number(ds.baselineVersion ?? 1) !== Number(frozenBaselineVer)) {
-      throw new BaselineApprovalError(
-        'BASELINE_VERSION_STALE',
-        `Dataset #${ds.id} baselineVersion changed (${String(frozenBaselineVer)} -> ${String(
-          ds.baselineVersion,
-        )}) since run #${result.runId} started`,
-      );
-    }
-
-    const updatedDbSpecs =
-      Array.isArray(ds.expectedDbState) && isPlainRecord(result.actualDbState)
-        ? ds.expectedDbState.map((spec) => ({
-            ...spec,
-            expectedRows: Array.isArray(result.actualDbState?.[spec.table])
-              ? result.actualDbState[spec.table]
-              : spec.expectedRows,
-          }))
-        : ds.expectedDbState;
-
-    const newExpectedOutput =
-      result.actualOutput !== null && result.actualOutput !== undefined ? result.actualOutput : ds.expectedOutput;
-    const nextVersion = Number(ds.baselineVersion || 1) + 1;
-    const nowIso = new Date().toISOString();
-    const diffHash = computePayloadSha256(result.diffReport ?? {});
-
-    const revRepo = await this.metadataStore.getRepo(params.tenant, TEST_DATASET_REVISIONS_COLLECTION);
-    await revRepo.create({
-      values: {
-        tenantId: params.tenant.id,
-        datasetId: ds.id,
-        baselineVersion: nextVersion,
-        runId: result.runId,
-        resultId: result.id,
-        gitCommitSha: parentRun?.gitCommitSha ?? null,
-        originalDiffHash: diffHash,
-        previousExpectedOutput: ds.expectedOutput ?? null,
-        newExpectedOutput: newExpectedOutput ?? null,
-        previousExpectedDbState: ds.expectedDbState ?? null,
-        newExpectedDbState: updatedDbSpecs ?? null,
-        approvedBy: params.approvedBy,
-        approvedByUserId: params.approvedByUserId ?? null,
-        approvedAt: nowIso,
-      },
+      return dsModel.toJSON() as TestDatasetRecord;
     });
-
-    await dsModel.update({
-      expectedOutput: newExpectedOutput,
-      expectedDbState: updatedDbSpecs,
-      baselineVersion: nextVersion,
-      lastApprovedBy: params.approvedBy,
-      lastApprovedAt: nowIso,
-    });
-
-    return dsModel.toJSON() as TestDatasetRecord;
   }
 
   async approveAllRunBaselines(
@@ -2990,6 +3135,7 @@ export class TestWorkflowService {
     options?: {
       approvedByUserId?: number | null;
       expectedCommitSha?: string | null;
+      gateRunId?: number;
     },
   ): Promise<{
     updatedDatasets: number;
@@ -3000,6 +3146,9 @@ export class TestWorkflowService {
     const runCtx = await this.loadRunAndTenant(runId);
     const { runModel, run, tenant } = runCtx;
 
+    if (run.frozenManifest?.pipelineId && !options?.gateRunId) {
+      throw new BaselineApprovalError('BASELINE_GATE_REQUIRED', 'Use the assigned CI approval for this run');
+    }
     if (run.stage !== 'completed' || run.verdict !== 'diff_mismatch') {
       throw new BaselineApprovalError(
         'BASELINE_NOT_PURE_DIFF',
@@ -3026,7 +3175,6 @@ export class TestWorkflowService {
     }
 
     const resultRepo = await this.metadataStore.getRepo(tenant, TEST_CASE_RESULTS_COLLECTION);
-    const dsRepo = await this.metadataStore.getRepo(tenant, TEST_DATASETS_COLLECTION);
     const revRepo = await this.metadataStore.getRepo(tenant, TEST_DATASET_REVISIONS_COLLECTION);
 
     const resultModels = (await resultRepo.find({
@@ -3050,107 +3198,122 @@ export class TestWorkflowService {
       );
     }
 
-    // Pre-verify all dataset baseline versions match frozenManifest BEFORE mutating any dataset
-    const frozenVersions = run.frozenManifest?.datasetBaselineVersions ?? {};
-    for (const rec of mismatchResults) {
-      if (!rec.datasetId) continue;
-      const dsModel = (await dsRepo.findOne({ filterByTk: rec.datasetId })) as Model | null;
-      if (!dsModel) {
-        throw new BaselineApprovalError('BASELINE_DATASET_MISSING', `Dataset #${rec.datasetId} no longer exists`);
+    const db = await this.metadataStore.getTenantDb(tenant);
+    return db.sequelize.transaction(async (transaction) => {
+      const frozenVersions = run.frozenManifest?.datasetBaselineVersions ?? {};
+      const lockedDatasets = new Map<number, Model>();
+      const changes = new Map<number, TestCaseResultRecord>();
+      for (const item of mismatchResults) {
+        const id = Number(item.datasetId);
+        const existing = changes.get(id);
+        if (
+          existing &&
+          computePayloadSha256([existing.actualOutput, existing.actualDbState]) !==
+            computePayloadSha256([item.actualOutput, item.actualDbState])
+        ) {
+          throw new BaselineApprovalError('BASELINE_CONFLICT', `Dataset #${id} has inconsistent proposed values`);
+        }
+        changes.set(id, item);
       }
-      const curVer = Number(dsModel.get('baselineVersion') ?? 1);
-      const expectedVer = frozenVersions[String(rec.datasetId)];
-      if (expectedVer !== undefined && curVer !== Number(expectedVer)) {
-        throw new BaselineApprovalError(
-          'BASELINE_VERSION_STALE',
-          `Dataset #${rec.datasetId} baselineVersion changed (${String(expectedVer)} -> ${String(
-            curVer,
-          )}) concurrently`,
+      // A stable row-lock order keeps concurrent approvals from deadlocking across shared datasets.
+      for (const id of [...changes.keys()].sort((left, right) => left - right)) {
+        const dataset = await db.getModel(TEST_DATASETS_COLLECTION).findOne({
+          where: { id, tenantId: tenant.id },
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+        if (!dataset) throw new BaselineApprovalError('BASELINE_DATASET_MISSING', `Missing dataset #${id}`);
+        if (Number(dataset.get('baselineVersion') ?? 1) !== Number(frozenVersions[String(id)])) {
+          throw new BaselineApprovalError('BASELINE_VERSION_STALE', `Baseline for dataset #${id} changed`);
+        }
+        lockedDatasets.set(id, dataset);
+      }
+
+      const originalDiffHash = this.computeRunDiffHash(allResults);
+      const approvedBaselineVersions: Record<string, number> = {};
+      const nowIso = new Date().toISOString();
+      let updatedDatasets = 0;
+
+      for (const [id, dsModel] of lockedDatasets) {
+        const rec = changes.get(id);
+        if (!rec) throw new BaselineApprovalError('BASELINE_CONFLICT', `Missing change for dataset #${id}`);
+        const ds = dsModel.toJSON() as TestDatasetRecord;
+        const updatedDbSpecs =
+          Array.isArray(ds.expectedDbState) && isPlainRecord(rec.actualDbState)
+            ? ds.expectedDbState.map((spec) => ({
+                ...spec,
+                expectedRows: Array.isArray(rec.actualDbState?.[spec.table])
+                  ? rec.actualDbState[spec.table]
+                  : spec.expectedRows,
+              }))
+            : ds.expectedDbState;
+        const newExpectedOutput =
+          rec.actualOutput !== null && rec.actualOutput !== undefined ? rec.actualOutput : ds.expectedOutput;
+        const nextVersion = Number(ds.baselineVersion || 1) + 1;
+
+        await revRepo.create({
+          transaction,
+          values: {
+            tenantId: tenant.id,
+            datasetId: ds.id,
+            baselineVersion: nextVersion,
+            runId: run.id,
+            resultId: rec.id,
+            gitCommitSha: run.gitCommitSha ?? null,
+            originalDiffHash,
+            previousExpectedOutput: ds.expectedOutput ?? null,
+            newExpectedOutput: newExpectedOutput ?? null,
+            previousExpectedDbState: ds.expectedDbState ?? null,
+            newExpectedDbState: updatedDbSpecs ?? null,
+            approvedBy,
+            approvedByUserId: options?.approvedByUserId ?? null,
+            approvedAt: nowIso,
+          },
+        });
+
+        await dsModel.update(
+          {
+            expectedOutput: newExpectedOutput,
+            expectedDbState: updatedDbSpecs,
+            baselineVersion: nextVersion,
+            lastApprovedBy: approvedBy,
+            lastApprovedAt: nowIso,
+          },
+          { transaction },
         );
+        approvedBaselineVersions[String(ds.id)] = nextVersion;
+        updatedDatasets += 1;
       }
-    }
 
-    const originalDiffHash = this.computeRunDiffHash(allResults);
-    const approvedBaselineVersions: Record<string, number> = {};
-    const nowIso = new Date().toISOString();
-    let updatedDatasets = 0;
+      // Keep testRuns.verdict = 'diff_mismatch' immutable as historical test evidence, while recording approval metadata separately!
+      const snap = isPlainRecord(run.environmentSnapshot) ? { ...run.environmentSnapshot } : {};
+      snap.baselineApproval = {
+        state: 'approved',
+        gateRunId: options?.gateRunId ?? null,
+        approvedBy,
+        approvedByUserId: options?.approvedByUserId ?? null,
+        approvedAt: nowIso,
+        updatedDatasets,
+        approvedBaselineVersions,
+        originalDiffHash,
+      };
 
-    for (const rec of mismatchResults) {
-      if (!rec.datasetId) continue;
-      const dsModel = (await dsRepo.findOne({ filterByTk: rec.datasetId })) as Model | null;
-      if (!dsModel) continue;
-      const ds = dsModel.toJSON() as TestDatasetRecord;
-      const updatedDbSpecs =
-        Array.isArray(ds.expectedDbState) && isPlainRecord(rec.actualDbState)
-          ? ds.expectedDbState.map((spec) => ({
-              ...spec,
-              expectedRows: Array.isArray(rec.actualDbState?.[spec.table])
-                ? rec.actualDbState[spec.table]
-                : spec.expectedRows,
-            }))
-          : ds.expectedDbState;
-      const newExpectedOutput =
-        rec.actualOutput !== null && rec.actualOutput !== undefined ? rec.actualOutput : ds.expectedOutput;
-      const nextVersion = Number(ds.baselineVersion || 1) + 1;
+      await runModel.update({ environmentSnapshot: snap }, { transaction });
 
-      await revRepo.create({
-        values: {
-          tenantId: tenant.id,
-          datasetId: ds.id,
-          baselineVersion: nextVersion,
-          runId: run.id,
-          resultId: rec.id,
-          gitCommitSha: run.gitCommitSha ?? null,
-          originalDiffHash,
-          previousExpectedOutput: ds.expectedOutput ?? null,
-          newExpectedOutput: newExpectedOutput ?? null,
-          previousExpectedDbState: ds.expectedDbState ?? null,
-          newExpectedDbState: updatedDbSpecs ?? null,
-          approvedBy,
-          approvedByUserId: options?.approvedByUserId ?? null,
-          approvedAt: nowIso,
-        },
-      });
-
-      await dsModel.update({
-        expectedOutput: newExpectedOutput,
-        expectedDbState: updatedDbSpecs,
-        baselineVersion: nextVersion,
-        lastApprovedBy: approvedBy,
-        lastApprovedAt: nowIso,
-      });
-      approvedBaselineVersions[String(ds.id)] = nextVersion;
-      updatedDatasets += 1;
-    }
-
-    // Keep testRuns.verdict = 'diff_mismatch' immutable as historical test evidence, while recording approval metadata separately!
-    const snap = isPlainRecord(run.environmentSnapshot) ? { ...run.environmentSnapshot } : {};
-    snap.baselineApproval = {
-      state: 'approved',
-      approvedBy,
-      approvedByUserId: options?.approvedByUserId ?? null,
-      approvedAt: nowIso,
-      updatedDatasets,
-      approvedBaselineVersions,
-      originalDiffHash,
-    };
-
-    await this.updateRunRecord(runCtx, {
-      environmentSnapshot: snap,
+      const refreshed = runModel.toJSON() as TestRunRecord;
+      return {
+        updatedDatasets,
+        approvedBaselineVersions,
+        originalDiffHash,
+        run: refreshed,
+      };
     });
-
-    const refreshed = runModel.toJSON() as TestRunRecord;
-    return {
-      updatedDatasets,
-      approvedBaselineVersions,
-      originalDiffHash,
-      run: refreshed,
-    };
   }
 
   private async ensureAutoDiscoveredCase(params: {
     tenant: TestTenantRecord;
     incoming: ExternalIngestCasePayload;
+    transaction: Transaction;
     suiteByKey: Map<string, TestSuiteRecord>;
     suiteById: Map<number, TestSuiteRecord>;
     caseByCode: Map<string, TestCaseRecord>;
@@ -3162,6 +3325,7 @@ export class TestWorkflowService {
     if (!suite) {
       const suiteKind: TestSuiteKind = params.incoming.suiteKind || 'unit';
       const createdSuite = (await suiteRepo.create({
+        transaction: params.transaction,
         values: {
           tenantId: params.tenant.id,
           key: rawSuiteKey,
@@ -3181,6 +3345,7 @@ export class TestWorkflowService {
     }
 
     const createdCase = (await caseRepo.create({
+      transaction: params.transaction,
       values: {
         tenantId: params.tenant.id,
         suiteId: suite.id,
@@ -3202,247 +3367,388 @@ export class TestWorkflowService {
     options: { waitDownstream?: boolean } = {},
   ): Promise<TestRunRecord> {
     const waitDownstream = options.waitDownstream !== false;
-    const runCtx = await this.loadRunAndTenant(payload.runId);
-    const { run, tenant } = runCtx;
+    const result = await this.runWithLock(`test-manager:ingest:${payload.runId}`, 60_000, () =>
+      this.acceptReport(payload, waitDownstream),
+    );
+    if (!result) throw new CallbackConflictError('CALLBACK_BUSY', 'A different report is being processed. Retry.');
+    return result;
+  }
+
+  private async acceptReport(payload: ExternalIngestRunPayload, waitDownstream: boolean): Promise<TestRunRecord> {
+    const { tenant } = await this.loadRunAndTenant(payload.runId);
+    const db = await this.metadataStore.getTenantDb(tenant);
 
     const normalized = normalizeExternalIngestPayload(payload);
     const effectiveRunnerError = payload.runnerError || normalized.runnerError;
-    const attempt = Math.max(1, Number(payload.attempt ?? Number(run.retryAttempt ?? 0) + 1));
-    const effectiveGroupId = (payload.groupId || run.frozenManifest?.runnerGroups[0]?.groupId || 'default').trim();
-    const groupFinished = (payload.groupFinished ?? payload.finished) !== false;
-    const payloadSha256 = computePayloadSha256({
-      format: normalized.format,
-      cases: normalized.cases,
-      runnerError: effectiveRunnerError ?? null,
-      groupFinished,
-    });
-
-    const existingReceipts: IngestReceiptRecord[] = Array.isArray(run.ingestReceipts) ? [...run.ingestReceipts] : [];
-
-    // 1. Check idempotent replay BEFORE checking closed state so retried HTTP requests get 200 OK
-    if (payload.reportId && payload.reportId.trim()) {
-      const cleanReportId = payload.reportId.trim();
-      const matchedReceipt = existingReceipts.find(
-        (r) => r.groupId === effectiveGroupId && r.attempt === attempt && r.reportId === cleanReportId,
-      );
-      if (matchedReceipt) {
-        if (matchedReceipt.payloadSha256 === payloadSha256) {
-          return run;
-        }
+    const outcome = await db.sequelize.transaction(async (transaction) => {
+      const runModel = await db.getModel(TEST_RUNS_COLLECTION).findByPk(payload.runId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!runModel || Number(runModel.get('tenantId')) !== Number(tenant.id)) throw new Error('Run is unavailable');
+      const run = runModel.toJSON() as TestRunRecord;
+      const attempt = Math.max(1, Number(payload.attempt ?? Number(run.retryAttempt ?? 0) + 1));
+      const effectiveGroupId = (payload.groupId || run.frozenManifest?.runnerGroups[0]?.groupId || 'default').trim();
+      const groupFinished = (payload.groupFinished ?? payload.finished) !== false;
+      const strict = run.frozenManifest?.requireScopedToken === true;
+      const group = run.frozenManifest?.runnerGroups.find((item) => item.groupId === effectiveGroupId);
+      if (
+        strict &&
+        (!group ||
+          attempt !== Number(run.retryAttempt ?? 0) + 1 ||
+          !payload.reportId?.trim() ||
+          !Number.isSafeInteger(payload.sequence) ||
+          typeof (payload.groupFinished ?? payload.finished) !== 'boolean')
+      ) {
         throw new CallbackConflictError(
-          'CALLBACK_REPORT_CONFLICT',
-          `Conflicting payload submitted for reportId="${cleanReportId}" on run #${run.id} group="${effectiveGroupId}"`,
+          'CALLBACK_INVALID_ENVELOPE',
+          'Expected a scoped group, attempt, report ID, sequence and completion flag',
         );
       }
-    }
+      const payloadSha256 = computePayloadSha256({
+        sequence: payload.sequence,
+        format: normalized.format,
+        cases: normalized.cases,
+        runnerError: effectiveRunnerError ?? null,
+        groupFinished,
+      });
 
-    // 2. Reject late reports after run has already closed
-    if (run.stage === 'completed' || run.verdict === 'canceled') {
-      throw new CallbackConflictError(
-        'CALLBACK_RUN_ALREADY_CLOSED',
-        `Test run #${run.id} is already closed (stage="${run.stage}", verdict="${run.verdict}")`,
-      );
-    }
+      const existingReceipts: IngestReceiptRecord[] = Array.isArray(run.ingestReceipts) ? [...run.ingestReceipts] : [];
 
-    // 3. Reject reports for a group that already closed or out-of-order sequence
-    const groupReceipts = existingReceipts.filter((r) => r.groupId === effectiveGroupId && r.attempt === attempt);
-    if (groupReceipts.some((r) => r.groupFinished)) {
-      throw new CallbackConflictError(
-        'CALLBACK_GROUP_ALREADY_FINISHED',
-        `Runner group "${effectiveGroupId}" on run #${run.id} already sent its final report`,
-      );
-    }
-    const maxPrevSeq = groupReceipts.reduce((acc, r) => Math.max(acc, Number(r.sequence || 0)), 0);
-    const nextSequence =
-      payload.sequence !== undefined && payload.sequence !== null ? Number(payload.sequence) : maxPrevSeq + 1;
-    if (!Number.isFinite(nextSequence) || nextSequence <= maxPrevSeq) {
-      throw new CallbackConflictError(
-        'CALLBACK_SEQUENCE_REGRESSION',
-        `Callback sequence ${String(
-          payload.sequence,
-        )} must be greater than ${maxPrevSeq} for group "${effectiveGroupId}"`,
-      );
-    }
-
-    const allowAutoDiscover = Boolean(payload.autoDiscover ?? tenant.autoDiscoverCases);
-    const caseRepo = await this.metadataStore.getRepo(tenant, TEST_CASES_COLLECTION);
-    const suiteRepo = await this.metadataStore.getRepo(tenant, TEST_SUITES_COLLECTION);
-    const resultRepo = await this.metadataStore.getRepo(tenant, TEST_CASE_RESULTS_COLLECTION);
-
-    const caseModels = (await caseRepo.find({
-      filter: { tenantId: tenant.id },
-    })) as Model[];
-    const caseByCode = new Map<string, TestCaseRecord>();
-    for (const m of caseModels) {
-      const c = m.toJSON() as TestCaseRecord;
-      caseByCode.set(c.code, c);
-    }
-
-    const suiteModels = (await suiteRepo.find({
-      filter: { tenantId: tenant.id },
-    })) as Model[];
-    const suiteById = new Map<number, TestSuiteRecord>();
-    const suiteByKey = new Map<string, TestSuiteRecord>();
-    for (const m of suiteModels) {
-      const s = m.toJSON() as TestSuiteRecord;
-      suiteById.set(s.id, s);
-      suiteByKey.set(s.key, s);
-    }
-
-    for (const incoming of normalized.cases) {
-      let matchedCase = caseByCode.get(incoming.caseCode);
-      let suite = matchedCase ? suiteById.get(matchedCase.suiteId) : undefined;
-
-      if (!matchedCase && allowAutoDiscover) {
-        const discovered = await this.ensureAutoDiscoveredCase({
-          tenant,
-          incoming,
-          suiteByKey,
-          suiteById,
-          caseByCode,
-        });
-        matchedCase = discovered.matchedCase;
-        suite = discovered.suite;
-      } else if (!suite) {
-        suite = suiteModels[0]?.toJSON() as TestSuiteRecord | undefined;
+      // 1. Check idempotent replay BEFORE checking closed state so retried HTTP requests get 200 OK
+      if (payload.reportId && payload.reportId.trim()) {
+        const cleanReportId = payload.reportId.trim();
+        const matchedReceipt = existingReceipts.find(
+          (r) => r.groupId === effectiveGroupId && r.attempt === attempt && r.reportId === cleanReportId,
+        );
+        if (matchedReceipt) {
+          if (matchedReceipt.payloadSha256 === payloadSha256) {
+            return { run, allGroupsFinished: false };
+          }
+          throw new CallbackConflictError(
+            'CALLBACK_REPORT_CONFLICT',
+            `Conflicting payload submitted for reportId="${cleanReportId}" on run #${run.id} group="${effectiveGroupId}"`,
+          );
+        }
       }
 
-      const artifacts: CaseArtifactBundle | null = incoming.artifacts ?? null;
-      await resultRepo.create({
-        values: {
-          runId: run.id,
-          tenantId: tenant.id,
-          suiteId: suite?.id ?? matchedCase?.suiteId ?? 0,
-          caseId: matchedCase?.id ?? 0,
-          datasetId: matchedCase?.datasetId ?? null,
-          caseCode: incoming.caseCode,
-          caseTitle: incoming.caseTitle || matchedCase?.title || incoming.caseCode,
-          suiteKind: incoming.suiteKind ?? suite?.kind ?? 'api',
-          groupId: effectiveGroupId,
-          attempt,
-          reportId: payload.reportId?.trim() || null,
-          status: incoming.status ?? 'passed',
-          durationMs: incoming.durationMs ?? 0,
-          actualOutput: incoming.actualOutput ?? null,
-          artifacts,
-          errorMessage: incoming.errorMessage ?? null,
-          stackTrace: incoming.stackTrace ?? null,
+      // 2. Reject late reports after run has already closed
+      if (run.stage === 'completed' || run.verdict === 'canceled') {
+        throw new CallbackConflictError(
+          'CALLBACK_RUN_ALREADY_CLOSED',
+          `Test run #${run.id} is already closed (stage="${run.stage}", verdict="${run.verdict}")`,
+        );
+      }
+
+      // 3. Reject reports for a group that already closed or out-of-order sequence
+      const groupReceipts = existingReceipts.filter((r) => r.groupId === effectiveGroupId && r.attempt === attempt);
+      if (groupReceipts.some((r) => r.groupFinished)) {
+        throw new CallbackConflictError(
+          'CALLBACK_GROUP_ALREADY_FINISHED',
+          `Runner group "${effectiveGroupId}" on run #${run.id} already sent its final report`,
+        );
+      }
+      const maxPrevSeq = groupReceipts.reduce((acc, r) => Math.max(acc, Number(r.sequence || 0)), 0);
+      const nextSequence =
+        payload.sequence !== undefined && payload.sequence !== null ? Number(payload.sequence) : maxPrevSeq + 1;
+      if (
+        !Number.isSafeInteger(nextSequence) ||
+        (strict ? nextSequence !== maxPrevSeq + 1 : nextSequence <= maxPrevSeq)
+      ) {
+        throw new CallbackConflictError(
+          'CALLBACK_SEQUENCE_REGRESSION',
+          `Callback sequence ${String(payload.sequence)} does not follow ${maxPrevSeq} for group "${effectiveGroupId}"`,
+        );
+      }
+
+      if (strict && run.stage !== 'waiting_callback') {
+        throw new CallbackConflictError('CALLBACK_RUN_NOT_READY', 'Run is not waiting for callbacks');
+      }
+      const allowAutoDiscover = Boolean(payload.autoDiscover ?? tenant.autoDiscoverCases);
+      const caseRepo = await this.metadataStore.getRepo(tenant, TEST_CASES_COLLECTION);
+      const suiteRepo = await this.metadataStore.getRepo(tenant, TEST_SUITES_COLLECTION);
+      const resultRepo = await this.metadataStore.getRepo(tenant, TEST_CASE_RESULTS_COLLECTION);
+
+      const caseModels = (await caseRepo.find({
+        transaction,
+        filter: { tenantId: tenant.id },
+      })) as Model[];
+      const caseByCode = new Map<string, TestCaseRecord>();
+      for (const m of caseModels) {
+        const c = m.toJSON() as TestCaseRecord;
+        caseByCode.set(c.code, c);
+      }
+
+      const suiteModels = (await suiteRepo.find({
+        transaction,
+        filter: { tenantId: tenant.id },
+      })) as Model[];
+      const suiteById = new Map<number, TestSuiteRecord>();
+      const suiteByKey = new Map<string, TestSuiteRecord>();
+      for (const m of suiteModels) {
+        const s = m.toJSON() as TestSuiteRecord;
+        suiteById.set(s.id, s);
+        suiteByKey.set(s.key, s);
+      }
+
+      for (const incoming of normalized.cases) {
+        if (
+          !incoming?.caseCode?.trim() ||
+          (strict && !['passed', 'failed', 'skipped', 'flaky'].includes(String(incoming.status)))
+        ) {
+          throw new ReportParseError('A gated case must include a code and explicit outcome');
+        }
+        const uiAssertions = incoming.uiAssertions ?? incoming.artifacts?.uiAssertions;
+        if (
+          uiAssertions != null &&
+          (!Array.isArray(uiAssertions) ||
+            uiAssertions.some((a) => typeof a?.path !== 'string' || typeof a?.passed !== 'boolean'))
+        )
+          throw new ReportParseError('Invalid UI assertions');
+        let matchedCase = caseByCode.get(incoming.caseCode);
+        if (strict && matchedCase && !matchedCase.autoDiscovered && !group?.requiredCaseIds.includes(matchedCase.id)) {
+          throw new CallbackConflictError('CALLBACK_CASE_OUTSIDE_GROUP', 'Case is outside the assigned group');
+        }
+        let suite = matchedCase ? suiteById.get(matchedCase.suiteId) : undefined;
+
+        if (!matchedCase && allowAutoDiscover) {
+          const discovered = await this.ensureAutoDiscoveredCase({
+            tenant,
+            incoming,
+            transaction,
+            suiteByKey,
+            suiteById,
+            caseByCode,
+          });
+          matchedCase = discovered.matchedCase;
+          suite = discovered.suite;
+        } else if (!suite) {
+          suite = suiteModels[0]?.toJSON() as TestSuiteRecord | undefined;
+        }
+
+        const topN8nRef =
+          payload.n8nExecutionId || payload.n8nWorkflowId
+            ? {
+                ...(typeof payload.n8nInstanceId === 'number' ? { n8nInstanceId: payload.n8nInstanceId } : {}),
+                ...(payload.n8nWorkflowId ? { n8nWorkflowId: String(payload.n8nWorkflowId) } : {}),
+                ...(payload.n8nWorkflowName ? { n8nWorkflowName: String(payload.n8nWorkflowName) } : {}),
+                ...(payload.n8nExecutionId ? { n8nExecutionId: String(payload.n8nExecutionId) } : {}),
+              }
+            : null;
+        const artifacts: CaseArtifactBundle | null =
+          incoming.artifacts || topN8nRef || uiAssertions
+            ? {
+                ...(topN8nRef ?? {}),
+                ...(incoming.artifacts ?? {}),
+                ...(uiAssertions ? { uiAssertions } : {}),
+              }
+            : null;
+        await resultRepo.create({
+          transaction,
+          values: {
+            runId: run.id,
+            tenantId: tenant.id,
+            suiteId: suite?.id ?? matchedCase?.suiteId ?? 0,
+            caseId: matchedCase?.id ?? 0,
+            datasetId: matchedCase?.datasetId ?? null,
+            caseCode: incoming.caseCode,
+            caseTitle: incoming.caseTitle || matchedCase?.title || incoming.caseCode,
+            suiteKind: incoming.suiteKind ?? suite?.kind ?? 'api',
+            groupId: effectiveGroupId,
+            attempt,
+            reportId: payload.reportId?.trim() || null,
+            status: incoming.status ?? 'passed',
+            durationMs: incoming.durationMs ?? 0,
+            actualOutput: incoming.actualOutput ?? null,
+            artifacts,
+            errorMessage: incoming.errorMessage ?? null,
+            stackTrace: incoming.stackTrace ?? null,
+          },
+        });
+      }
+
+      const newReceipt: IngestReceiptRecord = {
+        reportId: payload.reportId?.trim() || `auto-${effectiveGroupId}-${nextSequence}`,
+        groupId: effectiveGroupId,
+        attempt,
+        sequence: nextSequence,
+        payloadSha256,
+        caseCount: normalized.cases.length,
+        groupFinished,
+        receivedAt: new Date().toISOString(),
+      };
+      const updatedReceipts = [...existingReceipts, newReceipt];
+
+      const firstCaseN8n = normalized.cases.find((c) => c.artifacts?.n8nExecutionId || c.artifacts?.n8nWorkflowId)
+        ?.artifacts;
+      const ingestedN8nRef =
+        payload.n8nExecutionId || payload.n8nWorkflowId || firstCaseN8n
+          ? {
+              ...(typeof (payload.n8nInstanceId ?? firstCaseN8n?.n8nInstanceId) === 'number'
+                ? { n8nInstanceId: Number(payload.n8nInstanceId ?? firstCaseN8n?.n8nInstanceId) }
+                : {}),
+              ...(payload.n8nWorkflowId || firstCaseN8n?.n8nWorkflowId
+                ? { n8nWorkflowId: String(payload.n8nWorkflowId || firstCaseN8n?.n8nWorkflowId) }
+                : {}),
+              ...(payload.n8nWorkflowName || firstCaseN8n?.n8nWorkflowName
+                ? { n8nWorkflowName: String(payload.n8nWorkflowName || firstCaseN8n?.n8nWorkflowName) }
+                : {}),
+              ...(payload.n8nExecutionId || firstCaseN8n?.n8nExecutionId
+                ? { n8nExecutionId: String(payload.n8nExecutionId || firstCaseN8n?.n8nExecutionId) }
+                : {}),
+            }
+          : null;
+
+      await runModel.update(
+        {
+          reportFormat: normalized.format,
+          ingestReceipts: updatedReceipts,
+          ...(ingestedN8nRef
+            ? {
+                environmentSnapshot: {
+                  ...(isPlainRecord(run.environmentSnapshot) ? run.environmentSnapshot : {}),
+                  n8nExecution: ingestedN8nRef,
+                },
+              }
+            : {}),
+          ...(effectiveRunnerError ? { errorMessage: effectiveRunnerError } : {}),
         },
-      });
-    }
+        { transaction },
+      );
 
-    const newReceipt: IngestReceiptRecord = {
-      reportId: payload.reportId?.trim() || `auto-${effectiveGroupId}-${nextSequence}`,
-      groupId: effectiveGroupId,
-      attempt,
-      sequence: nextSequence,
-      payloadSha256,
-      caseCount: normalized.cases.length,
-      groupFinished,
-      receivedAt: new Date().toISOString(),
-    };
-    const updatedReceipts = [...existingReceipts, newReceipt];
-
-    await this.updateRunRecord(runCtx, {
-      reportFormat: normalized.format,
-      ingestReceipts: updatedReceipts,
-      ...(effectiveRunnerError ? { errorMessage: effectiveRunnerError } : {}),
-    });
-
-    // Determine whether ALL expected runnerGroups have finished!
-    const expectedGroups = run.frozenManifest?.runnerGroups ?? [];
-    let allGroupsFinished = false;
-    if (!groupFinished) {
-      allGroupsFinished = false;
-    } else if (expectedGroups.length <= 1 || (!payload.groupId && payload.finished === true)) {
-      // If caller explicitly scoped groupId, require every group in frozenManifest to have finished!
-      // If legacy unscoped payload sent finished:true without groupId, check whether all requiredCaseCodes are now covered (or runnerError occurred).
-      if (payload.groupId && expectedGroups.length > 1) {
+      // Determine whether ALL expected runnerGroups have finished!
+      const expectedGroups = run.frozenManifest?.runnerGroups ?? [];
+      let allGroupsFinished = false;
+      if (strict) {
+        allGroupsFinished =
+          expectedGroups.length > 0 &&
+          expectedGroups.every((item) =>
+            updatedReceipts.some(
+              (receipt) => receipt.groupId === item.groupId && receipt.attempt === attempt && receipt.groupFinished,
+            ),
+          );
+      } else if (!groupFinished) {
+        allGroupsFinished = false;
+      } else if (expectedGroups.length <= 1 || (!payload.groupId && payload.finished === true)) {
+        // If caller explicitly scoped groupId, require every group in frozenManifest to have finished!
+        // If legacy unscoped payload sent finished:true without groupId, check whether all requiredCaseCodes are now covered (or runnerError occurred).
+        if (payload.groupId && expectedGroups.length > 1) {
+          const finishedGroupSet = new Set(
+            updatedReceipts.filter((r) => r.attempt === attempt && r.groupFinished).map((r) => r.groupId),
+          );
+          allGroupsFinished = expectedGroups.every((g) => finishedGroupSet.has(g.groupId));
+        } else if (expectedGroups.length > 1 && !effectiveRunnerError) {
+          const allRunResults = (await resultRepo.find({ transaction, filter: { runId: run.id } })) as Model[];
+          const reportedCodes = new Set(allRunResults.map((r) => String(r.get('caseCode') || '')));
+          const finishedGroupSet = new Set(
+            updatedReceipts.filter((r) => r.attempt === attempt && r.groupFinished).map((r) => r.groupId),
+          );
+          allGroupsFinished = expectedGroups.every(
+            (g) =>
+              finishedGroupSet.has(g.groupId) ||
+              (g.requiredCaseCodes.length > 0 && g.requiredCaseCodes.every((code) => reportedCodes.has(code))),
+          );
+        } else {
+          allGroupsFinished = true;
+        }
+      } else {
         const finishedGroupSet = new Set(
           updatedReceipts.filter((r) => r.attempt === attempt && r.groupFinished).map((r) => r.groupId),
         );
         allGroupsFinished = expectedGroups.every((g) => finishedGroupSet.has(g.groupId));
-      } else if (expectedGroups.length > 1 && !effectiveRunnerError) {
-        const allRunResults = (await resultRepo.find({ filter: { runId: run.id } })) as Model[];
-        const reportedCodes = new Set(allRunResults.map((r) => String(r.get('caseCode') || '')));
-        const finishedGroupSet = new Set(
-          updatedReceipts.filter((r) => r.attempt === attempt && r.groupFinished).map((r) => r.groupId),
-        );
-        allGroupsFinished = expectedGroups.every(
-          (g) =>
-            finishedGroupSet.has(g.groupId) ||
-            (g.requiredCaseCodes.length > 0 && g.requiredCaseCodes.every((code) => reportedCodes.has(code))),
-        );
-      } else {
-        allGroupsFinished = true;
       }
-    } else {
-      const finishedGroupSet = new Set(
-        updatedReceipts.filter((r) => r.attempt === attempt && r.groupFinished).map((r) => r.groupId),
+
+      return { run, allGroupsFinished };
+    });
+    const { run, allGroupsFinished } = outcome;
+    if (allGroupsFinished || this.hasCompleteScopedReport(run)) {
+      await this.resumeReportedRun(
+        run.id,
+        waitDownstream,
+        normalized.format,
+        normalized.cases.length,
+        effectiveRunnerError,
       );
-      allGroupsFinished = expectedGroups.every((g) => finishedGroupSet.has(g.groupId));
     }
+    return (await this.getRunById(run.id)) ?? run;
+  }
 
-    if (allGroupsFinished) {
-      const freshCtx = await this.loadRunAndTenant(run.id);
-      const pendingJobId = freshCtx.run.pendingJobId;
-      await this.updateRunRecord(freshCtx, { pendingJobId: null });
+  private hasCompleteScopedReport(run: TestRunRecord) {
+    const groups = run.frozenManifest?.runnerGroups;
+    return (
+      run.stage === 'waiting_callback' &&
+      run.frozenManifest?.requireScopedToken &&
+      groups?.length &&
+      groups.every(
+        (group) =>
+          run.ingestReceipts?.some(
+            (receipt) =>
+              receipt.groupId === group.groupId &&
+              receipt.attempt === Number(run.retryAttempt ?? 0) + 1 &&
+              receipt.groupFinished,
+          ),
+      )
+    );
+  }
 
-      if (pendingJobId && this.workflow) {
-        const jobModel = (await this.workflow.app.db
-          .getRepository('jobs')
-          .findOne({ filterByTk: pendingJobId })) as JobModel | null;
-        const nodeModel = jobModel?.nodeId
-          ? await this.workflow.app.db.getRepository('flow_nodes').findOne({ filterByTk: jobModel.nodeId })
-          : null;
-        const hasDownstreamEvaluate = Boolean(nodeModel?.get('downstreamId'));
+  private async resumeReportedRun(
+    runId: number,
+    waitDownstream: boolean,
+    format?: string | null,
+    caseCount = 0,
+    effectiveRunnerError?: string | null,
+  ) {
+    const freshCtx = await this.loadRunAndTenant(runId);
+    const { run } = freshCtx;
+    if (run.stage !== 'waiting_callback') return;
+    const pendingJobId = freshCtx.run.pendingJobId;
+    if (pendingJobId && this.workflow) {
+      const jobModel = (await this.workflow.app.db
+        .getRepository('jobs')
+        .findOne({ filterByTk: pendingJobId })) as JobModel | null;
+      const nodeModel = jobModel?.nodeId
+        ? await this.workflow.app.db.getRepository('flow_nodes').findOne({ filterByTk: jobModel.nodeId })
+        : null;
+      const hasDownstreamEvaluate = Boolean(nodeModel?.get('downstreamId'));
 
-        if (!hasDownstreamEvaluate) {
-          const inlineEval = await this.runEvaluateDiffStage(run.id);
-          await this.settleJobExclusively(
-            pendingJobId,
-            effectiveRunnerError ? JOB_STATUS.FAILED : JOB_STATUS.RESOLVED,
-            {
-              runId: run.id,
-              reportFormat: normalized.format,
-              ingestedCases: normalized.cases.length,
-            },
-          );
-          await this.finalizePostEvalOutcome(run.id, inlineEval);
-        } else {
-          // Resolve dispatch node so evaluateDiff node runs next and records structured verdict/reasonCode!
-          await this.settleJobExclusively(pendingJobId, JOB_STATUS.RESOLVED, {
-            runId: run.id,
-            reportFormat: normalized.format,
-            ingestedCases: normalized.cases.length,
-            ...(effectiveRunnerError ? { runnerError: effectiveRunnerError } : {}),
+      if (!hasDownstreamEvaluate) {
+        const inlineEval = await this.runEvaluateDiffStage(run.id);
+        await this.settleJobExclusively(pendingJobId, effectiveRunnerError ? JOB_STATUS.FAILED : JOB_STATUS.RESOLVED, {
+          runId: run.id,
+          reportFormat: format,
+          ingestedCases: caseCount,
+        });
+        await this.finalizePostEvalOutcome(run.id, inlineEval);
+      } else {
+        // Resolve dispatch node so evaluateDiff node runs next and records structured verdict/reasonCode!
+        await this.settleJobExclusively(pendingJobId, JOB_STATUS.RESOLVED, {
+          runId: run.id,
+          reportFormat: format,
+          ingestedCases: caseCount,
+          ...(effectiveRunnerError ? { runnerError: effectiveRunnerError } : {}),
+        });
+      }
+
+      if (hasDownstreamEvaluate && waitDownstream) {
+        const waitDeadline = Date.now() + 5_000;
+        while (Date.now() < waitDeadline && !this.stopping) {
+          const check = await this.getRunById(run.id);
+          if (check?.stage === 'completed') {
+            const execId = check.executionId;
+            if (!execId) break;
+            const execRow = await this.app.db.getRepository('executions').findOne({ filterByTk: execId });
+            const execSt = execRow?.get('status');
+            if (execSt !== EXECUTION_STATUS.STARTED && execSt !== null) break;
+          }
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 60);
           });
         }
-
-        if (hasDownstreamEvaluate && waitDownstream) {
-          const waitDeadline = Date.now() + 5_000;
-          while (Date.now() < waitDeadline && !this.stopping) {
-            const check = await this.getRunById(run.id);
-            if (check?.stage === 'completed') {
-              const execId = check.executionId;
-              if (!execId) break;
-              const execRow = await this.app.db.getRepository('executions').findOne({ filterByTk: execId });
-              const execSt = execRow?.get('status');
-              if (execSt !== EXECUTION_STATUS.STARTED && execSt !== null) break;
-            }
-            await new Promise<void>((resolve) => {
-              setTimeout(resolve, 60);
-            });
-          }
-        }
-      } else {
-        const inlineEval = await this.runEvaluateDiffStage(run.id);
-        await this.finalizePostEvalOutcome(run.id, inlineEval);
       }
+    } else {
+      const inlineEval = await this.runEvaluateDiffStage(run.id);
+      await this.finalizePostEvalOutcome(run.id, inlineEval);
     }
-
-    const updated = await this.getRunById(run.id);
-    return updated ?? run;
   }
 
   private async trySettlePortainerContainerExitRun(runId: number): Promise<void> {
@@ -3458,6 +3764,13 @@ export class TestWorkflowService {
       stackName,
     });
     if (!check.settled) return;
+    if (run.frozenManifest?.requireScopedToken) {
+      await this.markRunFailed(run.id, 'SYNTHETIC_RESULTS_FORBIDDEN: A gated run requires individual test reports', {
+        reasonCode: 'SYNTHETIC_RESULTS_FORBIDDEN',
+      });
+      await this.settleJobExclusively(run.pendingJobId, JOB_STATUS.FAILED, { runId: run.id });
+      return;
+    }
 
     const caseRepo = await this.metadataStore.getRepo(tenant, TEST_CASES_COLLECTION);
     const resultRepo = await this.metadataStore.getRepo(tenant, TEST_CASE_RESULTS_COLLECTION);
@@ -3523,7 +3836,9 @@ export class TestWorkflowService {
         const unmaterialized = (await this.app.db.getRepository(TEST_RUNS_COLLECTION).find({
           filter: {
             materializedAt: null,
+            pendingRunSpec: { $ne: null },
           },
+          sort: ['updatedAt'],
           limit: 25,
         })) as Model[];
 
@@ -3538,6 +3853,16 @@ export class TestWorkflowService {
           if (this.metadataStore.usesExternalStore(tenant)) {
             await this.ensureExternalRunMaterialized(outbox, tenant).catch(() => undefined);
           }
+        }
+
+        const cleanupQueue = await this.app.db.getRepository(TEST_RUNS_COLLECTION).find({
+          filter: { stage: 'completed', cleanupPending: true },
+          sort: ['updatedAt'],
+          limit: 20,
+        });
+        for (const row of cleanupQueue) {
+          const ctx = await this.loadRunAndTenant(Number(row.get('id'))).catch(() => null);
+          if (ctx) await this.cleanupRunResources(ctx);
         }
 
         const cutoffIso = new Date(Date.now() - 45_000).toISOString();
@@ -3563,7 +3888,7 @@ export class TestWorkflowService {
           filter: {
             stage: { $in: ['preparing_schema', 'running_e2e', 'waiting_callback', 'evaluating_diff'] },
           },
-          limit: 30,
+          fields: ['id'],
         })) as Model[];
 
         const nowMs = Date.now();
@@ -3573,6 +3898,41 @@ export class TestWorkflowService {
           const fullCtx = await this.loadRunAndTenant(runId).catch(() => null);
           if (!fullCtx) continue;
           const { run } = fullCtx;
+          if (run.stage === 'completed') {
+            await fullCtx.outboxModel.update({
+              stage: run.stage,
+              verdict: run.verdict,
+              pendingJobId: null,
+              verdictReasonCode: run.verdictReasonCode,
+              cleanupPending: run.cleanupPending,
+            });
+            continue;
+          }
+          if (run.frozenManifest?.qaStackBinding && run.stage !== 'evaluating_diff') {
+            try {
+              await this.e2eRunnerService.renewQaStackLease(runId);
+            } catch (error) {
+              // During prepare the run may still be queued for its first lease.
+              if (run.stage !== 'preparing_schema' && error instanceof QaStackEnvironmentError) {
+                await this.markRunFailed(runId, error.message, { reasonCode: error.reasonCode });
+                await this.settleJobExclusively(run.pendingJobId, JOB_STATUS.FAILED, { runId, error: error.message });
+                continue;
+              }
+            }
+          }
+
+          if (this.hasCompleteScopedReport(run)) {
+            await this.runWithLock(`test-manager:ingest:${runId}`, 0, () =>
+              this.resumeReportedRun(
+                runId,
+                false,
+                run.reportFormat,
+                run.ingestReceipts?.reduce((sum, receipt) => sum + receipt.caseCount, 0),
+                run.errorMessage,
+              ),
+            );
+            continue;
+          }
 
           if (
             run.stage === 'waiting_callback' &&

@@ -7,7 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import { BlockModel } from '@nocobase/client-v2';
+import { BlockModel, useApp } from '@nocobase/client-v2';
 import React from 'react';
 import { NAMESPACE } from '../../shared/constants';
 import { TestManagerRuntimeProvider } from '../../shared/runtime-context';
@@ -18,30 +18,33 @@ import { TestReportOverviewView } from '../../shared/ui/TestReportOverviewView';
 import { tExpr, useT, useV2ApiAdapter } from '../locale';
 
 const PipelineMonitorConnected: React.FC<TestBlockCommonProps> = (props) => {
+  const app = useApp();
   const api = useV2ApiAdapter();
   const t = useT();
   return (
-    <TestManagerRuntimeProvider api={api} t={t}>
+    <TestManagerRuntimeProvider api={api} t={t} app={app}>
       <TestPipelineMonitorView {...props} />
     </TestManagerRuntimeProvider>
   );
 };
 
 const ReportOverviewConnected: React.FC<TestBlockCommonProps> = (props) => {
+  const app = useApp();
   const api = useV2ApiAdapter();
   const t = useT();
   return (
-    <TestManagerRuntimeProvider api={api} t={t}>
+    <TestManagerRuntimeProvider api={api} t={t} app={app}>
       <TestReportOverviewView {...props} />
     </TestManagerRuntimeProvider>
   );
 };
 
 const DiffInspectorConnected: React.FC<TestBlockCommonProps> = (props) => {
+  const app = useApp();
   const api = useV2ApiAdapter();
   const t = useT();
   return (
-    <TestManagerRuntimeProvider api={api} t={t}>
+    <TestManagerRuntimeProvider api={api} t={t} app={app}>
       <TestDiffInspectorView {...props} />
     </TestManagerRuntimeProvider>
   );

@@ -540,7 +540,7 @@ describe('plugin-test-manager governance & connector integration (v0.3.0)', () =
 
   it('enforces pure NocoBase Workflow queue for 3-stage graph, web-only worker mode, schema/seed jobs, and stateless Portainer exit reconcile', async () => {
     const plugin = app.pm.get('plugin-test-manager') as PluginTestManagerServer;
-    const workflowPlugin = app.pm.get('workflow') as { serving: () => boolean };
+    const workflowPlugin = app.pm.get('workflow') as unknown as { serving: () => boolean };
 
     const flow = await app.db.getRepository('workflows').findOne({
       filter: { key: MANAGED_WORKFLOW_KEY, enabled: true },

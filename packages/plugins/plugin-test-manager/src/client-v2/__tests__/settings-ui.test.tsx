@@ -116,5 +116,9 @@ describe('plugin-test-manager settings UI', () => {
       const run = api.calls.find((c) => c.url === 'testManager:triggerRun');
       expect(run?.data).toEqual({ tenantId: 7, suiteId: 1, onlyCaseIds: [11] });
     });
+
+    fireEvent.click(screen.getByRole('button', { name: /Add Case/i }));
+    await waitFor(() => expect(screen.getByText('Case Code')).toBeTruthy());
+    expect(document.querySelector('.ant-drawer-content-wrapper')).toBeTruthy();
   });
 });

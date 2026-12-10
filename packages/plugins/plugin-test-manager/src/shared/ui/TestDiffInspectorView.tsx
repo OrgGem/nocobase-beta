@@ -40,6 +40,7 @@ import type {
   TestRunRecord,
   TestTenantRecord,
 } from '../types';
+import { N8nExecutionEmbedCard, extractN8nExecutionRef } from './N8nExecutionEmbedCard';
 import { errorText, unwrapBody } from './utils';
 import { renderVerdictTag } from './verdict';
 
@@ -193,6 +194,7 @@ export const TestDiffInspectorView: React.FC<TestDiffInspectorViewProps> = ({
     () => results.find((item) => item.id === selectedResultId) ?? visibleResults[0] ?? null,
     [results, selectedResultId, visibleResults],
   );
+  const activeN8nRef = useMemo(() => extractN8nExecutionRef(activeRun, activeResult), [activeResult, activeRun]);
 
   const runHasMismatch = Boolean(
     activeRun && activeRun.verdict === 'diff_mismatch' && results.some((r) => r.status === 'diff_mismatch'),
@@ -600,6 +602,15 @@ export const TestDiffInspectorView: React.FC<TestDiffInspectorViewProps> = ({
                         </Space>
                       ),
                     },
+                    ...(activeN8nRef && !pinnedRunId
+                      ? [
+                          {
+                            key: 'n8n',
+                            label: t('n8n Execution (Readonly)'),
+                            children: <N8nExecutionEmbedCard reference={activeN8nRef} height={460} />,
+                          },
+                        ]
+                      : []),
                   ]}
                 />
               </Card>

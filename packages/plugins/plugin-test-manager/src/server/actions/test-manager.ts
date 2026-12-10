@@ -239,6 +239,38 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
       await next();
     },
 
+    async issueRunnerManifest(ctx: Context, next: Next) {
+      if (!isAdminOrManagerContext(app, ctx)) ctx.throw(403, 'Test management permission required');
+      const { runId, groupId } = ctx.action.params?.values ?? {};
+      if (!Number.isSafeInteger(Number(runId)) || !groupId || typeof groupId !== 'string') {
+        ctx.throw(400, 'A run ID and an external runner group are required');
+      }
+      const workflow = getWorkflowService();
+      const run = await workflow.getRunById(Number(runId));
+      if (!run) ctx.throw(404, 'Test run not found');
+      const group = run.frozenManifest?.runnerGroups.find((item) => item.groupId === groupId);
+      if (
+        run.stage !== 'waiting_callback' ||
+        !run.frozenManifest?.requireScopedToken ||
+        group?.mode !== 'webhook_ingest' ||
+        run.ingestReceipts?.some((receipt) => receipt.groupId === groupId && receipt.groupFinished)
+      ) {
+        ctx.throw(409, 'This group is not waiting for an external report');
+      }
+      const tenantModel = await app.db.getRepository(TEST_TENANTS_COLLECTION).findOne({ filterByTk: run.tenantId });
+      if (!tenantModel) ctx.throw(404, 'Tenant not found');
+      const manifest = await workflow.getRunManifest(run.id, ctx.origin, groupId);
+      const scopedCallbackToken = await workflow.mintScopedCallbackToken({
+        tenant: tenantModel.toJSON() as TestTenantRecord,
+        runId: run.id,
+        groupId,
+        attempt: manifest.attempt,
+      });
+      ctx.set('Cache-Control', 'no-store');
+      ctx.body = { ...manifest, scopedCallbackToken };
+      await next();
+    },
+
     async getRunManifest(ctx: Context, next: Next) {
       const params = (ctx.action.params || {}) as {
         runId?: number | string;
@@ -270,9 +302,10 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
         tenant,
         run,
         expectedGroupId: params.groupId,
+        expectedAttempt: Number(run.retryAttempt ?? 0) + 1,
       });
       const userAuthorized = canUserAccessTenant(app, ctx, tenant);
-      if (!tokenCheck.valid && !userAuthorized) {
+      if (!tokenCheck.valid && (run.frozenManifest?.requireScopedToken || !userAuthorized)) {
         ctx.throw(401, tokenCheck.reason || 'Invalid callback token or unauthorized user');
       }
 
@@ -525,7 +558,7 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
         expectedAttempt: rawBody.attempt ?? null,
       });
       const userAuthorized = canUserAccessTenant(app, ctx, tenant);
-      if (!tokenCheck.valid && !userAuthorized) {
+      if (!tokenCheck.valid && (run.frozenManifest?.requireScopedToken || !userAuthorized)) {
         ctx.throw(401, tokenCheck.reason || 'Invalid callback token or unauthorized user');
       }
 
@@ -539,6 +572,10 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
           runId,
           groupId: effectiveGroupId,
           attempt: effectiveAttempt,
+          n8nInstanceId: rawBody.n8nInstanceId,
+          n8nExecutionId: rawBody.n8nExecutionId,
+          n8nWorkflowId: rawBody.n8nWorkflowId,
+          n8nWorkflowName: rawBody.n8nWorkflowName,
           reportId: rawBody.reportId,
           sequence: rawBody.sequence,
           groupFinished: rawBody.groupFinished,

@@ -1,4 +1,5 @@
 {
+  "QA & CI Quality Center": "测试与 CI 质量中心",
   "QA & E2E Test Manager": "测试与端到端质量中心",
   "Tenants & Postgres Schema": "测试租户与 Postgres Schema",
   "Suites, Cases & Datasets": "测试集、用例与基准数据",
@@ -353,5 +354,11 @@
   "Breakdown": "明细",
   "vs previous run": "对比上次运行",
   "Total cases": "用例总数",
-  "Quarantine watch": "隔离观察"
+  "Quarantine watch": "隔离观察",
+  "n8n Execution (Readonly)": "n8n 执行视图（只读）",
+  "Reload Preview": "重新加载预览",
+  "Open in n8n": "在 n8n 中打开",
+  "Loading n8n execution preview...": "正在加载 n8n 执行预览...",
+  "Configure Preview Server URL on the n8n instance to enable readonly embedded view.": "请在 n8n 实例中配置预览服务器 URL 以启用只读嵌入视图。",
+  "Workflow Execution": "工作流执行"
 }

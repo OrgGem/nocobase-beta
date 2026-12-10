@@ -96,73 +96,24 @@ function stableCanonicalize(val: unknown): string {
   }
   const obj = val as Record<string, unknown>;
   const keys = Object.keys(obj)
-    .filter((k) => !VOLATILE_DIGEST_FIELDS.has(k) && obj[k] !== undefined)
+    .filter((k) => obj[k] !== undefined)
     .sort();
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableCanonicalize(obj[k])}`).join(',')}}`;
 }
 
-function pickBusinessIdentityPayload(colName: string, json: Record<string, unknown>): Record<string, unknown> {
-  if (colName === TEST_SUITES_COLLECTION) {
-    return {
-      id: Number(json.id),
-      tenantId: Number(json.tenantId),
-      key: String(json.key || ''),
-      name: String(json.name || ''),
-      kind: String(json.kind || ''),
-      runnerMode: String(json.runnerMode || ''),
-    };
-  }
-  if (colName === TEST_DATASETS_COLLECTION) {
-    return {
-      id: Number(json.id),
-      tenantId: Number(json.tenantId),
-      name: String(json.name || ''),
-      baselineVersion: Number(json.baselineVersion ?? 1),
-      expectedOutput: json.expectedOutput ?? null,
-      expectedDbState: json.expectedDbState ?? null,
-    };
-  }
-  if (colName === TEST_CASES_COLLECTION) {
-    return {
-      id: Number(json.id),
-      tenantId: Number(json.tenantId),
-      suiteId: Number(json.suiteId),
-      datasetId: json.datasetId != null ? Number(json.datasetId) : null,
-      code: String(json.code || ''),
-      title: String(json.title || ''),
-    };
-  }
-  if (colName === TEST_CASE_RESULTS_COLLECTION) {
-    return {
-      id: Number(json.id),
-      runId: Number(json.runId),
-      tenantId: Number(json.tenantId),
-      caseId: Number(json.caseId),
-      caseCode: String(json.caseCode || ''),
-      status: String(json.status || ''),
-    };
-  }
-  if (colName === TEST_RUNS_COLLECTION) {
-    return {
-      id: Number(json.id),
-      tenantId: Number(json.tenantId),
-      runKind: String(json.runKind || 'test_suite'),
-      suiteId: json.suiteId != null ? Number(json.suiteId) : null,
-      gitCommitSha: json.gitCommitSha != null ? String(json.gitCommitSha) : null,
-      gitBranch: json.gitBranch != null ? String(json.gitBranch) : null,
-      verdict: String(json.verdict || ''),
-    };
-  }
-  return {
-    id: Number(json.id),
-    tenantId: Number(json.tenantId),
-  };
-}
-
 function computeRecordDigest(colName: string, json: Record<string, unknown>): string {
-  return createHash('sha256')
-    .update(stableCanonicalize(pickBusinessIdentityPayload(colName, json)), 'utf8')
-    .digest('hex');
+  // Compare every persisted business field, including nested evidence and dataset revisions.
+  // PostgreSQL returns BIGINTs as strings while SQLite returns numbers.
+  const definition = TENANT_MANAGED_COLLECTIONS.find((collection) => collection.name === colName);
+  if (!definition?.fields) throw new Error(`Unknown tenant collection ${colName}`);
+  const payload: Record<string, unknown> = {};
+  for (const field of Object.values(definition.fields)) {
+    if (!field.name || VOLATILE_DIGEST_FIELDS.has(field.name)) continue;
+    const value = json[field.name];
+    if (value == null) continue;
+    payload[field.name] = field.type === 'bigInt' ? String(value) : value;
+  }
+  return createHash('sha256').update(stableCanonicalize(payload), 'utf8').digest('hex');
 }
 
 function isThinOutboxRunRow(json: Record<string, unknown>): boolean {
@@ -172,7 +123,10 @@ function isThinOutboxRunRow(json: Record<string, unknown>): boolean {
     json.aiTriageSummary == null &&
     json.gitCommitMessage == null &&
     json.frozenManifest == null &&
-    json.pendingRunSpec == null
+    json.pendingRunSpec == null &&
+    json.ingestReceipts == null &&
+    json.onlyCaseIds == null &&
+    json.errorMessage == null
   );
 }
 
@@ -568,10 +522,24 @@ export class TenantMetadataStoreService {
           for (const row of batchRows) {
             const json = row.toJSON() as Record<string, unknown>;
             const id = Number(json.id);
+            if (colName === TEST_RUNS_COLLECTION && json.pendingRunSpec != null) {
+              throw new TenantMigrationConflictError('Pending external run must be materialized before migration', {
+                collection: colName,
+                recordId: id,
+                reason: 'pending_materialization',
+              });
+            }
             batchSourceById.set(id, json);
 
             const existingTarget = (await extRepo.findOne({ filterByTk: id })) as Model | null;
             if (!existingTarget) {
+              if (colName === TEST_RUNS_COLLECTION && isThinOutboxRunRow(json) && tenant.externalStoreVerified) {
+                throw new TenantMigrationConflictError('External history missing for an existing outbox pointer', {
+                  collection: colName,
+                  recordId: id,
+                  reason: 'missing_external_history',
+                });
+              }
               try {
                 await extRepo.create({ values: json });
                 migratedCounts[colName] += 1;
@@ -647,7 +615,7 @@ export class TenantMetadataStoreService {
             }
 
             // Allow already-stripped v0.5.0 thin outbox rows in main.testRuns when core envelope matches full target row
-            if (colName === TEST_RUNS_COLLECTION && isThinOutboxRunRow(srcJson)) {
+            if (colName === TEST_RUNS_COLLECTION && tenant.externalStoreVerified && isThinOutboxRunRow(srcJson)) {
               if (String(srcJson.runKind || 'test_suite') !== String(tgtJson.runKind || 'test_suite')) {
                 const detail = {
                   collection: colName,
@@ -713,59 +681,84 @@ export class TenantMetadataStoreService {
         });
       }
 
-      // Phase 2: Flip read/write cutover flag ONLY after 100% of collections passed reconciliation
-      const tenantRepo = this.app.db.getRepository(TEST_TENANTS_COLLECTION);
-      await tenantRepo.update({
-        filter: { id: tenant.id },
-        values: { externalStoreVerified: true },
+      // Checkpoint IDs are only a cursor. Re-read the source under lock before deleting or
+      // thinning anything, including rows copied by another worker before a restart.
+      const nowIso = new Date().toISOString();
+      await this.app.db.sequelize.transaction(async (transaction) => {
+        const tenantRow = await this.app.db.getModel(TEST_TENANTS_COLLECTION).findByPk(tenant.id, {
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+        if (!tenantRow || tenantRow.get('postgresSchema') !== cleanSchema) {
+          throw new TenantMigrationConflictError('Tenant store changed during migration', { tenantId: tenant.id });
+        }
+        for (const [colName, ids] of verifiedIdsByCollection) {
+          const source = this.app.db.getModel(colName);
+          if (!source && !ids.length) continue;
+          const count = await source.count({ where: { tenantId: tenant.id }, transaction });
+          if (count !== ids.length) {
+            throw new TenantMigrationConflictError('Source changed during migration', { collection: colName });
+          }
+          for (let offset = 0; offset < ids.length; offset += MIGRATION_BATCH_SIZE) {
+            const batch = ids.slice(offset, offset + MIGRATION_BATCH_SIZE);
+            const where = { tenantId: tenant.id, id: batch };
+            const rows = await source.findAll({ where, transaction, lock: transaction.LOCK.UPDATE });
+            const targets = await extDb.getModel(colName).findAll({ where });
+            const byId = new Map(
+              targets.map((row) => [String(row.get('id')), row.toJSON() as Record<string, unknown>]),
+            );
+            if (rows.length !== batch.length) {
+              throw new TenantMigrationConflictError('Source records changed during migration', {
+                collection: colName,
+              });
+            }
+            for (const row of rows) {
+              const json = row.toJSON();
+              const target = byId.get(String(json.id));
+              const pointer =
+                colName === TEST_RUNS_COLLECTION && tenant.externalStoreVerified && isThinOutboxRunRow(json);
+              if (
+                !target ||
+                (pointer
+                  ? String(target.runKind) !== String(json.runKind)
+                  : computeRecordDigest(colName, json) !== computeRecordDigest(colName, target))
+              ) {
+                throw new TenantMigrationConflictError('Conflicting data detected at cutover', {
+                  collection: colName,
+                  recordId: json.id,
+                });
+              }
+            }
+            if (colName === TEST_RUNS_COLLECTION) {
+              await source.update(
+                {
+                  materializedAt: nowIso,
+                  pendingRunSpec: null,
+                  frozenManifest: null,
+                  ingestReceipts: null,
+                  onlyCaseIds: null,
+                  gitCommitMessage: null,
+                  aiTriageSummary: null,
+                  summaryMetrics: null,
+                  environmentSnapshot: null,
+                  errorMessage: null,
+                },
+                { where, transaction },
+              );
+            } else {
+              await source.destroy({ where, transaction });
+            }
+          }
+        }
+        await tenantRow.update({ externalStoreVerified: true }, { transaction });
       });
       tenant.externalStoreVerified = true;
-
-      // Phase 3: Separate source cleanup strictly scoped to the verified record IDs
-      const nowIso = new Date().toISOString();
-      for (const colName of PURE_EXTERNAL_MIGRATED_COLLECTIONS) {
-        const verifiedIds = verifiedIdsByCollection.get(colName) ?? [];
-        if (verifiedIds.length > 0) {
-          const mainRepo = this.app.db.getRepository(colName);
-          await mainRepo.destroy({
-            filter: {
-              tenantId: tenant.id,
-              id: { $in: verifiedIds },
-            },
-          });
-        }
-        await this.upsertMigrationCheckpoint(tenant.id, cleanSchema, colName, {
+      for (const collectionName of verifiedIdsByCollection.keys()) {
+        await this.upsertMigrationCheckpoint(tenant.id, cleanSchema, collectionName, {
           status: 'cleaned',
           cleanedAt: nowIso,
         });
       }
-
-      const verifiedRunIds = verifiedIdsByCollection.get(TEST_RUNS_COLLECTION) ?? [];
-      if (verifiedRunIds.length > 0) {
-        const mainRunsRepo = this.app.db.getRepository(TEST_RUNS_COLLECTION);
-        await mainRunsRepo.update({
-          filter: {
-            tenantId: tenant.id,
-            id: { $in: verifiedRunIds },
-          },
-          values: {
-            materializedAt: nowIso,
-            pendingRunSpec: null,
-            frozenManifest: null,
-            ingestReceipts: null,
-            onlyCaseIds: null,
-            gitCommitMessage: null,
-            aiTriageSummary: null,
-            summaryMetrics: null,
-            environmentSnapshot: null,
-            errorMessage: null,
-          },
-        });
-      }
-      await this.upsertMigrationCheckpoint(tenant.id, cleanSchema, TEST_RUNS_COLLECTION, {
-        status: 'cleaned',
-        cleanedAt: nowIso,
-      });
 
       // Ensure NocoBase External Data Source entry auto-discovers the tenant's management & history collections
       if (tenant.dataSourceKey && this.tenantSchemaService.hasDataSourcesCollection()) {

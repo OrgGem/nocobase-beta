@@ -7,13 +7,17 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import { setTimeout as wait } from 'node:timers/promises';
+import { Op, UniqueConstraintError } from 'sequelize';
 import { timingSafeEqual } from 'node:crypto';
 import type { Model } from '@nocobase/database';
 import type Application from '@nocobase/server';
 import { DEFAULT_WEBHOOK_DISPATCH_TIMEOUT_MS, PORTAINER_INSTANCES_COLLECTION } from '../../shared/constants';
+import { renderCandidateStack } from './compose-candidate';
 import { isPlainRecord } from '../../shared/diff';
 import type {
   ExpectedServiceImageArtifact,
+  N8nExecutionReference,
   TestRunManifest,
   TestRunRecord,
   TestTenantRecord,
@@ -40,6 +44,7 @@ export interface OutboundWebhookDispatchResult {
   dispatched: boolean;
   status: number;
   logs: string[];
+  n8nExecution?: N8nExecutionReference | null;
 }
 
 export interface PortainerPlaywrightDispatchResult {
@@ -69,26 +74,13 @@ export interface QaStackVerificationResult {
     serviceName: string;
     image: string;
     imageConfigId: string;
+    repoDigest?: string | null;
     healthy: boolean;
   }>;
   logs: string[];
 }
 
-interface ActiveQaStackLease {
-  leaseKey: string;
-  ownerRunId: number;
-  acquiredAtMs: number;
-  expiresAtMs: number;
-  heartbeatTimer: NodeJS.Timeout | null;
-  waitQueue: Array<{
-    runId: number;
-    resolve: () => void;
-    reject: (err: Error) => void;
-  }>;
-}
-
 const DEFAULT_QA_LEASE_TTL_MS = 180_000;
-const QA_LEASE_HEARTBEAT_MS = 45_000;
 const BLOCKED_METADATA_HOSTS = new Set(['169.254.169.254', 'metadata.google.internal']);
 
 export function assertSafeTargetUrl(rawUrl: string): URL {
@@ -136,8 +128,7 @@ export class QaStackEnvironmentError extends Error {
 
 export class E2ERunnerService {
   private fetchImpl: HttpFetchFn = (url, init) => fetch(url, init);
-  private readonly qaLeases = new Map<string, ActiveQaStackLease>();
-  private readonly runToLeaseKey = new Map<number, string>();
+  readonly renderCandidateStack = renderCandidateStack;
 
   constructor(private readonly app: Application) {}
 
@@ -175,132 +166,42 @@ export class E2ERunnerService {
     const maxWaitMs = Math.max(2_000, Number(params.maxWaitMs || 300_000));
     const waitStartedAt = Date.now();
 
-    const startHeartbeat = (lease: ActiveQaStackLease) => {
-      if (lease.heartbeatTimer) {
-        clearInterval(lease.heartbeatTimer);
-      }
-      lease.heartbeatTimer = setInterval(
-        () => {
-          if (this.qaLeases.get(lease.leaseKey)?.ownerRunId === lease.ownerRunId) {
-            lease.expiresAtMs = Date.now() + ttlMs;
-          }
-        },
-        Math.min(QA_LEASE_HEARTBEAT_MS, Math.floor(ttlMs / 2)),
-      );
-      lease.heartbeatTimer.unref?.();
-    };
-
-    const existing = this.qaLeases.get(leaseKey);
-    if (!existing || existing.ownerRunId === params.runId || existing.expiresAtMs <= Date.now()) {
-      const carryoverQueue = existing?.waitQueue ?? [];
-      if (existing?.heartbeatTimer) {
-        clearInterval(existing.heartbeatTimer);
-      }
-      const acquired: ActiveQaStackLease = {
-        leaseKey,
-        ownerRunId: params.runId,
-        acquiredAtMs: Date.now(),
-        expiresAtMs: Date.now() + ttlMs,
-        heartbeatTimer: null,
-        waitQueue: carryoverQueue,
-      };
-      startHeartbeat(acquired);
-      this.qaLeases.set(leaseKey, acquired);
-      this.runToLeaseKey.set(params.runId, leaseKey);
-      return { leaseKey, waitMs: 0 };
-    }
-
-    await new Promise<void>((resolve, reject) => {
-      const waiter = { runId: params.runId, resolve, reject };
-      existing.waitQueue.push(waiter);
-
-      const timer = setTimeout(() => {
-        const idx = existing.waitQueue.indexOf(waiter);
-        if (idx !== -1) existing.waitQueue.splice(idx, 1);
-        reject(
-          new QaStackEnvironmentError(
-            'QA_STACK_UNHEALTHY',
-            `Timed out after ${maxWaitMs}ms waiting for exclusive QA stack lease (${leaseKey}, held by run #${existing.ownerRunId})`,
-          ),
-        );
-      }, maxWaitMs);
-      timer.unref?.();
-
-      const onAbort = () => {
-        clearTimeout(timer);
-        const idx = existing.waitQueue.indexOf(waiter);
-        if (idx !== -1) existing.waitQueue.splice(idx, 1);
-        reject(new Error('Aborted while waiting for QA stack lease'));
-      };
-      if (params.signal) {
-        if (params.signal.aborted) {
-          onAbort();
-          return;
+    const leases = this.app.db.getModel('testQaStackLeases');
+    do {
+      params.signal?.throwIfAborted();
+      const expiresAt = new Date(Date.now() + ttlMs);
+      const values = { ownerRunId: params.runId, expiresAt };
+      const [claimed] = await leases.update(values, {
+        where: { leaseKey, [Op.or]: [{ ownerRunId: params.runId }, { expiresAt: { [Op.lte]: new Date() } }] },
+      });
+      if (!claimed) {
+        try {
+          await leases.create({ leaseKey, ...values });
+        } catch (error) {
+          if (!(error instanceof UniqueConstraintError)) throw error;
+          await wait(250, undefined, { signal: params.signal });
+          continue;
         }
-        params.signal.addEventListener('abort', onAbort, { once: true });
       }
-
-      const origResolve = waiter.resolve;
-      waiter.resolve = () => {
-        clearTimeout(timer);
-        params.signal?.removeEventListener('abort', onAbort);
-        origResolve();
-      };
-    });
-
-    const promoted = this.qaLeases.get(leaseKey);
-    if (promoted && promoted.ownerRunId === params.runId) {
-      promoted.acquiredAtMs = Date.now();
-      promoted.expiresAtMs = Date.now() + ttlMs;
-      startHeartbeat(promoted);
-    }
-    this.runToLeaseKey.set(params.runId, leaseKey);
-
-    return {
-      leaseKey,
-      waitMs: Math.max(0, Date.now() - waitStartedAt),
-    };
+      return { leaseKey, waitMs: Date.now() - waitStartedAt };
+    } while (Date.now() - waitStartedAt < maxWaitMs);
+    throw new QaStackEnvironmentError('QA_STACK_UNHEALTHY', `Timed out waiting for QA stack lease ${leaseKey}`);
   }
 
-  releaseQaStackLease(runId: number): boolean {
-    const leaseKey = this.runToLeaseKey.get(runId);
-    if (!leaseKey) return false;
-    this.runToLeaseKey.delete(runId);
-
-    const active = this.qaLeases.get(leaseKey);
-    if (!active || active.ownerRunId !== runId) {
-      return false;
+  async renewQaStackLease(runId: number): Promise<void> {
+    const [renewed] = await this.app.db
+      .getModel('testQaStackLeases')
+      .update(
+        { expiresAt: new Date(Date.now() + DEFAULT_QA_LEASE_TTL_MS) },
+        { where: { ownerRunId: runId, expiresAt: { [Op.gt]: new Date() } } },
+      );
+    if (renewed !== 1) {
+      throw new QaStackEnvironmentError('QA_STACK_UNHEALTHY', `QA stack lease expired for run #${runId}`);
     }
-
-    if (active.heartbeatTimer) {
-      clearInterval(active.heartbeatTimer);
-      active.heartbeatTimer = null;
-    }
-
-    const nextWaiter = active.waitQueue.shift();
-    if (nextWaiter) {
-      active.ownerRunId = nextWaiter.runId;
-      active.acquiredAtMs = Date.now();
-      active.expiresAtMs = Date.now() + DEFAULT_QA_LEASE_TTL_MS;
-      nextWaiter.resolve();
-      return true;
-    }
-
-    this.qaLeases.delete(leaseKey);
-    return true;
   }
 
-  releaseAllQaStackLeases(): void {
-    for (const lease of this.qaLeases.values()) {
-      if (lease.heartbeatTimer) {
-        clearInterval(lease.heartbeatTimer);
-      }
-      for (const waiter of lease.waitQueue) {
-        waiter.reject(new Error('Test Manager service shutting down'));
-      }
-    }
-    this.qaLeases.clear();
-    this.runToLeaseKey.clear();
+  async releaseQaStackLease(runId: number): Promise<void> {
+    await this.app.db.getModel('testQaStackLeases').destroy({ where: { ownerRunId: runId } });
   }
 
   private async resolvePortainerConnection(instanceId?: number | null): Promise<{
@@ -416,12 +317,12 @@ export class E2ERunnerService {
     const filePayload = fileResp.ok
       ? (JSON.parse(await fileResp.text()) as { StackFileContent?: string })
       : { StackFileContent: '' };
-    let composeContent = String(filePayload.StackFileContent || '');
-
-    if (usesLocalEngineImage && composeContent && !composeContent.includes('pull_policy:')) {
-      // Enforce pull_policy: never when testing same-engine local build artifacts
-      composeContent = composeContent.replace(/^(\s*image:\s*.+)$/gm, '$1\n    pull_policy: never');
-    }
+    const source = String(filePayload.StackFileContent || '');
+    if (!source.trim()) throw new QaStackEnvironmentError('QA_STACK_UNHEALTHY', 'Missing QA stack definition');
+    const candidate = expectedList.length
+      ? renderCandidateStack(source, expectedList, { schema: params.targetSchema, runId: params.run.id })
+      : null;
+    const composeContent = candidate?.content ?? source;
 
     const envMap = new Map<string, string>();
     for (const pair of stackDetail.Env ?? []) {
@@ -472,9 +373,11 @@ export class E2ERunnerService {
     // 3. Poll readiness & verify running app container image identity (digest or config ID)
     const readinessTimeoutMs = Math.max(3_000, Number(params.readinessTimeoutMs || 90_000));
     const deadline = Date.now() + readinessTimeoutMs;
-    const requiredServices = Array.isArray(params.appServices)
-      ? params.appServices.map((s) => s.trim()).filter(Boolean)
-      : [];
+    const requiredServices = candidate
+      ? Object.keys(candidate.replicas)
+      : Array.isArray(params.appServices)
+        ? params.appServices.map((s) => s.trim()).filter(Boolean)
+        : [];
 
     const filters = encodeURIComponent(JSON.stringify({ label: [`com.docker.compose.project=${stackName}`] }));
 
@@ -504,8 +407,10 @@ export class E2ERunnerService {
         if (
           targetContainers.length > 0 &&
           (requiredServices.length === 0 ||
-            requiredServices.every((svc) =>
-              targetContainers.some((c) => c.Labels?.['com.docker.compose.service'] === svc),
+            requiredServices.every(
+              (svc) =>
+                targetContainers.filter((c) => c.Labels?.['com.docker.compose.service'] === svc).length ===
+                (candidate?.replicas[svc] ?? 1),
             ))
         ) {
           const anyUnhealthy = targetContainers.some((c) => {
@@ -521,17 +426,41 @@ export class E2ERunnerService {
           if (!anyUnhealthy && !anyStarting) {
             const verifiedContainers: QaStackVerificationResult['verifiedContainers'] = [];
 
+            let ready = true;
             for (const cnt of targetContainers) {
               const serviceName = String(cnt.Labels?.['com.docker.compose.service'] || 'app');
               const imageConfigId = String(cnt.ImageID || '');
               const imageRef = String(cnt.Image || '');
 
-              const expectedForSvc =
-                expectedList.find((e) => e.serviceName === serviceName) ??
-                (expectedList.length === 1 ? expectedList[0] : undefined);
-
+              const expectedForSvc = expectedList.find((e) => e.serviceName === serviceName);
               if (expectedForSvc) {
-                if (expectedForSvc.imageConfigId && imageConfigId && expectedForSvc.imageConfigId !== imageConfigId) {
+                const inspection = await this.fetchImpl(
+                  `${conn.baseUrl}/api/endpoints/${endpointId}/docker/containers/${encodeURIComponent(
+                    String(cnt.Id),
+                  )}/json`,
+                  { method: 'GET', headers: conn.headers, signal: params.signal },
+                );
+                const state = inspection.ok
+                  ? (JSON.parse(await inspection.text()) as {
+                      Image?: string;
+                      State?: { Running?: boolean; Health?: { Status?: string } };
+                      Config?: { Env?: string[] };
+                    })
+                  : null;
+                if (
+                  !state?.State?.Running ||
+                  state.State.Health?.Status !== 'healthy' ||
+                  !state.Config?.Env?.includes(`DB_SCHEMA=${params.targetSchema}`) ||
+                  !state.Config.Env.includes(`TEST_RUN_ID=${params.run.id}`)
+                ) {
+                  ready = false;
+                  break;
+                }
+                if (
+                  !imageConfigId ||
+                  state.Image !== imageConfigId ||
+                  (!expectedForSvc.repoDigest && expectedForSvc.imageConfigId !== imageConfigId)
+                ) {
                   throw new QaStackEnvironmentError(
                     'QA_IMAGE_MISMATCH',
                     `QA service "${serviceName}" is running imageConfigId "${imageConfigId}", expected "${expectedForSvc.imageConfigId}"`,
@@ -552,15 +481,14 @@ export class E2ERunnerService {
                     );
                   }
                   const imgMeta = JSON.parse(await imgInspect.text()) as {
+                    Id?: string;
                     RepoDigests?: string[];
                     Architecture?: string;
                     Os?: string;
                   };
                   const digests = Array.isArray(imgMeta.RepoDigests) ? imgMeta.RepoDigests : [];
                   const expectedRepoDigest = expectedForSvc.repoDigest || '';
-                  const digestMatched =
-                    imageRef.includes(expectedRepoDigest) ||
-                    digests.some((d) => d === expectedRepoDigest || d.endsWith(expectedRepoDigest));
+                  const digestMatched = digests.includes(expectedRepoDigest);
                   if (!digestMatched) {
                     throw new QaStackEnvironmentError(
                       'QA_IMAGE_MISMATCH',
@@ -570,13 +498,17 @@ export class E2ERunnerService {
                     );
                   }
                   if (
-                    expectedForSvc.architecture &&
-                    imgMeta.Architecture &&
-                    expectedForSvc.architecture !== imgMeta.Architecture
+                    imgMeta.Id !== imageConfigId ||
+                    !imgMeta.Architecture ||
+                    !imgMeta.Os ||
+                    (expectedForSvc.architecture === imgMeta.Architecture &&
+                      expectedForSvc.os === imgMeta.Os &&
+                      expectedForSvc.imageConfigId &&
+                      expectedForSvc.imageConfigId !== imageConfigId)
                   ) {
                     throw new QaStackEnvironmentError(
                       'QA_IMAGE_MISMATCH',
-                      `QA service "${serviceName}" platform architecture mismatch: expected "${expectedForSvc.architecture}", got "${imgMeta.Architecture}"`,
+                      `Unverified platform for QA service ${serviceName}`,
                     );
                   }
                 }
@@ -587,10 +519,15 @@ export class E2ERunnerService {
                 serviceName,
                 image: imageRef,
                 imageConfigId,
+                repoDigest: expectedForSvc?.repoDigest ?? null,
                 healthy: true,
               });
             }
 
+            if (!ready) {
+              await wait(500, undefined, { signal: params.signal });
+              continue;
+            }
             logs.push(
               `Verified ${verifiedContainers.length} healthy QA app container(s) on stack "${stackName}" matching build artifacts`,
             );
@@ -634,7 +571,8 @@ export class E2ERunnerService {
     };
 
     const timeoutSignal = AbortSignal.timeout(DEFAULT_WEBHOOK_DISPATCH_TIMEOUT_MS);
-    const signal = params.signal ? AbortSignal.any([params.signal, timeoutSignal]) : timeoutSignal;
+    const signals = AbortSignal as typeof AbortSignal & { any(signals: AbortSignal[]): AbortSignal };
+    const signal = params.signal ? signals.any([params.signal, timeoutSignal]) : timeoutSignal;
 
     const resp = await this.fetchImpl(safeUrl, {
       method: 'POST',
@@ -650,9 +588,28 @@ export class E2ERunnerService {
       throw new Error(`Outbound runner webhook "${safeUrl}" returned HTTP ${resp.status}`);
     }
 
+    let n8nExecution: N8nExecutionReference | null = null;
+    try {
+      const rawText = await resp.text();
+      if (rawText && rawText.trim().startsWith('{')) {
+        const parsed = JSON.parse(rawText) as Record<string, unknown>;
+        if (isPlainRecord(parsed) && (parsed.n8nExecutionId || parsed.n8nWorkflowId)) {
+          n8nExecution = {
+            ...(typeof parsed.n8nInstanceId === 'number' ? { n8nInstanceId: parsed.n8nInstanceId } : {}),
+            ...(parsed.n8nWorkflowId ? { n8nWorkflowId: String(parsed.n8nWorkflowId) } : {}),
+            ...(parsed.n8nWorkflowName ? { n8nWorkflowName: String(parsed.n8nWorkflowName) } : {}),
+            ...(parsed.n8nExecutionId ? { n8nExecutionId: String(parsed.n8nExecutionId) } : {}),
+          };
+        }
+      }
+    } catch {
+      // Non-JSON webhook acknowledgements are valid and ignored
+    }
+
     return {
       dispatched: true,
       status: resp.status,
+      ...(n8nExecution ? { n8nExecution } : {}),
       logs: [
         `Dispatched run #${params.manifest.runId} manifest (${params.manifest.cases.length} case(s)) to webhook ${safeUrl} -> HTTP ${resp.status}`,
       ],
