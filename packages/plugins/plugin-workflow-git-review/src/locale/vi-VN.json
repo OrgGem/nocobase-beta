@@ -188,5 +188,6 @@
   "Approval": "Phê duyệt",
   "Auto / Save publish": "Tự động / Chỉ lưu",
   "Invalid test evidence": "Ngữ cảnh kiểm thử không hợp lệ",
-  "Supporting evidence (optional)": "Bằng chứng bổ trợ (tùy chọn)"
+  "Supporting evidence (optional)": "Bằng chứng bổ trợ (tùy chọn)",
+  "CI & Deployment": "CI & Triển khai"
 }

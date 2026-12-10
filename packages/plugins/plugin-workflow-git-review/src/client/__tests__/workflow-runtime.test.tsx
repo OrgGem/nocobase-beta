@@ -214,5 +214,16 @@ describe('Git Review workflow instruction runtime registration', () => {
       'reviewId',
     ]);
     expect(workflow.registerTaskType).toHaveBeenCalledWith('git-review-approval', expect.any(Object));
+    expect(context.pluginSettingsManager.addMenuItem).toHaveBeenCalledWith(
+      expect.objectContaining({ key: 'ci-deployment', showTabs: true }),
+    );
+    expect(context.pluginSettingsManager.addPageTabItem).toHaveBeenCalledWith(
+      expect.objectContaining({
+        menuKey: 'ci-deployment',
+        key: 'git-review-workflows',
+        sort: 60,
+        aclSnippet: 'pm.plugin-workflow-git-review.manage',
+      }),
+    );
   });
 });

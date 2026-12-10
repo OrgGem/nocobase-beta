@@ -188,5 +188,6 @@
   "Approval": "Approval",
   "Auto / Save publish": "Auto / Save publish",
   "Invalid test evidence": "Invalid test evidence",
-  "Supporting evidence (optional)": "Supporting evidence (optional)"
+  "Supporting evidence (optional)": "Supporting evidence (optional)",
+  "CI & Deployment": "CI & Deployment"
 }

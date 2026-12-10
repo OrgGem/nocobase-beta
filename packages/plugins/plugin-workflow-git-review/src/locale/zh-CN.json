@@ -188,5 +188,6 @@
   "Approval": "审批节点",
   "Auto / Save publish": "自动或仅保存发布",
   "Invalid test evidence": "测试上下文无效",
-  "Supporting evidence (optional)": "补充依据（可选）"
+  "Supporting evidence (optional)": "补充依据（可选）",
+  "CI & Deployment": "CI 与部署"
 }

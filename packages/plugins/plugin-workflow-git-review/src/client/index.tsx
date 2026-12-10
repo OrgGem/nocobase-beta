@@ -34,10 +34,18 @@ export default class PluginWorkflowGitReviewClient extends Plugin {
       registerInstructions(workflow);
       workflow.registerTaskType?.('git-review-approval', reviewApprovalTaskType);
     }
-    this.app.pluginSettingsManager.add('workflow-git-review', {
+    const sharedMenuKey = 'ci-deployment';
+    if (!this.app.pluginSettingsManager.getSetting?.(sharedMenuKey)) {
+      this.app.pluginSettingsManager.add(sharedMenuKey, {
+        title: this.t('CI & Deployment'),
+        icon: 'CloudServerOutlined',
+        skipAclConfigure: true,
+      });
+    }
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.git-review-workflows`, {
       title: this.t('Git Review Workflows'),
-      icon: 'BranchesOutlined',
       Component: Settings,
+      sort: 60,
       aclSnippet: 'pm.plugin-workflow-git-review.manage',
     });
   }
