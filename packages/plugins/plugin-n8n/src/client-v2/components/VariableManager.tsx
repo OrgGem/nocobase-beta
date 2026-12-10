@@ -22,13 +22,13 @@ interface WorkflowRef {
   nodes?: unknown[];
 }
 
-export const VariableManager: React.FC = () => {
+export const VariableManager: React.FC<{ active?: boolean }> = ({ active = true }) => {
   const api = useApp().apiClient;
   const { instanceId, currentInstance, setInspectWorkflowId, setActiveTab } = useCurrentInstance();
   const t = useT();
 
-  const { data, loading, error, refresh } = useN8nRequest('n8nVariables', 'list');
-  const { data: workflowsData } = useN8nRequest('n8nWorkflows', 'list');
+  const { data, loading, error, refresh } = useN8nRequest('n8nVariables', 'list', {}, { enabled: active });
+  const { data: workflowsData } = useN8nRequest('n8nWorkflows', 'list', {}, { enabled: active });
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<VariableItem | null>(null);
@@ -92,7 +92,7 @@ export const VariableManager: React.FC = () => {
         message.success(t('Variable created'));
       }
       setModalOpen(false);
-      refresh();
+      await refresh({ force: true, resetErrorBudget: true });
     } catch (err: unknown) {
       if (typeof err === 'object' && err !== null && 'errorFields' in err) return;
       message.error(getApiErrorMessage(err, t('Failed to save variable')));
@@ -111,7 +111,7 @@ export const VariableManager: React.FC = () => {
           params: { instanceId, filterByTk: id },
         });
         message.success(t('Variable deleted'));
-        refresh();
+        await refresh({ force: true, resetErrorBudget: true });
       } catch (err: unknown) {
         message.error(getApiErrorMessage(err, t('Failed to delete variable')));
       }

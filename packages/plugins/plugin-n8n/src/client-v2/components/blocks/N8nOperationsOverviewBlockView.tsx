@@ -29,7 +29,7 @@ const OverviewBlockInner: React.FC<{ showStatusBar?: boolean }> = ({ showStatusB
           <DashboardOutlined /> {t('Dashboard')}
         </span>
       ),
-      children: <Dashboard />,
+      children: <Dashboard active={activeTab === 'dashboard'} />,
     },
     {
       key: 'executions',
@@ -38,7 +38,7 @@ const OverviewBlockInner: React.FC<{ showStatusBar?: boolean }> = ({ showStatusB
           <HistoryOutlined /> {t('Executions')}
         </span>
       ),
-      children: <ExecutionList />,
+      children: <ExecutionList active={activeTab === 'executions'} />,
     },
     {
       key: 'metrics',
@@ -47,7 +47,7 @@ const OverviewBlockInner: React.FC<{ showStatusBar?: boolean }> = ({ showStatusB
           <LineChartOutlined /> {t('System Metrics')}
         </span>
       ),
-      children: <MetricsPanel />,
+      children: <MetricsPanel active={activeTab === 'metrics'} />,
     },
     {
       key: 'alerts',
@@ -56,7 +56,7 @@ const OverviewBlockInner: React.FC<{ showStatusBar?: boolean }> = ({ showStatusB
           <BellOutlined /> {t('Alerts')}
         </span>
       ),
-      children: <AlertManager />,
+      children: <AlertManager active={activeTab === 'alerts'} />,
     },
   ];
 

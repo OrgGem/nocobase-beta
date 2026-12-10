@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { useRequest } from 'ahooks';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '@nocobase/client-v2';
+import {
+  isAbortError,
+  isForceRefreshOption,
+  isResetErrorBudgetOption,
+  runN8nSequentialRequest,
+  type N8nRefreshOptions,
+} from '../hooks/reloadCoordinator';
 
 export interface N8nWorkerNodeConfig {
   hostname: string;
@@ -51,8 +57,8 @@ interface InstanceContextType {
   currentInstance: N8nInstanceItem | null;
   overview: N8nOverviewSummary | null;
   loading: boolean;
-  refreshInstances: () => void;
-  refreshOverview: () => void;
+  refreshInstances: (options?: N8nRefreshOptions) => Promise<void>;
+  refreshOverview: (options?: N8nRefreshOptions) => Promise<void>;
   activeTab: string;
   setActiveTab: (tab: string) => void;
   executionWorkflowFilter: string | undefined;
@@ -71,8 +77,8 @@ const InstanceContext = createContext<InstanceContextType>({
   currentInstance: null,
   overview: null,
   loading: false,
-  refreshInstances: () => {},
-  refreshOverview: () => {},
+  refreshInstances: async () => {},
+  refreshOverview: async () => {},
   activeTab: 'dashboard',
   setActiveTab: () => {},
   executionWorkflowFilter: undefined,
@@ -98,16 +104,61 @@ export const InstanceProvider: React.FC<{
   const [inspectExecutionId, setInspectExecutionId] = useState<string | null>(null);
 
   const api = useApp().apiClient;
-  const { data, loading, refresh } = useRequest(() =>
-    api.resource('n8nInstances').list({ pageSize: 100, filter: { enabled: true } }),
+  const [instancesData, setInstancesData] = useState<unknown>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [overviewData, setOverviewData] = useState<unknown>(null);
+  const instancesCtrlRef = useRef<AbortController>();
+  const overviewCtrlRef = useRef<AbortController>();
+
+  const loadInstances = useCallback(
+    async (isReload: boolean, force = false, resetErrorBudget = false) => {
+      instancesCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      instancesCtrlRef.current = ctrl;
+      setLoading(true);
+      try {
+        const res = await runN8nSequentialRequest(
+          api,
+          JSON.stringify(['n8nInstances', 'list', { enabled: true }]),
+          () => api.resource('n8nInstances').list({ pageSize: 100, filter: { enabled: true } }),
+          { signal: ctrl.signal, isReload, force, resetErrorBudget },
+        );
+        if (!ctrl.signal.aborted) {
+          setInstancesData(res?.data ?? null);
+        }
+      } catch (err: unknown) {
+        if (!ctrl.signal.aborted && !isAbortError(err)) {
+          setInstancesData(null);
+        }
+      } finally {
+        if (!ctrl.signal.aborted) {
+          setLoading(false);
+        }
+      }
+    },
+    [api],
+  );
+
+  useEffect(() => {
+    loadInstances(false);
+    return () => {
+      instancesCtrlRef.current?.abort();
+    };
+  }, [loadInstances]);
+
+  const refreshInstances = useCallback(
+    async (options?: N8nRefreshOptions) => {
+      await loadInstances(true, isForceRefreshOption(options), isResetErrorBudgetOption(options));
+    },
+    [loadInstances],
   );
 
   const instances = useMemo<N8nInstanceItem[]>(() => {
-    const body = data?.data as { data?: N8nInstanceItem[] } | N8nInstanceItem[] | undefined;
+    const body = instancesData as { data?: N8nInstanceItem[] } | N8nInstanceItem[] | null | undefined;
     if (Array.isArray(body)) return body;
     if (Array.isArray(body?.data)) return body.data;
     return [];
-  }, [data]);
+  }, [instancesData]);
 
   useEffect(() => {
     if (initialInstanceId && instances.some((item) => Number(item.id) === Number(initialInstanceId))) {
@@ -123,20 +174,54 @@ export const InstanceProvider: React.FC<{
     }
   }, [initialInstanceId, instances, instanceId]);
 
-  const { data: overviewResp, refresh: refreshOverview } = useRequest(
-    async () => {
-      if (!instanceId) return null;
-      return api.request({ url: 'n8nMonitoring:overview', params: { instanceId } });
+  const loadOverview = useCallback(
+    async (isReload: boolean, force = false, resetErrorBudget = false) => {
+      overviewCtrlRef.current?.abort();
+      if (!instanceId) {
+        setOverviewData(null);
+        return;
+      }
+      const ctrl = new AbortController();
+      overviewCtrlRef.current = ctrl;
+      try {
+        const res = await runN8nSequentialRequest(
+          api,
+          JSON.stringify([instanceId, 'n8nMonitoring', 'overview']),
+          (signal) => api.request({ url: 'n8nMonitoring:overview', params: { instanceId }, signal }),
+          { signal: ctrl.signal, isReload, force, resetErrorBudget },
+        );
+        if (!ctrl.signal.aborted) {
+          setOverviewData(res?.data ?? null);
+        }
+      } catch (err: unknown) {
+        if (!ctrl.signal.aborted && !isAbortError(err)) {
+          setOverviewData(null);
+        }
+      }
     },
-    { refreshDeps: [instanceId] },
+    [api, instanceId],
+  );
+
+  useEffect(() => {
+    loadOverview(false);
+    return () => {
+      overviewCtrlRef.current?.abort();
+    };
+  }, [loadOverview]);
+
+  const refreshOverview = useCallback(
+    async (options?: N8nRefreshOptions) => {
+      await loadOverview(true, isForceRefreshOption(options), isResetErrorBudgetOption(options));
+    },
+    [loadOverview],
   );
 
   const overview = useMemo<N8nOverviewSummary | null>(() => {
-    const body = overviewResp?.data as { data?: N8nOverviewSummary } | N8nOverviewSummary | undefined;
+    const body = overviewData as { data?: N8nOverviewSummary } | N8nOverviewSummary | null | undefined;
     if (!body) return null;
     if ('instance' in body) return body;
     return body.data ?? null;
-  }, [overviewResp]);
+  }, [overviewData]);
 
   const currentInstance = useMemo<N8nInstanceItem | null>(() => {
     const listed = instances.find((item) => Number(item.id) === Number(instanceId)) ?? null;
@@ -161,7 +246,7 @@ export const InstanceProvider: React.FC<{
         currentInstance,
         overview,
         loading,
-        refreshInstances: refresh,
+        refreshInstances,
         refreshOverview,
         activeTab,
         setActiveTab,

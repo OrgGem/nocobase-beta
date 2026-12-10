@@ -135,7 +135,7 @@ function downloadWorkflowJson(workflow: WorkflowItem) {
   URL.revokeObjectURL(url);
 }
 
-export const WorkflowList: React.FC = () => {
+export const WorkflowList: React.FC<{ active?: boolean }> = ({ active = true }) => {
   const t = useT();
   const api = useApp().apiClient;
   const {
@@ -189,9 +189,17 @@ export const WorkflowList: React.FC = () => {
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [webhookResult, setWebhookResult] = useState<WebhookInvokeResponse | null>(null);
 
-  const { data: wfData, loading: wfLoading, refresh: refreshWf } = useN8nRequest('n8nWorkflows', 'list');
-  const { data: projectsData, loading: projLoading } = useN8nRequest('n8nProjects', 'list');
-  const { data: tagsData, loading: tagsLoading, refresh: refreshTags } = useN8nRequest('n8nTags', 'list');
+  const {
+    data: wfData,
+    loading: wfLoading,
+    refresh: refreshWf,
+  } = useN8nRequest('n8nWorkflows', 'list', {}, { enabled: active });
+  const { data: projectsData, loading: projLoading } = useN8nRequest('n8nProjects', 'list', {}, { enabled: active });
+  const {
+    data: tagsData,
+    loading: tagsLoading,
+    refresh: refreshTags,
+  } = useN8nRequest('n8nTags', 'list', {}, { enabled: active });
 
   const workflows: WorkflowItem[] = useMemo(() => unwrapListPayload<WorkflowItem>(wfData), [wfData]);
   const projects: ProjectItem[] = useMemo(() => unwrapListPayload<ProjectItem>(projectsData), [projectsData]);
@@ -352,8 +360,8 @@ export const WorkflowList: React.FC = () => {
       const action = active ? 'activate' : 'deactivate';
       await api.request({ url: `n8nWorkflows:${action}`, method: 'post', params: { instanceId, filterByTk: id } });
       message.success(t(active ? 'Activated' : 'Deactivated'));
-      refreshWf();
-      refreshOverview();
+      await refreshWf({ force: true, resetErrorBudget: true });
+      await refreshOverview({ force: true, resetErrorBudget: true });
     } catch (err) {
       message.error(getApiErrorMessage(err, t('Failed')));
     }
@@ -408,8 +416,8 @@ export const WorkflowList: React.FC = () => {
     try {
       await api.request({ url: 'n8nWorkflows:clone', method: 'post', params: { instanceId, filterByTk: id } });
       message.success(t('Cloned workflow'));
-      refreshWf();
-      refreshOverview();
+      await refreshWf({ force: true, resetErrorBudget: true });
+      await refreshOverview({ force: true, resetErrorBudget: true });
     } catch (err) {
       message.error(getApiErrorMessage(err, t('Failed')));
     }
@@ -419,8 +427,8 @@ export const WorkflowList: React.FC = () => {
     try {
       await api.request({ url: 'n8nWorkflows:destroy', method: 'post', params: { instanceId, filterByTk: id } });
       message.success(t('Deleted'));
-      refreshWf();
-      refreshOverview();
+      await refreshWf({ force: true, resetErrorBudget: true });
+      await refreshOverview({ force: true, resetErrorBudget: true });
     } catch (err) {
       message.error(getApiErrorMessage(err, t('Failed')));
     }
@@ -435,8 +443,8 @@ export const WorkflowList: React.FC = () => {
         params: { instanceId },
       });
       const info = (res?.data?.data ?? res?.data) as ProvisionTestRunnerResult;
-      refreshWf();
-      refreshOverview();
+      await refreshWf({ force: true, resetErrorBudget: true });
+      await refreshOverview({ force: true, resetErrorBudget: true });
       setProvisionedInfo(info);
     } catch (err) {
       message.error(getApiErrorMessage(err, t('Failed')));
@@ -498,8 +506,8 @@ export const WorkflowList: React.FC = () => {
       setImportTargetWfId(undefined);
       setImportTargetWfRaw(null);
       setImportActivate(false);
-      refreshWf();
-      refreshOverview();
+      await refreshWf({ force: true, resetErrorBudget: true });
+      await refreshOverview({ force: true, resetErrorBudget: true });
     } catch (err) {
       message.error(getApiErrorMessage(err, t('Failed')));
     } finally {
@@ -519,7 +527,7 @@ export const WorkflowList: React.FC = () => {
       });
       setNewTagName('');
       message.success(t('Created tag'));
-      refreshTags();
+      await refreshTags({ force: true, resetErrorBudget: true });
     } catch (err) {
       message.error(getApiErrorMessage(err, t('Failed')));
     } finally {
@@ -539,7 +547,7 @@ export const WorkflowList: React.FC = () => {
       });
       message.success(t('Saved'));
       setTagModalWf(null);
-      refreshWf();
+      await refreshWf({ force: true, resetErrorBudget: true });
     } catch (err) {
       message.error(getApiErrorMessage(err, t('Failed')));
     } finally {
@@ -865,7 +873,7 @@ export const WorkflowList: React.FC = () => {
             >
               {t('Provision Test Runner')}
             </Button>
-            <Button icon={<ReloadOutlined />} onClick={() => refreshWf()}>
+            <Button icon={<ReloadOutlined />} loading={loading} onClick={() => refreshWf({ resetErrorBudget: true })}>
               {t('Refresh')}
             </Button>
           </Space>

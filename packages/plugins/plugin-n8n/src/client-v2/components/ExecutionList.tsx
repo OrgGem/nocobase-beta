@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   Badge,
   Button,
   Card,
@@ -43,7 +44,7 @@ import { useApp } from '@nocobase/client-v2';
 import { WorkflowCanvas } from './WorkflowCanvas';
 import { N8nEmbeddedPreview } from './N8nEmbeddedPreview';
 import { buildN8nOpenExecutionPreviewCommand, normalizeN8nPreviewDemoUrl } from '../../shared/embed-preview';
-import { useN8nRequest } from '../hooks/useN8nRequest';
+import { isAbortError, runN8nSequentialRequest, useN8nAutoRefresh, useN8nRequest } from '../hooks/useN8nRequest';
 import { useCurrentInstance } from '../context/InstanceContext';
 import { useT } from '../locale';
 import { formatDuration, getApiErrorMessage, unwrapListPayload } from './utils';
@@ -443,8 +444,14 @@ export const ExecutionDetail: React.FC<{
   );
 };
 
-export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaultWorkflowId }) => {
+export const ExecutionList: React.FC<{
+  defaultWorkflowId?: string;
+  active?: boolean;
+  defaultRefreshInterval?: number;
+}> = ({ defaultWorkflowId, active = true, defaultRefreshInterval = 0 }) => {
   const t = useT();
+  const tRef = useRef(t);
+  tRef.current = t;
   const api = useApp().apiClient;
   const { instanceId, currentInstance, executionWorkflowFilter, setExecutionWorkflowFilter } = useCurrentInstance();
 
@@ -453,7 +460,10 @@ export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaul
   const [workflowFilter, setWorkflowFilter] = useState<string | undefined>(defaultWorkflowId);
   const [modeFilter, setModeFilter] = useState<string | undefined>();
   const [minDurationMs, setMinDurationMs] = useState<number>(0);
-  const [searchText, setSearchText] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [historySearch, setHistorySearch] = useState('');
+  const [refreshInterval, setRefreshInterval] = useState<number>(defaultRefreshInterval);
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
   // Live cursor pagination state
   const [liveItems, setLiveItems] = useState<ExecutionDetailRecord[]>([]);
@@ -470,6 +480,7 @@ export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaul
   const [bulkBusy, setBulkBusy] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
   const [detail, setDetail] = useState<ExecutionDetailRecord | null>(null);
+  const fetchCtrlRef = useRef<AbortController>();
 
   useEffect(() => {
     if (executionWorkflowFilter) {
@@ -478,7 +489,18 @@ export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaul
     }
   }, [executionWorkflowFilter, setExecutionWorkflowFilter]);
 
-  const { data: workflowsData } = useN8nRequest('n8nWorkflows', 'list');
+  useEffect(() => {
+    if (sourceMode !== 'history') return undefined;
+    const trimmed = searchInput.trim();
+    if (trimmed === historySearch) return undefined;
+    const timer = setTimeout(() => {
+      setHistorySearch(trimmed);
+      setHistoryPage(1);
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [historySearch, searchInput, sourceMode]);
+
+  const { data: workflowsData } = useN8nRequest('n8nWorkflows', 'list', {}, { enabled: active });
   const workflows: WorkflowOptionItem[] = useMemo(
     () => unwrapListPayload<WorkflowOptionItem>(workflowsData),
     [workflowsData],
@@ -491,8 +513,14 @@ export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaul
   }, [workflows]);
 
   const fetchLive = useCallback(
-    async (cursor?: string) => {
-      if (!instanceId) return;
+    async (
+      cursor?: string,
+      options: { isReload?: boolean; force?: boolean; resetErrorBudget?: boolean } = {},
+    ): Promise<boolean> => {
+      if (!instanceId) return true;
+      fetchCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      fetchCtrlRef.current = ctrl;
       setLiveLoading(true);
       try {
         const filter: Record<string, unknown> = { limit: 25 };
@@ -500,28 +528,75 @@ export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaul
         if (workflowFilter) filter.workflowId = workflowFilter;
         if (cursor) filter.cursor = cursor;
 
-        const res = await api.request({
-          url: 'n8nExecutions:list',
-          params: { instanceId, filter },
-        });
-        const body = (res?.data?.data ?? res?.data) as
-          | { data?: ExecutionDetailRecord[]; nextCursor?: string }
-          | undefined;
-        const rows = Array.isArray(body?.data) ? body.data : unwrapListPayload<ExecutionDetailRecord>(body);
-        setLiveItems((prev) => (cursor ? [...prev, ...rows] : rows));
-        setNextCursor(body?.nextCursor || null);
-      } catch (err) {
-        message.error(getApiErrorMessage(err, t('Failed')));
+        const key = JSON.stringify([
+          instanceId,
+          'n8nExecutions',
+          'list',
+          statusFilter || '',
+          workflowFilter || '',
+          cursor || '',
+        ]);
+        const res = await runN8nSequentialRequest(
+          api,
+          key,
+          (signal) =>
+            api.request({
+              url: 'n8nExecutions:list',
+              params: { instanceId, filter },
+              signal,
+            }),
+          {
+            signal: ctrl.signal,
+            isReload: options.isReload,
+            force: options.force,
+            resetErrorBudget: options.resetErrorBudget,
+            onAttemptStart: () => {
+              if (!ctrl.signal.aborted) {
+                setLiveLoading(true);
+              }
+            },
+            onAttemptError: (attemptErr) => {
+              if (!ctrl.signal.aborted) {
+                setLiveLoading(false);
+                setFetchError(getApiErrorMessage(attemptErr, tRef.current('Failed')));
+              }
+            },
+          },
+        );
+        if (!ctrl.signal.aborted) {
+          const body = (res?.data?.data ?? res?.data) as
+            | { data?: ExecutionDetailRecord[]; nextCursor?: string }
+            | undefined;
+          const rows = Array.isArray(body?.data) ? body.data : unwrapListPayload<ExecutionDetailRecord>(body);
+          setLiveItems((prev) => (cursor ? [...prev, ...rows] : rows));
+          setNextCursor(body?.nextCursor || null);
+          setFetchError(null);
+        }
+        return true;
+      } catch (err: unknown) {
+        if (!ctrl.signal.aborted && !isAbortError(err)) {
+          setFetchError(getApiErrorMessage(err, tRef.current('Failed')));
+          return false;
+        }
+        return true;
       } finally {
-        setLiveLoading(false);
+        if (!ctrl.signal.aborted) {
+          setLiveLoading(false);
+        }
       }
     },
-    [api, instanceId, statusFilter, t, workflowFilter],
+    [api, instanceId, statusFilter, workflowFilter],
   );
 
   const fetchHistory = useCallback(
-    async (targetPage = historyPage) => {
-      if (!instanceId) return;
+    async (
+      targetPage: number,
+      options: { isReload?: boolean; force?: boolean; resetErrorBudget?: boolean } = {},
+    ): Promise<boolean> => {
+      if (!instanceId) return true;
+      fetchCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      fetchCtrlRef.current = ctrl;
       setHistoryLoading(true);
       try {
         const filter: Record<string, unknown> = {};
@@ -529,36 +604,89 @@ export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaul
         if (workflowFilter) filter.workflowId = workflowFilter;
         if (modeFilter) filter.mode = modeFilter;
         if (minDurationMs > 0) filter.minDurationMs = minDurationMs;
-        if (searchText.trim()) filter.search = searchText.trim();
+        if (historySearch) filter.search = historySearch;
 
-        const res = await api.request({
-          url: 'n8nExecutions:history',
-          params: { instanceId, page: targetPage, pageSize: 20, filter },
-        });
-        const body = (res?.data?.data ?? res?.data) as {
-          data?: ExecutionDetailRecord[];
-          meta?: { count?: number };
-        };
-        const rows = Array.isArray(body?.data) ? body.data : unwrapListPayload<ExecutionDetailRecord>(body);
-        setHistoryItems(rows);
-        setHistoryTotal(Number(body?.meta?.count ?? rows.length));
-      } catch (err) {
-        message.error(getApiErrorMessage(err, t('Failed')));
+        const key = JSON.stringify([
+          instanceId,
+          'n8nExecutions',
+          'history',
+          targetPage,
+          statusFilter || '',
+          workflowFilter || '',
+          modeFilter || '',
+          minDurationMs,
+          historySearch,
+        ]);
+        const res = await runN8nSequentialRequest(
+          api,
+          key,
+          (signal) =>
+            api.request({
+              url: 'n8nExecutions:history',
+              params: { instanceId, page: targetPage, pageSize: 20, filter },
+              signal,
+            }),
+          {
+            signal: ctrl.signal,
+            isReload: options.isReload,
+            force: options.force,
+            resetErrorBudget: options.resetErrorBudget,
+            onAttemptStart: () => {
+              if (!ctrl.signal.aborted) {
+                setHistoryLoading(true);
+              }
+            },
+            onAttemptError: (attemptErr) => {
+              if (!ctrl.signal.aborted) {
+                setHistoryLoading(false);
+                setFetchError(getApiErrorMessage(attemptErr, tRef.current('Failed')));
+              }
+            },
+          },
+        );
+        if (!ctrl.signal.aborted) {
+          const body = (res?.data?.data ?? res?.data) as {
+            data?: ExecutionDetailRecord[];
+            meta?: { count?: number };
+          };
+          const rows = Array.isArray(body?.data) ? body.data : unwrapListPayload<ExecutionDetailRecord>(body);
+          setHistoryItems(rows);
+          setHistoryTotal(Number(body?.meta?.count ?? rows.length));
+          setFetchError(null);
+        }
+        return true;
+      } catch (err: unknown) {
+        if (!ctrl.signal.aborted && !isAbortError(err)) {
+          setFetchError(getApiErrorMessage(err, tRef.current('Failed')));
+          return false;
+        }
+        return true;
       } finally {
-        setHistoryLoading(false);
+        if (!ctrl.signal.aborted) {
+          setHistoryLoading(false);
+        }
       }
     },
-    [api, historyPage, instanceId, minDurationMs, modeFilter, searchText, statusFilter, t, workflowFilter],
+    [api, historySearch, instanceId, minDurationMs, modeFilter, statusFilter, workflowFilter],
   );
 
   useEffect(() => {
-    setSelectedRowKeys([]);
-    if (sourceMode === 'live') {
-      fetchLive();
-    } else {
-      fetchHistory(historyPage);
-    }
-  }, [fetchHistory, fetchLive, historyPage, sourceMode]);
+    if (!active || sourceMode !== 'live') return undefined;
+    setSelectedRowKeys((prev) => (prev.length === 0 ? prev : []));
+    fetchLive();
+    return () => {
+      fetchCtrlRef.current?.abort();
+    };
+  }, [active, fetchLive, sourceMode]);
+
+  useEffect(() => {
+    if (!active || sourceMode !== 'history') return undefined;
+    setSelectedRowKeys((prev) => (prev.length === 0 ? prev : []));
+    fetchHistory(historyPage);
+    return () => {
+      fetchCtrlRef.current?.abort();
+    };
+  }, [active, fetchHistory, historyPage, sourceMode]);
 
   const filteredLiveExecutions = useMemo(() => {
     let res = liveItems;
@@ -571,29 +699,52 @@ export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaul
         return new Date(e.stoppedAt).getTime() - new Date(e.startedAt).getTime() >= minDurationMs;
       });
     }
-    if (searchText.trim()) {
-      const q = searchText.trim().toLowerCase();
+    if (searchInput.trim()) {
+      const q = searchInput.trim().toLowerCase();
       res = res.filter((e) => {
         const wfLabel = e.workflowData?.name || workflowNameById.get(String(e.workflowId || '')) || '';
         return String(e.id).includes(q) || wfLabel.toLowerCase().includes(q) || String(e.workflowId || '').includes(q);
       });
     }
     return res;
-  }, [liveItems, minDurationMs, modeFilter, searchText, workflowNameById]);
+  }, [liveItems, minDurationMs, modeFilter, searchInput, workflowNameById]);
 
-  const refreshActiveList = useCallback(() => {
-    if (sourceMode === 'live') {
-      fetchLive();
-    } else {
-      fetchHistory(historyPage);
-    }
-  }, [fetchHistory, fetchLive, historyPage, sourceMode]);
+  const refreshActiveList = useCallback(
+    async (options: { force?: boolean; resetErrorBudget?: boolean } = {}) => {
+      const ok =
+        sourceMode === 'live'
+          ? await fetchLive(undefined, { isReload: true, ...options })
+          : await fetchHistory(historyPage, { isReload: true, ...options });
+      if (!ok) {
+        throw new Error('Execution reload failed');
+      }
+    },
+    [fetchHistory, fetchLive, historyPage, sourceMode],
+  );
+
+  useN8nAutoRefresh(
+    active && refreshInterval > 0 && !detailOpen && selectedRowKeys.length === 0 && !fetchError,
+    refreshInterval,
+    () => refreshActiveList({ resetErrorBudget: false }),
+  );
+
+  const handleManualRefresh = useCallback(() => {
+    refreshActiveList({ resetErrorBudget: true }).catch(() => {
+      // Error banner is already updated via fetchError state
+    });
+  }, [refreshActiveList]);
+
+  const handleAfterMutationRefresh = useCallback(() => {
+    refreshActiveList({ force: true, resetErrorBudget: true }).catch(() => {
+      // Error banner is already updated via fetchError state
+    });
+  }, [refreshActiveList]);
 
   const handleRetry = async (id: string) => {
     try {
       await api.request({ url: 'n8nExecutions:retry', method: 'post', params: { instanceId, filterByTk: id } });
       message.success(t('Retry initiated'));
-      refreshActiveList();
+      handleAfterMutationRefresh();
     } catch (err) {
       message.error(getApiErrorMessage(err, t('Failed')));
     }
@@ -603,7 +754,7 @@ export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaul
     try {
       await api.request({ url: 'n8nExecutions:stop', method: 'post', params: { instanceId, filterByTk: id } });
       message.success(t('Execution stopped'));
-      refreshActiveList();
+      handleAfterMutationRefresh();
     } catch (err) {
       message.error(getApiErrorMessage(err, t('Failed')));
     }
@@ -612,8 +763,10 @@ export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaul
   const handleDestroy = async (id: string) => {
     try {
       await api.request({ url: 'n8nExecutions:destroy', method: 'post', params: { instanceId, filterByTk: id } });
+      setLiveItems((prev) => prev.filter((item) => String(item.id) !== String(id)));
+      setHistoryItems((prev) => prev.filter((item) => String(item.id) !== String(id)));
       message.success(t('Deleted'));
-      refreshActiveList();
+      handleAfterMutationRefresh();
     } catch (err) {
       message.error(getApiErrorMessage(err, t('Failed')));
     }
@@ -630,13 +783,18 @@ export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaul
         data: { action, ids: selectedRowKeys.map(String) },
       });
       const out = (res?.data?.data ?? res?.data) as { succeeded?: string[]; failed?: Array<{ id: string }> };
+      if (action === 'destroy' && Array.isArray(out.succeeded) && out.succeeded.length > 0) {
+        const deletedSet = new Set(out.succeeded.map(String));
+        setLiveItems((prev) => prev.filter((item) => !deletedSet.has(String(item.id))));
+        setHistoryItems((prev) => prev.filter((item) => !deletedSet.has(String(item.id))));
+      }
       message.success(
         `${t('Completed')}: ${out.succeeded?.length ?? 0}${
           out.failed?.length ? ` · ${t('Failed')}: ${out.failed.length}` : ''
         }`,
       );
       setSelectedRowKeys([]);
-      refreshActiveList();
+      handleAfterMutationRefresh();
     } catch (err) {
       message.error(getApiErrorMessage(err, t('Failed')));
     } finally {
@@ -827,14 +985,18 @@ export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaul
           <Input.Search
             placeholder={t('Search ID or Workflow...')}
             allowClear
-            value={searchText}
+            value={searchInput}
             onSearch={(v) => {
-              setSearchText(v);
+              setSearchInput(v);
+              setHistorySearch(v.trim());
               setHistoryPage(1);
             }}
             onChange={(e) => {
-              setSearchText(e.target.value);
-              if (!e.target.value) setHistoryPage(1);
+              setSearchInput(e.target.value);
+              if (!e.target.value) {
+                setHistorySearch('');
+                setHistoryPage(1);
+              }
             }}
             style={{ width: 200 }}
             prefix={<SearchOutlined />}
@@ -854,11 +1016,39 @@ export const ExecutionList: React.FC<{ defaultWorkflowId?: string }> = ({ defaul
               </Popconfirm>
             </>
           ) : null}
-          <Button icon={<ReloadOutlined />} onClick={refreshActiveList}>
+          <span>{t('Auto Refresh')}:</span>
+          <Select
+            aria-label={t('Auto Refresh')}
+            value={refreshInterval}
+            onChange={setRefreshInterval}
+            options={[
+              { value: 0, label: t('Off') },
+              { value: 10, label: '10s' },
+              { value: 30, label: '30s' },
+              { value: 60, label: '1m' },
+              { value: 300, label: '5m' },
+            ]}
+            style={{ width: 92 }}
+          />
+          <Button
+            icon={<ReloadOutlined />}
+            loading={sourceMode === 'live' ? liveLoading : historyLoading}
+            onClick={handleManualRefresh}
+          >
             {t('Refresh')}
           </Button>
         </Space>
       </div>
+
+      {fetchError ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={t('Failed to load executions')}
+          description={fetchError}
+        />
+      ) : null}
 
       <Table<ExecutionDetailRecord>
         columns={columns}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
   Card,
   Row,
@@ -9,6 +9,7 @@ import {
   Tag,
   Button,
   Alert,
+  Select,
   Space,
   Typography,
   Segmented,
@@ -28,7 +29,7 @@ import {
   RobotOutlined,
 } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
-import { useN8nRequest } from '../hooks/useN8nRequest';
+import { isAbortError, runN8nSequentialRequest, useN8nAutoRefresh, useN8nRequest } from '../hooks/useN8nRequest';
 import { useCurrentInstance } from '../context/InstanceContext';
 import { useT } from '../locale';
 import { formatDuration, formatVersionLabel, getApiErrorMessage, unwrapListPayload } from './utils';
@@ -231,70 +232,167 @@ function LineChart({
   );
 }
 
-export const MetricsPanel: React.FC = () => {
+export const MetricsPanel: React.FC<{ active?: boolean; defaultRefreshInterval?: number }> = ({
+  active = true,
+  defaultRefreshInterval = 0,
+}) => {
   const api = useApp().apiClient;
   const { instanceId, currentInstance, refreshInstances, refreshOverview } = useCurrentInstance();
   const t = useT();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [range, setRange] = useState<string>('1h');
+  const [refreshInterval, setRefreshInterval] = useState<number>(defaultRefreshInterval);
   const [collecting, setCollecting] = useState(false);
+  const [reloading, setReloading] = useState(false);
+  const reloadingRef = useRef(false);
+  const historyCtrlRef = useRef<AbortController>();
 
   const {
     data: health,
     loading: healthLoading,
     error: healthError,
     refresh: refreshHealth,
-  } = useN8nRequest('n8nMonitoring', 'health');
+  } = useN8nRequest('n8nMonitoring', 'health', {}, { enabled: active });
 
-  const { data: metrics, loading: metricsLoading, refresh: refreshMetrics } = useN8nRequest('n8nMonitoring', 'metrics');
+  const {
+    data: metrics,
+    loading: metricsLoading,
+    error: metricsError,
+    refresh: refreshMetrics,
+  } = useN8nRequest('n8nMonitoring', 'metrics', {}, { enabled: active });
 
   const [history, setHistory] = useState<Snapshot[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
-  const fetchHistory = useCallback(async () => {
-    if (!instanceId) {
-      setHistory([]);
-      return;
-    }
-    setHistoryLoading(true);
-    try {
-      const res = await api.request({
-        url: 'n8nMonitoring:metricsHistory',
-        params: { instanceId, range },
-      });
-      setHistory(unwrapListPayload<Snapshot>(res?.data));
-    } catch (err: unknown) {
-      setHistory([]);
-      message.error(getApiErrorMessage(err, t('Failed to load metrics history')));
-    } finally {
-      setHistoryLoading(false);
-    }
-  }, [api, instanceId, range, t]);
+  const fetchHistory = useCallback(
+    async (options: { isReload?: boolean; force?: boolean; resetErrorBudget?: boolean } = {}): Promise<boolean> => {
+      historyCtrlRef.current?.abort();
+      if (!instanceId) {
+        setHistory([]);
+        setHistoryError(null);
+        return true;
+      }
+      const ctrl = new AbortController();
+      historyCtrlRef.current = ctrl;
+      setHistoryLoading(true);
+      try {
+        const res = await runN8nSequentialRequest(
+          api,
+          JSON.stringify([instanceId, 'n8nMonitoring', 'metricsHistory', range]),
+          (signal) =>
+            api.request({
+              url: 'n8nMonitoring:metricsHistory',
+              params: { instanceId, range },
+              signal,
+            }),
+          {
+            signal: ctrl.signal,
+            isReload: options.isReload,
+            force: options.force,
+            resetErrorBudget: options.resetErrorBudget,
+            onAttemptStart: () => {
+              if (!ctrl.signal.aborted) {
+                setHistoryLoading(true);
+              }
+            },
+            onAttemptError: (attemptErr) => {
+              if (!ctrl.signal.aborted) {
+                setHistoryLoading(false);
+                setHistoryError(getApiErrorMessage(attemptErr, tRef.current('Failed to load metrics history')));
+              }
+            },
+          },
+        );
+        if (!ctrl.signal.aborted) {
+          setHistory(unwrapListPayload<Snapshot>(res?.data));
+          setHistoryError(null);
+        }
+        return true;
+      } catch (err: unknown) {
+        if (!ctrl.signal.aborted && !isAbortError(err)) {
+          setHistoryError(getApiErrorMessage(err, tRef.current('Failed to load metrics history')));
+          return false;
+        }
+        return true;
+      } finally {
+        if (!ctrl.signal.aborted) {
+          setHistoryLoading(false);
+        }
+      }
+    },
+    [api, instanceId, range],
+  );
 
   useEffect(() => {
+    if (!active) {
+      historyCtrlRef.current?.abort();
+      return undefined;
+    }
     fetchHistory();
-  }, [fetchHistory]);
+    return () => {
+      historyCtrlRef.current?.abort();
+    };
+  }, [active, fetchHistory]);
+
+  const runSequentialRefresh = useCallback(
+    async (options: { force?: boolean; resetErrorBudget?: boolean } = {}) => {
+      if (reloadingRef.current) return;
+      reloadingRef.current = true;
+      setReloading(true);
+      try {
+        const healthResult = await refreshHealth(options);
+        if (healthResult === undefined) {
+          throw new Error('Metrics health reload failed');
+        }
+        await refreshMetrics(options);
+        const historyOk = await fetchHistory({ isReload: true, ...options });
+        if (!historyOk) {
+          throw new Error('Metrics history reload failed');
+        }
+        await refreshOverview(options);
+      } finally {
+        reloadingRef.current = false;
+        setReloading(false);
+      }
+    },
+    [refreshHealth, refreshMetrics, fetchHistory, refreshOverview],
+  );
+
+  useN8nAutoRefresh(
+    active && refreshInterval > 0 && !healthError && !metricsError && !historyError,
+    refreshInterval,
+    () => runSequentialRefresh({ resetErrorBudget: false }),
+  );
 
   const handleRefresh = useCallback(() => {
-    refreshHealth();
-    refreshMetrics();
-    fetchHistory();
-    refreshOverview();
-  }, [refreshHealth, refreshMetrics, fetchHistory, refreshOverview]);
+    runSequentialRefresh({ resetErrorBudget: true }).catch(() => {
+      // Errors are surfaced via Alert banners
+    });
+  }, [runSequentialRefresh]);
 
   const handleCollectNow = useCallback(async () => {
-    if (!instanceId) return;
+    if (!instanceId || collecting) return;
     setCollecting(true);
     try {
-      await api.request({ url: 'n8nMonitoring:collectNow', method: 'post', params: { instanceId } });
-      message.success(t('Telemetry snapshot collected'));
-      refreshInstances();
-      handleRefresh();
+      await runN8nSequentialRequest(
+        api,
+        JSON.stringify([instanceId, 'n8nMonitoring', 'collectNow']),
+        (signal) => api.request({ url: 'n8nMonitoring:collectNow', method: 'post', params: { instanceId }, signal }),
+        { isReload: true, resetErrorBudget: true, maxErrorAttempts: 1 },
+      );
+      message.success(tRef.current('Telemetry snapshot collected'));
+      await refreshInstances({ force: true, resetErrorBudget: true });
+      await runSequentialRefresh({ force: true, resetErrorBudget: true });
     } catch (err: unknown) {
-      message.error(getApiErrorMessage(err, t('Failed to collect snapshot')));
+      if (!isAbortError(err)) {
+        message.error(getApiErrorMessage(err, tRef.current('Failed to collect snapshot')));
+      }
     } finally {
       setCollecting(false);
     }
-  }, [api, instanceId, t, refreshInstances, handleRefresh]);
+  }, [api, collecting, instanceId, refreshInstances, runSequentialRefresh]);
 
   if (!instanceId) {
     return (
@@ -329,11 +427,11 @@ export const MetricsPanel: React.FC = () => {
 
   return (
     <div>
-      {healthError && (
+      {(healthError || metricsError || historyError) && (
         <Alert
           type="warning"
           message={t('Could not fetch health status')}
-          description={healthError.message}
+          description={healthError?.message || metricsError?.message || historyError}
           showIcon
           style={{ marginBottom: 16 }}
         />
@@ -371,6 +469,21 @@ export const MetricsPanel: React.FC = () => {
           />
         </Space>
         <Space wrap>
+          <span style={{ fontSize: 12 }}>{t('Auto Refresh')}:</span>
+          <Select
+            size="small"
+            aria-label={t('Auto Refresh')}
+            value={refreshInterval}
+            onChange={setRefreshInterval}
+            options={[
+              { value: 0, label: t('Off') },
+              { value: 10, label: '10s' },
+              { value: 30, label: '30s' },
+              { value: 60, label: '1m' },
+              { value: 300, label: '5m' },
+            ]}
+            style={{ width: 88 }}
+          />
           <Button
             size="small"
             type="primary"
@@ -385,7 +498,7 @@ export const MetricsPanel: React.FC = () => {
             size="small"
             icon={<ReloadOutlined />}
             onClick={handleRefresh}
-            loading={healthLoading || metricsLoading || historyLoading}
+            loading={reloading || healthLoading || metricsLoading || historyLoading}
           >
             {t('Refresh')}
           </Button>

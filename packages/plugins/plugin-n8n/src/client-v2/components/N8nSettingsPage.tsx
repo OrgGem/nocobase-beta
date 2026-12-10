@@ -39,7 +39,7 @@ const SettingsContent: React.FC = () => {
           <span>{t('Dashboard')}</span>
         </Space>
       ),
-      children: <Dashboard />,
+      children: <Dashboard active={activeTab === 'dashboard'} />,
     },
     {
       key: 'workflows',
@@ -57,7 +57,7 @@ const SettingsContent: React.FC = () => {
           ) : null}
         </Space>
       ),
-      children: <WorkflowList />,
+      children: <WorkflowList active={activeTab === 'workflows'} />,
     },
     {
       key: 'executions',
@@ -70,7 +70,7 @@ const SettingsContent: React.FC = () => {
           ) : null}
         </Space>
       ),
-      children: <ExecutionList />,
+      children: <ExecutionList active={activeTab === 'executions'} />,
     },
     {
       key: 'metrics',
@@ -80,7 +80,7 @@ const SettingsContent: React.FC = () => {
           <span>{t('System Metrics')}</span>
         </Space>
       ),
-      children: <MetricsPanel />,
+      children: <MetricsPanel active={activeTab === 'metrics'} />,
     },
     {
       key: 'workers',
@@ -90,7 +90,7 @@ const SettingsContent: React.FC = () => {
           <span>{t('Workers')}</span>
         </Space>
       ),
-      children: <WorkerStatus />,
+      children: <WorkerStatus active={activeTab === 'workers'} />,
     },
     {
       key: 'credentials',
@@ -100,7 +100,7 @@ const SettingsContent: React.FC = () => {
           <span>{t('Credentials')}</span>
         </Space>
       ),
-      children: <CredentialManager />,
+      children: <CredentialManager active={activeTab === 'credentials'} />,
     },
     {
       key: 'variables',
@@ -110,7 +110,7 @@ const SettingsContent: React.FC = () => {
           <span>{t('Variables')}</span>
         </Space>
       ),
-      children: <VariableManager />,
+      children: <VariableManager active={activeTab === 'variables'} />,
     },
     {
       key: 'alerts',
@@ -123,7 +123,7 @@ const SettingsContent: React.FC = () => {
           ) : null}
         </Space>
       ),
-      children: <AlertManager />,
+      children: <AlertManager active={activeTab === 'alerts'} />,
     },
     {
       key: 'instances',

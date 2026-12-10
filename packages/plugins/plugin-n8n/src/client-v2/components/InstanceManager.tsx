@@ -48,8 +48,8 @@ export const InstanceManager: React.FC = () => {
       setModalDiag(null);
       form.resetFields();
       refresh();
-      refreshInstances();
-      refreshOverview();
+      await refreshInstances({ force: true, resetErrorBudget: true });
+      await refreshOverview({ force: true, resetErrorBudget: true });
     } catch (err: unknown) {
       message.error(getApiErrorMessage(err, t('Failed')));
     }
@@ -103,8 +103,8 @@ export const InstanceManager: React.FC = () => {
       await api.resource('n8nInstances').destroy({ filterByTk: id });
       message.success(t('Deleted'));
       refresh();
-      refreshInstances();
-      refreshOverview();
+      await refreshInstances({ force: true, resetErrorBudget: true });
+      await refreshOverview({ force: true, resetErrorBudget: true });
     } catch (err: unknown) {
       message.error(getApiErrorMessage(err, t('Failed')));
     }

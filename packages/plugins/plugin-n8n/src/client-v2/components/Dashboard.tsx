@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
+  Alert,
   Button,
   Card,
   Col,
@@ -32,7 +33,7 @@ import {
   ThunderboltOutlined,
 } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
-import { useN8nRequest } from '../hooks/useN8nRequest';
+import { runN8nSequentialRequest, useN8nAutoRefresh, useN8nRequest } from '../hooks/useN8nRequest';
 import { useCurrentInstance } from '../context/InstanceContext';
 import { useT } from '../locale';
 import { ExecutionDetail, type ExecutionDetailRecord } from './ExecutionList';
@@ -296,7 +297,10 @@ const STATUS_COLORS: Record<string, string> = {
   waiting: 'orange',
 };
 
-export const Dashboard: React.FC<{ defaultRefreshInterval?: number }> = ({ defaultRefreshInterval = 0 }) => {
+export const Dashboard: React.FC<{ defaultRefreshInterval?: number; active?: boolean }> = ({
+  defaultRefreshInterval = 0,
+  active = true,
+}) => {
   const t = useT();
   const api = useApp().apiClient;
   const { instanceId, currentInstance, openExecutionsForWorkflow, refreshOverview } = useCurrentInstance();
@@ -307,28 +311,34 @@ export const Dashboard: React.FC<{ defaultRefreshInterval?: number }> = ({ defau
   const [execDrawerOpen, setExecDrawerOpen] = useState(false);
   const [execDetail, setExecDetail] = useState<ExecutionDetailRecord | null>(null);
 
-  const { data, loading, refresh } = useN8nRequest('n8nMonitoring', 'dashboard', { range });
+  const { data, loading, error, refresh } = useN8nRequest('n8nMonitoring', 'dashboard', { range }, { enabled: active });
 
-  useEffect(() => {
-    if (refreshInterval > 0) {
-      const timer = setInterval(() => {
-        refresh();
-      }, refreshInterval * 1000);
-      return () => clearInterval(timer);
+  useN8nAutoRefresh(active && refreshInterval > 0 && !execDrawerOpen && !error, refreshInterval, async () => {
+    const res = await refresh({ resetErrorBudget: false });
+    if (res === undefined) {
+      throw new Error('Dashboard reload failed');
     }
-    return undefined;
-  }, [refreshInterval, refresh]);
+  });
 
   const collectAndRefresh = async () => {
+    if (collecting) return;
     setCollecting(true);
     try {
-      await api.request({ url: 'n8nMonitoring:collectNow', method: 'post', params: { instanceId } });
-    } catch {
-      // Ignore lock contention
+      if (instanceId) {
+        await runN8nSequentialRequest(
+          api,
+          JSON.stringify([instanceId, 'n8nMonitoring', 'collectNow']),
+          (signal) => api.request({ url: 'n8nMonitoring:collectNow', method: 'post', params: { instanceId }, signal }),
+          { isReload: true, resetErrorBudget: true, maxErrorAttempts: 1 },
+        ).catch(() => {
+          // Ignore lock contention
+        });
+      }
+      await refresh({ resetErrorBudget: true });
+      await refreshOverview({ resetErrorBudget: true });
+    } finally {
+      setCollecting(false);
     }
-    await refresh();
-    refreshOverview();
-    setCollecting(false);
   };
 
   const handleInspectExecution = async (executionId: string) => {
@@ -349,13 +359,28 @@ export const Dashboard: React.FC<{ defaultRefreshInterval?: number }> = ({ defau
         params: { instanceId, filterByTk: executionId },
       });
       message.success(t('Retry initiated'));
-      refresh();
+      refresh({ force: true, resetErrorBudget: true });
     } catch (err) {
       message.error(getApiErrorMessage(err, t('Failed')));
     }
   };
 
   if (loading && !data) return <Spin size="large" style={{ display: 'block', margin: '60px auto' }} />;
+  if (error && !data) {
+    return (
+      <Alert
+        type="error"
+        showIcon
+        message={t('Failed')}
+        description={error.message}
+        action={
+          <Button size="small" icon={<ReloadOutlined />} onClick={() => refresh({ resetErrorBudget: true })}>
+            {t('Refresh')}
+          </Button>
+        }
+      />
+    );
+  }
   if (!data) return null;
 
   const dash = data as DashboardPayload;

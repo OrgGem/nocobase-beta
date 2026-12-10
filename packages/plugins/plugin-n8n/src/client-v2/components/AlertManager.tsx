@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useState, useCallback, useMemo } from 'react';
+import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import {
   Table,
   Tag,
@@ -30,8 +30,8 @@ import {
   SendOutlined,
   HistoryOutlined,
 } from '@ant-design/icons';
-import { useRequest } from 'ahooks';
 import { useApp } from '@nocobase/client-v2';
+import { isAbortError, runN8nSequentialRequest } from '../hooks/useN8nRequest';
 import { useCurrentInstance } from '../context/InstanceContext';
 import { useT } from '../locale';
 import { getApiErrorMessage, unwrapListPayload } from './utils';
@@ -83,7 +83,7 @@ const EVENT_COLORS: Record<string, string> = {
   test: 'processing',
 };
 
-export const AlertManager: React.FC = () => {
+export const AlertManager: React.FC<{ active?: boolean }> = ({ active = true }) => {
   const api = useApp().apiClient;
   const { instanceId, refreshOverview } = useCurrentInstance();
   const t = useT();
@@ -123,42 +123,124 @@ export const AlertManager: React.FC = () => {
     return map;
   }, [metricOptions]);
 
-  const {
-    data: rulesData,
-    loading: rulesLoading,
-    refresh: refreshRules,
-  } = useRequest(
-    async () => {
-      if (!instanceId) return [];
-      const res = await api.resource('n8nAlertRules').list({
-        filter: { instanceId },
-        pageSize: 100,
-        sort: ['-id'],
-      });
-      return unwrapListPayload<AlertRule>(res?.data);
+  const [rules, setRules] = useState<AlertRule[]>([]);
+  const [rulesLoading, setRulesLoading] = useState(false);
+  const [events, setEvents] = useState<AlertEvent[]>([]);
+  const [eventsLoading, setEventsLoading] = useState(false);
+  const loadCtrlRef = useRef<AbortController>();
+
+  const loadRules = useCallback(
+    async (options: { isReload?: boolean; force?: boolean; resetErrorBudget?: boolean; signal?: AbortSignal } = {}) => {
+      if (!instanceId) {
+        setRules([]);
+        return;
+      }
+      setRulesLoading(true);
+      try {
+        const res = await runN8nSequentialRequest(
+          api,
+          JSON.stringify([instanceId, 'n8nAlertRules', 'list']),
+          () =>
+            api.resource('n8nAlertRules').list({
+              filter: { instanceId },
+              pageSize: 100,
+              sort: ['-id'],
+            }),
+          {
+            signal: options.signal,
+            isReload: options.isReload,
+            force: options.force,
+            resetErrorBudget: options.resetErrorBudget,
+            onAttemptStart: () => {
+              if (!options.signal?.aborted) setRulesLoading(true);
+            },
+            onAttemptError: () => {
+              if (!options.signal?.aborted) setRulesLoading(false);
+            },
+          },
+        );
+        if (!options.signal?.aborted) {
+          setRules(unwrapListPayload<AlertRule>(res?.data));
+        }
+      } catch (err: unknown) {
+        if (!options.signal?.aborted && !isAbortError(err)) {
+          // Preserve existing rules on transient error
+        }
+      } finally {
+        if (!options.signal?.aborted) {
+          setRulesLoading(false);
+        }
+      }
     },
-    { refreshDeps: [instanceId] },
+    [api, instanceId],
   );
 
-  const {
-    data: eventsData,
-    loading: eventsLoading,
-    refresh: refreshEvents,
-  } = useRequest(
-    async () => {
-      if (!instanceId) return [];
-      const res = await api.resource('n8nAlertEvents').list({
-        filter: { instanceId },
-        pageSize: 100,
-        sort: ['-triggeredAt', '-id'],
-      });
-      return unwrapListPayload<AlertEvent>(res?.data);
+  const loadEvents = useCallback(
+    async (options: { isReload?: boolean; force?: boolean; resetErrorBudget?: boolean; signal?: AbortSignal } = {}) => {
+      if (!instanceId) {
+        setEvents([]);
+        return;
+      }
+      setEventsLoading(true);
+      try {
+        const res = await runN8nSequentialRequest(
+          api,
+          JSON.stringify([instanceId, 'n8nAlertEvents', 'list']),
+          () =>
+            api.resource('n8nAlertEvents').list({
+              filter: { instanceId },
+              pageSize: 100,
+              sort: ['-triggeredAt', '-id'],
+            }),
+          {
+            signal: options.signal,
+            isReload: options.isReload,
+            force: options.force,
+            resetErrorBudget: options.resetErrorBudget,
+            onAttemptStart: () => {
+              if (!options.signal?.aborted) setEventsLoading(true);
+            },
+            onAttemptError: () => {
+              if (!options.signal?.aborted) setEventsLoading(false);
+            },
+          },
+        );
+        if (!options.signal?.aborted) {
+          setEvents(unwrapListPayload<AlertEvent>(res?.data));
+        }
+      } catch (err: unknown) {
+        if (!options.signal?.aborted && !isAbortError(err)) {
+          // Preserve existing events on transient error
+        }
+      } finally {
+        if (!options.signal?.aborted) {
+          setEventsLoading(false);
+        }
+      }
     },
-    { refreshDeps: [instanceId] },
+    [api, instanceId],
   );
 
-  const rules: AlertRule[] = rulesData || [];
-  const events: AlertEvent[] = eventsData || [];
+  useEffect(() => {
+    if (!active) {
+      loadCtrlRef.current?.abort();
+      return undefined;
+    }
+    loadCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    loadCtrlRef.current = ctrl;
+    const runInitial = async () => {
+      await loadRules({ signal: ctrl.signal });
+      if (!ctrl.signal.aborted) {
+        await loadEvents({ signal: ctrl.signal });
+      }
+    };
+    runInitial();
+    return () => {
+      ctrl.abort();
+    };
+  }, [active, loadEvents, loadRules]);
+
   const firingCount = rules.filter((r) => r.enabled && r.status === 'firing').length;
 
   const openCreate = () => {
@@ -203,28 +285,28 @@ export const AlertManager: React.FC = () => {
         message.success(t('Alert rule created'));
       }
       setModalOpen(false);
-      refreshRules();
-      refreshOverview();
+      await loadRules({ isReload: true, force: true, resetErrorBudget: true });
+      await refreshOverview({ force: true, resetErrorBudget: true });
     } catch (err: unknown) {
       if (typeof err === 'object' && err !== null && 'errorFields' in err) return;
       message.error(getApiErrorMessage(err, t('Failed to save alert rule')));
     } finally {
       setSaving(false);
     }
-  }, [api, instanceId, form, editing, refreshRules, refreshOverview, t]);
+  }, [api, instanceId, form, editing, loadRules, refreshOverview, t]);
 
   const handleDelete = useCallback(
     async (id: number) => {
       try {
         await api.resource('n8nAlertRules').destroy({ filterByTk: id });
         message.success(t('Alert rule deleted'));
-        refreshRules();
-        refreshOverview();
+        await loadRules({ isReload: true, force: true, resetErrorBudget: true });
+        await refreshOverview({ force: true, resetErrorBudget: true });
       } catch (err: unknown) {
         message.error(getApiErrorMessage(err, t('Failed to delete alert rule')));
       }
     },
-    [api, refreshRules, refreshOverview, t],
+    [api, loadRules, refreshOverview, t],
   );
 
   const handleToggle = useCallback(
@@ -234,13 +316,13 @@ export const AlertManager: React.FC = () => {
           filterByTk: record.id,
           values: { enabled },
         });
-        refreshRules();
-        refreshOverview();
+        await loadRules({ isReload: true, force: true, resetErrorBudget: true });
+        await refreshOverview({ force: true, resetErrorBudget: true });
       } catch (err: unknown) {
         message.error(getApiErrorMessage(err, t('Failed to update rule')));
       }
     },
-    [api, refreshRules, refreshOverview, t],
+    [api, loadRules, refreshOverview, t],
   );
 
   const handleTestAlert = useCallback(
@@ -254,14 +336,14 @@ export const AlertManager: React.FC = () => {
         });
         const payload = (res?.data?.data ?? res?.data) as { deliveryStatus?: string } | undefined;
         message.success(`${t('Test alert sent')}: ${payload?.deliveryStatus || 'logged'}`);
-        refreshEvents();
+        await loadEvents({ isReload: true, force: true, resetErrorBudget: true });
       } catch (err: unknown) {
         message.error(getApiErrorMessage(err, t('Failed to send test alert')));
       } finally {
         setTestingRuleId(null);
       }
     },
-    [api, instanceId, refreshEvents, t],
+    [api, instanceId, loadEvents, t],
   );
 
   if (!instanceId) {
@@ -487,10 +569,10 @@ export const AlertManager: React.FC = () => {
           <Button
             size="small"
             icon={<ReloadOutlined />}
-            onClick={() => {
-              refreshRules();
-              refreshEvents();
-              refreshOverview();
+            onClick={async () => {
+              await loadRules({ isReload: true, resetErrorBudget: true });
+              await loadEvents({ isReload: true, resetErrorBudget: true });
+              await refreshOverview({ resetErrorBudget: true });
             }}
             loading={rulesLoading || eventsLoading}
           >

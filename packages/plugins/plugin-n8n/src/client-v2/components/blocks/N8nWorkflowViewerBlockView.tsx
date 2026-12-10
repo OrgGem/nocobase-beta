@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -20,7 +20,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { DesktopOutlined, EyeOutlined, HistoryOutlined, PartitionOutlined, ReloadOutlined } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
 import { InstanceProvider, useCurrentInstance } from '../../context/InstanceContext';
-import { useN8nRequest } from '../../hooks/useN8nRequest';
+import { isAbortError, runN8nSequentialRequest, useN8nRequest } from '../../hooks/useN8nRequest';
 import { N8nEmbeddedPreview } from '../N8nEmbeddedPreview';
 import { WorkflowCanvas } from '../WorkflowCanvas';
 import { ExecutionDetail, type ExecutionDetailRecord } from '../ExecutionList';
@@ -49,6 +49,8 @@ const WorkflowViewerInner: React.FC<N8nWorkflowViewerBlockProps> = ({
   height = 500,
 }) => {
   const t = useT();
+  const tRef = useRef(t);
+  tRef.current = t;
   const api = useApp().apiClient;
   const { instanceId, currentInstance } = useCurrentInstance();
 
@@ -63,6 +65,7 @@ const WorkflowViewerInner: React.FC<N8nWorkflowViewerBlockProps> = ({
   const [executions, setExecutions] = useState<ExecutionDetailRecord[]>([]);
   const [execLoading, setExecLoading] = useState(false);
   const [drawerExec, setDrawerExec] = useState<ExecutionDetailRecord | null>(null);
+  const loadCtrlRef = useRef<AbortController>();
 
   useEffect(() => {
     if (configuredWorkflowId) {
@@ -73,51 +76,110 @@ const WorkflowViewerInner: React.FC<N8nWorkflowViewerBlockProps> = ({
   }, [configuredWorkflowId, selectedWorkflowId, workflows]);
 
   const loadWorkflowDetail = useCallback(
-    async (wfId: string) => {
+    async (wfId: string, signal?: AbortSignal, isReload = false, resetErrorBudget = false) => {
       if (!instanceId || !wfId) return;
       setDetailLoading(true);
       try {
-        const res = await api.request({
-          url: 'n8nWorkflows:get',
-          params: { instanceId, filterByTk: wfId },
-        });
-        setWorkflowDetail((res?.data?.data ?? res?.data ?? null) as WorkflowSummary | null);
+        const res = await runN8nSequentialRequest(
+          api,
+          JSON.stringify([instanceId, 'n8nWorkflows', 'get', wfId]),
+          (reqSignal) =>
+            api.request({
+              url: 'n8nWorkflows:get',
+              params: { instanceId, filterByTk: wfId },
+              signal: reqSignal,
+            }),
+          {
+            signal,
+            isReload,
+            resetErrorBudget,
+            onAttemptStart: () => {
+              if (!signal?.aborted) setDetailLoading(true);
+            },
+            onAttemptError: () => {
+              if (!signal?.aborted) setDetailLoading(false);
+            },
+          },
+        );
+        if (!signal?.aborted) {
+          setWorkflowDetail((res?.data?.data ?? res?.data ?? null) as WorkflowSummary | null);
+        }
       } catch (err: unknown) {
-        message.error(getApiErrorMessage(err, t('Failed to load workflow')));
+        if (!signal?.aborted && !isAbortError(err)) {
+          message.error(getApiErrorMessage(err, tRef.current('Failed to load workflow')));
+        }
       } finally {
-        setDetailLoading(false);
+        if (!signal?.aborted) {
+          setDetailLoading(false);
+        }
       }
     },
-    [api, instanceId, t],
+    [api, instanceId],
   );
 
   const loadExecutions = useCallback(
-    async (wfId: string) => {
+    async (wfId: string, signal?: AbortSignal, isReload = false, resetErrorBudget = false) => {
       if (!instanceId || !wfId) return;
       setExecLoading(true);
       try {
-        const res = await api.request({
-          url: 'n8nExecutions:list',
-          params: { instanceId, workflowId: wfId, limit: 25 },
-        });
-        setExecutions(unwrapListPayload<ExecutionDetailRecord>(res?.data));
+        const res = await runN8nSequentialRequest(
+          api,
+          JSON.stringify([instanceId, 'n8nExecutions', 'list', '', wfId, '']),
+          (reqSignal) =>
+            api.request({
+              url: 'n8nExecutions:list',
+              params: { instanceId, workflowId: wfId, limit: 25, filter: { workflowId: wfId, limit: 25 } },
+              signal: reqSignal,
+            }),
+          {
+            signal,
+            isReload,
+            resetErrorBudget,
+            onAttemptStart: () => {
+              if (!signal?.aborted) setExecLoading(true);
+            },
+            onAttemptError: () => {
+              if (!signal?.aborted) setExecLoading(false);
+            },
+          },
+        );
+        if (!signal?.aborted) {
+          setExecutions(unwrapListPayload<ExecutionDetailRecord>(res?.data));
+        }
       } catch (err: unknown) {
-        message.error(getApiErrorMessage(err, t('Failed to load executions')));
+        if (!signal?.aborted && !isAbortError(err)) {
+          message.error(getApiErrorMessage(err, tRef.current('Failed to load executions')));
+        }
       } finally {
-        setExecLoading(false);
+        if (!signal?.aborted) {
+          setExecLoading(false);
+        }
       }
     },
-    [api, instanceId, t],
+    [api, instanceId],
+  );
+
+  const runViewerLoad = useCallback(
+    async (wfId: string, isReload = false, resetErrorBudget = false) => {
+      loadCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      loadCtrlRef.current = ctrl;
+      await loadWorkflowDetail(wfId, ctrl.signal, isReload, resetErrorBudget);
+      if (!ctrl.signal.aborted && mode === 'executions') {
+        await loadExecutions(wfId, ctrl.signal, isReload, resetErrorBudget);
+      }
+    },
+    [loadExecutions, loadWorkflowDetail, mode],
   );
 
   useEffect(() => {
     if (selectedWorkflowId && instanceId) {
-      loadWorkflowDetail(selectedWorkflowId);
-      if (mode === 'executions') {
-        loadExecutions(selectedWorkflowId);
-      }
+      runViewerLoad(selectedWorkflowId, false, false);
     }
-  }, [selectedWorkflowId, instanceId, mode, loadWorkflowDetail, loadExecutions]);
+    return () => {
+      loadCtrlRef.current?.abort();
+    };
+  }, [selectedWorkflowId, instanceId, runViewerLoad]);
 
   const handleOpenExecution = useCallback(
     async (execId: string) => {
@@ -262,11 +324,11 @@ const WorkflowViewerInner: React.FC<N8nWorkflowViewerBlockProps> = ({
           <Button
             size="small"
             icon={<ReloadOutlined />}
-            onClick={() => {
-              refreshList();
+            loading={listLoading || detailLoading || execLoading}
+            onClick={async () => {
+              await refreshList({ resetErrorBudget: true });
               if (selectedWorkflowId) {
-                loadWorkflowDetail(selectedWorkflowId);
-                if (mode === 'executions') loadExecutions(selectedWorkflowId);
+                await runViewerLoad(selectedWorkflowId, true, true);
               }
             }}
           />

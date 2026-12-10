@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useMemo, useState, useCallback, useEffect } from 'react';
+import React, { useMemo, useState, useCallback, useEffect, useRef } from 'react';
 import {
   Table,
   Tag,
@@ -29,7 +29,7 @@ import {
   CodeOutlined,
 } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
-import { useN8nRequest } from '../hooks/useN8nRequest';
+import { isAbortError, runN8nSequentialRequest, useN8nRequest } from '../hooks/useN8nRequest';
 import { useCurrentInstance } from '../context/InstanceContext';
 import { useT } from '../locale';
 import { getApiErrorMessage, unwrapListPayload } from './utils';
@@ -84,14 +84,16 @@ function humanizeFieldKey(key: string): string {
     .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-export const CredentialManager: React.FC = () => {
+export const CredentialManager: React.FC<{ active?: boolean }> = ({ active = true }) => {
   const api = useApp().apiClient;
   const { instanceId, currentInstance, setInspectWorkflowId, setActiveTab } = useCurrentInstance();
   const t = useT();
+  const tRef = useRef(t);
+  tRef.current = t;
 
-  const { data, loading, error, refresh } = useN8nRequest('n8nCredentials', 'list');
-  const { data: typesData } = useN8nRequest('n8nCredentials', 'listTypes');
-  const { data: workflowsData } = useN8nRequest('n8nWorkflows', 'list');
+  const { data, loading, error, refresh } = useN8nRequest('n8nCredentials', 'list', {}, { enabled: active });
+  const { data: typesData } = useN8nRequest('n8nCredentials', 'listTypes', {}, { enabled: active });
+  const { data: workflowsData } = useN8nRequest('n8nWorkflows', 'list', {}, { enabled: active });
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<CredentialItem | null>(null);
@@ -138,10 +140,17 @@ export const CredentialManager: React.FC = () => {
       setSchemaLoading(true);
       setSchemaError(null);
       try {
-        const res = await api.request({
-          url: 'n8nCredentials:schema',
-          params: { instanceId, filterByTk: typeName },
-        });
+        const res = await runN8nSequentialRequest(
+          api,
+          JSON.stringify([instanceId, 'n8nCredentials', 'schema', typeName]),
+          (signal) =>
+            api.request({
+              url: 'n8nCredentials:schema',
+              params: { instanceId, filterByTk: typeName },
+              signal,
+            }),
+          { maxErrorAttempts: 1 },
+        );
         const payload = (res?.data?.data ?? res?.data ?? null) as CredentialJsonSchema | null;
         setSchema(payload);
         const editableKeys = Object.entries(payload?.properties || {}).filter(([, p]) => p.type !== 'notice');
@@ -158,14 +167,16 @@ export const CredentialManager: React.FC = () => {
           setInputMode('json');
         }
       } catch (err: unknown) {
-        setSchema(null);
-        setSchemaError(getApiErrorMessage(err, t('Schema unavailable; use Raw JSON')));
-        setInputMode('json');
+        if (!isAbortError(err)) {
+          setSchema(null);
+          setSchemaError(getApiErrorMessage(err, tRef.current('Schema unavailable; use Raw JSON')));
+          setInputMode('json');
+        }
       } finally {
         setSchemaLoading(false);
       }
     },
-    [api, instanceId, editing, form, t],
+    [api, instanceId, editing, form],
   );
 
   useEffect(() => {
@@ -244,7 +255,7 @@ export const CredentialManager: React.FC = () => {
         message.success(t('Credential created'));
       }
       setModalOpen(false);
-      refresh();
+      await refresh({ force: true, resetErrorBudget: true });
     } catch (err: unknown) {
       if (typeof err === 'object' && err !== null && 'errorFields' in err) return;
       message.error(getApiErrorMessage(err, t('Failed to save credential')));
@@ -263,7 +274,7 @@ export const CredentialManager: React.FC = () => {
           params: { instanceId, filterByTk: id },
         });
         message.success(t('Credential deleted'));
-        refresh();
+        await refresh({ force: true, resetErrorBudget: true });
       } catch (err: unknown) {
         message.error(getApiErrorMessage(err, t('Failed to delete credential')));
       }

@@ -214,11 +214,12 @@ export function extractN8nPreviewWorkflow(workflowRaw: unknown): N8nPreviewWorkf
     : Array.isArray(candidate.nodes)
       ? candidate.nodes
       : null;
-  const rawConnections = isRecord(activeVersion?.connections)
-    ? activeVersion.connections
-    : isRecord(candidate.connections)
-      ? candidate.connections
-      : {};
+  const activeConnections = isRecord(activeVersion?.connections) ? activeVersion.connections : null;
+  const candidateConnections = isRecord(candidate.connections) ? candidate.connections : null;
+  const rawConnections =
+    activeConnections && Object.keys(activeConnections).length > 0
+      ? activeConnections
+      : candidateConnections ?? activeConnections ?? {};
 
   if (!rawNodes) {
     return null;

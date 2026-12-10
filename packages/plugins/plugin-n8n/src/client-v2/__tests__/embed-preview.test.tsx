@@ -15,6 +15,7 @@ import {
   sanitizeN8nWorkflowWritePayload,
 } from '../../shared/embed-preview';
 import { N8nEmbeddedPreview } from '../components/N8nEmbeddedPreview';
+import { WorkflowCanvas } from '../components/WorkflowCanvas';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -229,5 +230,73 @@ describe('n8n 2.x embedded readonly preview builders & iframe postMessage bridge
       );
     });
     expect(postMessageSpy).toHaveBeenCalledWith(JSON.stringify(diffCmd), 'http://localhost:5679');
+  });
+
+  it('renders WorkflowCanvas SVG connector links with non-zero viewport bounds across main, AI sub-nodes, and activeVersion fallbacks', () => {
+    const app = client.createMockClient();
+    vi.spyOn(client, 'useApp').mockReturnValue(app);
+
+    const workflow = {
+      id: 'wf-ai',
+      name: 'AI Agent Pipeline',
+      nodes: [
+        { id: 'n1', name: 'Webhook Trigger', type: 'n8n-nodes-base.webhook', position: [-120, 200] },
+        { id: 'n2', name: 'AI Agent', type: '@n8n/n8n-nodes-langchain.agent', position: [180, 200] },
+        { id: 'n3', name: 'OpenAI Model', type: '@n8n/n8n-nodes-langchain.lmChatOpenAi', position: [180, 360] },
+        { id: 'n4', name: 'Notify HTTP', type: 'n8n-nodes-base.httpRequest', position: [480, 200] },
+      ],
+      connections: {
+        'Webhook Trigger': {
+          main: [[{ node: 'AI Agent', type: 'main', index: 0 }]],
+        },
+        'AI Agent': {
+          main: [[{ node: 'Notify HTTP', type: 'main', index: 0 }]],
+        },
+        'OpenAI Model': {
+          ai_languageModel: [[{ node: 'AI Agent', type: 'ai_languageModel', index: 0 }]],
+        },
+      },
+      // Simulate activeVersion present with empty connections object to verify fallback to top-level connections
+      activeVersion: {
+        nodes: [
+          { id: 'n1', name: 'Webhook Trigger', type: 'n8n-nodes-base.webhook', position: [-120, 200] },
+          { id: 'n2', name: 'AI Agent', type: '@n8n/n8n-nodes-langchain.agent', position: [180, 200] },
+          { id: 'n3', name: 'OpenAI Model', type: '@n8n/n8n-nodes-langchain.lmChatOpenAi', position: [180, 360] },
+          { id: 'n4', name: 'Notify HTTP', type: 'n8n-nodes-base.httpRequest', position: [480, 200] },
+        ],
+        connections: {},
+      },
+    };
+
+    const { unmount } = render(
+      <div>
+        <WorkflowCanvas workflow={workflow} />
+        <WorkflowCanvas workflow={workflow} />
+      </div>,
+    );
+
+    const svgs = screen.getAllByTestId('n8n-workflow-canvas-edges');
+    expect(svgs).toHaveLength(2);
+
+    const firstSvg = svgs[0];
+    expect(Number(firstSvg.getAttribute('width'))).toBeGreaterThan(400);
+    expect(Number(firstSvg.getAttribute('height'))).toBeGreaterThan(300);
+    expect(firstSvg.getAttribute('viewBox')).toBeTruthy();
+
+    const paths = firstSvg.querySelectorAll('path');
+    // 2 main edges + 1 ai_languageModel dashed edge = 3 connector paths
+    expect(paths).toHaveLength(3);
+    const dashedPaths = Array.from(paths).filter((p) => p.getAttribute('stroke-dasharray') === '5,4');
+    expect(dashedPaths).toHaveLength(1);
+
+    // Marker IDs must be unique across multiple mounted canvases so hidden tabs/drawers never shadow arrowheads
+    const markerIds0 = Array.from(svgs[0].querySelectorAll('marker')).map((m) => m.id);
+    const markerIds1 = Array.from(svgs[1].querySelectorAll('marker')).map((m) => m.id);
+    expect(markerIds0[0]).not.toBe(markerIds1[0]);
+
+    const openCmd = buildN8nOpenWorkflowCommand(workflow);
+    expect(Object.keys(openCmd?.workflow.connections || {})).toEqual(['Webhook Trigger', 'AI Agent', 'OpenAI Model']);
+
+    unmount();
   });
 });

@@ -14,6 +14,7 @@ import {
 } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
 import { useCurrentInstance } from '../context/InstanceContext';
+import { isAbortError, runN8nSequentialRequest } from '../hooks/useN8nRequest';
 import { useT } from '../locale';
 import { formatVersionLabel, getApiErrorMessage } from './utils';
 
@@ -137,15 +138,22 @@ export const InstanceStatusBar: React.FC<{ compact?: boolean }> = ({ compact = f
   }
 
   const handleSyncNow = async () => {
-    if (!instanceId) return;
+    if (!instanceId || syncing) return;
     setSyncing(true);
     try {
-      await api.request({ url: 'n8nMonitoring:collectNow', method: 'post', params: { instanceId } });
-      refreshOverview();
-      refreshInstances();
+      await runN8nSequentialRequest(
+        api,
+        JSON.stringify([instanceId, 'n8nMonitoring', 'collectNow']),
+        (signal) => api.request({ url: 'n8nMonitoring:collectNow', method: 'post', params: { instanceId }, signal }),
+        { isReload: true, resetErrorBudget: true, maxErrorAttempts: 1 },
+      );
+      await refreshOverview({ force: true, resetErrorBudget: true });
+      await refreshInstances({ force: true, resetErrorBudget: true });
       message.success(t('Synchronized instance telemetry'));
     } catch (err) {
-      message.error(getApiErrorMessage(err, t('Failed')));
+      if (!isAbortError(err)) {
+        message.error(getApiErrorMessage(err, t('Failed')));
+      }
     } finally {
       setSyncing(false);
     }

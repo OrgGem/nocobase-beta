@@ -16,10 +16,10 @@ interface WorkerInfo {
   error?: string;
 }
 
-export const WorkerStatus: React.FC = () => {
+export const WorkerStatus: React.FC<{ active?: boolean }> = ({ active = true }) => {
   const { instanceId, currentInstance } = useCurrentInstance();
   const t = useT();
-  const { data, loading, error, refresh } = useN8nRequest('n8nMonitoring', 'workers');
+  const { data, loading, error, refresh } = useN8nRequest('n8nMonitoring', 'workers', {}, { enabled: active });
 
   if (!instanceId) {
     return (
