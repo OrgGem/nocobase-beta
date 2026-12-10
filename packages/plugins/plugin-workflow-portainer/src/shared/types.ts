@@ -475,6 +475,7 @@ export interface PortainerGitPipelineStageSummary {
   buildRunId?: number;
   gitRepositoryId?: number;
   commitSha?: string;
+  dbBackwardCompatible?: boolean;
   resolvedImageTag?: string | null;
   imageTagEnvName?: string | null;
   dockerDaemonId?: string | null;

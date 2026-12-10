@@ -1086,6 +1086,9 @@ export class GitPipelineService {
         durationMs: Math.max(0, Date.now() - buildStartMs),
         containers: buildExec.containers,
         ...provenance,
+        dbBackwardCompatible: /^\s*CI_DB_BACKWARD_COMPATIBLE\s*=\s*true\s*$/im.test(
+          String(pipeline.get('buildEnvText') ?? ''),
+        ),
         ...(exitStates ? { exitStates } : {}),
         ...(buildLogTail ? { logTail: buildLogTail } : {}),
       };
@@ -1333,19 +1336,46 @@ export class GitPipelineService {
       for (const candidate of candidateServices) {
         const imageRef = `${candidate.repository}:${resolvedImageTag}`;
         const inspected = await buildInst.client.inspectImage(params.buildEndpointId, imageRef, params.signal);
+        if (!inspected?.id) continue;
+        const repoDigest = inspected.repoDigests.find(
+          (ref) => ref.startsWith(`${candidate.repository}@sha256:`) && /@sha256:[a-f0-9]{64}$/.test(ref),
+        );
+        let tag = resolvedImageTag;
+        if (!repoDigest && dockerDaemonId && params.pipeline.get('deployEnabled') === false && candidate.serviceName) {
+          const immutableTag = `ci-${params.buildRunId}`;
+          const ref = `${candidate.repository}:${immutableTag}`;
+          const existing = await buildInst.client.inspectImage(params.buildEndpointId, ref, params.signal);
+          if (!existing) {
+            await buildInst.client.tagImage(
+              params.buildEndpointId,
+              inspected.id,
+              candidate.repository,
+              immutableTag,
+              params.signal,
+            );
+          }
+          const pinned = existing ?? (await buildInst.client.inspectImage(params.buildEndpointId, ref, params.signal));
+          if (pinned?.id !== inspected.id) throw new Error(`Conflicting local application image for ${ref}`);
+          tag = immutableTag;
+        }
         serviceArtifacts.push({
           ...(candidate.serviceName ? { serviceName: candidate.serviceName } : {}),
-          imageRef,
+          imageRef: `${candidate.repository}:${tag}`,
           repository: candidate.repository,
-          tag: resolvedImageTag,
+          tag,
           imageConfigId: inspected?.id ?? null,
-          repoDigest: inspected?.repoDigests?.[0] ?? null,
+          repoDigest: repoDigest ?? null,
           architecture: inspected?.architecture ?? dockerArchitecture,
           os: inspected?.os ?? dockerOs,
         });
       }
-    } catch {
-      // Provenance inspection degrades gracefully if Portainer endpoint is minimal
+    } catch (error) {
+      // An incomplete receipt cannot identify every application service in a release.
+      serviceArtifacts.length = 0;
+      this.app.logger.warn('[plugin-workflow-portainer] Build artifact verification incomplete', {
+        buildRunId: params.buildRunId,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
 
     return {

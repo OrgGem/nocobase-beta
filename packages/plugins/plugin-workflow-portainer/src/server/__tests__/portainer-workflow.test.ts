@@ -360,8 +360,7 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
     expect(result.gitReference).toBe('refs/heads/release/1.4');
     expect(result.healthy).toBe(true);
     expect(result.runningCount).toBe(1);
-    expect(result.appliedEnv.DB_PASSWORD).toBe(SECRET_MASK);
-    expect(result.appliedEnv.IMAGE_TAG).toBe('v1.4.0');
+    expect(result.appliedEnv).toMatchObject({ DB_PASSWORD: SECRET_MASK, IMAGE_TAG: 'v1.4.0' });
 
     const redeployCall = recorded.find((r) => r.method === 'PUT' && r.url.startsWith('/api/stacks/10/git/redeploy'));
     expect(redeployCall).toBeDefined();
@@ -499,7 +498,7 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
     let responseMiddleware: ((ctx: Record<string, unknown>, next: () => Promise<void>) => Promise<void>) | null = null;
     const registeredInstructions = new Map<string, unknown>();
 
-    const fakePlugin = Object.create(PluginWorkflowPortainerServer.prototype) as PluginWorkflowPortainerServer & {
+    const fakePlugin = Object.create(PluginWorkflowPortainerServer.prototype) as {
       app: Record<string, unknown>;
     };
     fakePlugin.app = {

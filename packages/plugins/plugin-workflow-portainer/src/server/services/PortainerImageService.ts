@@ -386,7 +386,8 @@ export async function collectCiProtectedImageRefs(
           if (!item || typeof item !== 'object') continue;
           const rec = item as Record<string, unknown>;
           for (const field of ['imageId', 'imageConfigId', 'repoDigest', 'imageRef']) {
-            const val = typeof rec[field] === 'string' ? rec[field].trim() : '';
+            const rawValue = rec[field];
+            const val = typeof rawValue === 'string' ? rawValue.trim() : '';
             if (!val) continue;
             protectedImageIds.add(val);
             if (!val.startsWith('sha256:') && !val.includes('@sha256:')) {

@@ -226,7 +226,7 @@ export async function executePortainerRedeploy(
       } healthy=${healthy} [${containers.map((c) => `${c.name}:${c.state}`).join(', ')}]`,
     );
     if (!healthy) {
-      for (const failing of containers.filter((c) => c.state !== 'running' || c.health === 'unhealthy').slice(0, 2)) {
+      for (const failing of containers.filter((c) => c.state !== 'running' || c.healthy === false).slice(0, 2)) {
         const tail = await instance.client.getContainerLogs(endpointId, failing.id, 25, signal).catch(() => '');
         const cleaned = redactLogText(tail.trim()).slice(-1200);
         if (cleaned) {
