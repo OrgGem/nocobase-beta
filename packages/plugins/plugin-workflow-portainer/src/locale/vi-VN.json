@@ -451,5 +451,7 @@
   "Operation must be start, stop, restart, or remove": "Thao tác phải là start, stop, restart hoặc remove",
   "Loading": "Đang tải",
   "Usage & Container Service": "Trạng thái & Container Service",
-  "Please select an environment (Endpoint)": "Vui lòng chọn một môi trường (Endpoint)"
+  "Please select an environment (Endpoint)": "Vui lòng chọn một môi trường (Endpoint)",
+  "CI & Deployment": "CI & Triển khai",
+  "Managed automatically by CI & Deployment -> Git Build & Deploy settings.": "Được quản lý tự động bởi Cài đặt CI & Triển khai -> Git Build & Deploy."
 }

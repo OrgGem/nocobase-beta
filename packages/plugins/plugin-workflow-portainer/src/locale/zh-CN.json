@@ -451,5 +451,7 @@
   "Operation must be start, stop, restart, or remove": "操作必须为 start、stop、restart 或 remove",
   "Loading": "加载中",
   "Usage & Container Service": "使用状态与容器服务",
-  "Please select an environment (Endpoint)": "请选择环境 (Endpoint)"
+  "Please select an environment (Endpoint)": "请选择环境 (Endpoint)",
+  "CI & Deployment": "CI 与部署",
+  "Managed automatically by CI & Deployment -> Git Build & Deploy settings.": "由 CI 与部署 -> Git 构建与部署设置自动管理。"
 }

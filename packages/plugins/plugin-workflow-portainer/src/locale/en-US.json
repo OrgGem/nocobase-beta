@@ -451,5 +451,7 @@
   "Operation must be start, stop, restart, or remove": "Operation must be start, stop, restart, or remove",
   "Loading": "Loading",
   "Usage & Container Service": "Usage & Container Service",
-  "Please select an environment (Endpoint)": "Please select an environment (Endpoint)"
+  "Please select an environment (Endpoint)": "Please select an environment (Endpoint)",
+  "CI & Deployment": "CI & Deployment",
+  "Managed automatically by CI & Deployment -> Git Build & Deploy settings.": "Managed automatically by CI & Deployment -> Git Build & Deploy settings."
 }

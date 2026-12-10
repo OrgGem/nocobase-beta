@@ -183,11 +183,25 @@ describe('Portainer workflow dual-runtime client registration', () => {
       'buildResult',
     );
     expect(addMenuItem).toHaveBeenCalledTimes(1);
+    expect(addMenuItem).toHaveBeenCalledWith({
+      key: 'ci-deployment',
+      title: 'CI & Deployment',
+      icon: 'CloudServerOutlined',
+      showTabs: true,
+    });
     expect(addPageTabItem).toHaveBeenCalledTimes(4);
-    expect(addPageTabItem).toHaveBeenCalledWith(expect.objectContaining({ key: 'instances' }));
-    expect(addPageTabItem).toHaveBeenCalledWith(expect.objectContaining({ key: 'git-pipelines' }));
-    expect(addPageTabItem).toHaveBeenCalledWith(expect.objectContaining({ key: 'containers' }));
-    expect(addPageTabItem).toHaveBeenCalledWith(expect.objectContaining({ key: 'images' }));
+    expect(addPageTabItem).toHaveBeenCalledWith(
+      expect.objectContaining({ menuKey: 'ci-deployment', key: 'git-pipelines', sort: 70 }),
+    );
+    expect(addPageTabItem).toHaveBeenCalledWith(
+      expect.objectContaining({ menuKey: 'ci-deployment', key: 'instances', sort: 80 }),
+    );
+    expect(addPageTabItem).toHaveBeenCalledWith(
+      expect.objectContaining({ menuKey: 'ci-deployment', key: 'containers', sort: 90 }),
+    );
+    expect(addPageTabItem).toHaveBeenCalledWith(
+      expect.objectContaining({ menuKey: 'ci-deployment', key: 'images', sort: 100 }),
+    );
   });
 
   it('loads and renders RedeployFieldset and ControlFieldset without relying on upstream isWorkflowVariableValue', async () => {

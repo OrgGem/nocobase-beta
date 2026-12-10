@@ -18,6 +18,11 @@ import { executePortainerControl } from '../instructions/PortainerStackControlIn
 import { executePortainerRedeploy } from '../instructions/PortainerStackRedeployInstruction';
 import { PluginWorkflowPortainerServer } from '../plugin';
 import {
+  canUserAccessGitRepository,
+  listAccessibleGitRepositories,
+  scopeAllowsRepository,
+} from '../services/GitBranchWatcher';
+import {
   assertValidContainerId,
   assertValidPortainerUrl,
   computeDockerContainerStats,
@@ -786,5 +791,121 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
         }),
       ],
     });
+  });
+
+  it('supports plugin-git-manager 1.6.1 $and/$or/$eq/$in repository ACL scopes for admin and restricted roles', async () => {
+    // Exact scope format written by plugin-git-manager syncScopedActions: { $and: [{ id: { $in: ids } }] }
+    expect(scopeAllowsRepository({ $and: [{ id: { $in: [1, 2] } }] }, 1)).toBe(true);
+    expect(scopeAllowsRepository({ $and: [{ id: { $in: ['1', '2'] } }] }, 2)).toBe(true);
+    expect(scopeAllowsRepository({ $and: [{ id: { $in: [1, 2] } }] }, 3)).toBe(false);
+    expect(scopeAllowsRepository({ $and: [{ id: { $in: [] } }] }, 1)).toBe(false);
+    expect(scopeAllowsRepository({ $or: [{ $and: [{ id: { $in: [1] } }] }, { id: { $eq: 4 } }] }, 4)).toBe(true);
+    expect(scopeAllowsRepository({ unsupportedField: 'abc' }, 1)).toBe(false);
+
+    const makeAclCtx = (
+      roles: string[],
+      grants: Record<string, { filter?: unknown } | null>,
+      configuredResources: Record<string, string[]> = {},
+    ): Context =>
+      ({
+        state: {
+          currentUser: { id: 10 },
+          currentRoles: roles,
+        },
+        app: {
+          acl: {
+            getRole: (role: string) => ({
+              getResource: (resName: string) => (configuredResources[role]?.includes(resName) ? {} : undefined),
+            }),
+            can: ({ role, resource, action }: { role: string; resource: string; action: string }) => {
+              const key = `${role}:${resource}:${action}`;
+              if (!(key in grants) || grants[key] === null) return null;
+              return { params: grants[key] ?? {} };
+            },
+          },
+        },
+      }) as unknown as Context;
+
+    // 1. Admin role with full checked repos saved via plugin-git-manager 1.6.1 ({ $and: [{ id: { $in: [1, 2] } }] })
+    const adminScopedCtx = makeAclCtx(
+      ['admin'],
+      {
+        'admin:gitManager:fileContent': { filter: { $and: [{ id: { $in: [1, 2] } }] } },
+        'admin:gitManager:branches': { filter: { $and: [{ id: { $in: [1, 2] } }] } },
+        'admin:gitRepositories:list': { filter: { $and: [{ id: { $in: [1, 2] } }] } },
+      },
+      { admin: ['gitManager', 'gitRepositories'] },
+    );
+    expect(await canUserAccessGitRepository(adminScopedCtx, 1)).toBe(true);
+    expect(await canUserAccessGitRepository(adminScopedCtx, 2)).toBe(true);
+    expect(await canUserAccessGitRepository(adminScopedCtx, 99)).toBe(false);
+
+    // 2. Role where gitManager explicitly denies repo #2 must NOT bypass via unconfigured gitRepositories wildcard
+    const restrictedGitCtx = makeAclCtx(
+      ['ops'],
+      {
+        'ops:gitManager:fileContent': { filter: { $and: [{ id: { $in: [1] } }] } },
+        'ops:gitRepositories:list': {},
+      },
+      { ops: ['gitManager'] },
+    );
+    expect(await canUserAccessGitRepository(restrictedGitCtx, 1)).toBe(true);
+    expect(await canUserAccessGitRepository(restrictedGitCtx, 2)).toBe(false);
+
+    // 3. Role granted gitManager:branches (without fileContent) can access allowed repo for branch monitoring
+    const branchOnlyCtx = makeAclCtx(
+      ['ci-reader'],
+      {
+        'ci-reader:gitManager:branches': { filter: { $and: [{ id: { $in: [5] } }] } },
+      },
+      { 'ci-reader': ['gitManager'] },
+    );
+    expect(await canUserAccessGitRepository(branchOnlyCtx, 5)).toBe(true);
+    expect(await canUserAccessGitRepository(branchOnlyCtx, 6)).toBe(false);
+
+    // 4. listAccessibleGitRepositories returns all checked repos for admin role
+    const fakeRepoApp = {
+      db: {
+        getCollection: (name: string) => (name === 'gitRepositories' || name === 'gitAccounts' ? {} : undefined),
+        getRepository: (name: string) => ({
+          find: async () =>
+            name === 'gitAccounts'
+              ? [{ get: (k: string) => (k === 'id' ? 7 : 'github') }]
+              : [
+                  {
+                    get: (k: string) =>
+                      ({
+                        id: 1,
+                        name: 'repo-one',
+                        repoUrl: 'https://github.com/o/one',
+                        defaultBranch: 'main',
+                        gitAccountId: 7,
+                      })[k],
+                  },
+                  {
+                    get: (k: string) =>
+                      ({
+                        id: 3,
+                        name: 'repo-three',
+                        repoUrl: 'https://github.com/o/three',
+                        defaultBranch: 'main',
+                        gitAccountId: 7,
+                      })[k],
+                  },
+                ],
+        }),
+      },
+    } as unknown as Application;
+
+    const accessible = await listAccessibleGitRepositories(fakeRepoApp, adminScopedCtx);
+    expect(accessible).toEqual([
+      {
+        id: 1,
+        name: 'repo-one',
+        repoUrl: 'https://github.com/o/one',
+        defaultBranch: 'main',
+        provider: 'github',
+      },
+    ]);
   });
 });

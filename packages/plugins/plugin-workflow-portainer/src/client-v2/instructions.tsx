@@ -273,7 +273,7 @@ export function GitPipelineManagedNote() {
       <Alert
         type="info"
         showIcon
-        message={t('Managed automatically by Portainer Workflows -> Git Build & Deploy settings.')}
+        message={t('Managed automatically by CI & Deployment -> Git Build & Deploy settings.')}
       />
       <Descriptions bordered size="small" column={1}>
         <Descriptions.Item label={t('Node inputs')}>

@@ -9,10 +9,9 @@
 
 import { Plugin } from '@nocobase/client';
 import type { Instruction } from '@nocobase/plugin-workflow/client';
-import { Spin, Tabs } from 'antd';
+import { Spin } from 'antd';
 import React, { Suspense } from 'react';
 import type { WorkflowInstructionRegistryLike } from '../client-v2/instructions';
-import { useT } from '../client-v2/locale';
 import {
   portainerGitPipelineRunsCollection,
   portainerGitPipelinesCollection,
@@ -26,53 +25,19 @@ const GitDeployPipelinesPage = React.lazy(() => import('../client-v2/components/
 const PortainerContainersPage = React.lazy(() => import('../client-v2/components/PortainerContainersPage'));
 const PortainerImagesPage = React.lazy(() => import('../client-v2/components/PortainerImagesPage'));
 
-function V1PortainerSettingsTabs() {
-  const t = useT();
-  return (
-    <Tabs
-      defaultActiveKey="instances"
-      style={{ paddingInline: 24, paddingTop: 12 }}
-      items={[
-        {
-          key: 'instances',
-          label: t('Portainer Instances'),
-          children: (
-            <Suspense fallback={<Spin style={{ display: 'block', margin: '32px auto' }} />}>
-              <PortainerSettingsPage />
-            </Suspense>
-          ),
-        },
-        {
-          key: 'git-pipelines',
-          label: t('Git Build & Deploy'),
-          children: (
-            <Suspense fallback={<Spin style={{ display: 'block', margin: '32px auto' }} />}>
-              <GitDeployPipelinesPage />
-            </Suspense>
-          ),
-        },
-        {
-          key: 'containers',
-          label: t('Containers'),
-          children: (
-            <Suspense fallback={<Spin style={{ display: 'block', margin: '32px auto' }} />}>
-              <PortainerContainersPage />
-            </Suspense>
-          ),
-        },
-        {
-          key: 'images',
-          label: t('Docker Images'),
-          children: (
-            <Suspense fallback={<Spin style={{ display: 'block', margin: '32px auto' }} />}>
-              <PortainerImagesPage />
-            </Suspense>
-          ),
-        },
-      ]}
-    />
+function withPortainerSuspense(PageComponent: React.ComponentType): React.FC {
+  const SuspendedPage: React.FC = () => (
+    <Suspense fallback={<Spin style={{ display: 'block', margin: '32px auto' }} />}>
+      <PageComponent />
+    </Suspense>
   );
+  return SuspendedPage;
 }
+
+const V1GitDeployPipelinesTab = withPortainerSuspense(GitDeployPipelinesPage);
+const V1PortainerInstancesTab = withPortainerSuspense(PortainerSettingsPage);
+const V1PortainerContainersTab = withPortainerSuspense(PortainerContainersPage);
+const V1PortainerImagesTab = withPortainerSuspense(PortainerImagesPage);
 
 export class PluginWorkflowPortainerClient extends Plugin {
   async load() {
@@ -100,10 +65,40 @@ export class PluginWorkflowPortainerClient extends Plugin {
       registerInstructionsV1(workflow);
     }
 
-    this.app.pluginSettingsManager.add('workflow-portainer', {
-      title: this.t('Portainer Workflows'),
-      icon: 'CloudServerOutlined',
-      Component: V1PortainerSettingsTabs,
+    const sharedMenuKey = 'ci-deployment';
+    if (!this.app.pluginSettingsManager.getSetting?.(sharedMenuKey)) {
+      this.app.pluginSettingsManager.add(sharedMenuKey, {
+        title: this.t('CI & Deployment'),
+        icon: 'CloudServerOutlined',
+        skipAclConfigure: true,
+      });
+    }
+
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.git-pipelines`, {
+      title: this.t('Git Build & Deploy'),
+      Component: V1GitDeployPipelinesTab,
+      sort: 70,
+      aclSnippet: PORTAINER_ACL_SNIPPET,
+    });
+
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.instances`, {
+      title: this.t('Portainer Instances'),
+      Component: V1PortainerInstancesTab,
+      sort: 80,
+      aclSnippet: PORTAINER_ACL_SNIPPET,
+    });
+
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.containers`, {
+      title: this.t('Containers'),
+      Component: V1PortainerContainersTab,
+      sort: 90,
+      aclSnippet: PORTAINER_ACL_SNIPPET,
+    });
+
+    this.app.pluginSettingsManager.add(`${sharedMenuKey}.images`, {
+      title: this.t('Docker Images'),
+      Component: V1PortainerImagesTab,
+      sort: 100,
       aclSnippet: PORTAINER_ACL_SNIPPET,
     });
   }

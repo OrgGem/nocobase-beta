@@ -98,6 +98,59 @@ export function normalizeBranchName(rawBranch: string): string {
   return trimmed;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function scopeMatchesRepository(filter: unknown, repositoryId: ID): boolean | undefined {
+  if (filter == null) {
+    return true;
+  }
+  if (!isPlainRecord(filter)) {
+    return undefined;
+  }
+  const keys = Object.keys(filter);
+  if (keys.length === 0) {
+    return true;
+  }
+  const operator = keys.find((key) => key === '$and' || key === '$or');
+  if (operator) {
+    if (keys.length !== 1 || !Array.isArray(filter[operator])) {
+      return undefined;
+    }
+    const branches = filter[operator].map((branch: unknown) => scopeMatchesRepository(branch, repositoryId));
+    if (branches.some((branch) => branch === undefined)) {
+      return undefined;
+    }
+    return operator === '$and' ? branches.every(Boolean) : branches.some(Boolean);
+  }
+  if (keys.length !== 1 || !('id' in filter)) {
+    return undefined;
+  }
+  const match = (candidate: unknown) => String(candidate) === String(repositoryId);
+  const condition = filter.id;
+  if (typeof condition === 'string' || typeof condition === 'number') {
+    return match(condition);
+  }
+  if (!isPlainRecord(condition) || Object.keys(condition).length !== 1) {
+    return undefined;
+  }
+  if (typeof condition.$eq === 'string' || typeof condition.$eq === 'number') {
+    return match(condition.$eq);
+  }
+  if (
+    Array.isArray(condition.$in) &&
+    condition.$in.every((item) => typeof item === 'string' || typeof item === 'number')
+  ) {
+    return condition.$in.some(match);
+  }
+  return undefined;
+}
+
+export function scopeAllowsRepository(filter: unknown, repositoryId: ID): boolean {
+  return scopeMatchesRepository(filter, repositoryId) === true;
+}
+
 export async function canUserAccessGitRepository(ctx: Context, repositoryId: ID): Promise<boolean> {
   const userId = ctx.state?.currentUser?.id;
   const roles = ctx.state?.currentRoles;
@@ -110,19 +163,20 @@ export async function canUserAccessGitRepository(ctx: Context, repositoryId: ID)
   const acl = ctx.app.acl;
   for (const role of roles) {
     if (typeof role !== 'string') continue;
-    const gitPerm = acl.can({ role, resource: 'gitManager', action: 'fileContent' });
-    const repoPerm = acl.can({ role, resource: 'gitRepositories', action: 'list' });
-    const chosen = gitPerm ?? repoPerm;
-    if (!chosen) continue;
-    const filter = chosen.params?.filter as Record<string, unknown> | undefined;
-    if (!filter || Object.keys(filter).length === 0) {
-      return true;
+    const aclRole = acl.getRole?.(role);
+    const gitFilePerm = await acl.can({ role, resource: 'gitManager', action: 'fileContent' });
+    const gitBranchPerm = await acl.can({ role, resource: 'gitManager', action: 'branches' });
+    if (gitFilePerm || gitBranchPerm || aclRole?.getResource?.('gitManager')) {
+      if (gitFilePerm && scopeAllowsRepository(gitFilePerm.params?.filter, repositoryId)) {
+        return true;
+      }
+      if (gitBranchPerm && scopeAllowsRepository(gitBranchPerm.params?.filter, repositoryId)) {
+        return true;
+      }
+      continue;
     }
-    if ('id' in filter && String(filter.id) === String(repositoryId)) {
-      return true;
-    }
-    const idCond = filter.id as Record<string, unknown> | undefined;
-    if (idCond && Array.isArray(idCond.$in) && idCond.$in.some((v) => String(v) === String(repositoryId))) {
+    const repoPerm = await acl.can({ role, resource: 'gitRepositories', action: 'list' });
+    if (repoPerm && scopeAllowsRepository(repoPerm.params?.filter, repositoryId)) {
       return true;
     }
   }
