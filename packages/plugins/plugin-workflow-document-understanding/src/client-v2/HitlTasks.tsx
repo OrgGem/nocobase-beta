@@ -65,6 +65,59 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+type NocoBaseRuntimeWindow = Window & {
+  __nocobase_modern_client_prefix__?: string;
+  __nocobase_public_path__?: string;
+};
+
+function normalizePublicPath(value = '/'): string {
+  const normalized = `/${String(value || '/').trim() || '/'}`.replace(/\/{2,}/g, '/');
+  return normalized.endsWith('/') ? normalized : `${normalized}/`;
+}
+
+function resolveExecutionHref(
+  id: string | number,
+  app?: { getPublicPath?: () => string; router?: { getBasename?: () => string | undefined } } | null,
+): string {
+  const encodedId = encodeURIComponent(String(id));
+  const win = typeof window !== 'undefined' ? (window as NocoBaseRuntimeWindow) : undefined;
+  const rawPrefix = win?.__nocobase_modern_client_prefix__?.trim();
+  const prefix = rawPrefix ? rawPrefix.replace(/^\/+|\/+$/g, '') : '';
+  const pathname = win?.location?.pathname ?? '';
+  let modern = false;
+  if (!win) {
+    modern = Boolean(prefix);
+  } else if (typeof win.__nocobase_public_path__ === 'string') {
+    const configured = win.__nocobase_public_path__.trim();
+    if (prefix && configured && normalizePublicPath(configured).endsWith(`/${prefix}/`)) {
+      const trimmedBase = normalizePublicPath(configured).replace(/\/+$/g, '') || '/';
+      modern = trimmedBase === '/' || pathname === trimmedBase || pathname.startsWith(`${trimmedBase}/`);
+    }
+  } else if (prefix) {
+    const trimmedBase = `/${prefix}`;
+    modern = pathname === trimmedBase || pathname.startsWith(`${trimmedBase}/`);
+  } else {
+    const basename = app?.router?.getBasename?.();
+    modern =
+      basename === '/v' || Boolean(basename?.startsWith('/v/')) || pathname === '/v' || pathname.startsWith('/v/');
+  }
+
+  if (modern) {
+    const effectivePrefix = prefix || 'v';
+    const base = normalizePublicPath(
+      app?.router?.getBasename?.() || app?.getPublicPath?.() || win?.__nocobase_public_path__ || `/${effectivePrefix}/`,
+    ).replace(/\/+$/, '');
+    return `${base}/admin/workflow/executions/${encodedId}`;
+  }
+
+  const configuredPublicPath = win?.__nocobase_public_path__;
+  const normalized = normalizePublicPath(configuredPublicPath || app?.getPublicPath?.() || '/');
+  const stripSegment = prefix || 'v';
+  const escaped = stripSegment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const base = normalizePublicPath(normalized.replace(new RegExp(`/${escaped}/?$`), '/')).replace(/\/+$/, '');
+  return `${base}/admin/settings/workflow/executions/${encodedId}`;
+}
+
 function renderStatusTag(
   item: { pending?: boolean; decision?: ApprovalDecision; status?: number } | undefined,
   t: (key: string) => string,
@@ -306,6 +359,11 @@ function HitlTaskDetailView() {
         <Typography.Text type="secondary">
           {t('Operation ID')}: <Typography.Text code>{detail.operationId}</Typography.Text>
         </Typography.Text>
+        {detail.executionId != null && String(detail.executionId).trim() !== '' && (
+          <a href={resolveExecutionHref(detail.executionId, app)} target="_blank" rel="noopener noreferrer">
+            <Tag color="purple">{`${t('Execution ID')} #${detail.executionId}`}</Tag>
+          </a>
+        )}
       </Space>
 
       {detail.prompt && <Alert type="warning" showIcon message={detail.prompt} />}
