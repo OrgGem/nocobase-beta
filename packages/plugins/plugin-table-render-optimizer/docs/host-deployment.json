@@ -1,0 +1,136 @@
+{
+  "checkedAt": "2026-12-09T14:15:33.165Z",
+  "archiveSha256": "68c4ab54a061c2fb86e9f1789e4b1ee29c5e4bea4b822e4944a90b0f2c7af5c4",
+  "nodes": [
+    {
+      "node": "app1",
+      "health": "healthy",
+      "startedAt": "2026-12-09T14:04:26.948580952Z",
+      "image": "nocobase/nocobase:2.2.52-full-no-nginx",
+      "manifest": {
+        "version": "0.1.0",
+        "path": "/app/nocobase/storage/plugins/plugin-table-render-optimizer/package.json",
+        "client": "0ee6bf996e31e49ebe82fb81bc974f3cbedf0ed7832d0b335b33c15a8fb3f777",
+        "clientV2": "e39fd70f78424fea15b2986ca7c9315a27c9790ee71abb3e36465e3fba816dd3"
+      },
+      "enabled": true,
+      "errorsSinceHealthy": {
+        "execution (<id>) error: workflow (<id>) not found for execution (<id>) workflow (<id>) not found for execution (<id>)": 16
+      }
+    },
+    {
+      "node": "app2",
+      "health": "healthy",
+      "startedAt": "2026-12-09T14:05:21.688527982Z",
+      "image": "nocobase/nocobase:2.2.52-full-no-nginx",
+      "manifest": {
+        "version": "0.1.0",
+        "path": "/app/nocobase/storage/plugins/plugin-table-render-optimizer/package.json",
+        "client": "0ee6bf996e31e49ebe82fb81bc974f3cbedf0ed7832d0b335b33c15a8fb3f777",
+        "clientV2": "e39fd70f78424fea15b2986ca7c9315a27c9790ee71abb3e36465e3fba816dd3"
+      },
+      "enabled": true,
+      "errorsSinceHealthy": {
+        "execution (<id>) error: workflow (<id>) not found for execution (<id>) workflow (<id>) not found for execution (<id>)": 16
+      }
+    }
+  ],
+  "cleanup": {
+    "collectionRemaining": 0,
+    "routeRemaining": false,
+    "tableModelRemaining": false,
+    "cleanedAt": "2026-12-09T14:14:32.891Z"
+  },
+  "comparisons": [
+    {
+      "route": "/v/admin/",
+      "size": 20,
+      "elapsedBefore": 859.5,
+      "elapsedAfter": 909.8000000119209,
+      "reductionPercent": -5.8522396756161665,
+      "warmLoadBefore": 2255.699999988079,
+      "warmLoadAfter": 2053.1500000059605,
+      "apiBefore": 77.60000002384186,
+      "apiAfter": 82.49999997019768,
+      "responseToPaintBefore": 555.4499999880791,
+      "responseToPaintAfter": 641.4000000059605,
+      "mountedBefore": 20,
+      "mountedAfter": 18
+    },
+    {
+      "route": "/admin/",
+      "size": 20,
+      "elapsedBefore": 786.6500000059605,
+      "elapsedAfter": 713.2999999821186,
+      "reductionPercent": 9.324350095123124,
+      "warmLoadBefore": 3080.850000023842,
+      "warmLoadAfter": 2575.800000011921,
+      "apiBefore": null,
+      "apiAfter": 67.4500000178814,
+      "responseToPaintBefore": null,
+      "responseToPaintAfter": 502.39999997615814,
+      "mountedBefore": 20,
+      "mountedAfter": 18
+    },
+    {
+      "route": "/v/admin/",
+      "size": 100,
+      "elapsedBefore": 3813.75,
+      "elapsedAfter": 715.4499999582767,
+      "reductionPercent": 81.2402490997502,
+      "warmLoadBefore": 5122.450000017881,
+      "warmLoadAfter": 1972.4500000178814,
+      "apiBefore": 96.7999999821186,
+      "apiAfter": 70.55000001192093,
+      "responseToPaintBefore": 2777.4500000476837,
+      "responseToPaintAfter": 502.0999999642372,
+      "mountedBefore": 100,
+      "mountedAfter": 18
+    },
+    {
+      "route": "/admin/",
+      "size": 100,
+      "elapsedBefore": 3577.1500000059605,
+      "elapsedAfter": 741.2999999821186,
+      "reductionPercent": 79.27679856922735,
+      "warmLoadBefore": 5741.800000011921,
+      "warmLoadAfter": 2477,
+      "apiBefore": null,
+      "apiAfter": 74.2000000178814,
+      "responseToPaintBefore": null,
+      "responseToPaintAfter": 516.0999999940395,
+      "mountedBefore": 100,
+      "mountedAfter": 18
+    },
+    {
+      "route": "/v/admin/",
+      "size": 200,
+      "elapsedBefore": 7674.1500000059605,
+      "elapsedAfter": 736.0499999821186,
+      "reductionPercent": 90.4087097596275,
+      "warmLoadBefore": 8867.050000011921,
+      "warmLoadAfter": 2152.7000000178814,
+      "apiBefore": 98.5,
+      "apiAfter": 77.65000000596046,
+      "responseToPaintBefore": 5717.899999976158,
+      "responseToPaintAfter": 496.35000002384186,
+      "mountedBefore": 200,
+      "mountedAfter": 18
+    },
+    {
+      "route": "/admin/",
+      "size": 200,
+      "elapsedBefore": 7242.75,
+      "elapsedAfter": 775.6000000238419,
+      "reductionPercent": 89.2913603255139,
+      "warmLoadBefore": 10199.40000000596,
+      "warmLoadAfter": 2433.800000011921,
+      "apiBefore": null,
+      "apiAfter": 77.4500000178814,
+      "responseToPaintBefore": null,
+      "responseToPaintAfter": 536.4499999880791,
+      "mountedBefore": 200,
+      "mountedAfter": 18
+    }
+  ]
+}

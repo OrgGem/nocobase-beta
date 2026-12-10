@@ -1,0 +1,12 @@
+{
+  "Table rendering": "Hiển thị bảng",
+  "Renderer": "Bộ hiển thị",
+  "Optimized": "Tối ưu",
+  "Native": "Gốc",
+  "Maximum body height (px)": "Chiều cao tối đa phần dữ liệu (px)",
+  "Edit cell": "Sửa ô",
+  "Move row": "Di chuyển hàng",
+  "Could not load table data": "Không thể tải dữ liệu bảng",
+  "Could not move row": "Không thể di chuyển hàng",
+  "Could not open cell editor": "Không thể mở trình sửa ô"
+}

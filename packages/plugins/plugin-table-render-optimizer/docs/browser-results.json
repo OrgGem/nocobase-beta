@@ -1,0 +1,153 @@
+{
+  "date": "2026-12-09T06:46:07.688Z",
+  "browser": "158.0.8127.89",
+  "scope": "Isolated production profiling React/AntD renderer with synthetic field cells; not a full NocoBase host benchmark or API measurement. Paint time is a two-requestAnimationFrame proxy. Warmup: 5; samples: 20; memory: 50 updates with forced GC.",
+  "interactions": [
+    "bounded DOM",
+    "tree expand",
+    "selection",
+    "editor survives row unmount",
+    "keyboard drag across virtual windows",
+    "pointer drag"
+  ],
+  "initialMountedRows": 17,
+  "results": [
+    {
+      "count": 20,
+      "nonvirtual": {
+        "medianMs": 33.89999997615814,
+        "p95Ms": 35.19999998807907,
+        "medianReactRenderMs": 12,
+        "p95ReactRenderMs": 16.099999964237213,
+        "longTasks": 0,
+        "longTaskMs": 0,
+        "mountedRows": 20
+      },
+      "virtual": {
+        "medianMs": 33.19999998807907,
+        "p95Ms": 35,
+        "medianReactRenderMs": 18.80000001192093,
+        "p95ReactRenderMs": 25.19999998807907,
+        "longTasks": 0,
+        "longTaskMs": 0,
+        "mountedRows": 17
+      },
+      "reduction": 0.02064896721449505
+    },
+    {
+      "count": 50,
+      "nonvirtual": {
+        "medianMs": 47.59999996423721,
+        "p95Ms": 69.09999996423721,
+        "medianReactRenderMs": 24.499999940395355,
+        "p95ReactRenderMs": 32.89999985694885,
+        "longTasks": 0,
+        "longTaskMs": 0,
+        "mountedRows": 50
+      },
+      "virtual": {
+        "medianMs": 33.60000002384186,
+        "p95Ms": 41.89999997615814,
+        "medianReactRenderMs": 21.900000035762787,
+        "p95ReactRenderMs": 31.19999998807907,
+        "longTasks": 0,
+        "longTaskMs": 0,
+        "mountedRows": 17
+      },
+      "reduction": 0.29411764602760126
+    },
+    {
+      "count": 100,
+      "nonvirtual": {
+        "medianMs": 84.30000001192093,
+        "p95Ms": 105.30000001192093,
+        "medianReactRenderMs": 46.60000002384186,
+        "p95ReactRenderMs": 66.80000007152557,
+        "longTasks": 15,
+        "longTaskMs": 887,
+        "mountedRows": 100
+      },
+      "virtual": {
+        "medianMs": 33.90000003576279,
+        "p95Ms": 46.30000001192093,
+        "medianReactRenderMs": 23.69999998807907,
+        "p95ReactRenderMs": 34.699999928474426,
+        "longTasks": 0,
+        "longTaskMs": 0,
+        "mountedRows": 17
+      },
+      "reduction": 0.597864768315908
+    },
+    {
+      "count": 500,
+      "nonvirtual": {
+        "medianMs": 401.39999997615814,
+        "p95Ms": 520.6000000238419,
+        "medianReactRenderMs": 209.80000007152557,
+        "p95ReactRenderMs": 275.299999833107,
+        "longTasks": 40,
+        "longTaskMs": 8289,
+        "mountedRows": 500
+      },
+      "virtual": {
+        "medianMs": 40.19999998807907,
+        "p95Ms": 51.80000001192093,
+        "medianReactRenderMs": 28.90000009536743,
+        "p95ReactRenderMs": 34.39999997615814,
+        "longTasks": 0,
+        "longTaskMs": 0,
+        "mountedRows": 17
+      },
+      "reduction": 0.8998505231926587
+    },
+    {
+      "count": 1000,
+      "nonvirtual": {
+        "medianMs": 831,
+        "p95Ms": 950.5999999642372,
+        "medianReactRenderMs": 434.79999965429306,
+        "p95ReactRenderMs": 567.9000000953674,
+        "longTasks": 40,
+        "longTaskMs": 16554,
+        "mountedRows": 1000
+      },
+      "virtual": {
+        "medianMs": 36.5,
+        "p95Ms": 48,
+        "medianReactRenderMs": 28.19999998807907,
+        "p95ReactRenderMs": 36.999999940395355,
+        "longTasks": 0,
+        "longTaskMs": 0,
+        "mountedRows": 17
+      },
+      "reduction": 0.9560770156438027
+    }
+  ],
+  "memory": {
+    "nonvirtual": {
+      "before": {
+        "JSEventListeners": 939,
+        "Nodes": 12016,
+        "JSHeapUsedSize": 31368192
+      },
+      "after": {
+        "JSEventListeners": 939,
+        "Nodes": 12016,
+        "JSHeapUsedSize": 31466948
+      }
+    },
+    "virtual": {
+      "before": {
+        "JSEventListeners": 535,
+        "Nodes": 4573,
+        "JSHeapUsedSize": 15941056
+      },
+      "after": {
+        "JSEventListeners": 535,
+        "Nodes": 4573,
+        "JSHeapUsedSize": 16006252
+      }
+    }
+  },
+  "errors": []
+}

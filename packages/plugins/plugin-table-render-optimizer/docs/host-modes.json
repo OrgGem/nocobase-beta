@@ -1,0 +1,33 @@
+{
+  "measuredAt": "2026-12-09T14:12:16.718Z",
+  "results": [
+    {
+      "mode": "native",
+      "prefix": "/v/admin/",
+      "virtual": false,
+      "mountedRows": 100,
+      "persistedAfterReload": true
+    },
+    {
+      "mode": "native",
+      "prefix": "/admin/",
+      "virtual": false,
+      "mountedRows": 100,
+      "persistedAfterReload": true
+    },
+    {
+      "mode": "auto",
+      "prefix": "/v/admin/",
+      "virtual": true,
+      "mountedRows": 18,
+      "persistedAfterReload": true
+    },
+    {
+      "mode": "auto",
+      "prefix": "/admin/",
+      "virtual": true,
+      "mountedRows": 18,
+      "persistedAfterReload": true
+    }
+  ]
+}

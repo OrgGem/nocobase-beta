@@ -1,0 +1,18 @@
+.nb-table-optimizer .ant-table-cell:not(.ant-table-cell-fix-left):not(.ant-table-cell-fix-right) { position: relative; }
+.nb-table-optimizer-cell-content { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.nb-table-optimizer-edit, .nb-table-optimizer-handle {
+  color: inherit; background: transparent; border: 0; padding: 2px; cursor: pointer;
+}
+.nb-table-optimizer-edit {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%); opacity: 0;
+  background: var(--ant-color-bg-container, inherit); border-radius: 3px;
+}
+.nb-table-optimizer .ant-table-cell:hover > .nb-table-optimizer-edit,
+.nb-table-optimizer-edit:focus-visible { opacity: 1; }
+.nb-table-optimizer-controls { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
+.nb-table-optimizer-index { min-width: 16px; }
+.nb-table-optimizer-handle { cursor: grab; touch-action: none; }
+.nb-table-optimizer-highlight > .ant-table-cell { background: var(--ant-color-primary-bg, #e6f4ff) !important; }
+.nb-table-optimizer .ant-table-column-sorters .ant-table-column-title { overflow: visible; }
+.nb-table-optimizer .ant-table-cell-ellipsis.ant-table-cell-fix-right-first .ant-table-cell-content { display: inline; }
+.nb-table-optimizer .ant-table-tbody-virtual-holder { overscroll-behavior: contain; }

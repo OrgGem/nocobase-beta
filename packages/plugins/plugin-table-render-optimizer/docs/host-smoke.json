@@ -1,0 +1,177 @@
+{
+  "measuredAt": "2026-12-09T14:09:26.467Z",
+  "results": [
+    {
+      "node": "app1",
+      "prefix": "/v/admin/",
+      "plugins": {
+        "listEnabled": {
+          "name": "plugin-table-render-optimizer",
+          "packageName": "plugin-table-render-optimizer",
+          "options": null,
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client/index.js?hash=16120d27",
+          "clientV2Url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js?hash=402fe47f"
+        },
+        "listEnabledV2": {
+          "name": "plugin-table-render-optimizer",
+          "packageName": "plugin-table-render-optimizer",
+          "options": null,
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js?hash=402fe47f"
+        }
+      },
+      "bundles": [
+        {
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js",
+          "status": 200
+        },
+        {
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js",
+          "status": 200
+        },
+        {
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js",
+          "status": 200
+        }
+      ],
+      "checks": [
+        "virtual table",
+        "selection",
+        "refresh API",
+        "quick edit save",
+        "API persistence",
+        "reload persistence",
+        "existing OCR row action popup"
+      ],
+      "errors": []
+    },
+    {
+      "node": "app1",
+      "prefix": "/admin/",
+      "plugins": {
+        "listEnabled": {
+          "name": "plugin-table-render-optimizer",
+          "packageName": "plugin-table-render-optimizer",
+          "options": null,
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client/index.js?hash=16120d27",
+          "clientV2Url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js?hash=402fe47f"
+        },
+        "listEnabledV2": {
+          "name": "plugin-table-render-optimizer",
+          "packageName": "plugin-table-render-optimizer",
+          "options": null,
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js?hash=402fe47f"
+        }
+      },
+      "bundles": [
+        {
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client/index.js",
+          "status": 200
+        },
+        {
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client/index.js",
+          "status": 200
+        },
+        {
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client/index.js",
+          "status": 200
+        }
+      ],
+      "checks": [
+        "virtual table",
+        "selection",
+        "refresh API",
+        "quick edit save",
+        "API persistence",
+        "reload persistence",
+        "existing OCR row action popup"
+      ],
+      "errors": []
+    },
+    {
+      "node": "app2",
+      "prefix": "/v/admin/",
+      "plugins": {
+        "listEnabled": {
+          "name": "plugin-table-render-optimizer",
+          "packageName": "plugin-table-render-optimizer",
+          "options": null,
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client/index.js?hash=16120d27",
+          "clientV2Url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js?hash=402fe47f"
+        },
+        "listEnabledV2": {
+          "name": "plugin-table-render-optimizer",
+          "packageName": "plugin-table-render-optimizer",
+          "options": null,
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js?hash=402fe47f"
+        }
+      },
+      "bundles": [
+        {
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js",
+          "status": 200
+        },
+        {
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js",
+          "status": 200
+        },
+        {
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js",
+          "status": 200
+        }
+      ],
+      "checks": [
+        "virtual table",
+        "selection",
+        "refresh API",
+        "quick edit save",
+        "API persistence",
+        "reload persistence",
+        "existing OCR row action popup"
+      ],
+      "errors": []
+    },
+    {
+      "node": "app2",
+      "prefix": "/admin/",
+      "plugins": {
+        "listEnabled": {
+          "name": "plugin-table-render-optimizer",
+          "packageName": "plugin-table-render-optimizer",
+          "options": null,
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client/index.js?hash=16120d27",
+          "clientV2Url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js?hash=402fe47f"
+        },
+        "listEnabledV2": {
+          "name": "plugin-table-render-optimizer",
+          "packageName": "plugin-table-render-optimizer",
+          "options": null,
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client-v2/index.js?hash=402fe47f"
+        }
+      },
+      "bundles": [
+        {
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client/index.js",
+          "status": 200
+        },
+        {
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client/index.js",
+          "status": 200
+        },
+        {
+          "url": "/dist/2.2.52/static/plugins/plugin-table-render-optimizer/dist/client/index.js",
+          "status": 200
+        }
+      ],
+      "checks": [
+        "virtual table",
+        "selection",
+        "refresh API",
+        "quick edit save",
+        "API persistence",
+        "reload persistence",
+        "existing OCR row action popup"
+      ],
+      "errors": []
+    }
+  ]
+}

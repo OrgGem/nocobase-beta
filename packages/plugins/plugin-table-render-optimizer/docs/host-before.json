@@ -1,0 +1,675 @@
+{
+  "phase": "before",
+  "measuredAt": "2026-12-09T13:58:42.600Z",
+  "viewport": "1440x1000",
+  "rows": 1000,
+  "columns": 20,
+  "runs": [
+    {
+      "prefix": "/v/admin/",
+      "size": 20,
+      "loads": [
+        {
+          "cache": "cold",
+          "elapsedMs": 3827,
+          "apiMs": 79.69999998807907,
+          "responseToPaintMs": 1197.5,
+          "requests": 1,
+          "mountedRows": 20,
+          "nodes": 4572,
+          "virtual": false,
+          "longTasks": 9,
+          "longTaskMs": 1854
+        },
+        {
+          "cache": "warm",
+          "elapsedMs": 2562,
+          "apiMs": 91.59999996423721,
+          "responseToPaintMs": 956.6000000238419,
+          "requests": 1,
+          "mountedRows": 20,
+          "nodes": 4564,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 1165
+        },
+        {
+          "cache": "warm",
+          "elapsedMs": 1949.3999999761581,
+          "apiMs": 63.19999998807907,
+          "responseToPaintMs": 893.8000000119209,
+          "requests": 1,
+          "mountedRows": 20,
+          "nodes": 4564,
+          "virtual": false,
+          "longTasks": 5,
+          "longTaskMs": 1034
+        }
+      ],
+      "pagination": [
+        {
+          "elapsedMs": 974.8000000119209,
+          "apiMs": 70.5,
+          "responseToPaintMs": 713.8999999761581,
+          "requests": 1,
+          "mountedRows": 20,
+          "nodes": 4564,
+          "virtual": false,
+          "longTasks": 4,
+          "longTaskMs": 686
+        },
+        {
+          "elapsedMs": 882.6999999880791,
+          "apiMs": 92.20000004768372,
+          "responseToPaintMs": 548.2999999523163,
+          "requests": 1,
+          "mountedRows": 20,
+          "nodes": 4564,
+          "virtual": false,
+          "longTasks": 4,
+          "longTaskMs": 574
+        },
+        {
+          "elapsedMs": 836.3000000119209,
+          "apiMs": 91.69999998807907,
+          "responseToPaintMs": 561.8999999761581,
+          "requests": 1,
+          "mountedRows": 20,
+          "nodes": 4564,
+          "virtual": false,
+          "longTasks": 4,
+          "longTaskMs": 565
+        },
+        {
+          "elapsedMs": 822.4000000357628,
+          "apiMs": 79.70000004768372,
+          "responseToPaintMs": 549,
+          "requests": 1,
+          "mountedRows": 20,
+          "nodes": 4564,
+          "virtual": false,
+          "longTasks": 5,
+          "longTaskMs": 749
+        },
+        {
+          "elapsedMs": 914.5,
+          "apiMs": 72.19999998807907,
+          "responseToPaintMs": 652.3999999761581,
+          "requests": 1,
+          "mountedRows": 20,
+          "nodes": 4564,
+          "virtual": false,
+          "longTasks": 5,
+          "longTaskMs": 831
+        },
+        {
+          "elapsedMs": 752,
+          "apiMs": 75.5,
+          "responseToPaintMs": 514.6999999880791,
+          "requests": 1,
+          "mountedRows": 20,
+          "nodes": 4564,
+          "virtual": false,
+          "longTasks": 5,
+          "longTaskMs": 667
+        }
+      ],
+      "errors": ["404 /dist/2.2.52/v/favicon_no_exist.ico"]
+    },
+    {
+      "prefix": "/admin/",
+      "size": 20,
+      "loads": [
+        {
+          "cache": "cold",
+          "elapsedMs": 4629.100000023842,
+          "apiMs": 64.79999995231628,
+          "responseToPaintMs": 986.2000000476837,
+          "requests": 1,
+          "mountedRows": 20,
+          "nodes": 4650,
+          "virtual": false,
+          "longTasks": 11,
+          "longTaskMs": 2404
+        },
+        {
+          "cache": "warm",
+          "elapsedMs": 3173.600000023842,
+          "apiMs": 117.89999997615814,
+          "responseToPaintMs": 1042,
+          "requests": 1,
+          "mountedRows": 20,
+          "nodes": 4650,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 1460
+        },
+        {
+          "cache": "warm",
+          "elapsedMs": 2988.100000023842,
+          "apiMs": 66.09999996423721,
+          "responseToPaintMs": 1027.9000000357628,
+          "requests": 1,
+          "mountedRows": 20,
+          "nodes": 4650,
+          "virtual": false,
+          "longTasks": 9,
+          "longTaskMs": 1483
+        }
+      ],
+      "pagination": [
+        {
+          "elapsedMs": 930.9000000357628,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 20,
+          "nodes": 4650,
+          "virtual": false,
+          "longTasks": 4,
+          "longTaskMs": 667
+        },
+        {
+          "elapsedMs": 786.8000000119209,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 20,
+          "nodes": 4650,
+          "virtual": false,
+          "longTasks": 5,
+          "longTaskMs": 700
+        },
+        {
+          "elapsedMs": 786.5,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 20,
+          "nodes": 4650,
+          "virtual": false,
+          "longTasks": 4,
+          "longTaskMs": 548
+        },
+        {
+          "elapsedMs": 757.1999999880791,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 20,
+          "nodes": 4650,
+          "virtual": false,
+          "longTasks": 4,
+          "longTaskMs": 503
+        },
+        {
+          "elapsedMs": 771.0999999642372,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 20,
+          "nodes": 4650,
+          "virtual": false,
+          "longTasks": 4,
+          "longTaskMs": 535
+        },
+        {
+          "elapsedMs": 792.6999999880791,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 20,
+          "nodes": 4650,
+          "virtual": false,
+          "longTasks": 4,
+          "longTaskMs": 549
+        }
+      ],
+      "errors": []
+    },
+    {
+      "prefix": "/v/admin/",
+      "size": 100,
+      "loads": [
+        {
+          "cache": "cold",
+          "elapsedMs": 7167.800000011921,
+          "apiMs": 99.69999998807907,
+          "responseToPaintMs": 4726.899999976158,
+          "requests": 1,
+          "mountedRows": 100,
+          "nodes": 20012,
+          "virtual": false,
+          "longTasks": 10,
+          "longTaskMs": 4782
+        },
+        {
+          "cache": "warm",
+          "elapsedMs": 5124,
+          "apiMs": 85.5,
+          "responseToPaintMs": 3948.199999988079,
+          "requests": 1,
+          "mountedRows": 100,
+          "nodes": 20004,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 4102
+        },
+        {
+          "cache": "warm",
+          "elapsedMs": 5120.900000035763,
+          "apiMs": 72,
+          "responseToPaintMs": 4051.7000000476837,
+          "requests": 1,
+          "mountedRows": 100,
+          "nodes": 20004,
+          "virtual": false,
+          "longTasks": 5,
+          "longTaskMs": 4168
+        }
+      ],
+      "pagination": [
+        {
+          "elapsedMs": 5968.799999952316,
+          "apiMs": 108.10000002384186,
+          "responseToPaintMs": 4663.099999964237,
+          "requests": 1,
+          "mountedRows": 100,
+          "nodes": 20004,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 4716
+        },
+        {
+          "elapsedMs": 4076.2999999523163,
+          "apiMs": 92.30000001192093,
+          "responseToPaintMs": 2719.2999999523163,
+          "requests": 1,
+          "mountedRows": 100,
+          "nodes": 20004,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 2722
+        },
+        {
+          "elapsedMs": 3804.800000011921,
+          "apiMs": 76.59999996423721,
+          "responseToPaintMs": 2773.7000000476837,
+          "requests": 1,
+          "mountedRows": 100,
+          "nodes": 20004,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 2781
+        },
+        {
+          "elapsedMs": 3795.400000035763,
+          "apiMs": 136,
+          "responseToPaintMs": 2781.2000000476837,
+          "requests": 1,
+          "mountedRows": 100,
+          "nodes": 20004,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 2849
+        },
+        {
+          "elapsedMs": 3585.5,
+          "apiMs": 101.29999995231628,
+          "responseToPaintMs": 2584.600000023842,
+          "requests": 1,
+          "mountedRows": 100,
+          "nodes": 20004,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 2629
+        },
+        {
+          "elapsedMs": 3822.699999988079,
+          "apiMs": 77.89999997615814,
+          "responseToPaintMs": 2813.5,
+          "requests": 1,
+          "mountedRows": 100,
+          "nodes": 20004,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 2830
+        }
+      ],
+      "errors": ["404 /dist/2.2.52/v/favicon_no_exist.ico"]
+    },
+    {
+      "prefix": "/admin/",
+      "size": 100,
+      "loads": [
+        {
+          "cache": "cold",
+          "elapsedMs": 7857.399999976158,
+          "apiMs": 86.90000003576279,
+          "responseToPaintMs": 4398.799999952316,
+          "requests": 1,
+          "mountedRows": 100,
+          "nodes": 20090,
+          "virtual": false,
+          "longTasks": 9,
+          "longTaskMs": 4673
+        },
+        {
+          "cache": "warm",
+          "elapsedMs": 5713.200000047684,
+          "apiMs": 71.10000002384186,
+          "responseToPaintMs": 3475,
+          "requests": 1,
+          "mountedRows": 100,
+          "nodes": 20090,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 4006
+        },
+        {
+          "cache": "warm",
+          "elapsedMs": 5770.399999976158,
+          "apiMs": 75.19999998807907,
+          "responseToPaintMs": 4296.5,
+          "requests": 1,
+          "mountedRows": 100,
+          "nodes": 20090,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 4492
+        }
+      ],
+      "pagination": [
+        {
+          "elapsedMs": 4284.299999952316,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 100,
+          "nodes": 20090,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 3384
+        },
+        {
+          "elapsedMs": 3328.600000023842,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 100,
+          "nodes": 20090,
+          "virtual": false,
+          "longTasks": 7,
+          "longTaskMs": 3262
+        },
+        {
+          "elapsedMs": 3382.099999964237,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 100,
+          "nodes": 20090,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 2561
+        },
+        {
+          "elapsedMs": 3730.5,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 100,
+          "nodes": 20090,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 2665
+        },
+        {
+          "elapsedMs": 3460.199999988079,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 100,
+          "nodes": 20090,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 2698
+        },
+        {
+          "elapsedMs": 3694.100000023842,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 100,
+          "nodes": 20090,
+          "virtual": false,
+          "longTasks": 6,
+          "longTaskMs": 2769
+        }
+      ],
+      "errors": []
+    },
+    {
+      "prefix": "/v/admin/",
+      "size": 200,
+      "loads": [
+        {
+          "cache": "cold",
+          "elapsedMs": 10095.100000023842,
+          "apiMs": 75.70000004768372,
+          "responseToPaintMs": 7946.699999988079,
+          "requests": 1,
+          "mountedRows": 200,
+          "nodes": 39303,
+          "virtual": false,
+          "longTasks": 9,
+          "longTaskMs": 7001
+        },
+        {
+          "cache": "warm",
+          "elapsedMs": 8023.800000011921,
+          "apiMs": 89.09999996423721,
+          "responseToPaintMs": 6591.900000035763,
+          "requests": 1,
+          "mountedRows": 200,
+          "nodes": 39295,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 6827
+        },
+        {
+          "cache": "warm",
+          "elapsedMs": 9710.300000011921,
+          "apiMs": 71,
+          "responseToPaintMs": 8602.800000011921,
+          "requests": 1,
+          "mountedRows": 200,
+          "nodes": 39295,
+          "virtual": false,
+          "longTasks": 7,
+          "longTaskMs": 8761
+        }
+      ],
+      "pagination": [
+        {
+          "elapsedMs": 8780.400000035763,
+          "apiMs": 115.09999996423721,
+          "responseToPaintMs": 6793.900000035763,
+          "requests": 1,
+          "mountedRows": 200,
+          "nodes": 39295,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 6966
+        },
+        {
+          "elapsedMs": 7872.100000023842,
+          "apiMs": 100.69999998807907,
+          "responseToPaintMs": 5852.699999988079,
+          "requests": 1,
+          "mountedRows": 200,
+          "nodes": 39295,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 5992
+        },
+        {
+          "elapsedMs": 7476.199999988079,
+          "apiMs": 96.30000001192093,
+          "responseToPaintMs": 5583.099999964237,
+          "requests": 1,
+          "mountedRows": 200,
+          "nodes": 39295,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 5746
+        },
+        {
+          "elapsedMs": 8852,
+          "apiMs": 115.30000001192093,
+          "responseToPaintMs": 6985.399999976158,
+          "requests": 1,
+          "mountedRows": 200,
+          "nodes": 39295,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 7127
+        },
+        {
+          "elapsedMs": 6996.400000035763,
+          "apiMs": 78,
+          "responseToPaintMs": 5202.300000011921,
+          "requests": 1,
+          "mountedRows": 200,
+          "nodes": 39295,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 5342
+        },
+        {
+          "elapsedMs": 6930.300000011921,
+          "apiMs": 80.89999997615814,
+          "responseToPaintMs": 5175,
+          "requests": 1,
+          "mountedRows": 200,
+          "nodes": 39295,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 5300
+        }
+      ],
+      "errors": ["404 /dist/2.2.52/v/favicon_no_exist.ico"]
+    },
+    {
+      "prefix": "/admin/",
+      "size": 200,
+      "loads": [
+        {
+          "cache": "cold",
+          "elapsedMs": 12076.600000023842,
+          "apiMs": 76,
+          "responseToPaintMs": 8822,
+          "requests": 1,
+          "mountedRows": 200,
+          "nodes": 39381,
+          "virtual": false,
+          "longTasks": 13,
+          "longTaskMs": 9473
+        },
+        {
+          "cache": "warm",
+          "elapsedMs": 9743.699999988079,
+          "apiMs": 97.90000003576279,
+          "responseToPaintMs": 7980.399999976158,
+          "requests": 1,
+          "mountedRows": 200,
+          "nodes": 39381,
+          "virtual": false,
+          "longTasks": 7,
+          "longTaskMs": 8198
+        },
+        {
+          "cache": "warm",
+          "elapsedMs": 10655.100000023842,
+          "apiMs": 95.60000002384186,
+          "responseToPaintMs": 8970.300000011921,
+          "requests": 1,
+          "mountedRows": 200,
+          "nodes": 39381,
+          "virtual": false,
+          "longTasks": 7,
+          "longTaskMs": 9161
+        }
+      ],
+      "pagination": [
+        {
+          "elapsedMs": 11354.800000011921,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 200,
+          "nodes": 39381,
+          "virtual": false,
+          "longTasks": 9,
+          "longTaskMs": 8855
+        },
+        {
+          "elapsedMs": 7220.400000035763,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 200,
+          "nodes": 39381,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 5576
+        },
+        {
+          "elapsedMs": 7265.099999964237,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 200,
+          "nodes": 39381,
+          "virtual": false,
+          "longTasks": 9,
+          "longTaskMs": 5577
+        },
+        {
+          "elapsedMs": 7107.200000047684,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 200,
+          "nodes": 39381,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 5440
+        },
+        {
+          "elapsedMs": 8158.300000011921,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 200,
+          "nodes": 39381,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 6061
+        },
+        {
+          "elapsedMs": 7025.300000011921,
+          "apiMs": null,
+          "responseToPaintMs": null,
+          "requests": 0,
+          "mountedRows": 200,
+          "nodes": 39381,
+          "virtual": false,
+          "longTasks": 8,
+          "longTaskMs": 5413
+        }
+      ],
+      "errors": []
+    }
+  ]
+}

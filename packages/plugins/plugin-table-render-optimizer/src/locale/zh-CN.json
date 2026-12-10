@@ -1,0 +1,12 @@
+{
+  "Table rendering": "表格渲染",
+  "Renderer": "渲染器",
+  "Optimized": "优化",
+  "Native": "原生",
+  "Maximum body height (px)": "表体最大高度（像素）",
+  "Edit cell": "编辑单元格",
+  "Move row": "移动行",
+  "Could not load table data": "无法加载表格数据",
+  "Could not move row": "无法移动行",
+  "Could not open cell editor": "无法打开单元格编辑器"
+}

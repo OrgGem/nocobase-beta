@@ -1,0 +1,15 @@
+{
+  "measuredAt": "2026-12-09T14:14:15.020Z",
+  "results": [
+    {
+      "prefix": "/v/admin/",
+      "nativeWhileEditing": true,
+      "optimizedAfterEditing": true
+    },
+    {
+      "prefix": "/admin/",
+      "nativeWhileEditing": true,
+      "optimizedAfterEditing": true
+    }
+  ]
+}
