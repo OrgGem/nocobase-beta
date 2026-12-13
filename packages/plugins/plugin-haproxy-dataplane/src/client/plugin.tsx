@@ -1,11 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Plugin } from '@nocobase/client';
-import { HAPROXY_PERMISSION_ITEMS, HAPROXY_SNIPPETS, PLUGIN_NAME, SETTINGS_KEY } from '../shared/constants';
+import { useEffect } from 'react';
+import { Plugin, useApp } from '@nocobase/client';
+import {
+  HAPROXY_PERMISSION_ITEMS,
+  HAPROXY_SNIPPETS,
+  PLUGIN_NAME,
+  SETTINGS_KEY,
+  SHARED_INFRA_MENU_KEY,
+} from '../shared/constants';
 import { HaproxyDataplaneBlock } from './HaproxyDataplaneBlock';
 import { HaproxyDataplaneBlockInitializer } from './HaproxyDataplaneBlockInitializer';
 import { HaproxyDataplaneBlockModel } from './models/HaproxyDataplaneBlockModel';
 import { haproxyDataplaneBlockSettings } from './schemaSettings';
+
+function LegacyHaproxySubRedirect() {
+  const app = useApp();
+  useEffect(() => {
+    const pathname = typeof window !== 'undefined' ? window.location.pathname : '';
+    const match = pathname.match(/\/haproxy-dataplane\/([^/?#]+)/);
+    const sub = match?.[1] ? `?sub=${encodeURIComponent(match[1])}` : '';
+    app?.router?.navigate?.(`/admin/settings/${SHARED_INFRA_MENU_KEY}/haproxy${sub}`, { replace: true });
+  }, [app]);
+  return null;
+}
 
 export class PluginHaproxyDataplaneClient extends Plugin {
   async load() {
@@ -28,84 +46,61 @@ export class PluginHaproxyDataplaneClient extends Plugin {
       HaproxyDataplaneBlockModel,
     });
 
-    this.app.pluginSettingsManager.add(SETTINGS_KEY, {
-      title: this.t('HAProxy Data Plane'),
-      icon: 'ClusterOutlined',
+    if (!this.app.pluginSettingsManager.getSetting?.(SHARED_INFRA_MENU_KEY)) {
+      this.app.pluginSettingsManager.add(SHARED_INFRA_MENU_KEY, {
+        title: this.t('Infrastructure'),
+        icon: 'ClusterOutlined',
+        skipAclConfigure: true,
+      });
+    }
+
+    this.app.pluginSettingsManager.add(`${SHARED_INFRA_MENU_KEY}.haproxy`, {
+      title: this.t('HAProxy'),
       aclSnippet: HAPROXY_SNIPPETS.access,
-    });
-
-    this.app.pluginSettingsManager.add(`${SETTINGS_KEY}.fleet`, {
-      title: this.t('Fleet Overview'),
-      aclSnippet: HAPROXY_SNIPPETS.read,
-      sort: 1,
-      componentLoader: () => import('../client-v2/components/HaproxyFleetView'),
-    });
-
-    this.app.pluginSettingsManager.add(`${SETTINGS_KEY}.reverse-proxy`, {
-      title: this.t('Reverse Proxy (In → Out)'),
-      aclSnippet: HAPROXY_SNIPPETS.read,
-      sort: 5,
-      componentLoader: () => import('../client-v2/components/HaproxyReverseProxyView'),
-    });
-
-    this.app.pluginSettingsManager.add(`${SETTINGS_KEY}.monitor`, {
-      title: this.t('Live Stats & Runtime'),
-      aclSnippet: HAPROXY_SNIPPETS.read,
-      sort: 10,
-      componentLoader: () => import('../client-v2/components/HaproxyMonitorView'),
-    });
-
-    this.app.pluginSettingsManager.add(`${SETTINGS_KEY}.config`, {
-      title: this.t('Configuration & Routing'),
-      aclSnippet: HAPROXY_SNIPPETS.read,
       sort: 20,
-      componentLoader: () => import('../client-v2/components/HaproxyConfigView'),
+      componentLoader: () => import('../client-v2/components/HaproxySettingsPage'),
     });
 
-    this.app.pluginSettingsManager.add(`${SETTINGS_KEY}.transactions`, {
-      title: this.t('Transactions & Reloads'),
-      aclSnippet: HAPROXY_SNIPPETS.read,
-      sort: 30,
-      componentLoader: () => import('../client-v2/components/HaproxyTransactionsView'),
-    });
+    const hiddenPermissions = [
+      { key: 'haproxy-read', title: 'HAProxy — Read & Live Stats', aclSnippet: HAPROXY_SNIPPETS.read },
+      { key: 'haproxy-connections', title: 'HAProxy — Connections', aclSnippet: HAPROXY_SNIPPETS.connections },
+      ...HAPROXY_PERMISSION_ITEMS.map((item) => ({
+        key: `haproxy-${item.key}`,
+        title: item.title,
+        aclSnippet: item.aclSnippet,
+      })),
+    ];
 
-    this.app.pluginSettingsManager.add(`${SETTINGS_KEY}.revisions`, {
-      title: this.t('Versions, Diff & Audit'),
-      aclSnippet: HAPROXY_SNIPPETS.read,
-      sort: 35,
-      componentLoader: () => import('../client-v2/components/HaproxyRevisionsView'),
-    });
-
-    this.app.pluginSettingsManager.add(`${SETTINGS_KEY}.raw`, {
-      title: this.t('Raw Config & Sync'),
-      aclSnippet: HAPROXY_SNIPPETS.read,
-      sort: 40,
-      componentLoader: () => import('../client-v2/components/HaproxyRawConfigView'),
-    });
-
-    this.app.pluginSettingsManager.add(`${SETTINGS_KEY}.storage`, {
-      title: this.t('SSL, Maps & Storage'),
-      aclSnippet: HAPROXY_SNIPPETS.read,
-      sort: 50,
-      componentLoader: () => import('../client-v2/components/HaproxyStorageView'),
-    });
-
-    this.app.pluginSettingsManager.add(`${SETTINGS_KEY}.connections`, {
-      title: this.t('Connections'),
-      aclSnippet: HAPROXY_SNIPPETS.connections,
-      sort: 60,
-      componentLoader: () => import('../client-v2/components/HaproxyConnectionsView'),
-    });
-
-    for (const [index, item] of HAPROXY_PERMISSION_ITEMS.entries()) {
-      this.app.pluginSettingsManager.add(`${SETTINGS_KEY}.${item.key}`, {
+    for (const [index, item] of hiddenPermissions.entries()) {
+      this.app.pluginSettingsManager.add(`${SHARED_INFRA_MENU_KEY}.${item.key}`, {
         title: this.t(item.title),
         aclSnippet: item.aclSnippet,
         hidden: true,
         isTopLevel: false,
-        sort: 100 + index,
+        sort: 200 + index,
       });
     }
+
+    // Preserve legacy v1 Plugin Manager Settings link and old bookmarks without duplicating top-level menus.
+    const pluginName = this.options?.name || PLUGIN_NAME;
+    const targetPath = `/admin/settings/${SHARED_INFRA_MENU_KEY}/haproxy`;
+    for (const aliasKey of Array.from(new Set([pluginName, SETTINGS_KEY]))) {
+      if (!this.app.pluginSettingsManager.getSetting?.(aliasKey)) {
+        this.app.pluginSettingsManager.add(aliasKey, {
+          title: this.t('HAProxy Data Plane'),
+          aclSnippet: HAPROXY_SNIPPETS.access,
+          isTopLevel: false,
+          hidden: true,
+          hideInMenu: true,
+          skipAclConfigure: true,
+          link: targetPath,
+        });
+      }
+    }
+    this.app.router?.add?.('admin.legacy-settings-haproxy-sub', {
+      path: `/admin/settings/${SETTINGS_KEY}/*`,
+      Component: LegacyHaproxySubRedirect,
+    });
   }
 }
 

@@ -311,5 +311,9 @@
   "Reverse proxy disabled": "反向代理已停用",
   "Reverse proxy deleted": "反向代理已删除",
   "At least one outbound target IP and port is required": "请至少填写一个出站目标 IP 和端口",
-  "Total Routes": "代理路由总数"
+  "Total Routes": "代理路由总数",
+  "Infrastructure": "基础设施",
+  "HAProxy": "HAProxy",
+  "HAProxy — Read & Live Stats": "HAProxy — 只读与实时监控",
+  "HAProxy — Connections": "HAProxy — 连接管理"
 }

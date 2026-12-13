@@ -543,4 +543,36 @@ describe('PluginHaproxyDataplaneClientV2, HaproxyConsoleView & HaproxyMonitorVie
       );
     });
   });
+
+  it('registers under shared infrastructure menu with preserved granular ACL snippets', async () => {
+    const app = createMockClient();
+    const addMenuItem = vi.spyOn(app.pluginSettingsManager, 'addMenuItem');
+    const addPageTabItem = vi.spyOn(app.pluginSettingsManager, 'addPageTabItem');
+    await new PluginHaproxyDataplaneClientV2({}, app).load();
+
+    expect(addMenuItem).toHaveBeenCalledWith(
+      expect.objectContaining({ key: 'infrastructure', icon: 'ClusterOutlined', showTabs: true }),
+    );
+    expect(addPageTabItem).toHaveBeenCalledWith(
+      expect.objectContaining({
+        menuKey: 'infrastructure',
+        key: 'haproxy',
+        sort: 20,
+        aclSnippet: 'pm.plugin-haproxy-dataplane.access',
+      }),
+    );
+
+    const snippets = addPageTabItem.mock.calls.map(([opts]) => opts.aclSnippet);
+    expect(snippets).toEqual(
+      expect.arrayContaining([
+        'pm.plugin-haproxy-dataplane.access',
+        'pm.plugin-haproxy-dataplane.read',
+        'pm.plugin-haproxy-dataplane.connections',
+        'pm.plugin-haproxy-dataplane.runtime',
+        'pm.plugin-haproxy-dataplane.config',
+        'pm.plugin-haproxy-dataplane.raw-config',
+        'pm.plugin-haproxy-dataplane.storage',
+      ]),
+    );
+  });
 });

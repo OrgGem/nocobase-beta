@@ -311,5 +311,9 @@
   "Reverse proxy disabled": "Reverse proxy disabled",
   "Reverse proxy deleted": "Reverse proxy deleted",
   "At least one outbound target IP and port is required": "At least one outbound target IP and port is required",
-  "Total Routes": "Total Routes"
+  "Total Routes": "Total Routes",
+  "Infrastructure": "Infrastructure",
+  "HAProxy": "HAProxy",
+  "HAProxy — Read & Live Stats": "HAProxy — Read & Live Stats",
+  "HAProxy — Connections": "HAProxy — Connections"
 }

@@ -311,5 +311,9 @@
   "Reverse proxy disabled": "Đã tạm tắt Reverse Proxy",
   "Reverse proxy deleted": "Đã xóa Reverse Proxy",
   "At least one outbound target IP and port is required": "Cần nhập ít nhất một IP và Port đích",
-  "Total Routes": "Tổng số luồng Proxy"
+  "Total Routes": "Tổng số luồng Proxy",
+  "Infrastructure": "Hạ tầng",
+  "HAProxy": "HAProxy",
+  "HAProxy — Read & Live Stats": "HAProxy — Đọc & Live Stats",
+  "HAProxy — Connections": "HAProxy — Kết nối"
 }

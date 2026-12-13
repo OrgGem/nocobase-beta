@@ -2,6 +2,7 @@
 
 export const PLUGIN_NAME = 'plugin-haproxy-dataplane';
 export const SETTINGS_KEY = 'haproxy-dataplane';
+export const SHARED_INFRA_MENU_KEY = 'infrastructure';
 export const RESOURCE_NAME = 'haproxyDataplane';
 export const SECRET_MASK = '********';
 
