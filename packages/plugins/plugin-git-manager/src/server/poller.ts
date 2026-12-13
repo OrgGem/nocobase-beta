@@ -6,42 +6,91 @@ import { parseGitLabProject } from './utils/gitlab-url';
 import { getRepoAccount } from './utils/get-repo-account';
 
 const POLL_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+const STARTUP_CATCHUP_DELAY_MS = 15 * 1000; // 15 seconds after restart
+const MR_FETCH_TIMEOUT_MS = 20 * 1000;
 const MR_PAGE_SIZE = 50;
 interface PollerState {
+  running: boolean;
   timer: NodeJS.Timeout | null;
   polling: boolean;
   lastTickAt: Date | null;
   lastError: string | null;
 }
 
-const pollers = new WeakMap<Application, PollerState>();
+const POLLER_STATE = Symbol.for('plugin-git-manager.poller-state');
 
 function stateFor(app: Application): PollerState {
-  let state = pollers.get(app);
+  const holder = app as unknown as Record<symbol, PollerState | undefined>;
+  let state = holder[POLLER_STATE];
   if (!state) {
-    state = { timer: null, polling: false, lastTickAt: null, lastError: null };
-    pollers.set(app, state);
+    state = { running: false, timer: null, polling: false, lastTickAt: null, lastError: null };
+    holder[POLLER_STATE] = state;
   }
   return state;
 }
 
+function createFetchTimeoutSignal(timeoutMs = MR_FETCH_TIMEOUT_MS): AbortSignal {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error(`MR fetch timed out after ${timeoutMs}ms`)), timeoutMs);
+  timeout.unref?.();
+  return controller.signal;
+}
+
+async function runScheduledTick(app: Application): Promise<void> {
+  const state = stateFor(app);
+  if (!state.running) return;
+  try {
+    await tick(app);
+  } catch (e) {
+    app.log?.error?.('poller tick error', e);
+  } finally {
+    if (state.running) {
+      scheduleNextTick(app, POLL_INTERVAL_MS);
+    }
+  }
+}
+
+function scheduleNextTick(app: Application, delayMs: number): void {
+  const state = stateFor(app);
+  if (!state.running) return;
+  if (state.timer) {
+    clearTimeout(state.timer);
+    state.timer = null;
+  }
+  const timer = setTimeout(() => {
+    state.timer = null;
+    runScheduledTick(app);
+  }, delayMs);
+  timer.unref?.();
+  state.timer = timer;
+}
+
 export function startPoller(app: Application) {
   const state = stateFor(app);
-  if (state.timer) return;
-  app.log?.info?.('plugin-git-manager: starting MR poller (interval 5min)');
-  state.timer = setInterval(() => tick(app).catch((e) => app.log?.error?.('poller tick error', e)), POLL_INTERVAL_MS);
+  if (state.running) return;
+  state.running = true;
+  app.log?.info?.(
+    `plugin-git-manager: starting MR poller (interval ${
+      POLL_INTERVAL_MS / 1000
+    }s, startupCatchUpDelay=${STARTUP_CATCHUP_DELAY_MS}ms)`,
+  );
+  scheduleNextTick(app, STARTUP_CATCHUP_DELAY_MS);
 }
 
 export function stopPoller(app: Application) {
   const state = stateFor(app);
-  if (state.timer) clearInterval(state.timer);
+  state.running = false;
+  if (state.timer) clearTimeout(state.timer);
   state.timer = null;
 }
 
 export function getPollerStatus(app: Application) {
   const state = stateFor(app);
   return {
-    running: !!state.timer,
+    running: state.running,
     polling: state.polling,
     lastTickAt: state.lastTickAt?.toISOString() ?? null,
     lastError: state.lastError,
@@ -317,6 +366,7 @@ async function listMergeRequests(repo: any, pat: string): Promise<any[]> {
       const response = await fetch(`https://api.github.com/repos/${projectPath}/pulls?${params.toString()}`, {
         headers,
         redirect: 'error',
+        signal: createFetchTimeoutSignal(),
       });
       if (!response.ok) throw new Error(`GitHub API error ${response.status}`);
       const items = await response.json();
@@ -347,6 +397,7 @@ async function listMergeRequests(repo: any, pat: string): Promise<any[]> {
     const response = await fetch(`${apiBase}/projects/${encodedProject}/merge_requests?${params.toString()}`, {
       redirect: 'error',
       headers: { 'PRIVATE-TOKEN': pat, Accept: 'application/json' },
+      signal: createFetchTimeoutSignal(),
     });
     if (!response.ok) throw new Error(`GitLab API error ${response.status}`);
     const items = await response.json();

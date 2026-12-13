@@ -85,6 +85,7 @@ export class PluginDataClonerServer extends Plugin {
     });
 
     this.app.on('afterStart', this.handleAfterStart);
+    (this.handleBeforeStop as { _reinitializable?: boolean })._reinitializable = true;
     this.app.prependListener?.('beforeStop', this.handleBeforeStop);
   }
 

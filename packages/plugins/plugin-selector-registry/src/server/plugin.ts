@@ -35,6 +35,9 @@ export class PluginSelectorRegistryServer extends Plugin {
   private pipeline!: ResolvePipeline;
   private feedbackService!: FeedbackService;
   private maintenanceJob: ReturnType<typeof this.app.cronJobManager.addJob> | null = null;
+  private readonly handleBeforeStop = async () => {
+    await this.beforeStop();
+  };
 
   async beforeLoad() {
     if (!this.options?.hotReloading && !this.db.hasCollection('selectorApps')) {
@@ -95,14 +98,32 @@ export class PluginSelectorRegistryServer extends Plugin {
     this.app.acl.registerSnippet({ name: `pm.${this.name}.read`, actions: readActions });
     this.app.acl.registerSnippet({ name: `pm.${this.name}.manage`, actions: manageActions });
 
+    this.app.on('beforeStop', this.handleBeforeStop);
+    this.app.on('beforeReload', this.handleBeforeStop);
+    this.app.on('beforeDestroy', this.handleBeforeStop);
+
     this.maintenanceJob = this.app.cronJobManager.addJob({
       cronTime: '0 30 * * * *',
       onTick: () => {
+        if (!this.maintenanceJob || this.db?.closed?.()) {
+          return;
+        }
         this.pruneLogs().catch((error) => {
           this.app.logger.error('[selector-registry] log pruning failed', error);
         });
       },
     });
+    if (this.app.cronJobManager.started) {
+      this.maintenanceJob.start();
+    }
+  }
+
+  async beforeDisable() {
+    await this.beforeStop();
+  }
+
+  async afterDisable() {
+    await this.beforeStop();
   }
 
   async beforeStop() {

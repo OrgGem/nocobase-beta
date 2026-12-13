@@ -254,6 +254,7 @@ export default class FileOcrPlugin extends Plugin {
     });
     this.app.acl.allow('workflowFileOcr', ['recoverLegacy', 'runOcr', 'getOcrStatus'], 'loggedIn');
     this.app.on('afterStart', this.start);
+    (this.stop as { _reinitializable?: boolean })._reinitializable = true;
     this.app.prependListener('beforeStop', this.stop);
     this.app.on('beforeDestroy', this.destroy);
   }

@@ -4,7 +4,7 @@
   "displayName.zh-CN": "工作流：回调",
   "displayName.vi-VN": "Workflow: Chờ callback",
   "description": "Register a callback and resume the waiting workflow job with its JSON payload.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [

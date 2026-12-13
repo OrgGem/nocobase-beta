@@ -48,6 +48,12 @@ export class PluginAiApiServer extends Plugin {
 
   private gcInterval: NodeJS.Timeout | null = null;
   private responseCleanupInterval: NodeJS.Timeout | null = null;
+  private readonly handleAfterStart = () => {
+    this.startMaintenanceTimers();
+  };
+  private readonly handleBeforeStop = () => {
+    this.stopMaintenanceTimers();
+  };
 
   async afterAdd() {}
 
@@ -206,15 +212,18 @@ export class PluginAiApiServer extends Plugin {
       ],
     });
 
-    // 4. GC the rate limiter every 5 minutes to evict stale user entries.
-    //    .unref() prevents this timer from keeping the process alive on shutdown.
-    this.gcInterval = setInterval(() => this.rateLimiter.gc(), 5 * 60 * 1000);
-    this.gcInterval.unref();
-
-    // Expired stored responses are removed daily; run once at startup as well.
-    this.cleanupResponseRecords();
-    this.responseCleanupInterval = setInterval(() => this.cleanupResponseRecords(), 24 * 60 * 60 * 1000);
-    this.responseCleanupInterval.unref();
+    // 4. Manage periodic GC and expired response cleanup across app restarts/reloads.
+    this.app.on('afterStart', this.handleAfterStart);
+    this.app.on('beforeStop', this.handleBeforeStop);
+    this.app.on('beforeReload', this.handleBeforeStop);
+    this.app.on('beforeDestroy', this.handleBeforeStop);
+    const alreadyStarted =
+      typeof (this.app as unknown as { isStarted?: () => Promise<boolean> }).isStarted === 'function'
+        ? await (this.app as unknown as { isStarted: () => Promise<boolean> }).isStarted()
+        : Boolean((this.app as unknown as { _started?: unknown })._started);
+    if (alreadyStarted) {
+      this.startMaintenanceTimers();
+    }
   }
 
   /**
@@ -310,7 +319,33 @@ export class PluginAiApiServer extends Plugin {
     }
   }
 
+  private startMaintenanceTimers(): void {
+    if (!this.gcInterval) {
+      // GC the rate limiter every 5 minutes to evict stale user entries.
+      this.gcInterval = setInterval(() => this.rateLimiter.gc(), 5 * 60 * 1000);
+      this.gcInterval.unref();
+    }
+    if (!this.responseCleanupInterval) {
+      // Expired stored responses are removed daily; run once at startup as well.
+      this.cleanupResponseRecords();
+      this.responseCleanupInterval = setInterval(() => this.cleanupResponseRecords(), 24 * 60 * 60 * 1000);
+      this.responseCleanupInterval.unref();
+    }
+  }
+
+  private stopMaintenanceTimers(): void {
+    if (this.gcInterval) {
+      clearInterval(this.gcInterval);
+      this.gcInterval = null;
+    }
+    if (this.responseCleanupInterval) {
+      clearInterval(this.responseCleanupInterval);
+      this.responseCleanupInterval = null;
+    }
+  }
+
   private async cleanupResponseRecords(): Promise<void> {
+    if (this.db?.closed?.()) return;
     try {
       const deleted = await cleanupExpiredResponseRecords({ db: this.db });
       if (deleted > 0) this.app.logger.info(`[ai-api] Cleaned up ${deleted} expired response records`);
@@ -321,18 +356,16 @@ export class PluginAiApiServer extends Plugin {
 
   async afterEnable() {}
 
-  async afterDisable() {}
+  async beforeDisable() {
+    this.stopMaintenanceTimers();
+  }
+
+  async afterDisable() {
+    this.stopMaintenanceTimers();
+  }
 
   async remove() {
-    // Clean up the GC timer so we don't leak resources during hot-reload
-    if (this.gcInterval) {
-      clearInterval(this.gcInterval);
-      this.gcInterval = null;
-    }
-    if (this.responseCleanupInterval) {
-      clearInterval(this.responseCleanupInterval);
-      this.responseCleanupInterval = null;
-    }
+    this.stopMaintenanceTimers();
     this.rateLimiter.clear();
   }
 }

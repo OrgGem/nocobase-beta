@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Model, Repository, Transaction } from '@nocobase/database';
 import { Plugin } from '@nocobase/server';
 import type { CronJob } from 'cron';
@@ -16,6 +25,9 @@ export class PluginHashicorpVaultIntegrationServer extends Plugin {
   cache = new SecretCache();
   sync = new SyncService(this, this.cache);
   private cronJob: CronJob | null = null;
+  private readonly handleBeforeStop = () => {
+    this.teardown();
+  };
 
   async beforeLoad() {
     this.db.on('vaultConnections.beforeSave', async (model: Model) => {
@@ -105,6 +117,10 @@ export class PluginHashicorpVaultIntegrationServer extends Plugin {
       }
     });
 
+    this.app.on('beforeStop', this.handleBeforeStop);
+    this.app.on('beforeReload', this.handleBeforeStop);
+    this.app.on('beforeDestroy', this.handleBeforeStop);
+
     this.scheduleSyncJob();
   }
 
@@ -120,6 +136,10 @@ export class PluginHashicorpVaultIntegrationServer extends Plugin {
   }
 
   async beforeDisable() {
+    this.teardown();
+  }
+
+  async afterDisable() {
     this.teardown();
   }
 
@@ -146,10 +166,17 @@ export class PluginHashicorpVaultIntegrationServer extends Plugin {
   }
 
   private scheduleSyncJob() {
+    if (this.cronJob) {
+      this.app.cronJobManager.removeJob(this.cronJob);
+      this.cronJob = null;
+    }
     const cronTime = process.env.VAULT_SYNC_CRON || '0 */5 * * * *';
     this.cronJob = this.app.cronJobManager.addJob({
       cronTime,
       onTick: async () => {
+        if (!this.cronJob || this.db?.closed?.()) {
+          return;
+        }
         try {
           await this.sync.tick();
         } catch (err) {
@@ -157,6 +184,9 @@ export class PluginHashicorpVaultIntegrationServer extends Plugin {
         }
       },
     });
+    if (this.app.cronJobManager.started) {
+      this.cronJob.start();
+    }
   }
 
   private teardown() {

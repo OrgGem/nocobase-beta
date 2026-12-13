@@ -1503,6 +1503,7 @@ export class PluginWorkflowDocumentUnderstandingServer extends Plugin implements
 
     this.db.on('executions.afterUpdate', this.onExecutionAfterUpdate);
     this.app.on('afterStart', this.start);
+    (this.stop as { _reinitializable?: boolean })._reinitializable = true;
     this.app.prependListener('beforeStop', this.stop);
     this.app.on('beforeDestroy', this.dispose);
   }

@@ -78,6 +78,13 @@ export class PluginKnowledgeBaseServer extends Plugin {
 
   private sessionPruneTimer: ReturnType<typeof setInterval> | null = null;
   private pgVectorProvider: PGVectorDatabaseProvider;
+  private readonly handleAfterStart = () => {
+    this.startSessionContextPruning();
+  };
+  private readonly handleBeforeStop = async () => {
+    this.clearSessionPruneTimer();
+    await this.pgVectorProvider?.close();
+  };
 
   /**
    * The VectorStore provider registry exposed publicly so that other plugins can
@@ -279,8 +286,16 @@ export class PluginKnowledgeBaseServer extends Plugin {
     // 11. Register shared_context AI tool via toolsManager
     this.registerSharedContextTool();
 
-    // 12. Start session context pruning cron (every hour)
-    this.startSessionContextPruning();
+    // 12. Manage session context pruning lifecycle cleanly across restarts/reloads (every hour)
+    this.app.on('afterStart', this.handleAfterStart);
+    this.app.on('beforeStop', this.handleBeforeStop);
+    this.app.on('beforeReload', this.handleBeforeStop);
+    this.app.on('beforeDestroy', this.handleBeforeStop);
+    const alreadyStarted =
+      typeof this.app.isStarted === 'function' ? await this.app.isStarted() : Boolean(this.app._started);
+    if (alreadyStarted) {
+      this.startSessionContextPruning();
+    }
 
     // 13. Auto-sync aiEmployees collection to prevent 500 errors if user didn't run `yarn nocobase upgrade`
     this.app.on('beforeStart', async () => {
@@ -294,6 +309,11 @@ export class PluginKnowledgeBaseServer extends Plugin {
         this.app.logger.warn(`[KnowledgeBase] Failed to sync aiEmployees collection: ${e.message}`);
       }
     });
+  }
+
+  async beforeDisable() {
+    this.clearSessionPruneTimer();
+    await this.pgVectorProvider?.close();
   }
 
   async disable() {
@@ -572,12 +592,19 @@ export class PluginKnowledgeBaseServer extends Plugin {
   // ── Session Context Pruning ────────────────────────────────────────────
 
   private startSessionContextPruning() {
+    if (this.sessionPruneTimer) {
+      return;
+    }
     const PRUNE_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
     this.sessionPruneTimer = runWithDistributedLock(
       this.app,
       'knowledge-base:prune-session-context',
       async () => {
+        if (this.db?.closed?.()) {
+          this.clearSessionPruneTimer();
+          return;
+        }
         try {
           const deleted = await this.sessionContext.pruneExpired();
           if (deleted > 0) {

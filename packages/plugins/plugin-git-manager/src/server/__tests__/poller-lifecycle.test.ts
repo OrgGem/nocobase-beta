@@ -61,4 +61,37 @@ describe('Poller application isolation', () => {
     }
     expect(getPollerStatus(first).polling).toBe(false);
   });
+
+  it('triggers a startup catch-up poll shortly after startPoller without waiting the full 5-minute interval', async () => {
+    vi.useFakeTimers();
+    const find = vi.fn().mockResolvedValue([]);
+    const app = mockApp(find);
+    try {
+      startPoller(app);
+      expect(find).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(15 * 1000);
+      expect(find).toHaveBeenCalledTimes(1);
+    } finally {
+      stopPoller(app);
+    }
+  });
+
+  it('shares poller state between an app Proxy (plugin.app) and the raw Application (ctx.app)', () => {
+    vi.useFakeTimers();
+    const rawApp = mockApp();
+    const proxiedApp = new Proxy(rawApp, {
+      get(target, prop, receiver) {
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    try {
+      startPoller(proxiedApp);
+      expect(getPollerStatus(rawApp).running).toBe(true);
+      expect(getPollerStatus(proxiedApp).running).toBe(true);
+      stopPoller(rawApp);
+      expect(getPollerStatus(proxiedApp).running).toBe(false);
+    } finally {
+      stopPoller(rawApp);
+    }
+  });
 });

@@ -251,6 +251,7 @@ export class PluginTestManagerServer extends Plugin {
 
     this.app.on?.('afterStart', this.handleAfterStart);
     if (typeof this.app.prependListener === 'function') {
+      (this.handleStop as { _reinitializable?: boolean })._reinitializable = true;
       this.app.prependListener('beforeStop', this.handleStop);
     } else {
       this.app.on?.('beforeStop', this.handleStop);

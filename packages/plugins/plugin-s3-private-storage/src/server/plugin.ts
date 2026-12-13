@@ -26,6 +26,10 @@ import { SlidingWindowRateLimiter, getStreamRateLimitConfigFromEnv, type StreamR
 
 export class PluginS3PrivateStorageServer extends Plugin {
   private rateLimiter: SlidingWindowRateLimiter | null = null;
+  private readonly disposeRateLimiter = () => {
+    this.rateLimiter?.dispose();
+    this.rateLimiter = null;
+  };
 
   async afterAdd() {
     const fileManagerPlugin = this.app.pm.get('file-manager') || this.app.pm.get('@nocobase/plugin-file-manager');
@@ -62,12 +66,17 @@ export class PluginS3PrivateStorageServer extends Plugin {
     // Only create the limiter when enabled. When disabled via
     // S3_PRIVATE_STREAM_RATE_LIMIT_ENABLED=false the streamAction guard
     // `this.rateLimiter` stays null and no limiting is applied.
+    this.disposeRateLimiter();
     this.rateLimiter = rateLimitConfig.enabled
       ? new SlidingWindowRateLimiter({
           max: rateLimitConfig.max,
           windowMs: rateLimitConfig.windowMs,
         })
       : null;
+
+    this.app.on('beforeStop', this.disposeRateLimiter);
+    this.app.on('beforeReload', this.disposeRateLimiter);
+    this.app.on('beforeDestroy', this.disposeRateLimiter);
 
     // Register the 'stream' action on the attachments resource. The Resource
     // constructor copies global actionHandlers only at define() time, and the
@@ -99,6 +108,18 @@ export class PluginS3PrivateStorageServer extends Plugin {
         // plugin-external-storage-manager is not installed, that's fine
       }
     });
+  }
+
+  async beforeDisable() {
+    this.disposeRateLimiter();
+  }
+
+  async afterDisable() {
+    this.disposeRateLimiter();
+  }
+
+  async remove() {
+    this.disposeRateLimiter();
   }
 
   /**

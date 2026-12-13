@@ -720,6 +720,7 @@ export default class PluginWorkflowBuildGuideServer extends Plugin {
       this.app.on('afterEnablePlugin', this.onAfterEnablePlugin);
     }
     if (!this.app.listeners('beforeStop').includes(this.stop)) {
+      (this.stop as { _reinitializable?: boolean })._reinitializable = true;
       this.app.prependListener('beforeStop', this.stop);
     }
     if (!this.app.listeners('beforeDestroy').includes(this.dispose)) {

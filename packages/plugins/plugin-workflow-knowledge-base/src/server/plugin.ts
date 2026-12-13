@@ -157,6 +157,7 @@ export default class KnowledgeBaseWorkflowPlugin extends Plugin {
     this.app.resourceManager.use((ctx, next) => guardManagedWorkflowActions(ctx as Context, next));
     this.app.acl.allow('workflowKnowledgeBase', ['setup', 'status'], 'loggedIn');
     this.app.on('afterStart', this.start);
+    (this.stop as { _reinitializable?: boolean })._reinitializable = true;
     this.app.prependListener('beforeStop', this.stop);
     this.app.on('beforeDestroy', this.destroy);
   }

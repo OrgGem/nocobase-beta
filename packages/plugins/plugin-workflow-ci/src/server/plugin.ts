@@ -296,11 +296,20 @@ export class PluginWorkflowCiServer extends Plugin {
     this.db.on(`${PORTAINER_PIPELINE_RUNS_COLLECTION}.afterSave`, this.handlePortainerRunSaved);
     this.app.on?.('afterStart', this.handleAfterStart);
     if (typeof this.app.prependListener === 'function') {
+      (this.handleStop as { _reinitializable?: boolean })._reinitializable = true;
       this.app.prependListener('beforeStop', this.handleStop);
     } else {
       this.app.on?.('beforeStop', this.handleStop);
     }
+    this.app.on?.('beforeReload', this.handleStop);
     this.app.on?.('beforeDestroy', this.handleDestroy);
+    const alreadyStarted =
+      typeof (this.app as unknown as { isStarted?: () => Promise<boolean> }).isStarted === 'function'
+        ? await (this.app as unknown as { isStarted: () => Promise<boolean> }).isStarted()
+        : Boolean((this.app as unknown as { _started?: unknown })._started);
+    if (alreadyStarted) {
+      await this.handleAfterStart();
+    }
   }
 
   async beforeDisable() {

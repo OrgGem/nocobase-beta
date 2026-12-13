@@ -1,4 +1,13 @@
 /**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
  * plugin-user-memory — Main plugin class.
  *
  * Synthesizes user chat history into persistent memory profiles and injects them
@@ -42,6 +51,10 @@ export class PluginUserMemoryServer extends Plugin {
   private runtimeHooksRegistered = false;
   private runtimeHookCleanup: Array<() => void> = [];
   private readonly registerRuntimeHooksAfterStart = () => this.registerRuntimeHooks();
+  private readonly handleBeforeStop = () => {
+    this.stopSyncJob();
+    this.cleanupRuntimeHooks();
+  };
 
   async afterAdd() {}
 
@@ -73,6 +86,9 @@ export class PluginUserMemoryServer extends Plugin {
     this.registerAutoSyncAfterChat();
     this.registerRuntimeHooks();
     this.app.on('afterStart', this.registerRuntimeHooksAfterStart);
+    this.app.on('beforeStop', this.handleBeforeStop);
+    this.app.on('beforeReload', this.handleBeforeStop);
+    this.app.on('beforeDestroy', this.handleBeforeStop);
 
     // 4. Define API resources
     this.defineResources();
@@ -255,14 +271,7 @@ export class PluginUserMemoryServer extends Plugin {
     }
 
     // Remove the existing job before re-adding (for reschedule support)
-    if (this._cronJobInstance) {
-      try {
-        this.app.cronJobManager.removeJob(this._cronJobInstance);
-        this._cronJobInstance = null;
-      } catch {
-        // No existing job — that's fine on first load
-      }
-    }
+    this.stopSyncJob();
 
     // Resolve schedule: use override, then settings, then default
     let cronTime = overrideCronTime || '0 0 3 * * *'; // Default: 3 AM daily
@@ -278,9 +287,12 @@ export class PluginUserMemoryServer extends Plugin {
       }
     }
 
-    this._cronJobInstance = this.app.cronJobManager.addJob({
+    const scheduledJob = this.app.cronJobManager.addJob({
       cronTime,
       onTick: async () => {
+        if (!this._cronJobInstance || this.app.db?.closed?.()) {
+          return;
+        }
         try {
           this.app.logger.info('[UserMemory] Running scheduled memory sync...');
           const result = await this.syncJob.syncAll();
@@ -297,13 +309,28 @@ export class PluginUserMemoryServer extends Plugin {
           this.app.logger.info(
             `[UserMemory] Sync complete: ${result.processed} processed, ${result.skipped} skipped, ${result.errors} errors`,
           );
-        } catch (error: any) {
+        } catch (error: unknown) {
           this.app.logger.error('[UserMemory] Scheduled sync failed:', error);
         }
       },
-    } as any);
+    } as Parameters<typeof this.app.cronJobManager.addJob>[0]);
+    this._cronJobInstance = scheduledJob;
+    if (this.app.cronJobManager.started) {
+      scheduledJob.start();
+    }
 
     this.app.logger.info(`[UserMemory] Scheduled sync job: ${cronTime}`);
+  }
+
+  private stopSyncJob(): void {
+    if (!this._cronJobInstance) return;
+    const job = this._cronJobInstance;
+    this._cronJobInstance = null;
+    try {
+      this.app.cronJobManager?.removeJob(job as Parameters<typeof this.app.cronJobManager.removeJob>[0]);
+    } catch {
+      job.stop();
+    }
   }
 
   async install() {
@@ -328,16 +355,22 @@ export class PluginUserMemoryServer extends Plugin {
 
   async afterEnable() {}
 
+  async beforeDisable() {
+    this.stopSyncJob();
+  }
+
   async afterDisable() {
     // Memory injection is handled via Koa middleware which checks settings.enabled per request.
     // Invalidate the entire cache so the disabled state is reflected immediately
     // without waiting for 5-min TTL to expire.
+    this.stopSyncJob();
     this.memoryInjector?.invalidateAll();
     this.cleanupRuntimeHooks();
     this.app.logger.info('[UserMemory] Plugin disabled — memory cache cleared');
   }
 
   async remove() {
+    this.stopSyncJob();
     this.cleanupRuntimeHooks();
     this.memoryInjector?.invalidateAll();
   }
@@ -345,6 +378,7 @@ export class PluginUserMemoryServer extends Plugin {
   async beforeStop() {
     this.app.off?.('afterStart', this.registerRuntimeHooksAfterStart);
     this.app.removeListener?.('afterStart', this.registerRuntimeHooksAfterStart);
+    this.stopSyncJob();
     this.cleanupRuntimeHooks();
   }
 

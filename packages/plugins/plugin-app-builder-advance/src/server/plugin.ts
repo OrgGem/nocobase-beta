@@ -79,6 +79,14 @@ function errorText(ctx: Context, e: unknown) {
   return ctx.t(key, { ns: NS });
 }
 export default class AppBuilderAdvance extends Plugin {
+  private cleanupJob: ReturnType<typeof this.app.cronJobManager.addJob> | null = null;
+  private readonly stopCleanupJob = () => {
+    if (this.cleanupJob) {
+      this.app.cronJobManager?.removeJob(this.cleanupJob);
+      this.cleanupJob = null;
+    }
+  };
+
   async load() {
     const plans = new BuilderPlans(this.app);
     installRequestChecks(this.app);
@@ -97,15 +105,23 @@ export default class AppBuilderAdvance extends Plugin {
       await this.bindAtlas(previous);
       previous = undefined;
     });
-    this.app.cronJobManager.addJob({
+    this.stopCleanupJob();
+    this.app.on('beforeStop', this.stopCleanupJob);
+    this.app.on('beforeReload', this.stopCleanupJob);
+    this.app.on('beforeDestroy', this.stopCleanupJob);
+    this.cleanupJob = this.app.cronJobManager.addJob({
       cronTime: '0 15 2 * * *',
       onTick: async () => {
+        if (!this.cleanupJob || this.db?.closed?.()) return;
         const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60_000);
         await plans.repo.model.destroy({
           where: { appName: this.app.name, expiresAt: { [Op.lt]: cutoff }, updatedAt: { [Op.lt]: cutoff } },
         });
       },
     });
+    if (this.app.cronJobManager.started) {
+      this.cleanupJob.start();
+    }
     const handlers: Record<string, Handler> = {
       view: (ctx) => plans.act(ctx, idInput.parse(ctx.action.params.values).planId, 'view'),
       confirm: (ctx) => plans.act(ctx, idInput.parse(ctx.action.params.values).planId, 'confirm'),
@@ -210,6 +226,15 @@ export default class AppBuilderAdvance extends Plugin {
         }),
       ),
     );
+  }
+  async beforeDisable() {
+    this.stopCleanupJob();
+  }
+  async afterDisable() {
+    this.stopCleanupJob();
+  }
+  async remove() {
+    this.stopCleanupJob();
   }
   async afterEnable() {
     await this.bindAtlas();

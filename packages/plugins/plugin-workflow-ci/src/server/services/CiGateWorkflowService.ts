@@ -227,8 +227,10 @@ export function isPureBaselineDiffMismatch(testRun: Record<string, unknown> | nu
 }
 
 export class CiGateWorkflowService {
+  private static readonly STARTUP_CATCHUP_DELAY_MS = 5_000;
   private reconcileTimer: NodeJS.Timeout | null = null;
   private mrPollTimer: NodeJS.Timeout | null = null;
+  private startupCatchUpTimer: NodeJS.Timeout | null = null;
   private reconciling: Promise<void> | null = null;
   private pollingMrs: Promise<void> | null = null;
   private stopping = false;
@@ -580,43 +582,70 @@ export class CiGateWorkflowService {
     })) as WorkflowModel | null;
   }
 
+  private triggerReconcileTick(): void {
+    if (this.stopping || this.reconciling) return;
+    this.reconciling = this.reconcile()
+      .catch((error) => {
+        this.app.logger?.warn?.('[plugin-workflow-ci] Reconcile tick error', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        this.reconciling = null;
+      });
+  }
+
+  private triggerMrPollTick(): void {
+    if (this.stopping || this.pollingMrs) return;
+    this.pollingMrs = this.pollDueMergeRequests()
+      .then(() => undefined)
+      .catch((error) => {
+        this.app.logger?.warn?.('[plugin-workflow-ci] MR poll tick error', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        this.pollingMrs = null;
+      });
+  }
+
   async start(): Promise<void> {
     this.stopping = false;
     this.ensureLaunchersRegistered();
     await this.provisionManagedWorkflow();
     if (!this.reconcileTimer && this.workflow) {
       this.reconcileTimer = setInterval(() => {
-        if (!this.reconciling) {
-          this.reconciling = this.reconcile()
-            .catch((error) => {
-              this.app.logger?.warn?.('[plugin-workflow-ci] Reconcile tick error', {
-                error: error instanceof Error ? error.message : String(error),
-              });
-            })
-            .finally(() => {
-              this.reconciling = null;
-            });
-        }
+        this.triggerReconcileTick();
       }, CI_RECONCILE_INTERVAL_MS);
       this.reconcileTimer.unref?.();
     }
 
     if (!this.mrPollTimer) {
       this.mrPollTimer = setInterval(() => {
-        if (!this.pollingMrs) {
-          this.pollingMrs = this.pollDueMergeRequests()
-            .catch(() => undefined)
-            .finally(() => {
-              this.pollingMrs = null;
-            });
-        }
+        this.triggerMrPollTick();
       }, CI_MR_POLL_INTERVAL_MS);
       this.mrPollTimer.unref?.();
+    }
+
+    if (!this.startupCatchUpTimer) {
+      this.startupCatchUpTimer = setTimeout(() => {
+        this.startupCatchUpTimer = null;
+        if (this.stopping) return;
+        if (this.workflow) {
+          this.triggerReconcileTick();
+        }
+        this.triggerMrPollTick();
+      }, CiGateWorkflowService.STARTUP_CATCHUP_DELAY_MS);
+      this.startupCatchUpTimer.unref?.();
     }
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
+    if (this.startupCatchUpTimer) {
+      clearTimeout(this.startupCatchUpTimer);
+      this.startupCatchUpTimer = null;
+    }
     if (this.reconcileTimer) {
       clearInterval(this.reconcileTimer);
       this.reconcileTimer = null;

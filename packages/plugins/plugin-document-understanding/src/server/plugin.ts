@@ -46,6 +46,9 @@ export class PluginDocumentUnderstandingServer extends Plugin {
     this.registerAITools();
     await this.afterStart();
   };
+  private readonly handleBeforeStop = async () => {
+    await this.beforeStop();
+  };
   private readonly handleExecutionAfterUpdate = async (
     execution: Model,
     options?: { transaction?: Transaction & { afterCommit?: (fn: () => void) => void } },
@@ -64,6 +67,7 @@ export class PluginDocumentUnderstandingServer extends Plugin {
     }
   };
   private readonly tickUserWorkflowNodes = () => {
+    if (this.db?.closed?.()) return Promise.resolve();
     if (this.userWfReconciling) return this.userWfReconciling;
     this.userWfReconciling = reconcileUserWorkflowNodes(this.app, this.service)
       .catch((err: unknown) => {
@@ -158,6 +162,9 @@ export class PluginDocumentUnderstandingServer extends Plugin {
     // 4. Register Dynamic AI tools & startup catalog migration on app `afterStart`
     this.registerAITools();
     this.app.on('afterStart', this.handleAfterStart);
+    this.app.on('beforeStop', this.handleBeforeStop);
+    this.app.on('beforeReload', this.handleBeforeStop);
+    this.app.on('beforeDestroy', this.handleBeforeStop);
 
     // 5. ACL snippet for admin settings & operations
     this.app.acl.registerSnippet({
@@ -287,9 +294,17 @@ export class PluginDocumentUnderstandingServer extends Plugin {
     await this.afterStart();
   }
 
-  async afterDisable() {}
+  async beforeDisable() {
+    await this.beforeStop();
+  }
 
-  async remove() {}
+  async afterDisable() {
+    await this.beforeStop();
+  }
+
+  async remove() {
+    await this.beforeStop();
+  }
 
   async beforeStop() {
     this.db.off?.('executions.afterUpdate', this.handleExecutionAfterUpdate);

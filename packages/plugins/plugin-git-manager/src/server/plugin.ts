@@ -283,18 +283,15 @@ export class PluginGitManagerServer extends Plugin {
       restoreTimer.unref?.();
       this.gitAutoRestoreTimer = restoreTimer;
     });
-    (this as any).app.on('beforeStop', async () => {
+    const stopBackgroundServices = async () => {
       this.stopGitAutoRestore();
       this.reviewService.stop();
       await this.subtreeWorkflowService.stop();
       stopPoller(this.app);
-    });
-    (this as any).app.on('beforeDestroy', async () => {
-      this.stopGitAutoRestore();
-      this.reviewService.stop();
-      await this.subtreeWorkflowService.stop();
-      stopPoller(this.app);
-    });
+    };
+    (this as any).app.on('beforeStop', stopBackgroundServices);
+    (this as any).app.on('beforeReload', stopBackgroundServices);
+    (this as any).app.on('beforeDestroy', stopBackgroundServices);
 
     // Read-only operations available to all plugin users
     (this as any).app.acl.registerSnippet({

@@ -162,6 +162,7 @@ export class PluginSkillRegistryServer extends Plugin {
   async afterAdd() {
     this.app.on('afterLoad', this.initializeRateLimiter);
     this.app.on('afterStart', this.startMaintenance);
+    (this.stopMaintenance as { _reinitializable?: boolean })._reinitializable = true;
     this.app.prependListener('beforeStop', this.stopMaintenance);
     this.app.on('beforeDestroy', this.disposeMaintenance);
   }

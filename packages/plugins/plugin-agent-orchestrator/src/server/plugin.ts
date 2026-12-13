@@ -494,7 +494,9 @@ export class PluginAgentOrchestratorServer extends Plugin {
     }
     this.loopScheduler.install();
     this.app.on?.('afterStart', this.startLoopWorker);
+    (this.stopLoopRuntime as { _reinitializable?: boolean })._reinitializable = true;
     this.app.prependListener('beforeStop', this.stopLoopRuntime);
+    this.app.on?.('beforeReload', this.stopLoopRuntime);
     this.app.on('beforeDestroy', this.disposeRuntime);
 
     registerAgentLoopResource(this);
@@ -775,6 +777,7 @@ export class PluginAgentOrchestratorServer extends Plugin {
   }
 
   private readonly stopLoopRuntime = async () => {
+    this.removeCronJobs();
     this.loopScheduler?.stop();
     await Promise.all([this.loopWorker?.stop(), this.loopWorkflow?.stop(), this.skillHub?.stopBackground()]);
   };

@@ -116,6 +116,7 @@ export default class CallbackPlugin extends Plugin {
       },
     });
     this.app.on('afterStart', this.start);
+    (this.stop as { _reinitializable?: boolean })._reinitializable = true;
     this.app.prependListener('beforeStop', this.stop);
     this.app.on('beforeDestroy', this.stop);
   }

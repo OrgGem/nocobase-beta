@@ -75,6 +75,7 @@ export class PluginBuildUITemplateServer extends Plugin {
     });
 
     this.app.on('afterStart', this.handleAfterStart);
+    (this.handleBeforeStop as { _reinitializable?: boolean })._reinitializable = true;
     this.app.prependListener?.('beforeStop', this.handleBeforeStop);
     this.app.on('beforeDestroy', this.handleBeforeStop);
   }
