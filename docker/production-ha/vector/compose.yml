@@ -1,3 +1,5 @@
+# Default local Vector Collector for NocoBase HA with Validated Auto-Sync & Hot-Reload (0.4.2+)
+# For static read-only GitOps mode without auto-sync, use `compose.direct.yml`.
 name: nocobase-vector
 
 x-logging: &logging
@@ -11,17 +13,45 @@ services:
     image: ${VECTOR_IMAGE:-timberio/vector:0.63.0-debian}
     container_name: ${VECTOR_CONTAINER:-nocobase-vector}
     restart: unless-stopped
-    command: [--config, /etc/vector/vector.yaml]
+    depends_on:
+      vector-sync:
+        condition: service_healthy
+    entrypoint: ['/bin/sh', '-c']
     environment:
       VECTOR_LOG: ${VECTOR_LOG:-info}
     secrets: [vector_ingest]
     volumes:
-      - ./vector.direct.yaml:/etc/vector/vector.yaml:ro
+      - vector-config:/etc/vector
       - vector-buffer:/var/lib/vector
       - nocobase-storage:/var/log/nocobase:ro
     networks:
       nocobase:
         aliases: [vector]
+    command:
+      - |
+        set -eu
+        VER=$$(vector --version 2>/dev/null | awk '{print $$2}')
+        CUR_HASH=$$(sha256sum /etc/vector/vector.yaml | awk '{print $$1}')
+        printf 'applied|%s|%s|\n' "$$CUR_HASH" "$$VER" > /etc/vector/.sync-status
+        vector --config /etc/vector/vector.yaml --watch-config --watch-config-method poll --watch-config-poll-interval-seconds 5 &
+        VPID=$$!
+        trap 'kill -TERM $$VPID 2>/dev/null || true; wait $$VPID 2>/dev/null || true; exit 0' TERM INT
+        while kill -0 $$VPID 2>/dev/null; do
+          if [ -f /etc/vector/.candidate.yaml ]; then
+            CAND_HASH=$$(sha256sum /etc/vector/.candidate.yaml | awk '{print $$1}')
+            if ERR=$$(vector validate --skip-healthchecks /etc/vector/.candidate.yaml 2>&1); then
+              mv /etc/vector/.candidate.yaml /etc/vector/vector.yaml
+              CUR_HASH="$$CAND_HASH"
+              printf 'applied|%s|%s|\n' "$$CUR_HASH" "$$VER" > /etc/vector/.sync-status
+            else
+              rm -f /etc/vector/.candidate.yaml
+              SAFE_ERR=$$(printf '%s' "$$ERR" | tr '\r\n|' '   ' | cut -c1-400)
+              printf 'failed|%s|%s|%s\n' "$$CAND_HASH" "$$VER" "$$SAFE_ERR" > /etc/vector/.sync-status
+            fi
+          fi
+          sleep 2
+        done
+        wait $$VPID
     healthcheck:
       test: [CMD, vector, --version]
       interval: 15s
@@ -34,7 +64,99 @@ services:
     mem_limit: 512m
     logging: *logging
 
+  vector-sync:
+    image: ${CURL_IMAGE:-curlimages/curl:8.11.1}
+    container_name: ${VECTOR_SYNC_CONTAINER:-nocobase-vector-sync}
+    restart: unless-stopped
+    user: '0:0'
+    entrypoint: ['/bin/sh', '-c']
+    environment:
+      NOCOBASE_BASE_URL: ${NOCOBASE_BASE_URL:-http://haproxy}
+      CONNECTION_ID: ${VECTOR_CONNECTION_ID:-default}
+      POLL_INTERVAL_SECS: ${VECTOR_SYNC_POLL_SECS:-15}
+    secrets: [vector_ingest]
+    volumes:
+      - vector-config:/etc/vector
+      - ${VECTOR_BOOTSTRAP_YAML:-./vector.direct.yaml}:/bootstrap/vector.yaml:ro
+    networks:
+      - nocobase
+    healthcheck:
+      test: [CMD, test, -f, /etc/vector/vector.yaml]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    command:
+      - |
+        set -eu
+        if [ ! -f /etc/vector/vector.yaml ] && [ -f /bootstrap/vector.yaml ]; then
+          cp /bootstrap/vector.yaml /etc/vector/vector.yaml
+        fi
+        ETAG=""
+        ACTIVE_HASH=""
+        if [ -f /etc/vector/vector.yaml ]; then
+          ACTIVE_HASH=$$(sha256sum /etc/vector/vector.yaml | awk '{print $$1}')
+          ETAG="\"$$ACTIVE_HASH\""
+        fi
+        post_hb() {
+          H_STATUS="$$1"; H_HASH="$$2"; H_VER="$$3"; H_ERR="$$4"
+          ESC_ERR=$$(printf '%s' "$$H_ERR" | sed 's/\\/\\\\/g; s/"/\\"/g')
+          curl -sS --connect-timeout 10 --max-time 20 -X POST "$$NOCOBASE_BASE_URL/api/vectorManager:agentHeartbeat" \
+            -H "Authorization: Bearer $$TOKEN" \
+            -H "X-Vector-Connection: $$CONNECTION_ID" \
+            -H "Content-Type: application/json" \
+            -d "{\"connectionId\":\"$$CONNECTION_ID\",\"activeHash\":\"$$H_HASH\",\"vectorVersion\":\"$$H_VER\",\"status\":\"$$H_STATUS\",\"error\":\"$$ESC_ERR\"}" >/dev/null || true
+        }
+        while true; do
+          TOKEN=$$(tr -d '\r\n' < /run/secrets/vector_ingest)
+          CODE=$$(curl -sS --connect-timeout 10 --max-time 30 -o /tmp/next.yaml -D /tmp/headers.txt -w "%{http_code}" \
+            -H "Authorization: Bearer $$TOKEN" \
+            -H "X-Vector-Connection: $$CONNECTION_ID" \
+            $${ETAG:+-H "If-None-Match: $$ETAG"} \
+            "$$NOCOBASE_BASE_URL/api/vectorManager:agentConfig?connectionId=$$CONNECTION_ID" || echo "000")
+          if [ "$$CODE" = "200" ] && [ -s /tmp/next.yaml ]; then
+            CTYPE=$$(awk 'tolower($$1)=="content-type:" {gsub(/\r/,"",$$2); print tolower($$2)}' /tmp/headers.txt)
+            NEW_HASH=$$(awk 'tolower($$1)=="x-vector-config-sha256:" {gsub(/\r/,"",$$2); print tolower($$2)}' /tmp/headers.txt)
+            ACTUAL_HASH=$$(sha256sum /tmp/next.yaml | awk '{print $$1}')
+            if ! printf '%s' "$$CTYPE" | grep -q 'yaml' || ! printf '%s' "$$NEW_HASH" | grep -Eq '^[a-f0-9]{64}$$' || [ "$$ACTUAL_HASH" != "$$NEW_HASH" ]; then
+              post_hb "failed" "$$ACTIVE_HASH" "" "Config download integrity check failed (hash or content-type mismatch)"
+            else
+              cp /tmp/next.yaml /etc/vector/.candidate.tmp
+              mv /etc/vector/.candidate.tmp /etc/vector/.candidate.yaml
+              WAITED=0
+              while [ -f /etc/vector/.candidate.yaml ] && [ "$$WAITED" -lt 20 ]; do sleep 1; WAITED=$$((WAITED + 1)); done
+              ST="applied"; SH="$$NEW_HASH"; SV=""; SE=""
+              if [ -f /etc/vector/.sync-status ]; then
+                IFS='|' read -r ST SH SV SE < /etc/vector/.sync-status || true
+              fi
+              if [ "$$ST" = "applied" ] && [ "$$SH" = "$$NEW_HASH" ]; then
+                ACTIVE_HASH="$$NEW_HASH"
+                ETAG="\"$$NEW_HASH\""
+                post_hb "applied" "$$ACTIVE_HASH" "$$SV" ""
+              elif [ "$$SH" = "$$NEW_HASH" ]; then
+                ETAG="\"$$NEW_HASH\""
+                post_hb "failed" "$$ACTIVE_HASH" "$$SV" "$${SE:-Vector config validation failed}"
+              else
+                post_hb "failed" "$$ACTIVE_HASH" "$$SV" "Timed out waiting for Vector container to validate candidate config"
+              fi
+            fi
+          elif [ "$$CODE" = "304" ] || [ "$$CODE" = "404" ]; then
+            ST="applied"; SH="$$ACTIVE_HASH"; SV=""; SE=""
+            if [ -f /etc/vector/.sync-status ]; then
+              IFS='|' read -r ST SH SV SE < /etc/vector/.sync-status || true
+            fi
+            post_hb "$${ST:-applied}" "$$ACTIVE_HASH" "$$SV" "$$SE"
+          fi
+          sleep "$$POLL_INTERVAL_SECS"
+        done
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    logging: *logging
+
 volumes:
+  vector-config:
   vector-buffer:
   nocobase-storage:
     external: true

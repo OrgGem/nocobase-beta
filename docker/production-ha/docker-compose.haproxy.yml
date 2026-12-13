@@ -1,0 +1,460 @@
+# ==============================================================================
+# NocoBase Production HA Stack with Integrated HAProxy 3.0 + Data Plane API v3
+# ==============================================================================
+#
+# Architecture:
+#   Client / Cloudflare Tunnel -> haproxy (:80 -> app1:13000, app2:13000)
+#                              -> Data Plane API v3 (:5555, managed by plugin-haproxy-dataplane)
+#                              -> Native Stats & Prometheus Exporter (:8404/stats, :8404/metrics)
+#
+#   Data & Assets:
+#     assets -> one-shot client asset extractor (shared app_storage volume)
+#     db     -> PostgreSQL 16
+#     redis  -> Redis 8 (cache db1 + pubsub db2 + queue db3 + lock db4 + worker id db5)
+#
+# Usage with existing nocobase-portal directory (reuses .env, .secrets, volumes, default network):
+#   # From C:\Users\Gem\nocobase-portal (synced as compose.ha.yml):
+#   docker compose -f compose.ha.yml config --quiet
+#   docker compose -f compose.ha.yml up -d --no-deps --wait haproxy
+#
+#   # Or directly from the repository root:
+#   docker compose --project-directory C:\Users\Gem\nocobase-portal -p nocobase-portal \
+#     -f docker/production-ha/docker-compose.haproxy.yml config --quiet
+#   docker compose --project-directory C:\Users\Gem\nocobase-portal -p nocobase-portal \
+#     -f docker/production-ha/docker-compose.haproxy.yml up -d --no-deps --wait haproxy
+#
+# Plugin connection (plugin-haproxy-dataplane):
+#   Base URL : http://haproxy:5555
+#   Auth     : Basic (username: ${HAPROXY_DATAPLANE_USER:-dpadmin})
+#   Password : ${HAPROXY_DATAPLANE_PASSWORD} if set; otherwise auto-generated on first boot
+#              and persisted at /etc/haproxy-dp/.dataplane-secret inside volume haproxy_data.
+#
+# Note: Never run `docker compose down -v` — that deletes persistent volumes.
+# ==============================================================================
+
+name: ${COMPOSE_PROJECT_NAME:-nocobase-portal}
+
+x-app: &app
+  image: &nocobase-image ${NOCOBASE_IMAGE:-nocobase/nocobase:2.2.52-full-no-nginx}
+  restart: unless-stopped
+  init: true
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    assets:
+      condition: service_completed_successfully
+  env_file:
+    - path: ./.secrets/rpa-money-runtime.env
+      required: false
+    - path: ./.secrets/skill-registry-signing.env
+      required: false
+    - path: ./.secrets/ai-sandbox.env
+      required: false
+  environment: &app-env
+    VECTOR_MANAGER_URL: ${VECTOR_MANAGER_URL:-}
+    VECTOR_MANAGER_TOKEN: ${VECTOR_MANAGER_TOKEN:-}
+    VECTOR_MANAGER_ENCRYPTION_KEY: ${VECTOR_MANAGER_ENCRYPTION_KEY:-}
+    VECTOR_MANAGER_ALLOWED_ORIGINS: ${VECTOR_MANAGER_ALLOWED_ORIGINS:-http://vector-controller:8790}
+    OIDC_PROVIDER_ISSUER: ${OIDC_PROVIDER_ISSUER:-https://portal.gems.id.vn/api/oidc}
+    APP_KEY: ${APP_KEY:?Set APP_KEY in .env}
+    DB_DIALECT: postgres
+    DB_HOST: ${DB_HOST:-db}
+    DB_PORT: ${DB_PORT:-5432}
+    DB_DATABASE: ${DB_DATABASE:-nocobase_portal}
+    DB_USER: ${DB_USER:-nocobase_portal}
+    DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    DB_POOL_MAX: ${DB_POOL_MAX:-15}
+    DB_POOL_MIN: ${DB_POOL_MIN:-0}
+    DB_POOL_IDLE: ${DB_POOL_IDLE:-10000}
+    POSTGRES_DS_LOAD_CONCURRENCY: ${POSTGRES_DS_LOAD_CONCURRENCY:-1}
+    POSTGRES_DS_POOL_MAX: ${POSTGRES_DS_POOL_MAX:-5}
+    POSTGRES_DS_POOL_IDLE_MS: ${POSTGRES_DS_POOL_IDLE_MS:-10000}
+    INIT_ROOT_USERNAME: ${INIT_ROOT_USERNAME:-admin}
+    INIT_ROOT_EMAIL: ${INIT_ROOT_EMAIL:-admin@localhost.invalid}
+    INIT_ROOT_NICKNAME: ${INIT_ROOT_NICKNAME:-Gem}
+    INIT_ROOT_PASSWORD: ${INIT_ROOT_PASSWORD:-}
+    TZ: ${TZ:-Asia/Ho_Chi_Minh}
+    CDN_BASE_URL: ${CDN_BASE_URL:-/dist/2.2.52/}
+    NOCOBASE_EXTRACT_CLIENT_ASSETS: ${NOCOBASE_EXTRACT_CLIENT_ASSETS:-false}
+    WORKER_MODE: ${WORKER_MODE:-}
+    REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+    CACHE_DEFAULT_STORE: redis
+    CACHE_REDIS_URL: ${CACHE_REDIS_URL:-redis://redis:6379/1}
+    PUBSUB_ADAPTER: redis
+    PUBSUB_ADAPTER_REDIS_URL: ${PUBSUB_ADAPTER_REDIS_URL:-redis://redis:6379/2}
+    QUEUE_ADAPTER: redis
+    QUEUE_ADAPTER_REDIS_URL: ${QUEUE_ADAPTER_REDIS_URL:-redis://redis:6379/3}
+    LOCK_ADAPTER_DEFAULT: redis
+    LOCK_ADAPTER_REDIS_URL: ${LOCK_ADAPTER_REDIS_URL:-redis://redis:6379/4}
+    WORKER_ID_REDIS_URL: ${WORKER_ID_REDIS_URL:-redis://redis:6379/5}
+    NODE_REGISTRY_REDIS_URL: ${NODE_REGISTRY_REDIS_URL:-redis://redis:6379/0}
+  volumes:
+    - app_storage:/app/nocobase/storage
+    - ./.secrets/rpa-money-bank-keys.json:/run/secrets/rpa-money-bank-keys.json:ro
+  healthcheck:
+    test:
+      [
+        "CMD",
+        "node",
+        "-e",
+        "const h=require('http');const get=(p,cb)=>h.get('http://127.0.0.1:13000'+p,r=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>cb(r.statusCode,b));}).on('error',()=>process.exit(1));get('/api/clusterManagerHealth:readiness',(s,b)=>{if(s===200){try{const j=JSON.parse(b);const st=(j.data&&j.data.status)||j.status;process.exit(st==='ready'?0:1);}catch{process.exit(1);}}if(s===404){get('/api/app:getInfo',s2=>process.exit(s2===200?0:1));return;}process.exit(1);});"
+      ]
+    interval: 5s
+    timeout: 5s
+    retries: 24
+    start_period: 60s
+  stop_grace_period: 60s
+
+services:
+  assets:
+    image: *nocobase-image
+    init: true
+    restart: "no"
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        storage=/app/nocobase/storage
+        dist_root="$$storage/dist-client"
+        releases="$$dist_root/.releases"
+        mkdir -p "$$releases"
+        exec 9>"$$dist_root/.extract.lock"
+        flock -x 9
+
+        stage="$$(mktemp -d "$$releases/stage.XXXXXXXX")"
+        export STORAGE_PATH="$$stage"
+        export PLUGIN_STORAGE_PATH="$$storage/plugins"
+        cd /app/nocobase
+        yarn nocobase postinstall
+        yarn nocobase client:extract
+
+        version="$$(tr -d '\r\n' < "$$stage/dist-client/active-version")"
+        case "$$version" in
+          ''|*[!A-Za-z0-9._-]*) echo 'Invalid extracted version' >&2; exit 1 ;;
+        esac
+        test -f "$$stage/dist-client/$$version/index.html"
+
+        stage_name="$$(basename "$$stage")"
+        if [ -d "$$dist_root/$$version" ]; then
+          set +e
+          diff -qr "$$stage/dist-client/$$version" "$$dist_root/$$version" >/dev/null
+          compare_result=$$?
+          set -e
+          case "$$compare_result" in
+            0)
+              printf '%s\n' "$$version" > "$$dist_root/.$$stage_name.active"
+              mv -Tf "$$dist_root/.$$stage_name.active" "$$dist_root/active-version"
+              case "$$stage" in
+                "$$releases"/stage.*) rm -rf -- "$$stage" ;;
+                *) echo 'Unexpected staging path' >&2; exit 1 ;;
+              esac
+              echo "Client assets for $$version are already current"
+              exit 0
+              ;;
+            1) ;;
+            *) echo 'Could not compare extracted client assets' >&2; exit "$$compare_result" ;;
+          esac
+        fi
+
+        release_name="$$version.$$stage_name"
+        mv "$$stage/dist-client/$$version" "$$releases/$$release_name"
+        link_temp="$$dist_root/.$$release_name.link"
+        ln -s ".releases/$$release_name" "$$link_temp"
+        if [ -d "$$dist_root/$$version" ] && [ ! -L "$$dist_root/$$version" ]; then
+          mv "$$dist_root/$$version" "$$releases/$$version.before.$$stage_name"
+        fi
+        mv -Tf "$$link_temp" "$$dist_root/$$version"
+        printf '%s\n' "$$version" > "$$dist_root/.$$release_name.active"
+        mv -Tf "$$dist_root/.$$release_name.active" "$$dist_root/active-version"
+        case "$$stage" in
+          "$$releases"/stage.*) rm -rf -- "$$stage" ;;
+          *) echo 'Unexpected staging path' >&2; exit 1 ;;
+        esac
+        echo "Published client assets for $$version"
+    volumes:
+      - app_storage:/app/nocobase/storage
+
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    command: ["postgres", "-c", "max_connections=${POSTGRES_MAX_CONNECTIONS:-250}"]
+    environment:
+      POSTGRES_DB: ${DB_DATABASE:-nocobase_portal}
+      POSTGRES_USER: ${DB_USER:-nocobase_portal}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-nocobase_portal} -d ${DB_DATABASE:-nocobase_portal}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--maxmemory-policy",
+        "noeviction"
+      ]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app1:
+    <<: *app
+    hostname: portal-app1
+
+  app2:
+    <<: *app
+    hostname: portal-app2
+
+  # ============================================================================
+  # HAProxy 3.0 + Data Plane API v3 (replaces Nginx)
+  # - Persistent writable volume `haproxy_data:/etc/haproxy-dp` prevents EBUSY
+  #   on atomic rename() when plugin-haproxy-dataplane commits transactions,
+  #   pushes raw haproxy.cfg, or uploads SSL certs / map files.
+  # - Runs HAProxy master-worker (-W -db) directly as PID 1 (no `init: true`)
+  #   with master runtime socket and reload helper for zero-downtime SIGUSR2.
+  # - Starts independently without depends_on; Docker DNS resolver (127.0.0.11)
+  #   tracks app1/app2 container IP changes across rolling restarts.
+  # ============================================================================
+  haproxy:
+    image: ${HAPROXY_IMAGE:-haproxytech/haproxy-alpine:3.0}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${HAPROXY_HTTP_PORT:-13000}:80"
+      - "127.0.0.1:${HAPROXY_DATAPLANE_PORT:-15555}:5555"
+      - "127.0.0.1:${HAPROXY_STATS_PORT:-18404}:8404"
+    environment:
+      HAPROXY_DATAPLANE_USER: ${HAPROXY_DATAPLANE_USER:-dpadmin}
+      HAPROXY_DATAPLANE_PASSWORD: ${HAPROXY_DATAPLANE_PASSWORD:-}
+      HAPROXY_NODE_NAME: ${HAPROXY_NODE_NAME:-nocobase-haproxy}
+      NOCOBASE_APP1_ADDR: ${NOCOBASE_APP1_ADDR:-app1:13000}
+      NOCOBASE_APP2_ADDR: ${NOCOBASE_APP2_ADDR:-app2:13000}
+      TZ: ${TZ:-Asia/Ho_Chi_Minh}
+    volumes:
+      - haproxy_data:/etc/haproxy-dp
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        DP_ROOT=/etc/haproxy-dp
+        mkdir -p "$$DP_ROOT/maps" "$$DP_ROOT/ssl" "$$DP_ROOT/general" \
+          "$$DP_ROOT/backups" "$$DP_ROOT/transactions" \
+          "$$DP_ROOT/spoe" "$$DP_ROOT/transactions/spoe" \
+          /var/run/haproxy
+        touch "$$DP_ROOT/maps/routes.map"
+
+        cat > /usr/local/bin/haproxy-reload.sh << 'RELOADEOF'
+        #!/bin/sh
+        exec kill -USR2 "$$(cat /var/run/haproxy.pid)"
+        RELOADEOF
+        chmod +x /usr/local/bin/haproxy-reload.sh
+
+        DP_USER="$${HAPROXY_DATAPLANE_USER:-dpadmin}"
+        NODE_NAME="$${HAPROXY_NODE_NAME:-nocobase-haproxy}"
+        APP1_ADDR="$${NOCOBASE_APP1_ADDR:-app1:13000}"
+        APP2_ADDR="$${NOCOBASE_APP2_ADDR:-app2:13000}"
+        SECRET_FILE="$$DP_ROOT/.dataplane-secret"
+
+        if [ -n "$${HAPROXY_DATAPLANE_PASSWORD:-}" ]; then
+          DP_PASS="$$HAPROXY_DATAPLANE_PASSWORD"
+          umask 077
+          printf '%s' "$$DP_PASS" > "$$SECRET_FILE"
+        elif [ -s "$$SECRET_FILE" ]; then
+          DP_PASS="$$(cat "$$SECRET_FILE")"
+        else
+          umask 077
+          DP_PASS="$$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          printf '%s' "$$DP_PASS" > "$$SECRET_FILE"
+        fi
+        chmod 600 "$$SECRET_FILE"
+        umask 022
+
+        if [ -n "$${HAPROXY_DATAPLANE_PASSWORD:-}" ] && [ -s "$$DP_ROOT/haproxy.cfg" ]; then
+          awk -v u="$$DP_USER" -v p="$$DP_PASS" '
+            /^userlist haproxy-dataplaneapi[[:space:]]*$$/ { in_ul=1; print; next }
+            in_ul && /^[^[:space:]]/ { in_ul=0 }
+            in_ul && $$1 == "user" && $$2 == u {
+              printf "  user %s insecure-password %s\n", u, p
+              next
+            }
+            { print }
+          ' "$$DP_ROOT/haproxy.cfg" > "$$DP_ROOT/.haproxy.cfg.pwtmp"
+          mv -f "$$DP_ROOT/.haproxy.cfg.pwtmp" "$$DP_ROOT/haproxy.cfg"
+        fi
+
+        cat > "$$DP_ROOT/dataplaneapi.yaml" << DPEOF
+        config_version: 2
+        name: $$NODE_NAME
+        dataplaneapi:
+          host: 0.0.0.0
+          port: 5555
+          advertised:
+            api_address: ""
+            api_port: 0
+          scheme:
+            - http
+          userlist:
+            userlist: haproxy-dataplaneapi
+            userlist_file: ""
+          transaction:
+            transaction_dir: $$DP_ROOT/transactions
+            backups_number: 20
+            backups_dir: $$DP_ROOT/backups
+            max_open_transactions: 20
+          resources:
+            maps_dir: $$DP_ROOT/maps
+            ssl_certs_dir: $$DP_ROOT/ssl
+            general_storage_dir: $$DP_ROOT/general
+            spoe_dir: $$DP_ROOT/spoe
+            spoe_transaction_dir: $$DP_ROOT/transactions/spoe
+          show_system_info: true
+        haproxy:
+          config_file: $$DP_ROOT/haproxy.cfg
+          haproxy_bin: /usr/local/sbin/haproxy
+          master_worker_mode: true
+          master_runtime: /var/run/haproxy-master.sock
+          reload:
+            reload_delay: 1
+            reload_strategy: custom
+            reload_cmd: /usr/local/bin/haproxy-reload.sh
+            restart_cmd: /usr/local/bin/haproxy-reload.sh
+        log_targets:
+          - log_to: stdout
+            log_level: info
+            log_format: text
+            log_types:
+              - app
+              - access
+        DPEOF
+
+        if [ ! -s "$$DP_ROOT/haproxy.cfg" ]; then
+          {
+            cat << 'HAPROXY_HEAD'
+        global
+          master-worker
+          pidfile /var/run/haproxy.pid
+          maxconn 4096
+          tune.bufsize 32768
+          log stdout format raw local0 info
+          stats socket /var/run/haproxy.sock mode 660 level admin expose-fd listeners
+          stats timeout 30s
+
+        resolvers docker_dns
+          nameserver dns1 127.0.0.11:53
+          resolve_retries 3
+          timeout resolve 1s
+          timeout retry 1s
+          hold other 5s
+          hold refused 5s
+          hold nx 5s
+          hold timeout 5s
+          hold valid 5s
+          hold obsolete 5s
+
+        defaults
+          mode http
+          log global
+          option httplog
+          option dontlognull
+          option forwardfor
+          option redispatch
+          retries 2
+          retry-on conn-failure
+          http-reuse safe
+          timeout http-request 30s
+          timeout queue 30s
+          timeout connect 5s
+          timeout client 300s
+          timeout server 300s
+          timeout http-keep-alive 65s
+          timeout tunnel 3600s
+          timeout check 5s
+          default-server init-addr last,libc,none resolvers docker_dns resolve-prefer ipv4
+        HAPROXY_HEAD
+            printf '\nuserlist haproxy-dataplaneapi\n  user %s insecure-password %s\n\n' "$$DP_USER" "$$DP_PASS"
+            cat << 'HAPROXY_MID'
+        frontend fe_stats
+          bind *:8404 name stats_8404
+          http-request use-service prometheus-exporter if { path /metrics }
+          stats enable
+          stats uri /stats
+          stats refresh 10s
+
+        frontend fe_nocobase_http
+          bind *:80 name http_80
+          filter compression
+          compression algo gzip
+          compression type text/plain text/css text/javascript application/javascript application/json application/xml image/svg+xml
+          acl is_health path /haproxy-health /nginx-health
+          acl is_exact_v path /v
+          acl has_query query -m found
+          acl is_cacheable_dist path_beg /dist/
+          acl is_plugin_static path_beg /static/plugins/
+          acl is_plugin_dist_static path_reg ^/dist/[^/]+/static/plugins/
+          acl is_plugin_client_bundle path_reg ^/(dist/[^/]+/)?static/plugins/(@[^/]+/[^/]+|[^/]+)/dist/(client|client-v2)/
+          acl is_rfc8414_well_known path_reg ^/\.well-known/(oauth-authorization-server|openid-configuration)/.+
+          http-request set-log-level silent if is_health
+          http-request return status 200 content-type "text/plain" string "ok" if is_health
+          http-request redirect code 302 location /v/?%[query] if is_exact_v has_query
+          http-request redirect code 302 location /v/ if is_exact_v !has_query
+          http-request deny deny_status 403 if is_plugin_static !is_plugin_client_bundle
+          http-request deny deny_status 403 if is_plugin_dist_static !is_plugin_client_bundle
+          http-request set-var(txn.cache_static) int(1) if is_cacheable_dist
+          http-request set-var(txn.cache_static) int(1) if is_plugin_client_bundle
+          http-request replace-path ^/dist/[^/]+/(static/plugins/.*)$$ /\1 if is_plugin_dist_static
+          http-request replace-path ^/\.well-known/(oauth-authorization-server|openid-configuration)/(.+)$$ /\2/.well-known/\1 if is_rfc8414_well_known
+          http-request set-header X-Real-IP %[req.hdr(CF-Connecting-IP)] if { req.hdr(CF-Connecting-IP) -m found }
+          http-request set-header X-Real-IP %[src] if !{ req.hdr(X-Real-IP) -m found }
+          http-request set-header X-Forwarded-Proto https if { ssl_fc } !{ req.hdr(X-Forwarded-Proto) -m found }
+          http-request set-header X-Forwarded-Proto http if !{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -m found }
+          http-response set-header Cache-Control "public, max-age=31536000" if { status 200 } { var(txn.cache_static) -m int eq 1 } !{ res.hdr(Cache-Control) -m found }
+          default_backend be_nocobase
+
+        backend be_nocobase
+          balance leastconn
+          option httpchk
+          http-check send meth GET uri /api/clusterManagerHealth:readiness hdr Host localhost
+          http-check expect status 200
+          use-server app1 if { req.hdr(X-KB-Test-Node) -i app1 }
+          use-server app2 if { req.hdr(X-KB-Test-Node) -i app2 }
+          http-response set-header X-KB-Validation-Upstream %s
+        HAPROXY_MID
+            printf '  server app1 %s check inter 2s fastinter 1s downinter 2s rise 3 fall 2 slowstart 30s weight 100\n' "$$APP1_ADDR"
+            printf '  server app2 %s check inter 2s fastinter 1s downinter 2s rise 3 fall 2 slowstart 30s weight 100\n\n' "$$APP2_ADDR"
+            cat << 'HAPROXY_TAIL'
+        program api
+          command /usr/local/bin/dataplaneapi -f /etc/haproxy-dp/dataplaneapi.yaml
+          no option start-on-reload
+        HAPROXY_TAIL
+          } > "$$DP_ROOT/haproxy.cfg"
+        fi
+
+        haproxy -c -f "$$DP_ROOT/haproxy.cfg"
+        exec haproxy -W -db -S /var/run/haproxy-master.sock,level,admin -f "$$DP_ROOT/haproxy.cfg"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -q -O /dev/null http://127.0.0.1/haproxy-health && nc -z 127.0.0.1 5555"
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  db_data:
+  app_storage:
+  redis_data:
+  haproxy_data:
