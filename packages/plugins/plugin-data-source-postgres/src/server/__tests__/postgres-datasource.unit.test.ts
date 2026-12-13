@@ -2573,4 +2573,97 @@ describe('PluginDataSourcePostgresServer middleware and sync', () => {
       ),
     ).rejects.toThrow('Saved PostgreSQL connection missing_pg does not exist');
   });
+
+  it('uses lean HA default pool settings and serializes concurrent load() calls per target host:port', async () => {
+    const ds1 = createDataSource({
+      name: 'pg-same-a',
+      host: 'shared-db',
+      port: 5432,
+      selectedCollections: [],
+      autoDiscover: false,
+    });
+    const ds2 = createDataSource({
+      name: 'pg-same-b',
+      host: 'shared-db',
+      port: 5432,
+      selectedCollections: [],
+      autoDiscover: false,
+    });
+    const dsOther = createDataSource({
+      name: 'pg-other',
+      host: 'other-db',
+      port: 5432,
+      selectedCollections: [],
+      autoDiscover: false,
+    });
+
+    expect(ds1.collectionManager.db.options.pool).toMatchObject({
+      max: 5,
+      min: 0,
+      idle: 10_000,
+      evict: 5_000,
+    });
+
+    const dsCustomPool = createDataSource({ name: 'pg-custom-pool', pool: { max: 12, idle: 20_000 } });
+    expect(dsCustomPool.collectionManager.db.options.pool).toMatchObject({ max: 12, idle: 20_000 });
+
+    let activeSameHost = 0;
+    let peakSameHost = 0;
+    let activeTotal = 0;
+    let peakTotal = 0;
+    const events: string[] = [];
+
+    for (const [label, ds, isShared] of [
+      ['same-a', ds1, true],
+      ['same-b', ds2, true],
+      ['other', dsOther, false],
+    ] as const) {
+      vi.spyOn(ds.collectionManager.db.sequelize, 'authenticate').mockImplementation(async () => {
+        activeTotal += 1;
+        peakTotal = Math.max(peakTotal, activeTotal);
+        if (isShared) {
+          activeSameHost += 1;
+          peakSameHost = Math.max(peakSameHost, activeSameHost);
+        }
+        events.push(`start:${label}`);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        events.push(`end:${label}`);
+        activeTotal -= 1;
+        if (isShared) activeSameHost -= 1;
+      });
+      vi.spyOn(ds.introspector, 'getTables').mockResolvedValue([]);
+    }
+
+    await Promise.all([ds1.load(), ds2.load(), dsOther.load()]);
+
+    expect(peakSameHost).toBe(1);
+    expect(peakTotal).toBe(2);
+    expect(events.indexOf('end:same-a')).toBeLessThan(events.indexOf('start:same-b'));
+  });
+
+  it('retries transient PostgreSQL 53300 too_many_connections errors during load() authenticate', async () => {
+    const prevDelay = process.env.POSTGRES_DS_CONNECT_RETRY_DELAY_MS;
+    process.env.POSTGRES_DS_CONNECT_RETRY_DELAY_MS = '10';
+    try {
+      const ds = createDataSource({ name: 'pg-retry-53300', selectedCollections: [], autoDiscover: false });
+      let attempts = 0;
+      vi.spyOn(ds.collectionManager.db.sequelize, 'authenticate').mockImplementation(async () => {
+        attempts += 1;
+        if (attempts < 3) {
+          const err = new Error('FATAL: remaining connection slots are reserved') as Error & {
+            parent?: { code?: string };
+          };
+          err.parent = { code: '53300' };
+          throw err;
+        }
+      });
+      vi.spyOn(ds.introspector, 'getTables').mockResolvedValue([]);
+
+      await ds.load();
+      expect(attempts).toBe(3);
+    } finally {
+      if (prevDelay === undefined) delete process.env.POSTGRES_DS_CONNECT_RETRY_DELAY_MS;
+      else process.env.POSTGRES_DS_CONNECT_RETRY_DELAY_MS = prevDelay;
+    }
+  });
 });

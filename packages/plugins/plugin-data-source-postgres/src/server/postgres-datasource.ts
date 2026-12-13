@@ -39,11 +39,83 @@ interface PostgresOptions {
   pool?: DatabaseOptions['pool'];
 }
 
+interface HostLoadQueue {
+  active: number;
+  waiters: Array<() => void>;
+}
+
+const hostLoadQueues = new Map<string, HostLoadQueue>();
+
+function parsePositiveInt(raw: string | undefined, fallback: number, max: number): number {
+  if (raw === undefined || raw === '') return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return fallback;
+  return Math.min(parsed, max);
+}
+
+function parseNonNegativeInt(raw: string | undefined, fallback: number, max: number): number {
+  if (raw === undefined || raw === '') return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return Math.min(parsed, max);
+}
+
+async function withHostLoadSlot<T>(hostKey: string, task: () => Promise<T>): Promise<T> {
+  const maxConcurrency = parsePositiveInt(process.env.POSTGRES_DS_LOAD_CONCURRENCY, 1, 16);
+  const existing = hostLoadQueues.get(hostKey);
+  const state: HostLoadQueue = existing || { active: 0, waiters: [] };
+  if (!existing) {
+    hostLoadQueues.set(hostKey, state);
+  }
+  if (state.active >= maxConcurrency) {
+    await new Promise<void>((resolve) => {
+      state.waiters.push(resolve);
+    });
+  }
+  state.active += 1;
+  try {
+    return await task();
+  } finally {
+    state.active -= 1;
+    const next = state.waiters.shift();
+    if (next) {
+      next();
+    } else if (state.active === 0) {
+      hostLoadQueues.delete(hostKey);
+    }
+  }
+}
+
+export function isTooManyConnectionsError(error: unknown): boolean {
+  const queue: unknown[] = [error];
+  const visited = new Set<unknown>();
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current || typeof current !== 'object' || visited.has(current)) continue;
+    visited.add(current);
+    const rec = current as Record<string, unknown>;
+    if (rec.code === '53300') return true;
+    if (typeof rec.message === 'string' && /too many clients|remaining connection slots/i.test(rec.message)) {
+      return true;
+    }
+    for (const key of ['parent', 'original', 'cause']) {
+      if (rec[key]) queue.push(rec[key]);
+    }
+  }
+  return false;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function databaseOptions(options: PostgresOptions): DatabaseOptions {
   const parsedPort = Number(options.port || 5432);
   if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
     throw new PostgresValidationError('Invalid PostgreSQL port');
   }
+  const defaultPoolMax = parsePositiveInt(process.env.POSTGRES_DS_POOL_MAX, 5, 100);
+  const defaultPoolIdle = parsePositiveInt(process.env.POSTGRES_DS_POOL_IDLE_MS, 10_000, 300_000);
   return {
     dialect: 'postgres',
     host: options.host,
@@ -58,7 +130,7 @@ function databaseOptions(options: PostgresOptions): DatabaseOptions {
       connectionTimeoutMillis: 10000,
       ssl: options.ssl ? { rejectUnauthorized: true, ...(options.sslCa ? { ca: options.sslCa } : {}) } : false,
     },
-    pool: { max: 10, min: 0, idle: 30000, acquire: 10000, ...(options.pool || {}) },
+    pool: { max: defaultPoolMax, min: 0, idle: defaultPoolIdle, evict: 5000, acquire: 15000, ...(options.pool || {}) },
   };
 }
 
@@ -133,52 +205,87 @@ export class PostgresDataSource extends SequelizeDataSource {
     }
   }
 
-  async load(options: { localData?: LoadedCollections } = {}): Promise<void> {
-    const localData = options.localData || {};
-    this.isLoaded = true;
-    try {
-      await this.collectionManager.db.sequelize.authenticate();
-      const settings = this.options as PostgresOptions;
-      const loadAll = settings.addAllCollections ?? settings.autoDiscover !== false;
-      const available = await this.introspector.getTables();
-      const sqlCollections = Object.values(localData)
-        .filter((collection) => typeof collection.sql === 'string' && collection.sql.trim())
-        .map((collection) => ({
-          ...collection,
-          tableName: typeof collection.tableName === 'string' ? collection.tableName : collection.name,
-          fields: collection.fields || [],
-          introspected: true,
-        }));
-      const sqlNames = new Set(sqlCollections.map((collection) => collection.name));
-      const requested = loadAll
-        ? available
-        : Array.isArray(settings.selectedCollections)
-          ? selectedTables(settings.selectedCollections)
-          : Object.values(localData).map((collection) =>
-              typeof collection.tableName === 'string' ? collection.tableName : collection.name,
-            );
-      const existing = new Set(available);
-      const names = requested.filter((name) => {
-        if (sqlNames.has(name)) return false;
-        if (existing.has(name)) return true;
-        this.logger?.warn?.(`PostgreSQL table "${name}" is unavailable`);
-        return false;
-      });
-      const collections = await this.prepareTables(names, localData);
-      collections.push(...sqlCollections);
-      this.collectionManager.replaceCollections(collections);
+  private getHostLoadKey(): string {
+    const settings = this.options as PostgresOptions;
+    const dbOpts = this.collectionManager?.db?.options as { host?: string; port?: string | number } | undefined;
+    const host = String(settings.host || dbOpts?.host || 'localhost')
+      .trim()
+      .toLowerCase();
+    const port = Number(settings.port || dbOpts?.port || 5432);
+    return `${host}:${Number.isFinite(port) ? port : 5432}`;
+  }
 
-      const expected = new Set(collections.map((collection) => collection.name));
-      for (const collection of this.collectionManager.getCollections()) {
-        if (!expected.has(collection.name)) {
-          this.collectionManager.removeCollection(collection.name);
+  private async authenticateWithRetry(): Promise<void> {
+    const maxRetries = parseNonNegativeInt(process.env.POSTGRES_DS_CONNECT_RETRIES, 3, 10);
+    const baseDelayMs = parsePositiveInt(process.env.POSTGRES_DS_CONNECT_RETRY_DELAY_MS, 300, 10_000);
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        await this.collectionManager.db.sequelize.authenticate();
+        return;
+      } catch (error) {
+        if (attempt >= maxRetries || !isTooManyConnectionsError(error)) {
+          throw error;
         }
+        const delayMs = baseDelayMs * 2 ** attempt;
+        this.logger?.warn?.(
+          `PostgreSQL server reported too many connections (53300) for "${this.name}"; retrying (${
+            attempt + 1
+          }/${maxRetries}) in ${delayMs}ms`,
+        );
+        await sleep(delayMs);
       }
-    } catch (error) {
-      this.isLoaded = false;
-      if (!this.reusedDatabase) await this.close();
-      throw error;
     }
+  }
+
+  async load(options: { localData?: LoadedCollections } = {}): Promise<void> {
+    // Serialize startup/reload introspection per target PostgreSQL host:port so concurrent `Promise.all` loads from data-source-manager do not burst connections against a shared Postgres server.
+    return withHostLoadSlot(this.getHostLoadKey(), async () => {
+      const localData = options.localData || {};
+      this.isLoaded = true;
+      try {
+        await this.authenticateWithRetry();
+        const settings = this.options as PostgresOptions;
+        const loadAll = settings.addAllCollections ?? settings.autoDiscover !== false;
+        const available = await this.introspector.getTables();
+        const sqlCollections = Object.values(localData)
+          .filter((collection) => typeof collection.sql === 'string' && collection.sql.trim())
+          .map((collection) => ({
+            ...collection,
+            tableName: typeof collection.tableName === 'string' ? collection.tableName : collection.name,
+            fields: collection.fields || [],
+            introspected: true,
+          }));
+        const sqlNames = new Set(sqlCollections.map((collection) => collection.name));
+        const requested = loadAll
+          ? available
+          : Array.isArray(settings.selectedCollections)
+            ? selectedTables(settings.selectedCollections)
+            : Object.values(localData).map((collection) =>
+                typeof collection.tableName === 'string' ? collection.tableName : collection.name,
+              );
+        const existing = new Set(available);
+        const names = requested.filter((name) => {
+          if (sqlNames.has(name)) return false;
+          if (existing.has(name)) return true;
+          this.logger?.warn?.(`PostgreSQL table "${name}" is unavailable`);
+          return false;
+        });
+        const collections = await this.prepareTables(names, localData);
+        collections.push(...sqlCollections);
+        this.collectionManager.replaceCollections(collections);
+
+        const expected = new Set(collections.map((collection) => collection.name));
+        for (const collection of this.collectionManager.getCollections()) {
+          if (!expected.has(collection.name)) {
+            this.collectionManager.removeCollection(collection.name);
+          }
+        }
+      } catch (error) {
+        this.isLoaded = false;
+        if (!this.reusedDatabase) await this.close();
+        throw error;
+      }
+    });
   }
 
   async readTables(): Promise<Array<{ name: string }>> {
@@ -342,7 +449,8 @@ export class PostgresDataSource extends SequelizeDataSource {
       }
     };
 
-    const concurrency = Math.min(5, tableNames.length);
+    const defaultTableConcurrency = parsePositiveInt(process.env.POSTGRES_DS_INTROSPECT_CONCURRENCY, 2, 10);
+    const concurrency = Math.min(defaultTableConcurrency, tableNames.length);
     await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
     return collections;
   }
