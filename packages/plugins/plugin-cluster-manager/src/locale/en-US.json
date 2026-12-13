@@ -658,5 +658,18 @@
   "Compatibility": "Compatibility",
   "Legacy sandbox node": "Legacy sandbox node",
   "shared_runner_configuration": "Check the runner URL and token on the listed nodes.",
-  "shared_runner_connection": "The listed nodes could not reach the AI Sandbox broker."
+  "shared_runner_connection": "The listed nodes could not reach the AI Sandbox broker.",
+  "Infrastructure": "Infrastructure",
+  "Cluster": "Cluster",
+  "Redis & Runtime": "Redis & Runtime",
+  "Cache & ACL": "Cache & ACL",
+  "Jobs & Tasks": "Jobs & Tasks",
+  "Quick presets": "Quick presets",
+  "Added preset packages: {preset}": "Added preset packages: {preset}",
+  "Git Manager": "Git Manager",
+  "CLI binary required by plugin-git-manager on stock NocoBase images": "CLI binary required by plugin-git-manager on stock NocoBase images",
+  "File Search (PageIndex)": "File Search (PageIndex)",
+  "Python runtime and PageIndex packages used by plugin-file-search": "Python runtime and PageIndex packages used by plugin-file-search",
+  "Local OCR (Tesseract)": "Local OCR (Tesseract)",
+  "System binaries for local Tesseract/PDF OCR in plugin-file-preview-auth": "System binaries for local Tesseract/PDF OCR in plugin-file-preview-auth"
 }

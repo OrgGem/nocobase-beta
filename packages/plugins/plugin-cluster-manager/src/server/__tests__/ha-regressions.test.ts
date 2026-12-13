@@ -242,7 +242,7 @@ describe('HA server action, middleware, and PubSub regressions', () => {
     expect(coordCommands.some((c) => c[0] === 'INCR' && c[1].includes('version:acl:role:member'))).toBe(true);
   });
 
-  it('isolates idempotency cache by currentUser and protects workerTemplate & workerQueueMappings (#3)', async () => {
+  it('isolates idempotency cache by currentUser and protects workerPackages (#3)', async () => {
     const kv = new Map<string, string>();
     const redis = {
       sendCommand: vi.fn(async (args: string[]) => {
@@ -288,7 +288,7 @@ describe('HA server action, middleware, and PubSub regressions', () => {
         },
         respHeaders,
         state: userId ? { currentUser: { id: userId } } : {},
-        action: { resourceName: 'workerTemplate', actionName: 'upsert', params: { key: 'FOO', value: '1' } },
+        action: { resourceName: 'workerPackages', actionName: 'savePackageConfig', params: { aptPackages: 'git' } },
         status: 200,
         body: undefined as unknown,
         throw: (code: number, msg: string) => {

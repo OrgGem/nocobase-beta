@@ -2,8 +2,8 @@
   "name": "plugin-cluster-manager",
   "displayName": "Cluster Manager",
   "displayName.zh-CN": "Cluster Manager",
-  "description": "Cluster node tracking, task orchestration, worker management, and package distribution",
-  "version": "1.7.0",
+  "description": "Cluster node tracking, plugin hot-reload, diagnostics, Redis/cache/lock monitoring, background jobs, and package distribution",
+  "version": "1.8.0",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [
@@ -38,8 +38,6 @@
     "redis": "^5.10.0"
   },
   "devDependencies": {
-    "@kubernetes/client-node": "^0.22.3",
-    "dockerode": "^3.3.5",
     "redlock": "5.0.0-beta.2",
     "uuid": "^9.0.1"
   },

@@ -1,4 +1,13 @@
-import { PackageManager } from '../orchestrator/PackageManager';
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { PackageManager } from '../services/package-manager';
 import {
   DEFAULT_WORKER_PACKAGES,
   formatPackageText,
@@ -18,7 +27,14 @@ function parseJsonField<T>(value: any, fallback: T): T {
 }
 
 function uniquePackages(packages: Array<string | undefined>): string[] {
-  return Array.from(new Set(packages.filter((pkg) => typeof pkg === 'string').map((pkg) => pkg.trim()).filter(Boolean)));
+  return Array.from(
+    new Set(
+      packages
+        .filter((pkg) => typeof pkg === 'string')
+        .map((pkg) => pkg.trim())
+        .filter(Boolean),
+    ),
+  );
 }
 
 function buildPackagePayload(config: any, requested: any = {}): WorkerPackageMap {
@@ -38,11 +54,7 @@ function buildPackagePayload(config: any, requested: any = {}): WorkerPackageMap
   const custom = parseJsonField<CustomPackageMap>(config.get('customPackages'), { python: [], node: [], npm: [] });
   return {
     apt: uniquePackages([...(configured.apt || [])]),
-    npm: uniquePackages([
-      ...(configured.npm || []),
-      ...(custom.node || []),
-      ...(custom.npm || []),
-    ]),
+    npm: uniquePackages([...(configured.npm || []), ...(custom.node || []), ...(custom.npm || [])]),
     python: uniquePackages([...(configured.python || []), ...(custom.python || [])]),
   };
 }
@@ -51,21 +63,21 @@ export const packageManagerActions = {
   async installPackages(ctx: any, next: () => Promise<void>) {
     const payload = ctx.action.params.values || ctx.request?.body?.values || ctx.request?.body || {};
     const pm = new PackageManager(ctx.app);
-    
+
     // Save or update config in DB
     const repo = ctx.db.getRepository('workerPackagesConfigs');
     let config = await repo.findOne();
     if (!config) {
       config = await repo.create({ values: {} });
     }
-    
+
     await repo.update({
       filterByTk: config.get('id'),
-      values: { 
-        initStatus: 'running', 
+      values: {
+        initStatus: 'running',
         lastInitAt: new Date(),
         initProgressPercent: 0,
-        initProgressLog: `Task queued for ${payload.targetRole || 'all'}...`
+        initProgressLog: `Task queued for ${payload.targetRole || 'all'}...`,
       },
     });
 
@@ -111,21 +123,21 @@ export const packageManagerActions = {
       });
     }
     const json = config.toJSON();
-    
+
     // Fallback to ENV variables if not set in DB
     json.npmRegistryUrl = json.npmRegistryUrl || process.env.NPM_REGISTRY_URL;
     json.aptMirrorUrl = json.aptMirrorUrl || process.env.APT_MIRROR_URL;
     json.pypiIndexUrl = json.pypiIndexUrl || process.env.PYPI_INDEX_URL;
     json.pypiTrustedHost = json.pypiTrustedHost || process.env.PYPI_TRUSTED_HOST;
-    
+
     ctx.body = json;
     await next();
   },
-  
+
   async savePackageConfig(ctx: any, next: () => Promise<void>) {
     const values = ctx.action.params.values || ctx.request?.body?.values || ctx.request?.body || {};
     const repo = ctx.db.getRepository('workerPackagesConfigs');
-    let config = await repo.findOne();
+    const config = await repo.findOne();
     if (config) {
       await repo.update({ filterByTk: config.get('id'), values });
     } else {
@@ -137,7 +149,7 @@ export const packageManagerActions = {
 
   async resetInitStatus(ctx: any, next: () => Promise<void>) {
     const repo = ctx.db.getRepository('workerPackagesConfigs');
-    let config = await repo.findOne();
+    const config = await repo.findOne();
     if (config) {
       await repo.update({
         filterByTk: config.get('id'),
@@ -150,5 +162,5 @@ export const packageManagerActions = {
     }
     ctx.body = { success: true, message: 'Status reset to stopped.' };
     await next();
-  }
+  },
 };

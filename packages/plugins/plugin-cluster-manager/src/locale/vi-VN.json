@@ -388,7 +388,7 @@
   "Node Log Distribution": "Phân bố nhật ký theo node",
   "Node modules (npm global)": "Module Node (npm toàn cục)",
   "Node.js": "Node.js",
-  "Nodes": "Số node",
+  "Nodes": "Nodes",
   "Nodes Online": "Nút trực tuyến",
   "Nodes will receive restart commands one-by-one with the configured delay.": "Các node sẽ nhận lệnh khởi động lại lần lượt với độ trễ đã cấu hình.",
   "NONE": "KHÔNG CÓ",
@@ -658,5 +658,18 @@
   "Compatibility": "Tương thích",
   "Legacy sandbox node": "Node sandbox kiểu cũ",
   "shared_runner_configuration": "Kiểm tra URL và token của runner trên các node được liệt kê.",
-  "shared_runner_connection": "Các node được liệt kê không kết nối được với broker AI Sandbox."
+  "shared_runner_connection": "Các node được liệt kê không kết nối được với broker AI Sandbox.",
+  "Infrastructure": "Hạ tầng",
+  "Cluster": "Cluster",
+  "Redis & Runtime": "Redis & Runtime",
+  "Cache & ACL": "Cache & ACL",
+  "Jobs & Tasks": "Tác vụ & Workflow",
+  "Quick presets": "Gói gợi ý nhanh",
+  "Added preset packages: {preset}": "Đã thêm bộ gói gợi ý: {preset}",
+  "Git Manager": "Git Manager",
+  "CLI binary required by plugin-git-manager on stock NocoBase images": "Binary git cần cho plugin-git-manager trên image NocoBase gốc",
+  "File Search (PageIndex)": "Tìm kiếm tệp (PageIndex)",
+  "Python runtime and PageIndex packages used by plugin-file-search": "Môi trường Python và gói PageIndex dùng cho plugin-file-search",
+  "Local OCR (Tesseract)": "OCR cục bộ (Tesseract)",
+  "System binaries for local Tesseract/PDF OCR in plugin-file-preview-auth": "Thư viện hệ thống cho OCR Tesseract/PDF cục bộ của plugin-file-preview-auth"
 }

@@ -658,5 +658,18 @@
   "Compatibility": "兼容性",
   "Legacy sandbox node": "旧版沙箱节点",
   "shared_runner_configuration": "请检查所列节点的运行器 URL 和令牌。",
-  "shared_runner_connection": "所列节点无法连接到 AI 沙箱代理。"
+  "shared_runner_connection": "所列节点无法连接到 AI 沙箱代理。",
+  "Infrastructure": "基础设施",
+  "Cluster": "集群",
+  "Redis & Runtime": "Redis 与运行时",
+  "Cache & ACL": "缓存与 ACL",
+  "Jobs & Tasks": "后台任务与工作流",
+  "Quick presets": "快捷预设",
+  "Added preset packages: {preset}": "已添加预设包：{preset}",
+  "Git Manager": "Git 管理器",
+  "CLI binary required by plugin-git-manager on stock NocoBase images": "标准 NocoBase 镜像上 plugin-git-manager 所需的 git 命令行工具",
+  "File Search (PageIndex)": "文件搜索（PageIndex）",
+  "Python runtime and PageIndex packages used by plugin-file-search": "plugin-file-search 所需的 Python 运行时与 PageIndex 依赖包",
+  "Local OCR (Tesseract)": "本地 OCR（Tesseract）",
+  "System binaries for local Tesseract/PDF OCR in plugin-file-preview-auth": "plugin-file-preview-auth 本地 Tesseract/PDF OCR 所需的系统工具"
 }

@@ -17,7 +17,7 @@
  */
 
 import type { Context } from '@nocobase/actions';
-import { healthActions } from '../actions/health';
+import { healthActions, resetReadinessProbeCache, type ReadinessLifecycleState } from '../actions/health';
 import { getRedisClient } from '../utils/redis';
 
 vi.mock('../utils/redis', () => ({ getRedisClient: vi.fn() }));
@@ -131,5 +131,106 @@ describe('cluster health readiness', () => {
     await run();
     expect(ctx.status).toBe(503);
     expect(ctx.body?.checks?.database).toMatchObject({ status: 'error', detail: 'database probe failed' });
+  });
+
+  it('fails closed immediately with 503 draining when pre-stop drain is active', async () => {
+    const { ctx, app, run } = fixture();
+    const readinessState: ReadinessLifecycleState = {
+      afterStartAt: Date.now() - 60_000,
+      draining: true,
+      drainReason: 'beforeDestroy',
+      drainStartedAt: Date.now(),
+    };
+    app.pm.get.mockReturnValue({
+      workerIdAllocator: { getStatus: () => ({ healthy: true, workerId: 1 }) },
+      readinessState,
+    });
+    await run();
+    expect(ctx.status).toBe(503);
+    expect(ctx.body).toMatchObject({ status: 'draining', failed: ['draining'] });
+    expect(app.db.sequelize.query).not.toHaveBeenCalled();
+  });
+
+  it('gates readiness until afterStart completes and startup settle window elapses', async () => {
+    const prevSettle = process.env.CLUSTER_READINESS_SETTLE_MS;
+    process.env.CLUSTER_READINESS_SETTLE_MS = '5000';
+    try {
+      const { ctx, app, run } = fixture();
+      const readinessState: ReadinessLifecycleState = {
+        afterStartAt: null,
+        draining: false,
+        drainReason: null,
+        drainStartedAt: null,
+      };
+      app.pm.get.mockReturnValue({
+        workerIdAllocator: { getStatus: () => ({ healthy: true, workerId: 1 }) },
+        readinessState,
+      });
+
+      await run();
+      expect(ctx.status).toBe(503);
+      expect(ctx.body?.failed).toEqual(['application']);
+
+      readinessState.afterStartAt = Date.now() - 1000;
+      await run();
+      expect(ctx.status).toBe(503);
+      expect(ctx.body?.failed).toEqual(['application']);
+
+      readinessState.afterStartAt = Date.now() - 6000;
+      await run();
+      expect(ctx.status).toBe(200);
+      expect(ctx.body?.status).toBe('ready');
+    } finally {
+      if (prevSettle === undefined) delete process.env.CLUSTER_READINESS_SETTLE_MS;
+      else process.env.CLUSTER_READINESS_SETTLE_MS = prevSettle;
+    }
+  });
+
+  it('rejects readiness when any enabled plugin has not finished loading', async () => {
+    const { ctx, app, run } = fixture();
+    (app.pm as Record<string, unknown>).getPlugins = vi.fn(() => [
+      ['p1', { name: 'plugin-a', enabled: true, state: { loaded: true } }],
+      ['p2', { name: 'plugin-b', enabled: true, state: { loaded: false } }],
+      ['p3', { name: 'plugin-disabled', enabled: false, state: { loaded: false } }],
+    ]);
+    await run();
+    expect(ctx.status).toBe(503);
+    expect(ctx.body?.failed).toEqual(['plugins']);
+  });
+
+  it('caches healthy dependency probes within short TTL and bypasses cache on drain', async () => {
+    const prevCache = process.env.CLUSTER_READINESS_CACHE_MS;
+    process.env.CLUSTER_READINESS_CACHE_MS = '2000';
+    try {
+      const { ctx, app, run } = fixture();
+      const readinessState: ReadinessLifecycleState = {
+        afterStartAt: Date.now() - 60_000,
+        draining: false,
+        drainReason: null,
+        drainStartedAt: null,
+      };
+      app.pm.get.mockReturnValue({
+        workerIdAllocator: { getStatus: () => ({ healthy: true, workerId: 1 }) },
+        readinessState,
+      });
+
+      await run();
+      expect(ctx.status).toBe(200);
+      expect(app.db.sequelize.query).toHaveBeenCalledTimes(1);
+
+      await run();
+      expect(ctx.status).toBe(200);
+      expect(app.db.sequelize.query).toHaveBeenCalledTimes(1);
+
+      readinessState.draining = true;
+      await run();
+      expect(ctx.status).toBe(503);
+      expect(ctx.body?.status).toBe('draining');
+
+      resetReadinessProbeCache(app);
+    } finally {
+      if (prevCache === undefined) delete process.env.CLUSTER_READINESS_CACHE_MS;
+      else process.env.CLUSTER_READINESS_CACHE_MS = prevCache;
+    }
   });
 });

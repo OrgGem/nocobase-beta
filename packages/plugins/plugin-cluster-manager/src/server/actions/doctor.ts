@@ -32,7 +32,6 @@ import {
 import { collectQueueObservations, summarizeQueues } from '../services/queue-coverage';
 import type { QueueObservation } from '../../shared/queue-coverage';
 import type { RunnerReport, RunnerSnapshot } from '../../shared/sandbox-runner';
-import type { ContainerInfo, StackConfig } from '../orchestrator/types';
 import { getLocalNodeId, getNodeRoleFrom } from '../utils/node';
 import { getRedisClient, scanKeys } from '../utils/redis';
 import { packagesFromConfig, type CustomPackageMap, type WorkerPackageMap } from '../../shared/packages';
@@ -847,7 +846,7 @@ async function collectNodeSnapshots(
   );
 }
 
-function aggregateTopSignatures(snapshots: DoctorNodeSnapshot[], containerDiagnostics: Record<string, unknown>) {
+function aggregateTopSignatures(snapshots: DoctorNodeSnapshot[]) {
   const signatures = new Map<string, LogSignature & { nodes: string[] }>();
   const collect = (nodeId: string, items: LogSignature[]) => {
     for (const item of items) {
@@ -869,15 +868,6 @@ function aggregateTopSignatures(snapshots: DoctorNodeSnapshot[], containerDiagno
   };
 
   snapshots.forEach((snapshot) => collect(snapshot.nodeId, snapshot.logs.analysis.signatures));
-
-  const containerStacks = Array.isArray(containerDiagnostics.stacks) ? containerDiagnostics.stacks : [];
-  for (const stack of containerStacks as Array<{
-    containers?: Array<{ id: string; logs?: { analysis?: LogAnalysis } }>;
-  }>) {
-    for (const container of stack.containers || []) {
-      collect(`container:${container.id}`, container.logs?.analysis?.signatures || []);
-    }
-  }
 
   return [...signatures.values()].sort((a, b) => b.count - a.count).slice(0, 30);
 }
@@ -1318,75 +1308,6 @@ async function getDocUnderstandingDiagnostics(app: Application): Promise<DocUnde
   return { available: true, activeJobs, orphanedActiveJobs, stuckPollingJobs };
 }
 
-async function getOrchestratorDiagnostics(app: Application, options: DoctorSnapshotOptions) {
-  const plugin = getApp(app).pm?.get('plugin-cluster-manager') as {
-    orchestrator?: {
-      name: string;
-      listContainers(stack: StackConfig): Promise<ContainerInfo[]>;
-      getLogs(containerId: string, tail?: number): Promise<string>;
-      getStats(containerId: string): Promise<unknown>;
-    };
-  } | null;
-  const adapter = plugin?.orchestrator;
-  if (!adapter) {
-    return { configured: false, stacks: [] };
-  }
-
-  let stacks: StackConfig[] = [];
-  try {
-    const repo = getRepository(app, 'orchestratorStacks');
-    const rows = await repo.find({ sort: ['name'], limit: 10 });
-    stacks = rows.map((row) => modelToJSON(row) as unknown as StackConfig).filter((stack) => stack?.enabled !== false);
-  } catch (error) {
-    return { configured: true, adapter: adapter.name, error: getErrorMessage(error), stacks: [] };
-  }
-
-  const results = [];
-  for (const stack of stacks) {
-    try {
-      const containers = await adapter.listContainers(stack);
-      const enriched = [];
-      for (const container of containers.slice(0, 10)) {
-        let stats: unknown = null;
-        let logs: { lineCount: number; analysis: LogAnalysis; error?: string } | null = null;
-        try {
-          stats = container.status === 'running' ? await adapter.getStats(container.id) : null;
-        } catch (error) {
-          stats = { error: getErrorMessage(error) };
-        }
-        try {
-          const rawLogs = await adapter.getLogs(container.id, MAX_CONTAINER_LOG_LINES);
-          const parsed = rawLogs
-            .split(/\r?\n/)
-            .filter((line) => line.trim())
-            .map((line) => parseDiagnosticLine(`container:${container.name}`, line))
-            .filter((line) => {
-              const timestamp = line.timestamp ? Date.parse(line.timestamp) : parseLogTimestamp(line.line);
-              if (!timestamp) return true;
-              return timestamp >= (options.sinceMs || 0) && timestamp <= (options.untilMs || Date.now());
-            });
-          logs = { lineCount: parsed.length, analysis: analyzeLogLines(parsed) };
-        } catch (error) {
-          logs = { lineCount: 0, analysis: analyzeLogLines([]), error: getErrorMessage(error) };
-        }
-        enriched.push({ ...container, stats, logs });
-      }
-      results.push({ stack: { id: stack.id, name: stack.name, adapter: stack.adapter }, containers: enriched });
-    } catch (error) {
-      results.push({
-        stack: { id: stack.id, name: stack.name, adapter: stack.adapter },
-        error: getErrorMessage(error),
-      });
-    }
-  }
-
-  return {
-    configured: true,
-    adapter: adapter.name,
-    stacks: results,
-  };
-}
-
 function buildRecommendations(params: {
   runnerNodes: RunnerReport['nodes'];
   snapshotErrors: number;
@@ -1560,14 +1481,13 @@ async function buildDoctorReport(app: Application, run: Record<string, unknown>,
   const databaseDiagnostics = await getDatabaseDiagnostics(app);
   const redisDiagnostics = await getRedisDiagnostics(app);
   const queueDiagnostics = getQueueDiagnostics(app, snapshots, complete, pluginRows);
-  const orchestratorDiagnostics = await getOrchestratorDiagnostics(app, { sinceMs, untilMs });
   const agentLoopDiagnostics = await getAgentLoopDiagnostics(app, snapshots);
   const runnerDiagnostics: RunnerReport = {
     nodes: snapshots.map(({ nodeId, node, runner }) => ({ nodeId, hostname: node.hostname, runner })),
     history: await getRunnerHistory(app),
   };
   const docUnderstandingDiagnostics = await getDocUnderstandingDiagnostics(app);
-  const topSignatures = aggregateTopSignatures(snapshots, orchestratorDiagnostics);
+  const topSignatures = aggregateTopSignatures(snapshots);
   const snapshotErrors = snapshots.filter((snapshot) => snapshot.error).length;
   const recommendations = buildRecommendations({
     runnerNodes: runnerDiagnostics.nodes,
@@ -1620,7 +1540,6 @@ async function buildDoctorReport(app: Application, run: Record<string, unknown>,
     databaseDiagnostics,
     redisDiagnostics,
     queueDiagnostics,
-    orchestratorDiagnostics,
     agentLoopDiagnostics,
     runnerDiagnostics,
     docUnderstandingDiagnostics,

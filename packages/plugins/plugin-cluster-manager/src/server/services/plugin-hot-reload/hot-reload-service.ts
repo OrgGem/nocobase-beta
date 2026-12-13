@@ -55,6 +55,10 @@ const activePluginMutexes = new Set<string>();
 const trackedAppListeners = new WeakMap<object, TrackedListenerEntry[]>();
 const installedTrackingApps = new WeakSet<object>();
 
+export function isPluginHotReloadInProgress(): boolean {
+  return activePluginMutexes.size > 0;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);

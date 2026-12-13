@@ -22,14 +22,7 @@ import { getRedisClient } from '../utils/redis';
 
 const PROCESSING_TTL_SECONDS = 300;
 const COMPLETED_TTL_SECONDS = 86_400;
-const PROTECTED_RESOURCE_PREFIXES = [
-  'clusterManager',
-  'workerOrchestrator',
-  'orchestratorStacks',
-  'workerPackages',
-  'workerTemplate',
-  'workerQueueMappings',
-];
+const PROTECTED_RESOURCE_PREFIXES = ['clusterManager', 'workerPackages'];
 
 type IdempotencyRecord = {
   state: 'processing' | 'completed';
