@@ -8,42 +8,70 @@
  */
 
 import { createCorrelationActions } from './correlations';
-import { buildContainsFilter, combineODataFilters, odataString, queueLookupFilter } from '../utils/odata';
+import {
+  buildContainsFilter,
+  buildGuidEqualsFilter,
+  combineODataFilters,
+  escapeODataString,
+  odataString,
+  queueLookupFilter,
+  uniqueStrings,
+} from '../utils/odata';
 /**
  * Robot Logs actions
  *
- * - list:  GET /odata/RobotLogs
- * - count: GET /odata/RobotLogs/$count (with $filter)
+ * - list:   GET /odata/RobotLogs
+ * - search: OData / Elasticsearch search and queue-item correlation lookup
+ * - count:  GET /odata/RobotLogs/$count (with $filter)
  */
 
 import type { Context, Next } from '@nocobase/actions';
 import type { PluginUiPathOrchestratorServer } from '../plugin';
 import { handleError, extractFolderContext, extractODataFilter } from './shared';
-import { fetch as undiciFetch } from 'undici';
+import { Agent, fetch as undiciFetch } from 'undici';
 import { UiPathCorrelationService } from '../services/UiPathCorrelationService';
 
-const MAX_RESOLVED_JOB_KEYS = 10;
 const DEFAULT_ES_INDEX = 'default-robotlogs-*';
+const ES_TIMEOUT_MS = 15_000;
 
 type EsConfig = {
   nodes: string[];
   index: string;
   username?: string;
   password?: string;
+  ignoreSsl?: boolean;
 };
 
-type EsLogSource = Record<string, any>;
+type EsLogSource = Record<string, unknown>;
 
-function escapeODataString(value: string) {
-  return value.replace(/'/g, "''");
+function buildJobKeyFilter(jobKeys: string[]): string {
+  return jobKeys
+    .map((key) => buildGuidEqualsFilter('JobKey', key))
+    .filter((clause): clause is string => Boolean(clause))
+    .join(' or ');
 }
 
-function uniqueStrings(values: Array<string | undefined | null>) {
-  return Array.from(new Set(values.filter((value): value is string => Boolean(value))));
+function parseLogLevels(value: unknown): string[] {
+  const rawList = Array.isArray(value)
+    ? value.map((item) => String(item ?? ''))
+    : typeof value === 'string'
+      ? value.split(',')
+      : [];
+  return uniqueStrings(rawList.map((item) => item.trim()).filter(Boolean));
 }
 
-function buildJobKeyFilter(jobKeys: string[]) {
-  return jobKeys.map((key) => `JobKey eq '${escapeODataString(key)}'`).join(' or ');
+function buildLevelODataFilter(levels: string[]): string | undefined {
+  if (!levels.length) return undefined;
+  if (levels.length === 1) return `Level eq ${odataString(levels[0])}`;
+  return `(${levels.map((lvl) => `Level eq ${odataString(lvl)}`).join(' or ')})`;
+}
+
+function sanitizeEsIndex(rawIndex?: string): string {
+  const index = (rawIndex || DEFAULT_ES_INDEX).trim();
+  if (!index || index.includes('..') || /[?#\s\\]/.test(index)) {
+    throw new Error('Invalid Elasticsearch index name');
+  }
+  return index;
 }
 
 function parseEsNodes(value: unknown): string[] {
@@ -80,9 +108,10 @@ async function resolveEsConfig(plugin: PluginUiPathOrchestratorServer, instanceI
 
   return {
     nodes,
-    index: (instance.get('esIndex') as string) || DEFAULT_ES_INDEX,
+    index: sanitizeEsIndex(instance.get('esIndex') as string | undefined),
     username: instance.get('esUsername') as string,
     password: instance.get('esPassword') as string,
+    ignoreSsl: Boolean(instance.get('ignoreSsl')),
   };
 }
 
@@ -103,9 +132,22 @@ function buildEsSearchBody(params: Record<string, any>) {
   const filters: unknown[] = [];
   const must: unknown[] = [];
   const top = Number(params.top || 100);
+  const skip = Math.max(0, Number(params.skip) || 0);
 
   addExactFieldFilter(filters, ['organizationUnitId', 'OrganizationUnitId'], params.folderId);
-  addExactFieldFilter(filters, ['Level.keyword', 'level.keyword', 'Level', 'level'], params.level);
+  const levels = parseLogLevels(params.level);
+  if (levels.length === 1) {
+    addExactFieldFilter(filters, ['Level.keyword', 'level.keyword', 'Level', 'level'], levels[0]);
+  } else if (levels.length > 1) {
+    filters.push({
+      bool: {
+        should: ['Level.keyword', 'level.keyword', 'Level', 'level'].map((field) => ({
+          terms: { [field]: levels },
+        })),
+        minimum_should_match: 1,
+      },
+    });
+  }
   addExactFieldFilter(filters, ['JobKey.keyword', 'jobKey.keyword', 'job_key.keyword', 'JobKey'], params.jobKey);
 
   const messageTerms = [params.message, params.queueItem, params.queueItemId]
@@ -134,6 +176,7 @@ function buildEsSearchBody(params: Record<string, any>) {
   }
 
   return {
+    from: skip,
     size: Number.isFinite(top) ? top : 100,
     query: {
       bool: {
@@ -155,8 +198,7 @@ function firstValue(source: EsLogSource, keys: string[]) {
   return undefined;
 }
 
-async function searchEsLogs(plugin: PluginUiPathOrchestratorServer, config: EsConfig, params: Record<string, any>) {
-  const node = config.nodes[0].replace(/\/+$/, '');
+async function searchEsLogs(plugin: PluginUiPathOrchestratorServer, config: EsConfig, params: Record<string, unknown>) {
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
@@ -168,42 +210,75 @@ async function searchEsLogs(plugin: PluginUiPathOrchestratorServer, config: EsCo
     )}`;
   }
 
-  const response = await undiciFetch(`${node}/${config.index}/_search`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(buildEsSearchBody(params)),
-  });
+  const requestBody = JSON.stringify(buildEsSearchBody(params));
+  const dispatcher = config.ignoreSsl ? new Agent({ connect: { rejectUnauthorized: false } }) : undefined;
+  let lastError: unknown;
+  let response: Awaited<ReturnType<typeof undiciFetch>> | null = null;
 
-  if (!response.ok) {
-    const text = await response.text().catch(() => '');
-    throw new Error(`Elasticsearch log search error ${response.status}: ${text}`);
-  }
+  try {
+    for (const rawNode of config.nodes) {
+      const node = rawNode.replace(/\/+$/, '');
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), ES_TIMEOUT_MS);
+      try {
+        const res = await undiciFetch(`${node}/${config.index}/_search`, {
+          method: 'POST',
+          headers,
+          body: requestBody,
+          signal: controller.signal,
+          ...(dispatcher ? { dispatcher } : {}),
+        });
+        if (res.ok) {
+          response = res;
+          break;
+        }
+        const text = await res.text().catch(() => '');
+        lastError = new Error(`Elasticsearch log search error ${res.status}: ${text}`);
+      } catch (err) {
+        lastError = err;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
 
-  const body = (await response.json()) as any;
-  const hits = Array.isArray(body?.hits?.hits) ? body.hits.hits : [];
-  const rows = hits.map((hit: any) => {
-    const source = (hit._source || {}) as EsLogSource;
-    return {
-      ...source,
-      Id: firstValue(source, ['Id', 'id']) || hit._id,
-      Level: firstValue(source, ['Level', 'level']),
-      TimeStamp: firstValue(source, ['TimeStamp', 'timeStamp', 'timestamp', '@timestamp']),
-      ProcessName: firstValue(source, ['ProcessName', 'processName', 'process_name']),
-      RobotName: firstValue(source, ['RobotName', 'robotName', 'robot_name']),
-      MachineName: firstValue(source, ['MachineName', 'machineName', 'machine_name']),
-      Message: firstValue(source, ['Message', 'message']),
-      JobKey: firstValue(source, ['JobKey', 'jobKey', 'job_key']),
+    if (!response) {
+      throw lastError instanceof Error ? lastError : new Error('Elasticsearch log search failed');
+    }
+
+    const body = (await response.json()) as {
+      hits?: { hits?: Array<{ _id?: string; _source?: EsLogSource }>; total?: number | { value?: number } };
     };
-  });
-  const total = typeof body?.hits?.total === 'number' ? body.hits.total : body?.hits?.total?.value;
+    const hits = Array.isArray(body?.hits?.hits) ? body.hits.hits : [];
+    const rows = hits.map((hit) => {
+      const source = (hit._source || {}) as EsLogSource;
+      const machineName = firstValue(source, ['HostMachineName', 'MachineName', 'machineName', 'machine_name']);
+      return {
+        ...source,
+        Id: firstValue(source, ['Id', 'id']) || hit._id,
+        Level: firstValue(source, ['Level', 'level']),
+        TimeStamp: firstValue(source, ['TimeStamp', 'timeStamp', 'timestamp', '@timestamp']),
+        ProcessName: firstValue(source, ['ProcessName', 'processName', 'process_name']),
+        RobotName: firstValue(source, ['RobotName', 'robotName', 'robot_name']),
+        HostMachineName: machineName,
+        MachineName: machineName,
+        Message: firstValue(source, ['Message', 'message']),
+        JobKey: firstValue(source, ['JobKey', 'jobKey', 'job_key']),
+      };
+    });
+    const total = typeof body?.hits?.total === 'number' ? body.hits.total : body?.hits?.total?.value;
 
-  plugin.app.logger.debug(`[plugin-uipath] Robot logs loaded from Elasticsearch: ${rows.length}`);
+    plugin.app.logger.debug(`[plugin-uipath] Robot logs loaded from Elasticsearch: ${rows.length}`);
 
-  return {
-    data: rows,
-    count: total,
-    jobKeys: uniqueStrings(rows.map((row: any) => row?.JobKey || row?.jobKey)),
-  };
+    return {
+      data: rows,
+      count: total,
+      jobKeys: uniqueStrings(rows.map((row) => (typeof row.JobKey === 'string' ? row.JobKey : undefined))),
+    };
+  } finally {
+    if (dispatcher) {
+      await dispatcher.close().catch(() => {});
+    }
+  }
 }
 
 export function createRobotLogActions(plugin: PluginUiPathOrchestratorServer) {
@@ -256,13 +331,15 @@ export function createRobotLogActions(plugin: PluginUiPathOrchestratorServer) {
             id = String(items[0].Id);
           }
           const filters = [query.$filter];
-          if (level) filters.push('Level eq ' + odataString(String(level)));
-          if (jobKey) filters.push('JobKey eq ' + odataString(String(jobKey)));
+          const levelClause = buildLevelODataFilter(parseLogLevels(level));
+          if (levelClause) filters.push(levelClause);
+          if (jobKey) filters.push(buildGuidEqualsFilter('JobKey', String(jobKey)));
           if (message) filters.push(buildContainsFilter('Message', String(message)));
+          const combinedFilter = combineODataFilters(filters);
           const result = await new UiPathCorrelationService(client, plugin.app.logger).fromQueueItem({
             queueItemId: id,
             folder,
-            logFilter: combineODataFilters(filters),
+            logFilter: combinedFilter || undefined,
           });
           const rows = result.logs;
           if (query.$orderby !== 'TimeStamp asc') rows.reverse();
@@ -279,8 +356,7 @@ export function createRobotLogActions(plugin: PluginUiPathOrchestratorServer) {
           return;
         }
         const esFolderId = folder ? folder.folderId : client.getConfig().defaultFolderId;
-        const esConfig =
-          esFolderId && !ctx.action.params.filter ? await resolveEsConfig(plugin, client.getConfig().id) : null;
+        const esConfig = !ctx.action.params.filter ? await resolveEsConfig(plugin, client.getConfig().id) : null;
         if (esConfig) {
           try {
             ctx.body = await searchEsLogs(plugin, esConfig, { ...ctx.action.params, folderId: esFolderId });
@@ -290,28 +366,16 @@ export function createRobotLogActions(plugin: PluginUiPathOrchestratorServer) {
             plugin.app.logger.warn('Elasticsearch search failed. Using Orchestrator logs. ' + String(error));
           }
         }
-        const resolvedJobKeys: string[] = jobKey ? [String(jobKey).trim()] : [];
         if (!query.$orderby) query.$orderby = 'TimeStamp desc';
-        if (!resolvedJobKeys.length && message) {
-          const messageLogs = await client.get('/odata/RobotLogs', {
-            query: {
-              $top: 100,
-              $filter: `contains(Message, '${escapeODataString(String(message).trim())}')`,
-              $orderby: 'TimeStamp desc',
-            },
-            folder,
-          });
-          const logs = Array.isArray(messageLogs?.value) ? messageLogs.value : [];
-          resolvedJobKeys.push(...uniqueStrings(logs.map((log: any) => log?.JobKey)));
-        }
 
         const filterParts: string[] = [];
-        if (level) filterParts.push(`Level eq '${escapeODataString(String(level))}'`);
-
-        const limitedJobKeys = uniqueStrings(resolvedJobKeys).slice(0, MAX_RESOLVED_JOB_KEYS);
-        if (limitedJobKeys.length) {
-          filterParts.push(`(${buildJobKeyFilter(limitedJobKeys)})`);
-        } else if (message) {
+        const levelClause = buildLevelODataFilter(parseLogLevels(level));
+        if (levelClause) filterParts.push(levelClause);
+        if (jobKey) {
+          const jobKeyClause = buildJobKeyFilter([String(jobKey).trim()]);
+          if (jobKeyClause) filterParts.push(`(${jobKeyClause})`);
+        }
+        if (message) {
           filterParts.push(`contains(Message, '${escapeODataString(String(message).trim())}')`);
         }
 
@@ -319,10 +383,13 @@ export function createRobotLogActions(plugin: PluginUiPathOrchestratorServer) {
         query.$filter = filterParts.join(' and ') || query.$filter;
 
         const data = await client.get('/odata/RobotLogs', { query, folder });
+        const rows = Array.isArray(data?.value) ? data.value : Array.isArray(data) ? data : [];
         ctx.body = {
-          data: data.value || data,
+          data: rows,
           count: data['@odata.count'],
-          jobKeys: limitedJobKeys,
+          jobKeys: uniqueStrings(
+            rows.map((row: Record<string, unknown>) => (typeof row?.JobKey === 'string' ? row.JobKey : undefined)),
+          ),
         };
       } catch (error) {
         handleError(ctx, error);

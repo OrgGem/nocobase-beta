@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { useApp } from '@nocobase/client-v2';
 
-export const namespace = '@nocobase/plugin-uipath-orchestrator';
+export const namespace = 'plugin-uipath-orchestrator';
 
 export function useT() {
   const app = useApp();

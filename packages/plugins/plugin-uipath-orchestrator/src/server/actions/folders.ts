@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Folder actions
  *
@@ -46,9 +48,9 @@ export function createFolderActions(plugin: PluginUiPathOrchestratorServer) {
           hasMore = items.length === top;
         }
 
-        // Upsert into cache
+        // Upsert into cache using the resolved instance ID (works even when instanceId param is omitted)
         const repo = plugin.db.getRepository('uipathFoldersCache');
-        const instId = Number(instanceId);
+        const instId = client.getConfig().id;
 
         for (const f of allFolders) {
           const existing = await repo.findOne({
@@ -73,14 +75,12 @@ export function createFolderActions(plugin: PluginUiPathOrchestratorServer) {
           }
         }
 
-        // Remove folders no longer in API
-        const apiIds = allFolders.map((f) => f.Id);
-        if (apiIds.length > 0) {
-          const cached = await repo.find({ filter: { instanceId: instId } });
-          for (const c of cached) {
-            if (!apiIds.includes(Number(c.get('folderId')))) {
-              await repo.destroy({ filter: { id: c.get('id') } });
-            }
+        // Remove folders no longer present in Orchestrator
+        const apiIds = new Set(allFolders.map((f) => Number(f.Id)));
+        const cached = await repo.find({ filter: { instanceId: instId } });
+        for (const c of cached) {
+          if (!apiIds.has(Number(c.get('folderId')))) {
+            await repo.destroy({ filter: { id: c.get('id') } });
           }
         }
 
@@ -94,16 +94,18 @@ export function createFolderActions(plugin: PluginUiPathOrchestratorServer) {
     setDefault: async (ctx: Context, next: Next) => {
       try {
         const { instanceId, folderId, folderKey, folderPath } = ctx.action.params;
+        const client = await plugin.getApiClient(instanceId);
+        const resolvedInstanceId = client.getConfig().id;
         const repo = plugin.db.getRepository('uipathInstances');
         await repo.update({
-          filter: { id: Number(instanceId) },
+          filter: { id: resolvedInstanceId },
           values: {
             defaultFolderId: folderId ? Number(folderId) : null,
             defaultFolderKey: folderKey || null,
             defaultFolderPath: folderPath || null,
           },
         });
-        plugin.invalidateClientCache(Number(instanceId));
+        plugin.invalidateClientCache(resolvedInstanceId);
         ctx.body = { success: true };
       } catch (error) {
         handleError(ctx, error);

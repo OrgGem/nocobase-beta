@@ -62,9 +62,27 @@ export function uniqueStrings(values: Array<string | undefined | null>): string[
   return Array.from(new Set(values.filter((value): value is string => Boolean(value))));
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+export function isUuid(value: string): boolean {
+  return UUID_PATTERN.test(value.trim());
+}
+
+export function odataGuidOrString(value: string): string {
+  const trimmed = value.trim();
+  return isUuid(trimmed) ? trimmed : odataString(trimmed);
+}
+
+export function buildGuidEqualsFilter(field: string, value?: string | null): string | undefined {
+  const text = value?.trim();
+  if (!text) {
+    return undefined;
+  }
+
+  return `${field} eq ${odataGuidOrString(text)}`;
+}
+
 export function queueLookupFilter(term: string): string {
   const reference = 'Reference eq ' + odataString(term);
-  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(term)
-    ? '(Key eq ' + term + ' or ' + reference + ')'
-    : reference;
+  return isUuid(term) ? '(Key eq ' + term.trim() + ' or ' + reference + ')' : reference;
 }

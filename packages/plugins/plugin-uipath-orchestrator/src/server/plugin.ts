@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * UiPath Orchestrator Plugin — Server
  *
@@ -23,7 +25,12 @@ import { createRobotLogActions } from './actions/robotLogs';
 import { createQueueActions } from './actions/queues';
 import { createProcessActions } from './actions/processes';
 import { createAssetActions } from './actions/assets';
-import { createStatsActions } from './actions/stats';
+import {
+  createStatsActions,
+  normalizeCountStats,
+  normalizeSessionsStats,
+  resolveMetricValueFromSnapshot,
+} from './actions/stats';
 import { createTriggerActions } from './actions/triggers';
 import { createCorrelationActions } from './actions/correlations';
 import { createProcessMonitorActions } from './actions/processMonitor';
@@ -112,9 +119,16 @@ export class PluginUiPathOrchestratorServer extends Plugin {
     return client;
   }
 
-  /** Invalidate client cache for an instance (e.g., after credential update). */
-  invalidateClientCache(instanceId: number) {
+  /** Invalidate client cache for an instance (e.g., after credential update or destroy). */
+  invalidateClientCache(instanceId: number, broadcast = true) {
+    const existing = this.clientCache.get(instanceId);
     this.clientCache.delete(instanceId);
+    if (existing) {
+      existing.close().catch(() => {});
+    }
+    if (broadcast) {
+      this.app.syncMessageManager?.publish?.('uipath:invalidateClient', { instanceId }).catch?.(() => {});
+    }
   }
 
   async getDefaultInstanceId(): Promise<number | null> {
@@ -248,12 +262,26 @@ export class PluginUiPathOrchestratorServer extends Plugin {
     });
     this.app.acl.allow('uipathWebhooks', 'receive', 'public');
 
-    // Strip secrets from instance responses. clientId is intentionally left visible
-    // because it is required to edit an instance without replacing credentials.
+    // Prevent masked secret placeholders from overwriting stored secrets via API updates
+    const sensitiveFields = ['clientSecret', 'webhookSecret', 'esPassword'];
+    const isMaskedPlaceholder = (value: unknown): boolean =>
+      typeof value === 'string' && (value === '********' || value.includes('•'));
+
     this.app.resourceManager.use(async (ctx, next) => {
+      if (ctx.action?.resourceName === 'uipathInstances' && ctx.action?.actionName === 'update') {
+        const values = ctx.action.params?.values;
+        if (values && typeof values === 'object') {
+          for (const field of sensitiveFields) {
+            if (isMaskedPlaceholder((values as Record<string, unknown>)[field])) {
+              delete (values as Record<string, unknown>)[field];
+            }
+          }
+        }
+      }
+
       await next();
+
       if (ctx.action?.resourceName === 'uipathInstances' && ctx.body) {
-        const sensitiveFields = ['clientSecret', 'webhookSecret', 'esPassword'];
         const strip = (item: any) => {
           if (item && typeof item === 'object') {
             for (const field of sensitiveFields) {
@@ -274,9 +302,17 @@ export class PluginUiPathOrchestratorServer extends Plugin {
       }
     });
 
-    // Invalidate client cache when instance is updated
+    // Invalidate client cache when instance is updated or destroyed (including across HA nodes)
     this.db.on('uipathInstances.afterUpdate', async (model: any) => {
       this.invalidateClientCache(Number(model.get('id')));
+    });
+    this.db.on('uipathInstances.afterDestroy', async (model: any) => {
+      this.invalidateClientCache(Number(model.get('id')));
+    });
+    this.app.syncMessageManager?.subscribe?.('uipath:invalidateClient', async (message: { instanceId?: number }) => {
+      if (typeof message?.instanceId === 'number' && Number.isFinite(message.instanceId)) {
+        this.invalidateClientCache(message.instanceId, false);
+      }
     });
 
     // Register AI tools (graceful)
@@ -292,6 +328,10 @@ export class PluginUiPathOrchestratorServer extends Plugin {
         clearInterval(this.pollTimer);
         this.pollTimer = null;
       }
+      for (const client of this.clientCache.values()) {
+        client.close().catch(() => {});
+      }
+      this.clientCache.clear();
     });
   }
 
@@ -329,12 +369,19 @@ export class PluginUiPathOrchestratorServer extends Plugin {
             return;
           }
 
+          const parsedInstanceId = Number(instanceId);
+          if (!Number.isInteger(parsedInstanceId) || parsedInstanceId <= 0) {
+            ctx.status = 400;
+            ctx.body = { error: 'Invalid instanceId' };
+            return;
+          }
+
           const rawBody = await readRawBody(ctx);
           const payload = rawBody.length ? JSON.parse(rawBody.toString('utf8')) : {};
           const signature = ctx.get('X-UiPath-Signature') || ctx.get('x-uipath-signature');
 
           const instance = await this.db.getRepository('uipathInstances').findOne({
-            filter: { id: Number(instanceId), enabled: true },
+            filter: { id: parsedInstanceId, enabled: true },
           });
           if (!instance) {
             ctx.status = 404;
@@ -342,8 +389,13 @@ export class PluginUiPathOrchestratorServer extends Plugin {
             return;
           }
 
-          const secret = instance.get('webhookSecret') as string;
-          if (secret && !UiPathWebhookVerifier.verify(secret, signature || '', rawBody)) {
+          const secret = (instance.get('webhookSecret') as string | null)?.trim();
+          if (!secret) {
+            ctx.status = 403;
+            ctx.body = { error: 'Webhook secret is not configured for this instance' };
+            return;
+          }
+          if (!UiPathWebhookVerifier.verify(secret, signature || '', rawBody)) {
             ctx.status = 401;
             ctx.body = { error: 'Invalid signature' };
             return;
@@ -352,7 +404,7 @@ export class PluginUiPathOrchestratorServer extends Plugin {
           const eventType = UiPathWebhookVerifier.parseEventType(payload);
           const event = await this.db.getRepository('uipathWebhookEvents').create({
             values: {
-              instanceId: Number(instanceId),
+              instanceId: parsedInstanceId,
               eventType,
               eventId: payload.EventId || null,
               tenantId: payload.TenantId || null,
@@ -362,7 +414,7 @@ export class PluginUiPathOrchestratorServer extends Plugin {
             },
           });
 
-          this.onWebhookEvent(Number(instanceId), eventType, payload);
+          this.onWebhookEvent(parsedInstanceId, eventType, payload);
 
           // Mark as processed after successful handling
           await this.db.getRepository('uipathWebhookEvents').update({
@@ -394,16 +446,18 @@ export class PluginUiPathOrchestratorServer extends Plugin {
             try {
               const client = await this.getApiClient(id);
 
-              // Fetch dashboard snapshot
-              const [jobsStats, sessionsStats] = await Promise.all([
+              // Fetch dashboard snapshot and normalize CountStats[] arrays for alert evaluation
+              const [rawJobsStats, rawSessionsStats] = await Promise.all([
                 client.get('/api/Stats/GetJobsStats').catch(() => null),
                 client.get('/api/Stats/GetSessionsStats').catch(() => null),
               ]);
 
               const snapshot: Partial<DashboardSnapshot> = {
                 timestamp: Date.now(),
-                jobsStats,
-                sessionsStats,
+                jobsStats: normalizeCountStats(rawJobsStats) as unknown as DashboardSnapshot['jobsStats'],
+                sessionsStats: normalizeSessionsStats(
+                  rawSessionsStats,
+                ) as unknown as DashboardSnapshot['sessionsStats'],
               };
 
               // Store in distributed cache
@@ -500,15 +554,8 @@ export class PluginUiPathOrchestratorServer extends Plugin {
     }
   }
 
-  private resolveMetricValue(metric: string, snapshot: any): number | undefined {
-    // Navigate nested paths like "jobsStats.Faulted" or "sessionsStats.Disconnected"
-    const parts = metric.split('.');
-    let val: any = snapshot;
-    for (const p of parts) {
-      if (val == null) return undefined;
-      val = val[p];
-    }
-    return typeof val === 'number' ? val : undefined;
+  private resolveMetricValue(metric: string, snapshot: unknown): number | undefined {
+    return resolveMetricValueFromSnapshot(metric, snapshot);
   }
 
   async install() {}

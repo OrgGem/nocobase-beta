@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Process / Release actions
  *
@@ -60,24 +62,33 @@ export function createProcessActions(plugin: PluginUiPathOrchestratorServer) {
         const client = await plugin.getApiClient(instanceId);
         const folder = extractFolderContext(ctx.action.params);
         const release = await client.get(`/odata/Releases(${filterByTk})`, {
-          query: { $select: 'Key,Name,ProcessKey' },
+          query: { $select: 'Key,Name,ProcessKey,ProcessVersion' },
           folder,
         });
-        const processKey = String(release?.ProcessKey || release?.Key || '');
+        const processKey = String(release?.ProcessKey || release?.Key || '').trim();
+        const processVersion = String(release?.ProcessVersion || '').trim();
 
         if (!processKey) {
           throw new Error('Process key is required to load input arguments');
         }
 
+        const packageKey = processVersion && !processKey.includes(':') ? `${processKey}:${processVersion}` : processKey;
+
         const args = await client.get(
           `/odata/Processes/UiPath.Server.Configuration.OData.GetArguments(key='${encodeURIComponent(
-            escapeODataString(processKey),
+            escapeODataString(packageKey),
           )}')`,
           { folder },
         );
 
         ctx.body = {
-          release: { key: release.Key, name: release.Name, processKey },
+          release: {
+            key: release.Key,
+            name: release.Name,
+            processKey,
+            processVersion: processVersion || undefined,
+            packageKey,
+          },
           inputArguments: parseArgumentJson(args?.Input),
           outputArguments: parseArgumentJson(args?.Output),
         };

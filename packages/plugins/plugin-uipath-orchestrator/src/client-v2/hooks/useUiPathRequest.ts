@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { useApp } from '@nocobase/client-v2';
 import { useCurrentInstance } from '../context/InstanceContext';
 import { getActionResponseBody } from '../utils/apiResponse';
@@ -86,7 +88,7 @@ export function toUiPathArray<T = Record<string, unknown>>(value: unknown): T[] 
  */
 export function useUiPathRequest(resource: string, action: string, extraParams: RequestParams = {}) {
   const api = useApp().apiClient;
-  const { instanceId, folderId, folderKey, folderPath, folderReady } = useCurrentInstance();
+  const { instanceId, folderId, folderKey, folderPath, folderReady, refreshTick } = useCurrentInstance();
   const [data, setData] = useState<unknown>(null);
   const [meta, setMeta] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
@@ -147,11 +149,11 @@ export function useUiPathRequest(resource: string, action: string, extraParams: 
     [api, instanceId, folderId, folderKey, folderPath, folderReady, resource, action],
   );
 
-  // Re-fetch when deps change
+  // Re-fetch when deps or global refreshTick change
   const paramsKey = stringifyParams(extraParams);
   useEffect(() => {
     run();
-  }, [run, paramsKey]);
+  }, [run, paramsKey, refreshTick]);
 
   return { data, meta, loading, error, refresh: run };
 }

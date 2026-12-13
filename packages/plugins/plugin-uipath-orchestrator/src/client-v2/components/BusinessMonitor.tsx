@@ -16,6 +16,7 @@ import {
   Input,
   InputNumber,
   Modal,
+  Popconfirm,
   Select,
   Space,
   Statistic,
@@ -123,14 +124,21 @@ export const BusinessMonitor: React.FC = () => {
     data: processesData,
     loading: processesLoading,
     refresh: refreshProcesses,
-  } = useRequest(() =>
-    api.resource('uipathMonitorProcesses').list({
-      pageSize: 100,
-      filter: instanceId ? { instanceId } : {},
-      sort: ['code'],
-    }),
+  } = useRequest(
+    () =>
+      api.resource('uipathMonitorProcesses').list({
+        pageSize: 100,
+        filter: instanceId ? { instanceId } : {},
+        sort: ['code'],
+      }),
+    { refreshDeps: [instanceId] },
   );
   const processes = getListRows<RowData>(processesData);
+
+  useEffect(() => {
+    setSelectedProcessId(undefined);
+    setSnapshot(null);
+  }, [instanceId]);
 
   const {
     data: stepsData,
@@ -412,7 +420,9 @@ export const BusinessMonitor: React.FC = () => {
               setProcessModalOpen(true);
             }}
           />
-          <Button size="small" danger icon={<DeleteOutlined />} onClick={() => deleteProcess(record)} />
+          <Popconfirm title={t('Delete?')} onConfirm={() => deleteProcess(record)}>
+            <Button size="small" danger icon={<DeleteOutlined />} onClick={(event) => event.stopPropagation()} />
+          </Popconfirm>
         </Space>
       ),
     },
@@ -440,7 +450,9 @@ export const BusinessMonitor: React.FC = () => {
               setStepModalOpen(true);
             }}
           />
-          <Button size="small" danger icon={<DeleteOutlined />} onClick={() => deleteStep(record)} />
+          <Popconfirm title={t('Delete?')} onConfirm={() => deleteStep(record)}>
+            <Button size="small" danger icon={<DeleteOutlined />} />
+          </Popconfirm>
         </Space>
       ),
     },

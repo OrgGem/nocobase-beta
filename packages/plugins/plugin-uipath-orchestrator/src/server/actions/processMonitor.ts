@@ -15,6 +15,7 @@ import {
   buildContainsFilter,
   buildDateRangeFilter,
   buildEqualsFilter,
+  buildGuidEqualsFilter,
   combineODataFilters,
   odataString,
   uniqueStrings,
@@ -132,16 +133,19 @@ export function createProcessMonitorActions(plugin: PluginUiPathOrchestratorServ
         for (const step of steps) {
           const folder = buildStepFolder(step, fallbackFolder);
           const releaseKey = asString(step.releaseKey);
-          const processName = asString(step.processName) || asString(step.name);
+          const processName = asString(step.processName);
           const queueDefinitionId = asNumber(step.queueDefinitionId);
           const queueName = asString(step.queueName);
           const referencePattern = asString(step.referencePattern);
 
-          const jobFilter = combineODataFilters([
-            releaseKey ? `ReleaseKey eq ${odataString(releaseKey)}` : undefined,
-            processName ? buildContainsFilter('ReleaseName', processName) : undefined,
-            buildDateRangeFilter('CreationTime', { from: fromTime, to: toTime }),
-          ]);
+          const hasJobSelector = Boolean(releaseKey || processName);
+          const jobFilter = hasJobSelector
+            ? combineODataFilters([
+                releaseKey ? `Release/Key eq ${odataString(releaseKey)}` : undefined,
+                !releaseKey && processName ? buildContainsFilter('ReleaseName', processName) : undefined,
+                buildDateRangeFilter('CreationTime', { from: fromTime, to: toTime }),
+              ])
+            : '';
           const jobs = jobFilter
             ? asArray(
                 await client
@@ -157,12 +161,37 @@ export function createProcessMonitorActions(plugin: PluginUiPathOrchestratorServ
             : [];
           const jobKeys = uniqueStrings(jobs.map((job) => asString(job.Key)));
 
-          const queueFilter = combineODataFilters([
-            buildEqualsFilter('QueueDefinitionId', queueDefinitionId || null),
-            referencePattern ? buildContainsFilter('Reference', referencePattern) : undefined,
-            buildDateRangeFilter('CreationTime', { from: fromTime, to: toTime }),
-          ]);
-          let queueItems = queueFilter
+          let resolvedQueueDefinitionIds: number[] = queueDefinitionId ? [queueDefinitionId] : [];
+          if (!resolvedQueueDefinitionIds.length && queueName) {
+            const definitionData = await client
+              .get('/odata/QueueDefinitions', {
+                query: { $top: 10, $filter: `Name eq ${odataString(queueName)}` },
+                folder,
+              })
+              .catch((error: unknown) => {
+                plugin.app.logger.warn(
+                  `[plugin-uipath] Process monitor queue definitions query failed: ${String(error)}`,
+                );
+                return { value: [] };
+              });
+            resolvedQueueDefinitionIds = asArray(definitionData)
+              .map((row) => asNumber(row.Id))
+              .filter((id): id is number => Boolean(id));
+          }
+
+          const hasQueueSelector = resolvedQueueDefinitionIds.length > 0 || (!queueName && Boolean(referencePattern));
+          const queueFilter = hasQueueSelector
+            ? combineODataFilters([
+                resolvedQueueDefinitionIds.length === 1
+                  ? buildEqualsFilter('QueueDefinitionId', resolvedQueueDefinitionIds[0])
+                  : resolvedQueueDefinitionIds.length > 1
+                    ? resolvedQueueDefinitionIds.map((id) => `QueueDefinitionId eq ${id}`).join(' or ')
+                    : undefined,
+                referencePattern ? buildContainsFilter('Reference', referencePattern) : undefined,
+                buildDateRangeFilter('CreationTime', { from: fromTime, to: toTime }),
+              ])
+            : '';
+          const queueItems = queueFilter
             ? asArray(
                 await client
                   .get('/odata/QueueItems', {
@@ -178,50 +207,17 @@ export function createProcessMonitorActions(plugin: PluginUiPathOrchestratorServ
               )
             : [];
 
-          if (!queueItems.length && queueName) {
-            const definitionData = await client
-              .get('/odata/QueueDefinitions', {
-                query: { $top: 10, $filter: `Name eq ${odataString(queueName)}` },
-                folder,
-              })
-              .catch((error: unknown) => {
-                plugin.app.logger.warn(
-                  `[plugin-uipath] Process monitor queue definitions query failed: ${String(error)}`,
-                );
-                return { value: [] };
-              });
-            const definitionIds = asArray(definitionData)
-              .map((row) => asNumber(row.Id))
-              .filter((id): id is number => Boolean(id));
-            if (definitionIds.length) {
-              queueItems = asArray(
-                await client
-                  .get('/odata/QueueItems', {
-                    query: {
-                      $top: 100,
-                      $filter: combineODataFilters([
-                        definitionIds.map((id) => `QueueDefinitionId eq ${id}`).join(' or '),
-                        buildDateRangeFilter('CreationTime', { from: fromTime, to: toTime }),
-                      ]),
-                      $orderby: 'CreationTime desc',
-                    },
-                    folder,
-                  })
-                  .catch((error: unknown) => {
-                    plugin.app.logger.warn(
-                      `[plugin-uipath] Process monitor queue fallback query failed: ${String(error)}`,
-                    );
-                    return { value: [] };
-                  }),
-              );
-            }
-          }
-
-          const logFilter = combineODataFilters([
-            jobKeys.length ? jobKeys.map((key) => `JobKey eq ${odataString(key)}`).join(' or ') : undefined,
-            !jobKeys.length && processName ? buildContainsFilter('ProcessName', processName) : undefined,
-            buildDateRangeFilter('TimeStamp', { from: fromTime, to: toTime }),
-          ]);
+          const jobKeyClauses = jobKeys
+            .map((key) => buildGuidEqualsFilter('JobKey', key))
+            .filter((clause): clause is string => Boolean(clause));
+          const hasLogSelector = jobKeyClauses.length > 0 || Boolean(processName);
+          const logFilter = hasLogSelector
+            ? combineODataFilters([
+                jobKeyClauses.length ? jobKeyClauses.join(' or ') : undefined,
+                !jobKeyClauses.length && processName ? buildContainsFilter('ProcessName', processName) : undefined,
+                buildDateRangeFilter('TimeStamp', { from: fromTime, to: toTime }),
+              ])
+            : '';
           const logs = logFilter
             ? asArray(
                 await client
@@ -237,19 +233,26 @@ export function createProcessMonitorActions(plugin: PluginUiPathOrchestratorServ
             : [];
 
           const slaSeconds = asNumber(step.slaSeconds);
+          const nowIso = new Date().toISOString();
           const slaBreaches = [
             ...jobs
               .map((job) => ({
                 type: 'job',
                 id: job.Id,
-                durationSeconds: durationSeconds(asString(job.StartTime), asString(job.EndTime)),
+                durationSeconds: durationSeconds(
+                  asString(job.StartTime),
+                  asString(job.EndTime) || (job.State === 'Running' ? nowIso : undefined),
+                ),
               }))
               .filter((item) => slaSeconds && item.durationSeconds !== null && item.durationSeconds > slaSeconds),
             ...queueItems
               .map((item) => ({
                 type: 'queueItem',
                 id: item.Id,
-                durationSeconds: durationSeconds(asString(item.StartProcessing), asString(item.EndProcessing)),
+                durationSeconds: durationSeconds(
+                  asString(item.StartProcessing),
+                  asString(item.EndProcessing) || (item.Status === 'InProgress' ? nowIso : undefined),
+                ),
               }))
               .filter((item) => slaSeconds && item.durationSeconds !== null && item.durationSeconds > slaSeconds),
           ];

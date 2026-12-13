@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { CollectionOptions } from '@nocobase/database';
 
 export default {
@@ -24,7 +26,8 @@ export default {
       name: 'scopes',
       type: 'string',
       length: 500,
-      defaultValue: 'OR.Default OR.Administration OR.Execution OR.Assets OR.Users OR.Folders',
+      defaultValue:
+        'OR.Folders.Read OR.Jobs.Read OR.Monitoring.Read OR.Queues.Read OR.Execution.Read OR.Assets.Read OR.Robots.Read OR.Machines.Read OR.Users.Read OR.License.Read',
     },
     // Default folder context
     { name: 'defaultFolderId', type: 'bigInt' },

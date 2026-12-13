@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * UiPath AI Tools
  *
@@ -6,8 +8,7 @@
  */
 
 import type { ToolsOptions } from '@nocobase/ai';
-
-const escapeODataString = (value: string) => value.replace(/'/g, "''");
+import { buildGuidEqualsFilter, escapeODataString } from '../utils/odata';
 
 export function createUiPathTools(getApiClient: (instanceId?: number) => Promise<any>): ToolsOptions[] {
   return [
@@ -68,7 +69,8 @@ export function createUiPathTools(getApiClient: (instanceId?: number) => Promise
       invoke: async (_ctx, args) => {
         const client = await getApiClient(args.instanceId);
         const filters: string[] = [];
-        if (args.jobKey) filters.push(`JobKey eq '${escapeODataString(args.jobKey)}'`);
+        const jobKeyClause = args.jobKey ? buildGuidEqualsFilter('JobKey', args.jobKey) : undefined;
+        if (jobKeyClause) filters.push(jobKeyClause);
         if (args.level) filters.push(`Level eq '${escapeODataString(args.level)}'`);
         if (filters.length === 0) filters.push("Level eq 'Error'");
         const data = await client.get('/odata/RobotLogs', {

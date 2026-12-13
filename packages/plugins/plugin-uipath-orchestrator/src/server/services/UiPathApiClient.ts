@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * UiPath API Client
  *
@@ -23,8 +25,11 @@ const TOKEN_REFRESH_BUFFER_MS = 60_000; // Refresh 60s before expiry
 const DEFAULT_TIMEOUT_MS = 15_000;
 const TOKEN_TIMEOUT_MS = 10_000; // Timeout for token acquisition
 const DEFAULT_CLOUD_BASE_URL = 'https://cloud.uipath.com';
-export const DEFAULT_UIPATH_SCOPES = 'OR.Default OR.Administration OR.Execution OR.Assets OR.Users OR.Folders';
+export const DEFAULT_UIPATH_SCOPES =
+  'OR.Folders.Read OR.Jobs.Read OR.Monitoring.Read OR.Queues.Read OR.Execution.Read OR.Assets.Read OR.Robots.Read OR.Machines.Read OR.Users.Read OR.License.Read';
 const FOLDER_SCOPED_ENDPOINTS = [
+  /^\/api\/Stats\/GetCountStats(?:[/?]|$)/i,
+  /^\/api\/Stats\/GetJobsStats(?:[/?]|$)/i,
   /^\/odata\/Assets(?:[(/]|$)/i,
   /^\/odata\/Jobs(?:[(/]|$)/i,
   /^\/odata\/ProcessSchedules(?:[(/]|$)/i,
@@ -37,11 +42,11 @@ const FOLDER_SCOPED_ENDPOINTS = [
   /^\/odata\/Sessions$/i,
 ];
 const TENANT_SCOPED_ENDPOINTS = [
-  /^\/api\/Stats(?:[/?]|$)/i,
   /^\/odata\/Folders(?:[(/]|$)/i,
   /^\/odata\/Machines(?:[(/]|$)/i,
-  /^\/odata\/Processes(?:[(/]|$)/i,
   /^\/odata\/Users(?:[(/]|$)/i,
+  /^\/odata\/Sessions\/UiPath\.Server\.Configuration\.OData\.GetGlobalSessions(?:[(/]|$)/i,
+  /^\/odata\/Robots\/UiPath\.Server\.Configuration\.OData\.GetConfiguredRobots(?:[(/]|$)/i,
 ];
 
 function normalizeScopes(scopes?: string): string {
@@ -55,6 +60,7 @@ function normalizeScopes(scopes?: string): string {
 export class UiPathApiClient {
   private tokenCache: TokenCacheEntry | null = null;
   private tokenPromise: Promise<string> | null = null;
+  private insecureDispatcher: Agent | null = null;
   private config: UiPathInstanceConfig;
 
   constructor(config: UiPathInstanceConfig) {
@@ -119,19 +125,31 @@ export class UiPathApiClient {
 
   /**
    * Build fetch options with proper dispatcher for SSL/TLS handling.
-   * Uses undici's Agent to support rejectUnauthorized on HTTP & self-signed HTTPS.
+   * Reuses a single undici Agent per client to avoid leaking socket pools on every request.
    */
-  private getFetchOptions(signal?: AbortSignal): Record<string, any> {
-    const options: Record<string, any> = {};
+  private getFetchOptions(signal?: AbortSignal): Record<string, unknown> {
+    const options: Record<string, unknown> = {};
     if (signal) options.signal = signal;
     if (this.config.ignoreSsl) {
-      options.dispatcher = new Agent({
-        connect: {
-          rejectUnauthorized: false,
-        },
-      });
+      if (!this.insecureDispatcher) {
+        this.insecureDispatcher = new Agent({
+          connect: {
+            rejectUnauthorized: false,
+          },
+        });
+      }
+      options.dispatcher = this.insecureDispatcher;
     }
     return options;
+  }
+
+  /** Close reusable HTTP dispatcher resources when evicting or stopping the client. */
+  async close(): Promise<void> {
+    const dispatcher = this.insecureDispatcher;
+    this.insecureDispatcher = null;
+    if (dispatcher) {
+      await dispatcher.close().catch(() => {});
+    }
   }
 
   /**
@@ -333,7 +351,7 @@ export class UiPathApiClient {
     if (this.config.deploymentType !== 'onPrem' && this.config.tenantName) {
       headers['X-UIPATH-TenantName'] = this.config.tenantName;
     }
-    if (body) {
+    if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
 
@@ -347,11 +365,11 @@ export class UiPathApiClient {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeout);
       try {
-        headers['Authorization'] = `Bearer ${authToken}`;
+        const attemptHeaders = { ...headers, Authorization: `Bearer ${authToken}` };
         const res = await this.safeFetch(url, {
           method,
-          headers,
-          body: body ? JSON.stringify(body) : undefined,
+          headers: attemptHeaders,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
           ...this.getFetchOptions(controller.signal),
         });
         return res;
@@ -393,12 +411,19 @@ export class UiPathApiClient {
     return this.parseResponse<T>(res);
   }
 
-  private async parseResponse<T>(res: any): Promise<T> {
-    const contentType = (res.headers?.get?.('content-type') || res.headers?.['content-type'] || '') as string;
-    if (contentType.includes('application/json')) {
-      return res.json() as Promise<T>;
+  private async parseResponse<T>(res: Response): Promise<T> {
+    if (res.status === 204) {
+      return undefined as unknown as T;
     }
-    return (await res.text()) as unknown as T;
+    const contentType = res.headers?.get?.('content-type') || '';
+    const text = await res.text();
+    if (!text.trim()) {
+      return (contentType.includes('application/json') ? null : '') as unknown as T;
+    }
+    if (contentType.includes('application/json')) {
+      return JSON.parse(text) as T;
+    }
+    return text as unknown as T;
   }
 
   // ─── Convenience Methods ──────────────────────────────────────────

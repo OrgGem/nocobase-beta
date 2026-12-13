@@ -11,8 +11,8 @@ import { logFields, traceLogFields } from '../../shared/traceLogFields';
 import type { FolderContext } from './types';
 import {
   buildDateRangeFilter,
+  buildGuidEqualsFilter,
   combineODataFilters,
-  odataString,
   uniqueStrings,
   queueLookupFilter,
 } from '../utils/odata';
@@ -182,7 +182,8 @@ function normalizeMachine(value?: string): string | undefined {
 function buildJobKeyFilter(jobKeys: string[]): string | undefined {
   const filters = uniqueStrings(jobKeys)
     .slice(0, MAX_JOB_KEYS_PER_QUERY)
-    .map((key) => `JobKey eq ${odataString(key)}`);
+    .map((key) => buildGuidEqualsFilter('JobKey', key))
+    .filter((clause): clause is string => Boolean(clause));
   return filters.length ? filters.join(' or ') : undefined;
 }
 
@@ -510,7 +511,7 @@ export class UiPathCorrelationService {
           input.processName
         ))
     ) {
-      const resolved = await this.getRecord('/odata/RobotLogs(' + input.logId + ')', input.folder);
+      const resolved = await this.findLogById(input.logId, input.folder);
       if (resolved) log = { ...log, ...logFields(resolved) };
     }
     const timeStamp = stringValue(log, 'TimeStamp') || input.timeStamp;
@@ -743,17 +744,33 @@ export class UiPathCorrelationService {
     }
   }
 
+  private async findLogById(logId: string | number, folder?: FolderContext): Promise<UiPathRecord | undefined> {
+    try {
+      const response = await this.client.get('/odata/RobotLogs', {
+        query: { $top: 1, $filter: `Id eq ${logId}` },
+        folder,
+      });
+      const rows = asArray(response);
+      return rows[0];
+    } catch (error) {
+      this.logger.debug?.(`[plugin-uipath] Correlation log lookup failed for Id ${logId}: ${String(error)}`);
+      return undefined;
+    }
+  }
+
   private async findJobsByKey(
     jobKey: string,
     folder: FolderContext | undefined,
     limits: TraceLimits,
   ): Promise<UiPathRecord[]> {
+    const keyFilter = buildGuidEqualsFilter('Key', jobKey);
+    if (!keyFilter) return [];
     return this.safeList(
       '/odata/Jobs',
       {
         query: {
           $top: MAX_JOB_CANDIDATES,
-          $filter: `Key eq ${odataString(jobKey)}`,
+          $filter: keyFilter,
           $orderby: 'CreationTime desc',
           $expand: 'Robot',
         },

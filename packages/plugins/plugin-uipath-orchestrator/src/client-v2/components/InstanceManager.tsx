@@ -101,9 +101,14 @@ export const InstanceManager: React.FC = () => {
       title: t('Enabled'),
       dataIndex: 'enabled',
       width: 80,
-      render: (v: boolean) => (v ? <Tag color="green">On</Tag> : <Tag>Off</Tag>),
+      render: (v: boolean) => (v ? <Tag color="green">{t('On')}</Tag> : <Tag>{t('Off')}</Tag>),
     },
-    { title: t('Poll'), dataIndex: 'pollEnabled', width: 80, render: (v: boolean) => (v ? 'On' : 'Off') },
+    {
+      title: t('Poll'),
+      dataIndex: 'pollEnabled',
+      width: 80,
+      render: (v: boolean) => (v ? t('On') : t('Off')),
+    },
     {
       title: t('Actions'),
       width: 180,
@@ -160,7 +165,8 @@ export const InstanceManager: React.FC = () => {
           layout="vertical"
           initialValues={{
             deploymentType: 'cloud',
-            scopes: 'OR.Default OR.Administration OR.Execution OR.Assets OR.Users OR.Folders',
+            scopes:
+              'OR.Folders.Read OR.Jobs.Read OR.Monitoring.Read OR.Queues.Read OR.Execution.Read OR.Assets.Read OR.Robots.Read OR.Machines.Read OR.Users.Read OR.License.Read',
             esIndex: 'default-robotlogs-*',
             enabled: true,
             pollEnabled: true,
@@ -195,7 +201,13 @@ export const InstanceManager: React.FC = () => {
             <Input placeholder={t('Auto-generated from above')} />
           </Form.Item>
           <Form.Item name="tokenUrl" label={t('Token URL')}>
-            <Input placeholder="https://cloud.uipath.com/identity_/connect/token" />
+            <Input
+              placeholder={
+                deploymentType === 'onPrem'
+                  ? 'https://orchestrator.company.com/identity/connect/token'
+                  : 'https://cloud.uipath.com/identity_/connect/token'
+              }
+            />
           </Form.Item>
           <Form.Item name="clientId" label={t('Client ID')} rules={[{ required: true }]}>
             <Input />

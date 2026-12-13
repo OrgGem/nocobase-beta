@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Robot & Session Panel — robots list + sessions table
  */
@@ -9,7 +11,7 @@ import { toUiPathArray, useUiPathRequest } from '../hooks/useUiPathRequest';
 import { useT } from '../locale';
 import { combineFilters, containsFilter, equalsFilter } from '../utils/odataFilters';
 
-const SESSION_STATES = ['Available', 'Busy', 'Disconnected', 'Unresponsive'];
+const SESSION_STATES = ['Available', 'Busy', 'Disconnected', 'Unknown', 'Unresponsive'];
 
 export const RobotSessionPanel: React.FC = () => {
   const t = useT();
@@ -21,9 +23,9 @@ export const RobotSessionPanel: React.FC = () => {
     containsFilter('MachineName', machineSearch),
   ]);
   const sessionFilter = combineFilters([
-    containsFilter('RobotName', robotSearch),
+    containsFilter('Robot/Name', robotSearch),
     containsFilter('HostMachineName', machineSearch),
-    equalsFilter('State', sessionState),
+    sessionState === 'Unresponsive' ? 'IsUnresponsive eq true' : equalsFilter('State', sessionState),
   ]);
   const {
     data: robots,
@@ -110,13 +112,25 @@ export const RobotSessionPanel: React.FC = () => {
           size="small"
           pagination={{ pageSize: 50 }}
           columns={[
-            { title: t('Robot'), dataIndex: 'RobotName', ellipsis: true },
+            {
+              title: t('Robot'),
+              dataIndex: 'RobotName',
+              ellipsis: true,
+              render: (_: unknown, record: Record<string, unknown>) => {
+                const robot = record.Robot as { Name?: string } | undefined;
+                return String(robot?.Name || record.RobotName || '-');
+              },
+            },
             { title: t('Machine'), dataIndex: 'HostMachineName', ellipsis: true },
             {
               title: t('State'),
               dataIndex: 'State',
-              width: 120,
-              render: (s: string) => <Tag color={s === 'Available' ? 'green' : s === 'Busy' ? 'blue' : 'red'}>{s}</Tag>,
+              width: 140,
+              render: (s: string, record: Record<string, unknown>) => {
+                const unresponsive = Boolean(record.IsUnresponsive);
+                const color = unresponsive ? 'gold' : s === 'Available' ? 'green' : s === 'Busy' ? 'blue' : 'red';
+                return <Tag color={color}>{unresponsive ? `${s} (${t('Unresponsive')})` : s}</Tag>;
+              },
             },
             {
               title: t('Reporting Time'),

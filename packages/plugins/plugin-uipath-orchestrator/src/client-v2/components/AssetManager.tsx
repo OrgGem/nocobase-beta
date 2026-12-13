@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
- * Asset Manager - list, create, update, delete assets
+ * Asset Manager — read-only list of Orchestrator assets
  */
 
 import React, { useState } from 'react';
@@ -9,12 +11,35 @@ import { toUiPathArray, useUiPathRequest } from '../hooks/useUiPathRequest';
 import { useT } from '../locale';
 import { combineFilters, containsFilter, equalsFilter } from '../utils/odataFilters';
 
-function formatAssetValue(value: unknown, record: Record<string, unknown>): string {
-  if (record.ValueType === 'Credential') {
+export function formatAssetValue(value: unknown, record: Record<string, unknown>): string {
+  const valueType = String(record.ValueType || '');
+  if (valueType === 'Credential' || valueType === 'WindowsCredential') {
     return '********';
   }
 
-  const candidate = value || record.StringValue || record.IntValue || record.BoolValue;
+  if (valueType === 'Integer') {
+    if (typeof record.IntValue === 'number' && Number.isFinite(record.IntValue)) {
+      return String(record.IntValue);
+    }
+    return value !== undefined && value !== null && value !== '' ? String(value) : '-';
+  }
+
+  if (valueType === 'Bool') {
+    if (typeof record.BoolValue === 'boolean') {
+      return String(record.BoolValue);
+    }
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim().toLowerCase();
+    }
+    return typeof value === 'boolean' ? String(value) : '-';
+  }
+
+  if (valueType === 'Text') {
+    const str = record.StringValue ?? value;
+    return typeof str === 'string' && str !== '' ? str : '-';
+  }
+
+  const candidate = value ?? record.StringValue ?? record.IntValue ?? record.BoolValue;
   if (candidate === undefined || candidate === null || candidate === '') {
     return '-';
   }

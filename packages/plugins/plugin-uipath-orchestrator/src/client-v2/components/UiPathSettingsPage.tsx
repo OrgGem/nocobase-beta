@@ -1,7 +1,32 @@
-import React from 'react';
-import { Alert, Tabs, Select, Space, Typography, TreeSelect, DatePicker, Input } from 'antd';
-import { InstanceProvider, useCurrentInstance } from '../context/InstanceContext';
+// SPDX-License-Identifier: Apache-2.0
+
+import React, { useState } from 'react';
+import {
+  Alert,
+  Badge,
+  Button,
+  DatePicker,
+  Drawer,
+  Input,
+  Segmented,
+  Select,
+  Space,
+  Tabs,
+  TreeSelect,
+  Typography,
+} from 'antd';
+import { ReloadOutlined, SettingOutlined } from '@ant-design/icons';
+import {
+  InstanceProvider,
+  useCurrentInstance,
+  type AutoRefreshSeconds,
+  type TimePreset,
+  type UiPathAdminTab,
+  type UiPathMainTab,
+} from '../context/InstanceContext';
+import { CorrelationTracePanel } from '../CorrelationTracePanel';
 import { useT } from '../locale';
+import { isUuid } from '../utils/odataFilters';
 
 // Tab components — each is a self-contained module
 import { OverviewDashboard } from './OverviewDashboard';
@@ -15,6 +40,8 @@ import { FolderUserPanel } from './FolderUserPanel';
 import { AlertManager } from './AlertManager';
 import { InstanceManager } from './InstanceManager';
 import { BusinessMonitor } from './BusinessMonitor';
+
+type QuickTraceTarget = { kind: 'job'; jobKey: string } | { kind: 'queueItem'; id: number };
 
 class UiPathTabErrorBoundary extends React.Component<
   React.PropsWithChildren<{ title: string }>,
@@ -35,7 +62,17 @@ class UiPathTabErrorBoundary extends React.Component<
   }
 }
 
-// ─── Instance + Folder Selector (Header Bar) ────────────────────────
+function tabLabelWithBadge(label: string, count: number) {
+  if (count <= 0) return label;
+  return (
+    <Space size={6}>
+      <span>{label}</span>
+      <Badge count={count} size="small" overflowCount={99} />
+    </Space>
+  );
+}
+
+// ─── Instance + Folder + Time Preset + Quick Trace Header Bar ───────
 
 const HeaderBar: React.FC = () => {
   const {
@@ -44,86 +81,195 @@ const HeaderBar: React.FC = () => {
     instances,
     loading,
     folderId,
+    folderKey,
+    folderPath,
+    folderReady,
     setFolder,
     folders,
-    dateRange,
-    setDateRange,
-    processFilter,
-    setProcessFilter,
-    queueFilter,
-    setQueueFilter,
+    folderSyncError,
+    retryFolderSync,
+    timePreset,
+    applyTimePreset,
+    customDateRange,
+    setCustomDateRange,
+    autoRefreshSeconds,
+    setAutoRefreshSeconds,
+    triggerRefresh,
+    navigateToTab,
   } = useCurrentInstance();
   const t = useT();
+  const [quickQuery, setQuickQuery] = useState('');
+  const [quickTraceTarget, setQuickTraceTarget] = useState<QuickTraceTarget | null>(null);
+
+  const handleQuickTrace = (rawValue: string) => {
+    const query = rawValue.trim();
+    if (!query) return;
+
+    if (isUuid(query)) {
+      setQuickTraceTarget({ kind: 'job', jobKey: query });
+      return;
+    }
+
+    if (/^\d+$/.test(query)) {
+      setQuickTraceTarget({ kind: 'queueItem', id: Number(query) });
+      return;
+    }
+
+    navigateToTab('logs', { logQueueItem: query });
+  };
 
   return (
-    <Space style={{ marginBottom: 16, flexWrap: 'wrap' }} size="middle">
-      {instances.length > 1 && (
-        <>
-          <Typography.Text strong>{t('Instance')}:</Typography.Text>
+    <>
+      {folderSyncError ? (
+        <Alert
+          type="warning"
+          showIcon
+          message={t('Failed')}
+          description={folderSyncError}
+          action={
+            <Button size="small" onClick={retryFolderSync}>
+              {t('Sync')}
+            </Button>
+          }
+          style={{ marginBottom: 12 }}
+        />
+      ) : null}
+      <Space style={{ marginBottom: 12, width: '100%', justifyContent: 'space-between' }} wrap size="small">
+        <Space wrap size="small">
+          {instances.length > 1 && (
+            <Space size={6}>
+              <Typography.Text strong>{t('Instance')}:</Typography.Text>
+              <Select
+                aria-label={t('Instance')}
+                value={instanceId}
+                onChange={setInstanceId}
+                loading={loading}
+                style={{ minWidth: 200 }}
+                options={instances.map((i) => ({
+                  label: `${String(i.name || i.id)} (${String(i.deploymentType || '')})`,
+                  value: i.id,
+                }))}
+              />
+            </Space>
+          )}
+          {folders.length > 0 && (
+            <Space size={6}>
+              <Typography.Text strong>{t('Folder')}:</Typography.Text>
+              <TreeSelect
+                aria-label={t('Folder')}
+                value={folderId ?? undefined}
+                onChange={(val?: number) => {
+                  if (val == null) return;
+                  const f = folders.find((item) => item.folderId === val);
+                  setFolder(val, f?.folderKey || null, f?.fullyQualifiedName || null);
+                }}
+                style={{ minWidth: 180 }}
+                treeData={buildFolderTree(folders)}
+                placeholder={t('All Folders')}
+                showSearch
+                treeNodeFilterProp="title"
+              />
+            </Space>
+          )}
+          <Segmented
+            aria-label={t('Time Range')}
+            size="small"
+            value={timePreset}
+            onChange={(val) => applyTimePreset(val as TimePreset)}
+            options={[
+              { label: '15m', value: '15m' },
+              { label: '1h', value: '1h' },
+              { label: '6h', value: '6h' },
+              { label: '24h', value: '24h' },
+              { label: '7d', value: '7d' },
+              { label: t('All'), value: 'all' },
+              { label: t('Custom'), value: 'custom' },
+            ]}
+          />
+          {timePreset === 'custom' && (
+            <DatePicker.RangePicker
+              aria-label={t('Date Range')}
+              size="small"
+              showTime
+              value={customDateRange as React.ComponentProps<typeof DatePicker.RangePicker>['value']}
+              onChange={(range) => setCustomDateRange(range)}
+              style={{ minWidth: 320 }}
+            />
+          )}
+        </Space>
+
+        <Space wrap size="small">
+          <Input.Search
+            aria-label={t('Quick trace by Job Key, Queue ID, or Reference')}
+            size="small"
+            placeholder={t('Quick trace: Job Key / Queue ID / Ref')}
+            value={quickQuery}
+            onChange={(event) => setQuickQuery(event.target.value)}
+            onSearch={handleQuickTrace}
+            allowClear
+            style={{ width: 250 }}
+          />
           <Select
-            value={instanceId}
-            onChange={setInstanceId}
-            loading={loading}
-            style={{ minWidth: 220 }}
-            options={instances.map((i: any) => ({
-              label: `${i.name} (${i.deploymentType})`,
-              value: i.id,
-            }))}
+            aria-label={t('Auto Refresh')}
+            size="small"
+            value={autoRefreshSeconds}
+            onChange={(val) => setAutoRefreshSeconds(val as AutoRefreshSeconds)}
+            style={{ width: 112 }}
+            options={[
+              { label: t('Auto: Off'), value: 0 },
+              { label: t('Auto: 30s'), value: 30 },
+              { label: t('Auto: 60s'), value: 60 },
+            ]}
           />
-        </>
-      )}
-      {folders.length > 0 && (
-        <>
-          <Typography.Text strong>{t('Folder')}:</Typography.Text>
-          <TreeSelect
-            value={folderId ?? undefined}
-            onChange={(val?: number) => {
-              if (val == null) return;
-              const f = folders.find((f: any) => f.folderId === val);
-              setFolder(val, f?.folderKey || null, f?.fullyQualifiedName || null);
-            }}
-            style={{ minWidth: 200 }}
-            treeData={buildFolderTree(folders)}
-            placeholder={t('All Folders')}
-            showSearch
-            treeNodeFilterProp="title"
+          <Button size="small" icon={<ReloadOutlined />} onClick={triggerRefresh}>
+            {t('Refresh')}
+          </Button>
+        </Space>
+      </Space>
+
+      <Drawer
+        title={t('Execution Trace')}
+        open={Boolean(quickTraceTarget)}
+        onClose={() => setQuickTraceTarget(null)}
+        width={920}
+      >
+        {quickTraceTarget ? (
+          <CorrelationTracePanel
+            target={quickTraceTarget}
+            instanceId={instanceId}
+            folderId={folderId}
+            folderKey={folderKey}
+            folderPath={folderPath}
+            folderReady={folderReady}
+            onCloseDrawer={() => setQuickTraceTarget(null)}
           />
-        </>
-      )}
-      <Typography.Text strong>{t('Date Range')}:</Typography.Text>
-      <DatePicker.RangePicker
-        showTime
-        value={dateRange as React.ComponentProps<typeof DatePicker.RangePicker>['value']}
-        onChange={(range) => setDateRange(range)}
-        style={{ minWidth: 360 }}
-      />
-      <Input.Search
-        placeholder={t('Process / release')}
-        value={processFilter}
-        onChange={(event) => setProcessFilter(event.target.value)}
-        onSearch={setProcessFilter}
-        allowClear
-        style={{ width: 220 }}
-      />
-      <Input.Search
-        placeholder={t('Queue / reference')}
-        value={queueFilter}
-        onChange={(event) => setQueueFilter(event.target.value)}
-        onSearch={setQueueFilter}
-        allowClear
-        style={{ width: 220 }}
-      />
-    </Space>
+        ) : null}
+      </Drawer>
+    </>
   );
 };
 
-function buildFolderTree(folders: any[]): any[] {
-  const map = new Map<number, any>();
-  const roots: any[] = [];
+interface FolderNodeInput {
+  folderId: number;
+  folderKey?: string | null;
+  displayName?: unknown;
+  parentId?: unknown;
+}
+
+interface FolderTreeNode {
+  title: string;
+  value: number;
+  key: string;
+  children: FolderTreeNode[];
+}
+
+function buildFolderTree(folders: FolderNodeInput[]): FolderTreeNode[] {
+  const map = new Map<number, FolderTreeNode>();
+  const roots: FolderTreeNode[] = [];
 
   for (const f of folders) {
     map.set(f.folderId, {
-      title: f.displayName,
+      title: String(f.displayName || f.folderId),
       value: f.folderId,
       key: f.folderKey || String(f.folderId),
       children: [],
@@ -132,9 +278,10 @@ function buildFolderTree(folders: any[]): any[] {
 
   for (const f of folders) {
     const node = map.get(f.folderId);
-    if (f.parentId && map.has(f.parentId)) {
-      map.get(f.parentId).children.push(node);
-    } else {
+    const parentId = typeof f.parentId === 'number' ? f.parentId : Number(f.parentId);
+    if (node && parentId && map.has(parentId)) {
+      map.get(parentId)?.children.push(node);
+    } else if (node) {
       roots.push(node);
     }
   }
@@ -142,20 +289,16 @@ function buildFolderTree(folders: any[]): any[] {
   return roots;
 }
 
-// ─── Settings Page Content ──────────────────────────────────────────
+// ─── Administration Sub-Tabs (Resources & Configuration) ────────────
 
-const UiPathSettingsContent: React.FC = () => {
+const AdministrationPanel: React.FC = () => {
   const t = useT();
+  const { adminTab, setAdminTab } = useCurrentInstance();
   const tab = (title: string, children: React.ReactNode) => (
     <UiPathTabErrorBoundary title={title}>{children}</UiPathTabErrorBoundary>
   );
 
   const items = [
-    { key: 'overview', label: t('Overview'), children: tab(t('Overview'), <OverviewDashboard />) },
-    { key: 'jobs', label: t('Jobs'), children: tab(t('Jobs'), <JobManager />) },
-    { key: 'logs', label: t('Robot Logs'), children: tab(t('Robot Logs'), <LogExplorer />) },
-    { key: 'queues', label: t('Queues'), children: tab(t('Queues'), <QueueManager />) },
-    { key: 'business', label: t('Business Monitor'), children: tab(t('Business Monitor'), <BusinessMonitor />) },
     { key: 'processes', label: t('Processes'), children: tab(t('Processes'), <ProcessManager />) },
     { key: 'assets', label: t('Assets'), children: tab(t('Assets'), <AssetManager />) },
     { key: 'robots', label: t('Robots & Sessions'), children: tab(t('Robots & Sessions'), <RobotSessionPanel />) },
@@ -165,9 +308,82 @@ const UiPathSettingsContent: React.FC = () => {
   ];
 
   return (
+    <Tabs
+      type="card"
+      size="small"
+      activeKey={adminTab}
+      onChange={(key) => setAdminTab(key as UiPathAdminTab)}
+      items={items}
+    />
+  );
+};
+
+// ─── Settings Page Content ──────────────────────────────────────────
+
+const UiPathSettingsContent: React.FC = () => {
+  const t = useT();
+  const { activeTab, setActiveTab, issueCounts, instances, loading, navigateToTab } = useCurrentInstance();
+  const tab = (title: string, children: React.ReactNode) => (
+    <UiPathTabErrorBoundary title={title}>{children}</UiPathTabErrorBoundary>
+  );
+  const totalIssues = issueCounts.jobs + issueCounts.queues + issueCounts.logs;
+
+  const items = [
+    {
+      key: 'overview',
+      label: tabLabelWithBadge(t('Overview & Issues'), totalIssues),
+      children: tab(t('Overview & Issues'), <OverviewDashboard />),
+    },
+    {
+      key: 'jobs',
+      label: tabLabelWithBadge(t('Jobs'), issueCounts.jobs),
+      children: tab(t('Jobs'), <JobManager />),
+    },
+    {
+      key: 'queues',
+      label: tabLabelWithBadge(t('Queues'), issueCounts.queues),
+      children: tab(t('Queues'), <QueueManager />),
+    },
+    {
+      key: 'logs',
+      label: tabLabelWithBadge(t('Robot Logs'), issueCounts.logs),
+      children: tab(t('Robot Logs'), <LogExplorer />),
+    },
+    {
+      key: 'business',
+      label: t('Business Monitor'),
+      children: tab(t('Business Monitor'), <BusinessMonitor />),
+    },
+    {
+      key: 'admin',
+      label: (
+        <Space size={6}>
+          <SettingOutlined aria-hidden="true" />
+          <span>{t('Administration')}</span>
+        </Space>
+      ),
+      children: tab(t('Administration'), <AdministrationPanel />),
+    },
+  ];
+
+  return (
     <div>
       <HeaderBar />
-      <Tabs items={items} />
+      {!loading && instances.length === 0 && activeTab !== 'admin' ? (
+        <Alert
+          type="info"
+          showIcon
+          message={t('No UiPath Orchestrator instance configured')}
+          description={t('Add an Orchestrator instance under Administration → Instances to begin monitoring.')}
+          action={
+            <Button size="small" type="primary" onClick={() => navigateToTab('admin', { adminTab: 'instances' })}>
+              {t('Configure Instance')}
+            </Button>
+          }
+          style={{ marginBottom: 12 }}
+        />
+      ) : null}
+      <Tabs activeKey={activeTab} onChange={(key) => setActiveTab(key as UiPathMainTab)} items={items} />
     </div>
   );
 };

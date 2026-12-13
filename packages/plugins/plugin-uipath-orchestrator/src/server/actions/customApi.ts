@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Custom API passthrough action
  *
@@ -54,7 +56,7 @@ export function createCustomApiActions(plugin: PluginUiPathOrchestratorServer) {
           action: 'custom_api',
           resourceType: 'customApi',
           resourceId: endpoint,
-          instanceId: Number(instanceId),
+          instanceId: client.getConfig().id,
           folder,
           details: { method: requestMethod, endpoint },
         });

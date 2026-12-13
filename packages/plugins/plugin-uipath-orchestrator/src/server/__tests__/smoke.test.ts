@@ -20,8 +20,24 @@ import { createJobActions } from '../actions/jobs';
 import { createQueueActions } from '../actions/queues';
 import { createAssetActions } from '../actions/assets';
 import { createCustomApiActions } from '../actions/customApi';
+import { createFolderActions } from '../actions/folders';
+import { createProcessMonitorActions } from '../actions/processMonitor';
+import {
+  createStatsActions,
+  normalizeCountStats,
+  normalizeSessionsStats,
+  resolveMetricValueFromSnapshot,
+} from '../actions/stats';
+import { createSessionActions } from '../actions/usersRobots';
+import { createUiPathTools } from '../tools/uipath-tools';
 import { UiPathCorrelationService } from '../services/UiPathCorrelationService';
-import { buildDateRangeFilter, combineODataFilters, escapeODataString } from '../utils/odata';
+import {
+  buildDateRangeFilter,
+  buildGuidEqualsFilter,
+  combineODataFilters,
+  escapeODataString,
+  isUuid,
+} from '../utils/odata';
 import { PluginUiPathOrchestratorServer } from '../plugin';
 
 describe('UiPath Orchestrator plugin', () => {
@@ -31,12 +47,86 @@ describe('UiPath Orchestrator plugin', () => {
     await app?.destroy();
   });
 
-  it('loads with mock server', async () => {
+  it('loads with mock server, protects masked secrets, validates webhooks, and evicts destroyed cache entries', async () => {
     app = await createMockServer({
       plugins: ['nocobase', PluginUiPathOrchestratorServer],
     });
 
     expect(app.resourceManager.getResource('uipathCorrelations')).toBeTruthy();
+
+    const plugin = app.pm.get(PluginUiPathOrchestratorServer) as PluginUiPathOrchestratorServer;
+    const repo = app.db.getRepository('uipathInstances');
+    const created = await repo.create({
+      values: {
+        name: 'test-middleware-instance',
+        deploymentType: 'onPrem',
+        baseUrl: 'https://127.0.0.1:18443',
+        clientId: 'client-id',
+        clientSecret: 'real-secret-value',
+        webhookSecret: '',
+        esPassword: 'real-es-password',
+      },
+    });
+    const instId = Number(created.get('id'));
+
+    // Masking guard: updating with masked placeholders must not overwrite real secrets
+    const updateRes = await app
+      .agent()
+      .resource('uipathInstances')
+      .update({
+        filterByTk: instId,
+        values: {
+          name: 'test-middleware-instance-renamed',
+          clientSecret: '********',
+          esPassword: '••••••••',
+        },
+      });
+    expect(updateRes.status).toBe(200);
+    const reloaded = await repo.findOne({ filterByTk: instId });
+    expect(reloaded?.get('name')).toBe('test-middleware-instance-renamed');
+    expect(reloaded?.get('clientSecret')).toBe('real-secret-value');
+    expect(reloaded?.get('esPassword')).toBe('real-es-password');
+
+    // Webhook rejects non-numeric instanceId with 400
+    const badIdRes = await app
+      .agent()
+      .post('/api/uipathWebhooks:receive?instanceId=not-a-number')
+      .send({ Type: 'ping' });
+    expect(badIdRes.status).toBe(400);
+
+    // Webhook rejects when webhookSecret is not configured (403)
+    const noSecretRes = await app
+      .agent()
+      .post(`/api/uipathWebhooks:receive?instanceId=${instId}`)
+      .send({ Type: 'job.faulted' });
+    expect(noSecretRes.status).toBe(403);
+
+    // Configure webhookSecret and verify valid vs invalid HMAC signature
+    await repo.update({ filterByTk: instId, values: { webhookSecret: 'wh-secret-123' } });
+    const payload = JSON.stringify({ Type: 'job.faulted', EventId: 'evt-smoke-1', Job: { Key: 'job-1' } });
+    const validSig = createHmac('sha256', 'wh-secret-123').update(payload).digest('base64');
+    const invalidSigRes = await app
+      .agent()
+      .post(`/api/uipathWebhooks:receive?instanceId=${instId}`)
+      .set('Content-Type', 'application/json')
+      .set('X-UiPath-Signature', 'invalid-sig')
+      .send(payload);
+    expect(invalidSigRes.status).toBe(401);
+
+    const validSigRes = await app
+      .agent()
+      .post(`/api/uipathWebhooks:receive?instanceId=${instId}`)
+      .set('Content-Type', 'application/json')
+      .set('X-UiPath-Signature', validSig)
+      .send(payload);
+    expect(validSigRes.status).toBe(200);
+
+    // Client cache eviction on destroy
+    await plugin.getApiClient(instId);
+    const cache = (plugin as unknown as { clientCache: Map<number, UiPathApiClient> }).clientCache;
+    expect(cache.has(instId)).toBe(true);
+    await repo.destroy({ filterByTk: instId });
+    expect(cache.has(instId)).toBe(false);
   });
 });
 
@@ -116,6 +206,15 @@ describe('UiPath monitoring filter helpers', () => {
         to: '2026-01-02T00:00:00.000Z',
       }),
     ).toBe('(TimeStamp ge 2026-01-01T00:00:00.000Z) and (TimeStamp le 2026-01-02T00:00:00.000Z)');
+  });
+
+  it('formats Edm.Guid filters without quotes for UUIDs and quoted for non-UUIDs', () => {
+    const uuid = 'cf8a72ed-3587-447e-bbe5-86569a888497';
+    expect(isUuid(uuid)).toBe(true);
+    expect(isUuid('not-a-uuid')).toBe(false);
+    expect(buildGuidEqualsFilter('JobKey', uuid)).toBe(`JobKey eq ${uuid}`);
+    expect(buildGuidEqualsFilter('JobKey', "job-'1")).toBe("JobKey eq 'job-''1'");
+    expect(buildGuidEqualsFilter('JobKey', '   ')).toBeUndefined();
   });
 });
 
@@ -480,9 +579,9 @@ describe('UiPathCorrelationService', () => {
 
   it('traces a log to a job and queue items at the log timestamp', async () => {
     const client = {
-      get: vi.fn(async (endpoint: string) => {
-        if (endpoint === '/odata/RobotLogs(9)') {
-          return { Id: 9, JobKey: 'job-key', TimeStamp: '2026-01-01T10:02:00.000Z' };
+      get: vi.fn(async (endpoint: string, options?: { query?: { $filter?: string } }) => {
+        if (endpoint === '/odata/RobotLogs' && options?.query?.$filter === 'Id eq 9') {
+          return { value: [{ Id: 9, JobKey: 'job-key', TimeStamp: '2026-01-01T10:02:00.000Z' }] };
         }
         if (endpoint === '/odata/Jobs') {
           return { value: [{ Id: 10, Key: 'job-key', State: 'Successful' }] };
@@ -503,6 +602,7 @@ describe('UiPathCorrelationService', () => {
     expect(result.job?.Key).toBe('job-key');
     expect(result.queueItems[0].record.Id).toBe(100);
     expect(result.queueItems[0].confidence).toBe('low');
+    expect(client.get).not.toHaveBeenCalledWith('/odata/RobotLogs(9)', expect.anything());
   });
 
   it('prioritizes an exact queue reference from the log over unrelated overlapping items', async () => {
@@ -683,14 +783,14 @@ describe('UiPathCorrelationService', () => {
 });
 
 describe('UiPath process actions', () => {
-  it('loads arguments from the on-prem Processes GetArguments endpoint', async () => {
+  it('loads arguments using composite ProcessKey:ProcessVersion when ProcessVersion is present', async () => {
     const endpoints: string[] = [];
     const plugin = {
       getApiClient: async () => ({
         get: async (endpoint: string) => {
           endpoints.push(endpoint);
           if (endpoint.startsWith('/odata/Releases')) {
-            return { Key: 'release-key', Name: 'Release', ProcessKey: "Process 'A" };
+            return { Key: 'release-key', Name: 'Release', ProcessKey: "Process 'A", ProcessVersion: '1.2.3' };
           }
           if (endpoint.startsWith('/odata/Processes/UiPath.Server.Configuration.OData.GetArguments')) {
             return {
@@ -709,12 +809,367 @@ describe('UiPath process actions', () => {
     await actions.getArgs(ctx, next as unknown as Next);
 
     expect(endpoints[0]).toBe('/odata/Releases(10)');
-    expect(endpoints[1]).toBe("/odata/Processes/UiPath.Server.Configuration.OData.GetArguments(key='Process%20''A')");
+    expect(endpoints[1]).toBe(
+      "/odata/Processes/UiPath.Server.Configuration.OData.GetArguments(key='Process%20''A%3A1.2.3')",
+    );
     expect(ctx.body).toEqual({
-      release: { key: 'release-key', name: 'Release', processKey: "Process 'A" },
+      release: {
+        key: 'release-key',
+        name: 'Release',
+        processKey: "Process 'A",
+        processVersion: '1.2.3',
+        packageKey: "Process 'A:1.2.3",
+      },
       inputArguments: { customerId: { type: 'String' } },
       outputArguments: { result: { type: 'String' } },
     });
     expect(next).toHaveBeenCalled();
+  });
+
+  it('falls back to ProcessKey alone when ProcessVersion is absent', async () => {
+    const endpoints: string[] = [];
+    const plugin = {
+      getApiClient: async () => ({
+        get: async (endpoint: string) => {
+          endpoints.push(endpoint);
+          if (endpoint.startsWith('/odata/Releases')) {
+            return { Key: 'release-key', Name: 'Release', ProcessKey: "Process 'A" };
+          }
+          if (endpoint.startsWith('/odata/Processes/UiPath.Server.Configuration.OData.GetArguments')) {
+            return { Input: '{}', Output: '{}' };
+          }
+          throw new Error(`Unexpected endpoint: ${endpoint}`);
+        },
+      }),
+    };
+    const actions = createProcessActions(plugin as unknown as PluginUiPathOrchestratorServer);
+    const ctx = { action: { params: { instanceId: 1, filterByTk: 10 } } } as unknown as Context;
+    await actions.getArgs(ctx, vi.fn() as unknown as Next);
+    expect(endpoints[1]).toBe("/odata/Processes/UiPath.Server.Configuration.OData.GetArguments(key='Process%20''A')");
+  });
+});
+
+describe('UiPath 23.4 API compatibility fixes', () => {
+  it('uses valid read-only External App scopes without OR.Default', () => {
+    expect(DEFAULT_UIPATH_SCOPES).not.toContain('OR.Default');
+    expect(DEFAULT_UIPATH_SCOPES).toContain('OR.Folders.Read');
+    expect(DEFAULT_UIPATH_SCOPES).toContain('OR.License.Read');
+  });
+
+  it('sends folder headers on GetCountStats/GetJobsStats, omits on GetGlobalSessions, handles 204, and reuses ignoreSsl Agent', async () => {
+    const requests: Array<{ url?: string; headers: Record<string, string | string[] | undefined> }> = [];
+    const server = createServer((req, res) => {
+      requests.push({ url: req.url, headers: req.headers });
+      if (req.url === '/identity/connect/token') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ access_token: 'tok', expires_in: 3600 }));
+        return;
+      }
+      if (req.url?.startsWith('/odata/Empty204')) {
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ value: [] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+
+    const client = new UiPathApiClient({
+      id: 1,
+      name: 'lab',
+      deploymentType: 'onPrem',
+      baseUrl: `http://127.0.0.1:${port}`,
+      clientId: 'cid',
+      clientSecret: 'sec',
+      ignoreSsl: true,
+      defaultFolderKey: 'folder-key-1',
+    });
+
+    try {
+      await client.get('/api/Stats/GetCountStats');
+      await client.get('/api/Stats/GetJobsStats');
+      await client.get('/odata/Sessions/UiPath.Server.Configuration.OData.GetGlobalSessions', {
+        folder: { folderKey: 'folder-key-1' },
+      });
+      const noContent = await client.get('/odata/Empty204');
+      expect(noContent).toBeUndefined();
+
+      const dispatcher = (client as unknown as { insecureDispatcher: unknown }).insecureDispatcher;
+      expect(dispatcher).toBeTruthy();
+
+      const countReq = requests.find((r) => r.url === '/api/Stats/GetCountStats');
+      const jobsReq = requests.find((r) => r.url === '/api/Stats/GetJobsStats');
+      const globalSessReq = requests.find((r) => r.url?.includes('GetGlobalSessions'));
+      expect(countReq?.headers['x-uipath-folderkey']).toBe('folder-key-1');
+      expect(jobsReq?.headers['x-uipath-folderkey']).toBe('folder-key-1');
+      expect(globalSessReq?.headers['x-uipath-folderkey']).toBeUndefined();
+    } finally {
+      await client.close();
+      expect((client as unknown as { insecureDispatcher: unknown }).insecureDispatcher).toBeNull();
+      await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+
+  it('normalizes Stats CountStats[] arrays, computes sessionsStats.Total, and resolves alert metrics', () => {
+    const rawJobs = [
+      { title: 'Running', count: 2, hasPermissions: true },
+      { title: 'Faulted', count: 5, hasPermissions: true },
+    ];
+    const rawSessions = [
+      { title: 'Available', count: 3 },
+      { title: 'Busy', count: 1 },
+      { title: 'Disconnected', count: 2 },
+      { title: 'Unresponsive', count: 0 },
+    ];
+    expect(normalizeCountStats(rawJobs)).toEqual({ Running: 2, Faulted: 5 });
+    expect(normalizeSessionsStats(rawSessions)).toEqual({
+      Available: 3,
+      Busy: 1,
+      Disconnected: 2,
+      Unresponsive: 0,
+      Total: 6,
+    });
+    expect(resolveMetricValueFromSnapshot('jobsStats.Faulted', { jobsStats: rawJobs })).toBe(5);
+    expect(
+      resolveMetricValueFromSnapshot('sessionsStats.Total', { sessionsStats: normalizeSessionsStats(rawSessions) }),
+    ).toBe(6);
+  });
+
+  it('uses GetLicense when tenantId is omitted and GetLicenseStats when tenantId is provided', async () => {
+    const calls: Array<{ endpoint: string; query?: Record<string, unknown> }> = [];
+    const plugin = {
+      getApiClient: async () => ({
+        get: async (endpoint: string, options?: { query?: Record<string, unknown> }) => {
+          calls.push({ endpoint, query: options?.query });
+          return { Code: 'LIC-OK' };
+        },
+      }),
+    } as unknown as PluginUiPathOrchestratorServer;
+    const stats = createStatsActions(plugin);
+
+    const ctxNoTenant = { action: { params: { instanceId: 1 } } } as unknown as Context;
+    await stats.licenseStats(ctxNoTenant, vi.fn() as unknown as Next);
+    expect(calls[0].endpoint).toBe('/odata/Settings/UiPath.Server.Configuration.OData.GetLicense');
+
+    const ctxWithTenant = { action: { params: { instanceId: 1, tenantId: 2, days: 14 } } } as unknown as Context;
+    await stats.licenseStats(ctxWithTenant, vi.fn() as unknown as Next);
+    expect(calls[1]).toEqual({ endpoint: '/api/Stats/GetLicenseStats', query: { tenantId: 2, days: 14 } });
+  });
+
+  it('queries /odata/Assets/UiPath.Server.Configuration.OData.GetFiltered for asset listings', async () => {
+    const get = vi.fn(async () => ({ value: [{ Id: 1, Name: 'A1' }], '@odata.count': 1 }));
+    const plugin = { getApiClient: async () => ({ get }) } as unknown as PluginUiPathOrchestratorServer;
+    const ctx = { action: { params: { instanceId: 1, filter: "ValueType eq 'Integer'" } } } as unknown as Context;
+
+    await createAssetActions(plugin).list(ctx, vi.fn() as unknown as Next);
+    expect(get).toHaveBeenCalledWith(
+      '/odata/Assets/UiPath.Server.Configuration.OData.GetFiltered',
+      expect.objectContaining({ query: expect.objectContaining({ $filter: "ValueType eq 'Integer'" }) }),
+    );
+  });
+
+  it('defaults $expand=Robot when listing sessions', async () => {
+    const get = vi.fn(async () => ({ value: [] }));
+    const plugin = { getApiClient: async () => ({ get }) } as unknown as PluginUiPathOrchestratorServer;
+    const ctx = { action: { params: { instanceId: 1 } } } as unknown as Context;
+
+    await createSessionActions(plugin).list(ctx, vi.fn() as unknown as Next);
+    expect(get).toHaveBeenCalledWith(
+      '/odata/Sessions',
+      expect.objectContaining({ query: expect.objectContaining({ $expand: 'Robot' }) }),
+    );
+  });
+
+  it('preserves message filter and unquoted UUID JobKey in robotLogs.search and AI tools', async () => {
+    const uuid = 'cf8a72ed-3587-447e-bbe5-86569a888497';
+    const get = vi.fn(async () => ({ value: [] }));
+    const plugin = {
+      getApiClient: async () => ({ get, getConfig: () => ({ id: 1, defaultFolderId: 1 }) }),
+      db: { getRepository: () => ({ findOne: async () => null }) },
+      app: { logger: {} },
+    } as unknown as PluginUiPathOrchestratorServer;
+
+    const ctx = {
+      action: { params: { instanceId: 1, jobKey: uuid, message: 'timeout error' } },
+    } as unknown as Context;
+    await createRobotLogActions(plugin).search(ctx, vi.fn() as unknown as Next);
+    const searchFilter = get.mock.calls[0]?.[1]?.query?.$filter as string;
+    expect(searchFilter).toContain(`JobKey eq ${uuid}`);
+    expect(searchFilter).toContain("contains(Message, 'timeout error')");
+
+    const tools = createUiPathTools(async () => ({ get }));
+    const logTool = tools.find((t) => t.definition.name === 'uipath_summarize_logs');
+    await logTool?.invoke({} as never, { jobKey: uuid, level: 'Error' });
+    const toolFilter = get.mock.calls[1]?.[1]?.query?.$filter as string;
+    expect(toolFilter).toBe(`JobKey eq ${uuid} and Level eq 'Error'`);
+  });
+
+  it('resolves instanceId from client config in folders.sync and customApi.proxy and clears stale folders when empty', async () => {
+    const destroyed: unknown[] = [];
+    const repo = {
+      findOne: vi.fn(async () => null),
+      find: vi.fn(async () => [{ get: (k: string) => (k === 'id' ? 99 : 5) }]),
+      create: vi.fn(),
+      update: vi.fn(),
+      destroy: vi.fn(async (arg: unknown) => {
+        destroyed.push(arg);
+      }),
+    };
+    const auditLog = vi.fn(async () => {});
+    const client = {
+      getConfig: () => ({ id: 7 }),
+      get: vi.fn(async () => ({ value: [] })),
+      request: vi.fn(async () => ({ value: [] })),
+    };
+    const plugin = {
+      getApiClient: async () => client,
+      db: { getRepository: () => repo },
+      auditLog,
+    } as unknown as PluginUiPathOrchestratorServer;
+
+    const folderCtx = { action: { params: {} } } as unknown as Context;
+    await createFolderActions(plugin).sync(folderCtx, vi.fn() as unknown as Next);
+    expect(repo.find).toHaveBeenCalledWith({ filter: { instanceId: 7 } });
+    expect(destroyed).toEqual([{ filter: { id: 99 } }]);
+
+    const proxyCtx = { action: { params: { endpoint: '/odata/Folders' } } } as unknown as Context;
+    await createCustomApiActions(plugin).proxy(proxyCtx, vi.fn() as unknown as Next);
+    expect(auditLog).toHaveBeenCalledWith(proxyCtx, expect.objectContaining({ instanceId: 7 }));
+  });
+
+  it('uses Release/Key, prevents unrelated queue leakage, and detects running SLA breaches in processMonitor', async () => {
+    const calls: Array<{ endpoint: string; filter?: string }> = [];
+    const tenMinAgo = new Date(Date.now() - 10 * 60_000).toISOString();
+    const client = {
+      get: vi.fn(async (endpoint: string, options?: { query?: { $filter?: string } }) => {
+        calls.push({ endpoint, filter: options?.query?.$filter });
+        if (endpoint === '/odata/Jobs') {
+          return {
+            value: [
+              {
+                Id: 1,
+                Key: 'cf8a72ed-3587-447e-bbe5-86569a888497',
+                State: 'Running',
+                StartTime: tenMinAgo,
+              },
+            ],
+          };
+        }
+        if (endpoint === '/odata/QueueDefinitions') {
+          return { value: [] };
+        }
+        if (endpoint === '/odata/RobotLogs') {
+          return { value: [] };
+        }
+        throw new Error(`Unexpected endpoint: ${endpoint}`);
+      }),
+    };
+    const plugin = {
+      getApiClient: async () => client,
+      app: { logger: { warn: vi.fn() } },
+      db: {
+        getRepository: (name: string) => {
+          if (name === 'uipathMonitorProcesses') {
+            return { findOne: async () => ({ id: 1, name: 'Proc', instanceId: 1, defaultWindowMinutes: 60 }) };
+          }
+          return {
+            find: async () => [
+              {
+                id: 10,
+                stepKey: 's1',
+                name: 'Step 1',
+                stepOrder: 1,
+                releaseKey: 'rel-key-1',
+                queueName: 'NonExistentQueue',
+                slaSeconds: 60,
+              },
+            ],
+          };
+        },
+      },
+    } as unknown as PluginUiPathOrchestratorServer;
+
+    const ctx = { action: { params: { processId: 1 } } } as unknown as Context;
+    await createProcessMonitorActions(plugin).snapshot(ctx, vi.fn() as unknown as Next);
+
+    const jobsCall = calls.find((c) => c.endpoint === '/odata/Jobs');
+    const logsCall = calls.find((c) => c.endpoint === '/odata/RobotLogs');
+    expect(jobsCall?.filter).toContain("Release/Key eq 'rel-key-1'");
+    expect(jobsCall?.filter).not.toContain('ReleaseKey eq');
+    expect(logsCall?.filter).toContain('JobKey eq cf8a72ed-3587-447e-bbe5-86569a888497');
+    expect(calls.some((c) => c.endpoint === '/odata/QueueItems')).toBe(false);
+    expect((ctx.body as { steps: Array<{ counts: { slaBreaches: number } }> }).steps[0].counts.slaBreaches).toBe(1);
+  });
+
+  it('returns unified 3-source triage data (jobs, queues, logs) from stats.dashboard and respects time window', async () => {
+    const calls: Array<{ endpoint: string; query?: Record<string, unknown> }> = [];
+    const plugin = {
+      getApiClient: async () => ({
+        get: async (endpoint: string, options?: { query?: Record<string, unknown> }) => {
+          calls.push({ endpoint, query: options?.query });
+          if (endpoint === '/api/Stats/GetJobsStats')
+            return [
+              { title: 'Faulted', count: 2 },
+              { title: 'Running', count: 1 },
+            ];
+          if (endpoint === '/api/Stats/GetSessionsStats') return [{ title: 'Available', count: 3 }];
+          if (endpoint === '/api/Stats/GetCountStats') return [{ title: 'Assets', count: 4 }];
+          if (endpoint.includes('GetLicense')) return { Code: 'LIC' };
+          if (endpoint === '/odata/Jobs')
+            return { value: [{ Id: 10, State: 'Faulted', ReleaseName: 'Inv' }], '@odata.count': 2 };
+          if (endpoint === '/odata/QueueItems') {
+            if (String(options?.query?.$filter || '').includes('Failed')) {
+              return {
+                value: [{ Id: 20, Status: 'Failed', QueueDefinitionId: 5, Reference: 'INV-1' }],
+                '@odata.count': 4,
+              };
+            }
+            return { value: [{ Id: 21, Status: 'New' }], '@odata.count': 9 };
+          }
+          if (endpoint === '/odata/RobotLogs')
+            return { value: [{ Id: 30, Level: 'Fatal', Message: 'Crash' }], '@odata.count': 3 };
+          if (endpoint === '/odata/QueueDefinitions') return { value: [{ Id: 5, Name: 'Invoices' }] };
+          return { value: [] };
+        },
+      }),
+    } as unknown as PluginUiPathOrchestratorServer;
+
+    const ctx = {
+      action: { params: { instanceId: 1, from: '2026-01-01T00:00:00.000Z', to: '2026-01-02T00:00:00.000Z' } },
+    } as unknown as Context;
+    await createStatsActions(plugin).dashboard(ctx, vi.fn() as unknown as Next);
+
+    const body = ctx.body as Record<string, unknown>;
+    expect(body.faultedJobsCount).toBe(2);
+    expect(body.failedQueueItemsCount).toBe(4);
+    expect(body.queueBacklogCount).toBe(9);
+    expect(body.errorLogsCount).toBe(3);
+    expect(body.errorLogs24h).toBe(3);
+    expect(body.recentFailedQueueItems).toHaveLength(1);
+    expect(body.recentErrorLogs).toHaveLength(1);
+    expect(body.queueDefinitions).toEqual([{ Id: 5, Name: 'Invoices' }]);
+
+    const jobsCall = calls.find((c) => c.endpoint === '/odata/Jobs');
+    expect(String(jobsCall?.query?.$filter)).toContain("State eq 'Faulted' or State eq 'Stopped'");
+    expect(String(jobsCall?.query?.$filter)).toContain('CreationTime ge 2026-01-01T00:00:00.000Z');
+  });
+
+  it('supports comma-separated multi-level filtering (Error,Fatal) in robotLogs.search', async () => {
+    const get = vi.fn(async () => ({ value: [] }));
+    const plugin = {
+      getApiClient: async () => ({ get, getConfig: () => ({ id: 1, defaultFolderId: 1 }) }),
+      db: { getRepository: () => ({ findOne: async () => null }) },
+      app: { logger: {} },
+    } as unknown as PluginUiPathOrchestratorServer;
+
+    const ctx = {
+      action: { params: { instanceId: 1, level: 'Error,Fatal' } },
+    } as unknown as Context;
+    await createRobotLogActions(plugin).search(ctx, vi.fn() as unknown as Next);
+
+    const filter = get.mock.calls[0]?.[1]?.query?.$filter as string;
+    expect(filter).toBe("(Level eq 'Error' or Level eq 'Fatal')");
   });
 });

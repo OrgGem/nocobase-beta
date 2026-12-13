@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
- * Asset actions — GET/POST/PUT/DELETE /odata/Assets
+ * Asset actions — read-only GET /odata/Assets/UiPath.Server.Configuration.OData.GetFiltered and GET /odata/Assets({id})
  */
 
 import type { Context, Next } from '@nocobase/actions';
@@ -14,7 +16,7 @@ export function createAssetActions(plugin: PluginUiPathOrchestratorServer) {
         const client = await plugin.getApiClient(instanceId);
         const folder = extractFolderContext(ctx.action.params);
         const query = extractODataFilter(ctx.action.params);
-        const data = await client.get('/odata/Assets', { query, folder });
+        const data = await client.get('/odata/Assets/UiPath.Server.Configuration.OData.GetFiltered', { query, folder });
         ctx.body = { data: data.value || data, count: data['@odata.count'] };
       } catch (error) {
         handleError(ctx, error);
