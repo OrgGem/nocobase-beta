@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useEffect, useState, useCallback } from 'react';
 import { Table, Tag, Button, Space, Card, Typography, Alert, message, Input, Tooltip } from 'antd';
 import {
@@ -22,7 +31,7 @@ function formatBytes(bytes?: number) {
 }
 
 export const OcrMonitorDashboard = () => {
-  const api = useAPIClient();
+  const api = useApp().apiClient;
   const t = useT();
   const [data, setData] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
@@ -52,7 +61,7 @@ export const OcrMonitorDashboard = () => {
   const handleRetry = async (record: any) => {
     setRefreshingId(record.id);
     try {
-      await api.resource('filePreviewAuth').runOcr({
+      await api.resource('workflowFileOcr').runOcr({
         values: { attachmentId: record.attachmentId },
       });
       message.success(

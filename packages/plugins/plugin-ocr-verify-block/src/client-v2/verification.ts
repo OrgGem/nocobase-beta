@@ -132,11 +132,11 @@ export async function replayVerifyCallback(api: OcrApi, historyId: string | numb
 
 export async function getOcrStatus(api: OcrApi, attachmentId: string | number): Promise<OcrStatus> {
   const response = await api.request<unknown, Response<{ data: OcrStatus }>>({
-    url: 'filePreviewAuth:getOcrStatus',
+    url: 'workflowFileOcr:getOcrStatus',
     method: 'post',
     data: { attachmentId },
   });
-  // file-preview-auth itself returns { data: status }; server dataWrapping adds the outer data envelope.
+  // workflow-file-ocr itself returns { data: status }; server dataWrapping adds the outer data envelope.
   return response.data.data.data;
 }
 

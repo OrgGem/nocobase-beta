@@ -8,6 +8,7 @@
  */
 
 import { Plugin } from '@nocobase/server';
+import type { Context } from '@nocobase/actions';
 import WorkflowPlugin, {
   Instruction,
   JOB_STATUS,
@@ -16,7 +17,7 @@ import WorkflowPlugin, {
   type WorkflowModel,
 } from '@nocobase/plugin-workflow';
 import type { AttachmentModel, PluginFileManagerServer } from '@nocobase/plugin-file-manager';
-import { TesseractRunner } from 'plugin-file-preview-auth';
+import { TesseractRunner } from './ocr/tesseract-runner';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { createWriteStream } from 'fs';
@@ -202,6 +203,12 @@ export default class FileOcrPlugin extends Plugin {
   async beforeLoad() {
     await this.db.import({ directory: path.join(__dirname, 'collections') });
   }
+  async install() {
+    const collection = this.db.getCollection('attachmentOcrResults');
+    if (collection) {
+      await collection.sync();
+    }
+  }
   async load() {
     this.workflow = this.app.pm.get('workflow');
     this.workflow.registerInstruction(KEY, new FileOcrInstruction(this.workflow, this));
@@ -217,12 +224,124 @@ export default class FileOcrPlugin extends Plugin {
           ctx.body = { count: rows.length };
           await next();
         },
+        runOcr: async (ctx, next) => {
+          const attachmentId = extractOcrAttachmentId(ctx);
+          if (!attachmentId) {
+            ctx.throw(400, 'attachmentId must be a numeric attachment record id');
+          }
+          const attachment = await this.loadAuthorizedAttachment(ctx, attachmentId);
+          await this.request(attachment.id ?? attachmentId);
+          const ocrRecord = await this.getOcrResultByAttachmentId(attachmentId);
+          ctx.body = {
+            ok: true,
+            data: this.serializeOcrResult(ocrRecord, attachmentId),
+          };
+          await next();
+        },
+        getOcrStatus: async (ctx, next) => {
+          const attachmentId = extractOcrAttachmentId(ctx);
+          if (!attachmentId) {
+            ctx.throw(400, 'attachmentId must be a numeric attachment record id');
+          }
+          await this.loadAuthorizedAttachment(ctx, attachmentId);
+          const ocrRecord = await this.getOcrResultByAttachmentId(attachmentId);
+          ctx.body = {
+            data: this.serializeOcrResult(ocrRecord, attachmentId),
+          };
+          await next();
+        },
       },
     });
-    this.app.acl.allow('workflowFileOcr', 'recoverLegacy', 'loggedIn');
+    this.app.acl.allow('workflowFileOcr', ['recoverLegacy', 'runOcr', 'getOcrStatus'], 'loggedIn');
     this.app.on('afterStart', this.start);
     this.app.prependListener('beforeStop', this.stop);
     this.app.on('beforeDestroy', this.destroy);
+  }
+
+  private async loadAuthorizedAttachment(ctx: Context, attachmentId: ID) {
+    const currentUser = ctx.state.currentUser as { id?: ID; roles?: Array<string | { name?: string }> } | undefined;
+    if (!currentUser) {
+      ctx.throw(401, 'Unauthorized');
+    }
+
+    const repo = ctx.db.getRepository('attachments');
+    const attachment = (await repo.findOne({ filterByTk: attachmentId })) as
+      | (Record<string, unknown> & { id?: ID; get?: (key: string) => unknown })
+      | null;
+    if (!attachment) {
+      ctx.throw(404, 'Attachment not found');
+    }
+
+    const createdById = typeof attachment.get === 'function' ? attachment.get('createdById') : attachment.createdById;
+    const currentRoles: string[] =
+      Array.isArray(ctx.state.currentRoles) && ctx.state.currentRoles.length > 0
+        ? ctx.state.currentRoles
+        : ctx.state.currentRole
+          ? [String(ctx.state.currentRole)]
+          : [];
+    const userRoles = currentUser.roles || [];
+    const isOwner = createdById != null && String(createdById) === String(currentUser.id);
+    const isAdmin =
+      currentRoles.includes('root') ||
+      currentRoles.includes('admin') ||
+      userRoles.some((role) =>
+        typeof role === 'string'
+          ? role === 'root' || role === 'admin'
+          : role?.name === 'root' || role?.name === 'admin',
+      );
+
+    if (!isOwner && !isAdmin) {
+      const hasAclAccess = currentRoles.some((role) =>
+        Boolean(
+          this.app.acl.can({ role, resource: 'attachments', action: 'get' }) ||
+            this.app.acl.can({ role, resource: 'attachments', action: 'view' }) ||
+            this.app.acl.can({ role, resource: 'attachmentOcrResults', action: 'get' }) ||
+            this.app.acl.can({ role, resource: 'attachmentOcrResults', action: 'view' }),
+        ),
+      );
+      if (!hasAclAccess) {
+        ctx.throw(403, 'Permission denied: you do not have permission to access this attachment');
+      }
+    }
+
+    return attachment;
+  }
+
+  private async getOcrResultByAttachmentId(attachmentId: ID) {
+    const repo = this.db.getRepository('attachmentOcrResults');
+    if (!repo) {
+      return null;
+    }
+
+    return repo.findOne({
+      filter: {
+        attachmentId,
+      },
+      appends: ['attachment'],
+    });
+  }
+
+  private serializeOcrResult(
+    record: { toJSON?: () => Record<string, unknown> } | Record<string, unknown> | null,
+    attachmentId: ID,
+  ) {
+    if (!record) {
+      return {
+        attachmentId,
+        status: 'no-ocr',
+        data: null,
+        error: null,
+      };
+    }
+
+    const json = typeof record.toJSON === 'function' ? record.toJSON() : (record as Record<string, unknown>);
+    return {
+      id: json.id,
+      attachmentId: (json.attachmentId as ID | undefined) ?? attachmentId,
+      status: (json.status as string | undefined) || 'no-ocr',
+      data: json.data ?? null,
+      error: (json.error as string | null | undefined) ?? null,
+    };
   }
   private start = async () => {
     this.stopping = false;
@@ -284,7 +403,7 @@ export default class FileOcrPlugin extends Plugin {
     }, 60_000);
   }
 
-  // Called only after the preview endpoint has checked attachment authorization.
+  // Enqueue or deduplicate an OCR request for an authorized attachment.
   async request(attachmentId: ID) {
     if (this.stopping) throw new Error(String(this.t('OCR is unavailable. Check worker dependencies.')));
     const flow = await this.db.getRepository('workflows').findOne({ filter: { key: KEY, enabled: true } });
@@ -523,6 +642,28 @@ export default class FileOcrPlugin extends Plugin {
       }
     }
   }
+}
+
+function normalizeOcrAttachmentId(value: unknown): ID | null {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value > 0 ? value : null;
+  }
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return /^\d+$/.test(trimmed) ? trimmed : null;
+  }
+
+  return null;
+}
+
+function extractOcrAttachmentId(ctx: Context): ID | null {
+  const params = (ctx.action?.params || {}) as Record<string, unknown>;
+  const values = (params.values || {}) as Record<string, unknown>;
+  const reqQuery = (ctx.request?.query || {}) as Record<string, unknown>;
+  const reqBody = (ctx.request?.body || {}) as Record<string, unknown>;
+  const rawAttachmentId = values.attachmentId ?? params.attachmentId ?? reqQuery.attachmentId ?? reqBody.attachmentId;
+  return normalizeOcrAttachmentId(rawAttachmentId);
 }
 
 export function openStream(

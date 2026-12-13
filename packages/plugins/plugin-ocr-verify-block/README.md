@@ -17,7 +17,7 @@ NocoBase plugin for verifying OCR JSON data against a PDF attachment field.
 - Optionally calls a configured callback URL with `X-API-Key`.
 - Supports verify categories with per-category mapping, statuses, callback URL, and callback API key.
 - Exposes API actions and a Skill Hub-compatible skill template.
-- Requires `plugin-file-preview-auth` for authenticated PDF downloads, OCR retry/status actions, and the OCR monitor tab.
+- Requires `plugin-file-preview-auth` for authenticated PDF downloads, and `plugin-workflow-file-ocr` for OCR retry/status actions (`workflowFileOcr:runOcr`, `workflowFileOcr:getOcrStatus`) and the `attachmentOcrResults` collection.
 
 ## Default OCR JSON shape
 

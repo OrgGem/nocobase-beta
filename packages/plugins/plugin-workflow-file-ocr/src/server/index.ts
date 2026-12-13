@@ -8,3 +8,4 @@
  */
 
 export { default } from './plugin';
+export { TesseractRunner, type OcrRect, type OcrWordItem } from './ocr/tesseract-runner';

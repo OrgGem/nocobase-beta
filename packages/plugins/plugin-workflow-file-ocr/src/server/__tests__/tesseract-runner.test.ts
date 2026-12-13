@@ -128,6 +128,7 @@ it('rejects PDFs over the page limit instead of returning partial success', asyn
   await expect(new TesseractRunner(undefined, { maxPdfPages: 1 }).runOcr(input, 1)).rejects.toThrow('page limit');
   expect(spawn).toHaveBeenCalledTimes(1);
 });
+
 it('kills an aborted process and waits for close before cleanup', async () => {
   const controller = new AbortController();
   let closed = false;

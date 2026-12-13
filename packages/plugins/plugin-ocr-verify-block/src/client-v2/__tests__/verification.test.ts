@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { getOcrStatus, loadVerification, resolveVerificationInput, submitVerification } from '../verification';
 
 const input = {
@@ -80,12 +89,12 @@ describe('V2 OCR API payloads', () => {
     },
   );
 
-  it('sends the attachmentId in the body and reads the nested file-preview status envelope', async () => {
+  it('sends the attachmentId in the body and reads the nested workflow OCR status envelope', async () => {
     const status = { status: 'waiting-verify', error: null, data: { pages: [] } };
     const request = vi.fn().mockResolvedValue({ data: { data: { data: status } } });
     expect(await getOcrStatus({ request }, '9007199254740993')).toBe(status);
     expect(request).toHaveBeenCalledWith({
-      url: 'filePreviewAuth:getOcrStatus',
+      url: 'workflowFileOcr:getOcrStatus',
       method: 'post',
       data: { attachmentId: '9007199254740993' },
     });

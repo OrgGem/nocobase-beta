@@ -1,19 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  DownloadOutlined,
-  LeftOutlined,
-  RightOutlined,
-  CopyOutlined,
-  SyncOutlined,
-  ClockCircleOutlined,
-  CheckCircleOutlined,
-  ScanOutlined,
-  ThunderboltOutlined,
-  EyeOutlined,
-} from '@ant-design/icons';
-import { Modal, Button, Spin, Alert, Space, message, Tabs, Tag } from 'antd';
+import { DownloadOutlined, LeftOutlined, RightOutlined, CopyOutlined } from '@ant-design/icons';
+import { Modal, Button, Spin, Alert, Space, message } from 'antd';
 import { Plugin, useAPIClient, attachmentFileTypes, matchMimetype, useComponent } from '@nocobase/client';
 // @ts-ignore
 import { filePreviewTypes } from '@nocobase/plugin-file-manager';
@@ -168,19 +157,6 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object';
 }
 
-export function normalizeOcrAttachmentId(value: unknown): string | number | null {
-  if (typeof value === 'number') {
-    return Number.isInteger(value) && value > 0 ? value : null;
-  }
-
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    return /^\d+$/.test(trimmed) ? trimmed : null;
-  }
-
-  return null;
-}
-
 function mergeFileCollectionContext(
   file: unknown,
   fileCollection?: { dataSourceKey?: string; collectionName?: string },
@@ -207,70 +183,6 @@ function mergeFileCollectionContext(
     collectionName,
     ...(fileCollection?.dataSourceKey && !file.dataSourceKey ? { dataSourceKey: fileCollection.dataSourceKey } : {}),
   };
-}
-
-export function getOcrAttachmentId(file: unknown): string | number | null {
-  const inputRecord = isObjectRecord(file) ? file : typeof file === 'string' ? { url: file } : {};
-  const responseRecord = isObjectRecord(inputRecord.response) ? inputRecord.response : {};
-  const previewRecord = getPreviewFileRecord(file);
-  const normalizedPreviewRecord = isObjectRecord(previewRecord) ? previewRecord : {};
-  const candidateUrl =
-    normalizedPreviewRecord.url ??
-    normalizedPreviewRecord.preview ??
-    normalizedPreviewRecord.downloadUrl ??
-    inputRecord.url;
-  const permanentTarget = parsePermanentFileUrl(candidateUrl);
-  const streamTarget = parseAttachmentStreamUrl(candidateUrl);
-  const candidates = [
-    normalizedPreviewRecord.attachmentId,
-    normalizedPreviewRecord.id,
-    responseRecord.attachmentId,
-    responseRecord.id,
-    inputRecord.attachmentId,
-    inputRecord.id,
-    normalizedPreviewRecord.uid,
-    responseRecord.uid,
-    inputRecord.uid,
-    permanentTarget?.id,
-    streamTarget?.id,
-  ];
-
-  for (const candidate of candidates) {
-    const attachmentId = normalizeOcrAttachmentId(candidate);
-    if (attachmentId != null) {
-      return attachmentId;
-    }
-  }
-
-  return null;
-}
-
-// Server-side OCR (runOcr/getOcrStatus) only queries the `attachments` collection, so files from other collections (e.g. aiFiles or custom file collections) must skip OCR to avoid 404s from filePreviewAuth:getOcrStatus.
-export function isOcrCapableCollection(file: unknown, apiBaseUrl?: string): boolean {
-  const inputRecord = isObjectRecord(file) ? file : typeof file === 'string' ? { url: file } : {};
-  const previewRecord = getPreviewFileRecord(file);
-  const normalizedPreviewRecord = isObjectRecord(previewRecord) ? previewRecord : {};
-  const candidateUrl =
-    normalizedPreviewRecord.url ??
-    normalizedPreviewRecord.downloadUrl ??
-    normalizedPreviewRecord.preview ??
-    inputRecord.url;
-  if (
-    normalizedPreviewRecord.directoryId != null ||
-    inputRecord.directoryId != null ||
-    parseExtStorageDownloadUrl(candidateUrl, apiBaseUrl)
-  ) {
-    return false;
-  }
-  const permanentTarget = parsePermanentFileUrl(candidateUrl);
-  const streamTarget = parseAttachmentStreamUrl(candidateUrl, apiBaseUrl);
-  const collectionName =
-    normalizedPreviewRecord.collectionName ??
-    inputRecord.collectionName ??
-    inputRecord.collection ??
-    permanentTarget?.collectionName ??
-    streamTarget?.collectionName;
-  return collectionName == null || collectionName === '' || collectionName === 'attachments';
 }
 
 const getFileExt = (file: any): string => {
@@ -403,40 +315,6 @@ const isPreviewableFile = (file: any): boolean => {
     isPdfFile(file) || isImageFile(file) || isTextFile(file) || isDocxFile(file) || isXlsxFile(file) || isPptxFile(file)
   );
 };
-
-export function isOcrCompleteStatus(status?: string): boolean {
-  return ['waiting-verify', 'success', 'verified', 'accepted', 'rejected'].includes(status || '');
-}
-
-type OcrStatusRecord = {
-  id?: string | number | null;
-  attachmentId?: string | number | null;
-  status?: string;
-  error?: string | null;
-};
-
-function isOcrStatusRecord(value: unknown): value is OcrStatusRecord {
-  if (!isObjectRecord(value)) return false;
-  return (
-    typeof value.status === 'string' ||
-    normalizeOcrAttachmentId(value.attachmentId) != null ||
-    normalizeOcrAttachmentId(value.id) != null
-  );
-}
-
-export function extractOcrStatusRecord(response: unknown): OcrStatusRecord | null {
-  let current = response;
-  for (let depth = 0; depth < 5; depth += 1) {
-    if (isOcrStatusRecord(current)) {
-      return current;
-    }
-    if (!isObjectRecord(current)) {
-      return null;
-    }
-    current = current.data;
-  }
-  return null;
-}
 
 export const getFileDisplayName = (file: unknown): string => {
   if (typeof File !== 'undefined' && file instanceof File && file.name) {
@@ -791,51 +669,7 @@ function ErrorMessage({ message: msg }: { message: string }) {
   return <div style={{ padding: 20, textAlign: 'center', color: '#ff4d4f' }}>{msg}</div>;
 }
 
-function PreviewModalTitle({
-  file,
-  title,
-  ocrStatus,
-  isOcrSupported,
-}: {
-  file: any;
-  title: string;
-  ocrStatus?: string;
-  isOcrSupported?: boolean;
-}) {
-  const t = useT();
-  const renderOcrTag = () => {
-    if (!isOcrSupported || !ocrStatus) return null;
-    switch (ocrStatus) {
-      case 'pending-ocr':
-        return (
-          <Tag color="processing" icon={<SyncOutlined spin />}>
-            {t('OCR Pending')}
-          </Tag>
-        );
-      case 'waiting-verify':
-      case 'success':
-        return (
-          <Tag color="warning" icon={<ClockCircleOutlined />}>
-            {t('Waiting Verify')}
-          </Tag>
-        );
-      case 'verified':
-      case 'accepted':
-        return (
-          <Tag color="success" icon={<CheckCircleOutlined />}>
-            {t('OCR Verified')}
-          </Tag>
-        );
-      case 'rejected':
-        return <Tag color="error">{t('OCR Rejected')}</Tag>;
-      case 'failed':
-        return <Tag color="error">{t('OCR Failed')}</Tag>;
-      case 'no-ocr':
-      default:
-        return <Tag color="default">{t('No OCR')}</Tag>;
-    }
-  };
-
+function PreviewModalTitle({ file, title }: { file: any; title: string }) {
   return (
     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, paddingRight: 40 }}>
       <Space size={8} style={{ minWidth: 0, overflow: 'hidden' }}>
@@ -845,7 +679,6 @@ function PreviewModalTitle({
         >
           {title}
         </span>
-        {renderOcrTag()}
       </Space>
       <AIFilePreviewAction file={file} />
     </div>
@@ -1536,157 +1369,12 @@ function AuthCatchAllModalPreviewer({ index, list, fileCollection, onSwitchIndex
   const file = useMemo(() => mergeFileCollectionContext(rawFile, fileCollection), [rawFile, fileCollection]);
   const [downloading, setDownloading] = useState(false);
   const [previewMode, setPreviewMode] = useState<'visual' | 'raw'>('visual');
-  const [activeTab, setActiveTab] = useState<'preview' | 'ocr'>('preview');
 
   useEffect(() => {
     if (index != null) {
       ensurePreviewModalStyles();
     }
   }, [index]);
-
-  // OCR state
-  const [ocrStatus, setOcrStatus] = useState<string>('no-ocr');
-  const [ocrResultId, setOcrResultId] = useState<string | number | null>(null);
-  const [ocrError, setOcrError] = useState<string | null>(null);
-  const ocrAttachmentId = useMemo(
-    () => (isOcrCapableCollection(file, apiClient?.axios?.defaults?.baseURL) ? getOcrAttachmentId(file) : null),
-    [apiClient, file],
-  );
-
-  const isOcrSupported = useMemo(() => {
-    if (!file || !ocrAttachmentId) return false;
-    return isPdfFile(file) || isImageFile(file);
-  }, [file, ocrAttachmentId]);
-
-  const OcrVerifyBlock = useComponent('OcrVerifyBlock');
-
-  const applyOcrRecord = useCallback((record: OcrStatusRecord | null) => {
-    if (!record) return;
-    setOcrResultId(record.id || null);
-    setOcrStatus(record.status || 'no-ocr');
-    setOcrError(record.error || null);
-  }, []);
-
-  const loadOcrStatus = useCallback(
-    async ({ updateState = true }: { updateState?: boolean } = {}) => {
-      if (!ocrAttachmentId) return null;
-      const res = await apiClient.request({
-        url: 'filePreviewAuth:getOcrStatus',
-        method: 'post',
-        data: {
-          attachmentId: ocrAttachmentId,
-        },
-      });
-      const record = extractOcrStatusRecord(res);
-      if (record && updateState) {
-        applyOcrRecord(record);
-      }
-      return record;
-    },
-    [apiClient, applyOcrRecord, ocrAttachmentId],
-  );
-
-  // Load / Sync initial OCR status from the separate OCR result collection.
-  useEffect(() => {
-    if (!ocrAttachmentId) return;
-    let cancelled = false;
-    setOcrResultId(null);
-    setOcrStatus('no-ocr');
-    setOcrError(null);
-
-    loadOcrStatus({ updateState: false })
-      .then((record) => {
-        if (cancelled || !record) return;
-        applyOcrRecord(record);
-      })
-      .catch(console.error);
-
-    return () => {
-      cancelled = true;
-    };
-  }, [ocrAttachmentId, loadOcrStatus, applyOcrRecord]);
-
-  // Polling for OCR job completion when ocrStatus is 'pending-ocr'
-  useEffect(() => {
-    if (ocrStatus !== 'pending-ocr' || !ocrAttachmentId) return;
-    let timer: any = null;
-    let cancelled = false;
-    let noOcrPollCount = 0;
-
-    const poll = async () => {
-      try {
-        const record = await loadOcrStatus({ updateState: false });
-        if (cancelled) return;
-        if (record) {
-          const status = record.status || 'no-ocr';
-          if (status === 'pending-ocr') {
-            applyOcrRecord(record);
-            timer = setTimeout(poll, 3000);
-            return;
-          }
-
-          if (isOcrCompleteStatus(status)) {
-            applyOcrRecord(record);
-            setActiveTab('ocr');
-            message.success(t('OCR processing completed!'));
-            return;
-          }
-
-          if (status === 'failed') {
-            applyOcrRecord(record);
-            message.error(record.error || t('OCR processing failed'));
-            return;
-          }
-
-          if (status === 'no-ocr' && noOcrPollCount < 3) {
-            noOcrPollCount += 1;
-            timer = setTimeout(poll, 3000);
-            return;
-          }
-
-          applyOcrRecord(record);
-        } else if (noOcrPollCount < 3) {
-          noOcrPollCount += 1;
-          timer = setTimeout(poll, 3000);
-        } else {
-          setOcrResultId(null);
-          setOcrStatus('no-ocr');
-          setOcrError(null);
-        }
-      } catch (err) {
-        console.error('Polling error', err);
-        timer = setTimeout(poll, 3000);
-      }
-    };
-
-    timer = setTimeout(poll, 3000);
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [applyOcrRecord, ocrStatus, ocrAttachmentId, loadOcrStatus, t]);
-
-  const handleRunOcr = async () => {
-    if (!ocrAttachmentId) return;
-    try {
-      setOcrStatus('pending-ocr');
-      const res = await apiClient.request({
-        url: 'filePreviewAuth:runOcr',
-        method: 'post',
-        data: {
-          attachmentId: ocrAttachmentId,
-        },
-      });
-      const record = extractOcrStatusRecord(res);
-      if (record) {
-        applyOcrRecord({ ...record, status: record.status || 'pending-ocr' });
-      }
-      message.info(t('OCR process started in the background.'));
-    } catch (err: any) {
-      message.error(err?.message || t('Failed to start OCR process.'));
-      setOcrStatus('no-ocr');
-    }
-  };
 
   const onDownload = useCallback(
     async (e?: { preventDefault?: () => void; stopPropagation?: () => void }) => {
@@ -1707,7 +1395,6 @@ function AuthCatchAllModalPreviewer({ index, list, fileCollection, onSwitchIndex
   const onClose = useCallback(() => {
     onSwitchIndex(null);
     setPreviewMode('visual');
-    setActiveTab('preview');
   }, [onSwitchIndex]);
 
   // Determine which inline previewer to use (null for non-previewable)
@@ -1723,151 +1410,13 @@ function AuthCatchAllModalPreviewer({ index, list, fileCollection, onSwitchIndex
 
   const canPreview = PreviewerComponent != null || previewMode === 'raw';
 
-  const tabItems = [
-    {
-      key: 'preview',
-      label: (
-        <span>
-          <EyeOutlined /> {t('Visual Preview')}
-        </span>
-      ),
-      children: (
-        <div
-          style={{
-            height: '70vh',
-            width: '100%',
-            overflow: 'auto',
-            background: '#f5f5f5',
-            display: 'flex',
-            justifyContent: 'center',
-            alignItems: 'center',
-          }}
-        >
-          {PreviewerComponent ? <PreviewerComponent file={file} /> : null}
-        </div>
-      ),
-    },
-    {
-      key: 'ocr',
-      label: (
-        <span>
-          <ScanOutlined /> {t('OCR & Verify')}
-        </span>
-      ),
-      children: (
-        <div style={{ height: '70vh', width: '100%', display: 'flex', flexDirection: 'column' }}>
-          {ocrStatus === 'no-ocr' && (
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'center',
-                alignItems: 'center',
-                height: '100%',
-                padding: '40px',
-                background: '#fafafa',
-                borderRadius: '8px',
-              }}
-            >
-              <ScanOutlined style={{ fontSize: '64px', color: '#1890ff', marginBottom: '20px' }} />
-              <h3 style={{ fontSize: '18px', fontWeight: 600, marginBottom: '10px' }}>
-                {t('Word-level Bilingual (English & Vietnamese) OCR')}
-              </h3>
-              <p style={{ color: '#8c8c8c', maxWidth: '480px', textAlign: 'center', marginBottom: '24px' }}>
-                {t(
-                  'No word-level OCR data is available for this file yet. Run Tesseract OCR to start coordinate verification.',
-                )}
-              </p>
-              <Button type="primary" size="large" icon={<ThunderboltOutlined />} onClick={handleRunOcr}>
-                {t('Run Tesseract OCR')}
-              </Button>
-            </div>
-          )}
-          {ocrStatus === 'pending-ocr' && (
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'center',
-                alignItems: 'center',
-                height: '100%',
-                padding: '40px',
-              }}
-            >
-              <Spin size="large" tip={t('Analyzing layout structure and running bilingual OCR...')} />
-              <p style={{ color: '#8c8c8c', marginTop: '20px', fontSize: '13px', textAlign: 'center' }}>
-                {t(
-                  'Extracting word-level coordinates via Tesseract-OCR. This will automatically refresh when complete.',
-                )}
-              </p>
-            </div>
-          )}
-          {ocrStatus === 'failed' && (
-            <div style={{ padding: '40px' }}>
-              <Alert
-                type="error"
-                showIcon
-                message={t('OCR processing failed')}
-                description={ocrError || t('Please try running OCR again.')}
-                style={{ marginBottom: 24 }}
-              />
-              <Button type="primary" icon={<ThunderboltOutlined />} onClick={handleRunOcr}>
-                {t('Run Tesseract OCR')}
-              </Button>
-            </div>
-          )}
-          {isOcrCompleteStatus(ocrStatus) && (
-            <div style={{ flex: 1, height: '100%', overflow: 'hidden' }}>
-              {OcrVerifyBlock && ocrResultId ? (
-                <OcrVerifyBlock
-                  collection="attachmentOcrResults"
-                  recordId={ocrResultId}
-                  pdfField="attachment"
-                  jsonField="data"
-                  statusField="status"
-                />
-              ) : OcrVerifyBlock ? (
-                <div style={{ padding: '20px' }}>
-                  <Alert
-                    type="error"
-                    message={t('OCR result record not found')}
-                    description={t('Please try running OCR again.')}
-                    showIcon
-                  />
-                </div>
-              ) : (
-                <div style={{ padding: '20px' }}>
-                  <Alert
-                    type="error"
-                    message={t('Plugin OCR Verify Block is not enabled')}
-                    description={t(
-                      'Please enable the plugin-ocr-verify-block plugin to display the verify splitter layout.',
-                    )}
-                    showIcon
-                  />
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      ),
-    },
-  ];
-
   return (
     <Modal
       open={index != null}
       className={PREVIEW_MODAL_CLASS}
       wrapClassName={PREVIEW_MODAL_WRAP_CLASS}
       style={PREVIEW_MODAL_STYLE}
-      title={
-        <PreviewModalTitle
-          file={file}
-          title={file ? getFileDisplayName(file) : 'File'}
-          ocrStatus={ocrStatus}
-          isOcrSupported={isOcrSupported}
-        />
-      }
+      title={<PreviewModalTitle file={file} title={file ? getFileDisplayName(file) : 'File'} />}
       onCancel={onClose}
       footer={
         <div
@@ -1881,11 +1430,9 @@ function AuthCatchAllModalPreviewer({ index, list, fileCollection, onSwitchIndex
           }}
         >
           <div key="left-actions">
-            {!isOcrSupported && (
-              <Button onClick={() => setPreviewMode((prev) => (prev === 'visual' ? 'raw' : 'visual'))}>
-                {previewMode === 'visual' ? t('View Raw Parsed Text') : t('View Visual Preview')}
-              </Button>
-            )}
+            <Button onClick={() => setPreviewMode((prev) => (prev === 'visual' ? 'raw' : 'visual'))}>
+              {previewMode === 'visual' ? t('View Raw Parsed Text') : t('View Visual Preview')}
+            </Button>
           </div>
           <Space wrap>
             <Button key="download" onClick={onDownload} loading={downloading}>
@@ -1900,43 +1447,34 @@ function AuthCatchAllModalPreviewer({ index, list, fileCollection, onSwitchIndex
       width={getPreviewModalWidth(canPreview, 520)}
       centered={true}
     >
-      {isOcrSupported ? (
-        <Tabs
-          activeKey={activeTab}
-          onChange={(key: string) => setActiveTab(key as 'preview' | 'ocr')}
-          items={tabItems}
-          style={{ width: '100%', height: '100%' }}
-        />
-      ) : (
-        <div
-          style={{
-            maxWidth: '100%',
-            minWidth: 0,
-            maxHeight: canPreview ? 'calc(100vh - 256px)' : 'auto',
-            height: canPreview ? '70vh' : 'auto',
-            width: '100%',
-            background: 'white',
-            display: 'flex',
-            flexDirection: 'column',
-            justifyContent: 'center',
-            alignItems: 'center',
-            overflow: 'auto',
-          }}
-        >
-          {previewMode === 'raw' ? (
-            <AuthRawTextPreviewer file={file} />
-          ) : PreviewerComponent ? (
-            <PreviewerComponent file={file} />
-          ) : (
-            <Alert
-              type="info"
-              style={{ width: '100%' }}
-              description={t('This file type cannot be previewed. Click Download to save the file.')}
-              showIcon
-            />
-          )}
-        </div>
-      )}
+      <div
+        style={{
+          maxWidth: '100%',
+          minWidth: 0,
+          maxHeight: canPreview ? 'calc(100vh - 256px)' : 'auto',
+          height: canPreview ? '70vh' : 'auto',
+          width: '100%',
+          background: 'white',
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'center',
+          alignItems: 'center',
+          overflow: 'auto',
+        }}
+      >
+        {previewMode === 'raw' ? (
+          <AuthRawTextPreviewer file={file} />
+        ) : PreviewerComponent ? (
+          <PreviewerComponent file={file} />
+        ) : (
+          <Alert
+            type="info"
+            style={{ width: '100%' }}
+            description={t('This file type cannot be previewed. Click Download to save the file.')}
+            showIcon
+          />
+        )}
+      </div>
     </Modal>
   );
 }

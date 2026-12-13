@@ -152,7 +152,7 @@ export class TesseractRunner {
     ];
     if (!required.every((header) => headers.includes(header))) throw new Error('Invalid OCR TSV output');
 
-    // Pass 1: Tìm kích thước trang ảnh gốc ở level = 1
+    // Pass 1: find original page dimensions at level = 1
     let pageWidth = 0;
     let pageHeight = 0;
 
@@ -173,7 +173,7 @@ export class TesseractRunner {
 
     if (!(pageWidth > 0 && pageHeight > 0)) throw new Error('Invalid OCR page dimensions');
 
-    // Pass 2: Parse toàn bộ từ đơn ở level = 5
+    // Pass 2: parse all word-level tokens at level = 5
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i].replace(/\r$/, '');
       if (!line) continue;
@@ -190,7 +190,6 @@ export class TesseractRunner {
       const text = row['text']?.trim();
       const conf = parseFloat(row['conf']);
 
-      // level = 5 là cấp độ Từ (Word level) của Tesseract
       if (level === 5 && text && conf > 0) {
         const blockNum = row['block_num'];
         const paragraphNum = row['par_num'];
@@ -204,7 +203,6 @@ export class TesseractRunner {
 
         if (![left, top, width, height].every(Number.isFinite)) throw new Error('Invalid OCR word coordinates');
 
-        // Chuẩn hóa tọa độ thành tỉ lệ phần trăm (0.0 - 1.0) so với ảnh gốc
         const x_norm = left / pageWidth;
         const y_norm = top / pageHeight;
         const w_norm = width / pageWidth;
@@ -221,7 +219,7 @@ export class TesseractRunner {
             y: y_norm,
             width: w_norm,
             height: h_norm,
-            unit: 'normalized', // Đơn vị chuẩn hóa giúp PdfJsViewer tự động scale trên mọi kích cỡ màn hình!
+            unit: 'normalized',
           },
           status: 'pending',
         });

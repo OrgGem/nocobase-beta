@@ -162,7 +162,7 @@ function VerificationSession({
   const retry = useRequest(
     async () => {
       await api.request({
-        url: 'filePreviewAuth:runOcr',
+        url: 'workflowFileOcr:runOcr',
         method: 'post',
         data: { attachmentId: payload.attachmentId },
       });

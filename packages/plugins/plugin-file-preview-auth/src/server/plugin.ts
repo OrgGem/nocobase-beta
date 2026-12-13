@@ -96,10 +96,6 @@ export class PluginFilePreviewAuthServer extends Plugin {
     await this.db.import({ directory: path.resolve(__dirname, 'collections') });
   }
 
-  async install() {
-    await this.syncOcrResultCollection();
-  }
-
   async load() {
     this.cache = await this.app.cacheManager.createCache({ name: 'file-preview-auth' });
     this.registerAIWorkContext();
@@ -112,13 +108,6 @@ export class PluginFilePreviewAuthServer extends Plugin {
 
   async afterEnable() {
     await this.disableBuiltinOfficePreviewer();
-  }
-
-  private async syncOcrResultCollection() {
-    const collection = this.db.getCollection('attachmentOcrResults');
-    if (collection) {
-      await collection.sync();
-    }
   }
 
   /**
@@ -527,120 +516,10 @@ export class PluginFilePreviewAuthServer extends Plugin {
 
           await next();
         },
-
-        runOcr: async (ctx: any, next: any) => {
-          const params = ctx.action.params || {};
-          const reqBody = ctx.request.body || {};
-          const values = params.values || {};
-          const rawAttachmentId = values.attachmentId || reqBody.attachmentId;
-
-          if (!rawAttachmentId) {
-            ctx.throw(400, 'attachmentId is required');
-          }
-          const attachmentId = normalizeOcrAttachmentId(rawAttachmentId);
-          if (!attachmentId) {
-            ctx.throw(400, 'attachmentId must be a numeric attachment record id');
-          }
-
-          this.assertAuthenticated(ctx);
-
-          const repo = ctx.db.getRepository('attachments');
-          const attachment = await repo.findOne({ filterByTk: attachmentId });
-          if (!attachment) {
-            ctx.throw(404, 'Attachment not found');
-          }
-
-          await this.assertCanAccessAttachment(ctx, attachment);
-
-          const workflow = this.pm.get('plugin-workflow-file-ocr') as unknown as
-            | { request(attachmentId: string | number): Promise<void> }
-            | undefined;
-          if (!workflow?.request) {
-            ctx.throw(503, ctx.t('Enable File OCR Workflows to run OCR.', { ns: 'plugin-file-preview-auth' }));
-          }
-          await workflow.request(attachmentId);
-          const ocrRecord = await this.getOcrResultByAttachmentId(attachmentId);
-
-          ctx.body = {
-            ok: true,
-            data: this.serializeOcrResult(ocrRecord, attachmentId),
-          };
-          await next();
-        },
-        getOcrStatus: async (ctx: any, next: any) => {
-          const params = ctx.action.params || {};
-          const reqQuery = ctx.request.query || {};
-          const reqBody = ctx.request.body || {};
-          const values = params.values || {};
-          const rawAttachmentId =
-            values.attachmentId || params.attachmentId || reqQuery.attachmentId || reqBody.attachmentId;
-
-          if (!rawAttachmentId) {
-            ctx.throw(400, 'attachmentId is required');
-          }
-          const attachmentId = normalizeOcrAttachmentId(rawAttachmentId);
-          if (!attachmentId) {
-            ctx.throw(400, 'attachmentId must be a numeric attachment record id');
-          }
-
-          this.assertAuthenticated(ctx);
-
-          const repo = ctx.db.getRepository('attachments');
-          const attachment = await repo.findOne({ filterByTk: attachmentId });
-          if (!attachment) {
-            ctx.throw(404, 'Attachment not found');
-          }
-
-          await this.assertCanAccessAttachment(ctx, attachment);
-
-          const ocrRecord = await this.getOcrResultByAttachmentId(attachmentId);
-          ctx.body = {
-            data: this.serializeOcrResult(ocrRecord, attachmentId),
-          };
-          await next();
-        },
       },
     });
-    this.app.acl.allow(
-      'filePreviewAuth',
-      ['download', 'streamDocument', 'getContent', 'runOcr', 'getOcrStatus'],
-      'loggedIn',
-    );
-    this.log.info('[FilePreviewAuth] Registered /api/filePreviewAuth:download, streamDocument & runOcr endpoints');
-  }
-
-  private async getOcrResultByAttachmentId(attachmentId: number | string) {
-    const repo = this.db.getRepository('attachmentOcrResults');
-    if (!repo) {
-      return null;
-    }
-
-    return repo.findOne({
-      filter: {
-        attachmentId,
-      },
-      appends: ['attachment'],
-    });
-  }
-
-  private serializeOcrResult(record: any, attachmentId: number | string) {
-    if (!record) {
-      return {
-        attachmentId,
-        status: 'no-ocr',
-        data: null,
-        error: null,
-      };
-    }
-
-    const json = typeof record.toJSON === 'function' ? record.toJSON() : record;
-    return {
-      id: json.id,
-      attachmentId: json.attachmentId ?? attachmentId,
-      status: json.status || 'no-ocr',
-      data: json.data || null,
-      error: json.error || null,
-    };
+    this.app.acl.allow('filePreviewAuth', ['download', 'streamDocument', 'getContent'], 'loggedIn');
+    this.log.info('[FilePreviewAuth] Registered /api/filePreviewAuth:download, streamDocument & getContent endpoints');
   }
 
   private registerAIWorkContext() {
@@ -1898,19 +1777,6 @@ function isLikelyRecordId(value: any): boolean {
   if (value === undefined || value === null || value === '') return false;
   const text = String(value);
   return !text.includes('/') && !text.startsWith('http://') && !text.startsWith('https://');
-}
-
-function normalizeOcrAttachmentId(value: unknown): string | number | null {
-  if (typeof value === 'number') {
-    return Number.isInteger(value) && value > 0 ? value : null;
-  }
-
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    return /^\d+$/.test(trimmed) ? trimmed : null;
-  }
-
-  return null;
 }
 
 function isInternalStreamUrl(value: any): boolean {

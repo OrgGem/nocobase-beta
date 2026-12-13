@@ -8,7 +8,7 @@
  */
 
 import WorkflowPlugin, { JOB_STATUS, type WorkflowModel } from '@nocobase/plugin-workflow';
-import { TesseractRunner } from 'plugin-file-preview-auth';
+import { TesseractRunner } from '../ocr/tesseract-runner';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { getApp } from '@nocobase/plugin-workflow-test';
 import type { MockServer } from '@nocobase/test';
@@ -16,7 +16,7 @@ import { Readable, Writable } from 'stream';
 import { pipeline } from 'stream/promises';
 import OcrPlugin, { byteLimit, openStream } from '../plugin';
 import requests from '../collections/file-ocr-requests';
-import results from '../../../../plugin-file-preview-auth/src/server/collections/attachment-ocr-results';
+import results from '../collections/attachment-ocr-results';
 import type { AttachmentModel, PluginFileManagerServer } from '@nocobase/plugin-file-manager';
 
 let app: MockServer;

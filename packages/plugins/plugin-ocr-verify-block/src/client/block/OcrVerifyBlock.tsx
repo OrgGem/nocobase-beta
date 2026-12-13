@@ -114,7 +114,7 @@ export const OcrVerifyBlock = (props: Props) => {
 
     const poll = async () => {
       try {
-        const res = await api.resource('filePreviewAuth').getOcrStatus({
+        const res = await api.resource('workflowFileOcr').getOcrStatus({
           params: { attachmentId },
         });
         const status = res?.data?.data?.status || 'no-ocr';
@@ -142,7 +142,7 @@ export const OcrVerifyBlock = (props: Props) => {
     if (!attachmentId) return;
     setPollingLoading(true);
     try {
-      await api.resource('filePreviewAuth').runOcr({
+      await api.resource('workflowFileOcr').runOcr({
         values: { attachmentId },
       });
       message.success(t('OCR job enqueued successfully'));
