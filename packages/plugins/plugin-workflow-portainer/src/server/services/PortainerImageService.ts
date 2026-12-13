@@ -23,6 +23,7 @@ import type {
   PortainerImageCleanupCandidate,
   PortainerImageCleanupResult,
   PortainerImageMatchedRun,
+  PortainerImagesFilterOptions,
   PortainerImagesListSummary,
   PortainerImageSummary,
 } from '../../shared/types';
@@ -243,6 +244,32 @@ export function summarizeImages(images: PortainerImageSummary[]): PortainerImage
     danglingCount,
     totalSizeBytes,
     unusedSizeBytes,
+  };
+}
+
+export function extractImageFilterOptions(images: PortainerImageSummary[]): PortainerImagesFilterOptions {
+  const repoSet = new Set<string>();
+  const tagSet = new Set<string>();
+  const svcSet = new Set<string>();
+
+  for (const img of images) {
+    for (const r of img.repositories) {
+      if (r) repoSet.add(r);
+    }
+    for (const rt of img.repoTags) {
+      const { tag } = splitDockerImageRef(rt);
+      if (tag) tagSet.add(tag);
+    }
+    for (const c of img.usedByContainers) {
+      if (c.serviceName) svcSet.add(c.serviceName);
+      if (c.name) svcSet.add(c.name);
+    }
+  }
+
+  return {
+    repositories: Array.from(repoSet).sort((a, b) => a.localeCompare(b)),
+    tags: Array.from(tagSet).sort((a, b) => a.localeCompare(b)),
+    services: Array.from(svcSet).sort((a, b) => a.localeCompare(b)),
   };
 }
 

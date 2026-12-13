@@ -1061,6 +1061,7 @@ export class PortainerClient {
     endpointId: number,
     containerId: string,
     signal?: AbortSignal,
+    timeoutMs = 10_000,
   ): Promise<PortainerContainerStats> {
     const validEndpointId = assertPositiveInt(endpointId, 'Environment (Endpoint) ID');
     const validContainerId = assertValidContainerId(containerId);
@@ -1070,7 +1071,7 @@ export class PortainerClient {
         validContainerId,
       )}/stats`,
       query: { stream: 'false' },
-      timeoutMs: 10_000,
+      timeoutMs,
       signal,
     });
     return computeDockerContainerStats(raw);

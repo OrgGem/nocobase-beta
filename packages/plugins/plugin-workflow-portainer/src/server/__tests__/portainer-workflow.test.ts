@@ -563,6 +563,7 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
     expect(maskedRow.gitAccessToken).toBe(SECRET_MASK);
     expect(allowRules.has('getStackOverview')).toBe(true);
     expect(allowRules.has('listContainers')).toBe(true);
+    expect(allowRules.has('getContainersStats')).toBe(true);
     expect(allowRules.has('getContainerLogs')).toBe(true);
     expect(allowRules.has('controlStack')).toBe(false);
     expect(allowRules.has('controlContainer')).toBe(false);
@@ -907,5 +908,260 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
         provider: 'github',
       },
     ]);
+  });
+
+  it('paginates containers and images with default limit 10, supports offset/limit, caches snapshots, and hydrates batch stats', async () => {
+    const app = createFakeApp({
+      id: 1,
+      name: 'Primary Portainer',
+      baseUrl,
+      apiKey: 'enc:ptr_test_key_123',
+      enabled: true,
+      defaultTimeoutMs: 10_000,
+    });
+
+    const mockContainers = Array.from({ length: 15 }, (_, idx) => {
+      const seq = String(idx + 1).padStart(2, '0');
+      const idHex = `${seq}abcdef1234567890abcdef12345678`.slice(0, 32);
+      return {
+        id: idHex.slice(0, 12),
+        fullId: idHex,
+        name: `svc-container-${seq}`,
+        service: idx % 2 === 0 ? 'web' : 'worker',
+        stackName: 'demo-stack',
+        endpointId: 2,
+        endpointName: 'Staging Docker',
+        image: `registry.local/demo:v${seq}`,
+        state: idx < 12 ? 'running' : 'exited',
+        status: idx < 12 ? 'Up 10m (healthy)' : 'Exited (0) 2m ago',
+        healthy: idx < 12,
+        ports: [`0.0.0.0:${8000 + idx}->80/tcp`],
+        ipAddresses: [`172.20.0.${idx + 2}`],
+        networks: [{ name: 'demo_net', ipAddress: `172.20.0.${idx + 2}` }],
+        mounts: [],
+      };
+    });
+
+    const mockImages = Array.from({ length: 14 }, (_, idx) => {
+      const seq = String(idx + 1).padStart(2, '0');
+      const id = `sha256:${seq.repeat(32).slice(0, 64)}`;
+      return {
+        id,
+        shortId: id.replace('sha256:', '').slice(0, 12),
+        endpointId: 2,
+        endpointName: 'Staging Docker',
+        repoTags: [`registry.local/repo-${seq}:v${seq}`],
+        repositories: [`registry.local/repo-${seq}`],
+        repoDigests: [`registry.local/repo-${seq}@sha256:${seq.repeat(16).slice(0, 32)}`],
+        sizeBytes: 50_000_000 + idx * 1_000_000,
+        sharedSizeBytes: 0,
+        created: 1765000000 - idx * 60,
+        dangling: false,
+        inUse: idx < 3,
+        usedByContainers:
+          idx < 3
+            ? [{ id: `cont000000${seq}`, name: `svc-container-${seq}`, serviceName: `svc-${seq}`, state: 'running' }]
+            : [],
+        labels: { 'com.docker.compose.project': 'demo-stack', 'org.opencontainers.image.description': 'large-label' },
+      };
+    });
+
+    const listContainersSpy = vi
+      .spyOn(PortainerClient.prototype, 'listEndpointContainers')
+      .mockResolvedValue(mockContainers);
+    const listImagesSpy = vi.spyOn(PortainerClient.prototype, 'listImages').mockResolvedValue(mockImages);
+    const liveStatsSpy = vi.spyOn(PortainerClient.prototype, 'getContainerLiveStats').mockResolvedValue({
+      cpuPercent: 4.2,
+      memUsageBytes: 32 * 1024 * 1024,
+      memLimitBytes: 512 * 1024 * 1024,
+      memPercent: 6.25,
+      netRxBytes: 512,
+      netTxBytes: 256,
+      blockReadBytes: 0,
+      blockWriteBytes: 0,
+      pids: 4,
+    });
+
+    const actions = createPortainerResourceActions(app);
+    const makeCtx = (params: Record<string, unknown>) =>
+      ({
+        action: { params },
+        t: (k: string) => k,
+        throw: (code: number, msg: string) => {
+          throw new Error(`${code}:${msg}`);
+        },
+        body: undefined as unknown,
+      }) as unknown as Context;
+
+    try {
+      // Containers: default limit = 10, page 1 -> 10 items, no stats when includeStats=false
+      const cPage1Ctx = makeCtx({ instanceId: 1, endpointId: 2, includeStats: false });
+      await actions.listContainers(cPage1Ctx, async () => {});
+      const cPage1 = cPage1Ctx.body as {
+        containers: Array<{ name: string; stats?: unknown }>;
+        page: number;
+        pageSize: number;
+        offset: number;
+        limit: number;
+        total: number;
+      };
+      expect(cPage1.page).toBe(1);
+      expect(cPage1.pageSize).toBe(10);
+      expect(cPage1.offset).toBe(0);
+      expect(cPage1.limit).toBe(10);
+      expect(cPage1.total).toBe(15);
+      expect(cPage1.containers).toHaveLength(10);
+      expect(cPage1.containers[0].name).toBe('svc-container-01');
+      expect(cPage1.containers[0].stats).toBeUndefined();
+      expect(listContainersSpy).toHaveBeenCalledTimes(1);
+
+      // Page 2 via offset/limit hits the 15s snapshot cache (still 1 upstream call)
+      const cOffsetCtx = makeCtx({ instanceId: 1, endpointId: 2, offset: 10, limit: 3, includeStats: false });
+      await actions.listContainers(cOffsetCtx, async () => {});
+      const cOffset = cOffsetCtx.body as {
+        containers: Array<{ name: string }>;
+        offset: number;
+        limit: number;
+        total: number;
+      };
+      expect(cOffset.offset).toBe(10);
+      expect(cOffset.limit).toBe(3);
+      expect(cOffset.total).toBe(15);
+      expect(cOffset.containers.map((c) => c.name)).toEqual([
+        'svc-container-11',
+        'svc-container-12',
+        'svc-container-13',
+      ]);
+      expect(listContainersSpy).toHaveBeenCalledTimes(1);
+
+      // Explicit refresh=true bypasses cache
+      const cRefreshCtx = makeCtx({ instanceId: 1, endpointId: 2, refresh: true, includeStats: false });
+      await actions.listContainers(cRefreshCtx, async () => {});
+      expect(listContainersSpy).toHaveBeenCalledTimes(2);
+
+      // Batch live stats hydration action
+      const statsCtx = makeCtx({
+        instanceId: 1,
+        items: [
+          { endpointId: 2, containerId: mockContainers[0].fullId },
+          { endpointId: 2, containerId: mockContainers[1].fullId },
+        ],
+      });
+      await actions.getContainersStats(statsCtx, async () => {});
+      const statsRes = statsCtx.body as {
+        instanceId: number;
+        statsByKey: Record<string, { cpuPercent: number } | null>;
+      };
+      expect(statsRes.instanceId).toBe(1);
+      expect(statsRes.statsByKey[`2:${mockContainers[0].fullId}`]?.cpuPercent).toBe(4.2);
+      expect(statsRes.statsByKey[`2:${mockContainers[1].fullId}`]?.cpuPercent).toBe(4.2);
+      expect(liveStatsSpy).toHaveBeenCalledTimes(2);
+
+      // Images: default limit = 10, page 1 returns 10 items, filterOptions covers all 14 images, labels stripped
+      const iPage1Ctx = makeCtx({ instanceId: 1, endpointId: 2 });
+      await actions.listImages(iPage1Ctx, async () => {});
+      const iPage1 = iPage1Ctx.body as {
+        images: Array<{ repositories: string[]; labels?: Record<string, string> }>;
+        filterOptions: { repositories: string[]; tags: string[]; services: string[] };
+        summary: { totalCount: number; filteredCount: number };
+        page: number;
+        pageSize: number;
+        offset: number;
+        limit: number;
+        total: number;
+      };
+      expect(iPage1.page).toBe(1);
+      expect(iPage1.pageSize).toBe(10);
+      expect(iPage1.offset).toBe(0);
+      expect(iPage1.limit).toBe(10);
+      expect(iPage1.total).toBe(14);
+      expect(iPage1.summary.totalCount).toBe(14);
+      expect(iPage1.summary.filteredCount).toBe(14);
+      expect(iPage1.images).toHaveLength(10);
+      expect(iPage1.images[0].labels).toBeUndefined();
+      expect(iPage1.filterOptions.repositories).toContain('registry.local/repo-14');
+      expect(iPage1.filterOptions.tags).toContain('v14');
+      expect(listImagesSpy).toHaveBeenCalledTimes(1);
+
+      // Images page 2 hits snapshot cache (still 1 upstream call) and returns remaining 4 items
+      const iPage2Ctx = makeCtx({ instanceId: 1, endpointId: 2, page: 2, pageSize: 10 });
+      await actions.listImages(iPage2Ctx, async () => {});
+      const iPage2 = iPage2Ctx.body as {
+        images: Array<{ repositories: string[] }>;
+        page: number;
+        offset: number;
+      };
+      expect(iPage2.page).toBe(2);
+      expect(iPage2.offset).toBe(10);
+      expect(iPage2.images).toHaveLength(4);
+      expect(iPage2.images[0].repositories).toEqual(['registry.local/repo-11']);
+      expect(listImagesSpy).toHaveBeenCalledTimes(1);
+
+      // Images offset/limit query works cleanly
+      const iOffsetCtx = makeCtx({ instanceId: 1, endpointId: 2, offset: 12, limit: 2 });
+      await actions.listImages(iOffsetCtx, async () => {});
+      const iOffset = iOffsetCtx.body as { images: Array<{ repositories: string[] }>; offset: number; limit: number };
+      expect(iOffset.offset).toBe(12);
+      expect(iOffset.limit).toBe(2);
+      expect(iOffset.images.map((i) => i.repositories[0])).toEqual([
+        'registry.local/repo-13',
+        'registry.local/repo-14',
+      ]);
+      expect(listImagesSpy).toHaveBeenCalledTimes(1);
+
+      // Explicit refresh=true bypasses images snapshot cache
+      const iRefreshCtx = makeCtx({ instanceId: 1, endpointId: 2, refresh: true });
+      await actions.listImages(iRefreshCtx, async () => {});
+      expect(listImagesSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      listContainersSpy.mockRestore();
+      listImagesSpy.mockRestore();
+      liveStatsSpy.mockRestore();
+    }
+  });
+
+  it('starts gitPipelineService immediately on load when app is already started and tags beforeStop listener as reinitializable', async () => {
+    const prependedListeners: Array<{ event: string; fn: { _reinitializable?: boolean } }> = [];
+    const fakeApp = {
+      started: new Date(),
+      isStarted: vi.fn(async () => true),
+      db: {
+        getCollection: () => null,
+      },
+      pm: {
+        get: () => undefined,
+      },
+      resourceManager: {
+        define: vi.fn(),
+        use: vi.fn(),
+      },
+      acl: {
+        registerSnippet: vi.fn(),
+        allow: vi.fn(),
+      },
+      on: vi.fn(),
+      off: vi.fn(),
+      prependListener: vi.fn((event: string, fn: { _reinitializable?: boolean }) => {
+        prependedListeners.push({ event, fn });
+      }),
+      logger: {
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+      },
+    };
+
+    const plugin = new PluginWorkflowPortainerServer(fakeApp as unknown as Application, {
+      name: 'workflow-portainer',
+    });
+    try {
+      await plugin.load();
+      expect(prependedListeners).toHaveLength(1);
+      expect(prependedListeners[0].event).toBe('beforeStop');
+      expect(prependedListeners[0].fn._reinitializable).toBe(true);
+      expect(fakeApp.logger.info).toHaveBeenCalledWith(expect.stringContaining('Git pipeline scheduler started'));
+    } finally {
+      await plugin.beforeUnload();
+    }
   });
 });

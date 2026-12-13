@@ -169,6 +169,15 @@ export interface PortainerContainersListResponse {
   filterOptions: PortainerContainersFilterOptions;
   page: number;
   pageSize: number;
+  offset?: number;
+  limit?: number;
+  total?: number;
+  sampledAt: string;
+}
+
+export interface PortainerContainerStatsBatchResponse {
+  instanceId: number;
+  statsByKey: Record<string, PortainerContainerStats | null>;
   sampledAt: string;
 }
 
@@ -262,11 +271,18 @@ export interface PortainerImageSummary {
 
 export interface PortainerImagesListSummary {
   totalCount: number;
+  filteredCount?: number;
   inUseCount: number;
   unusedCount: number;
   danglingCount: number;
   totalSizeBytes: number;
   unusedSizeBytes: number;
+}
+
+export interface PortainerImagesFilterOptions {
+  repositories: string[];
+  tags: string[];
+  services: string[];
 }
 
 export interface PortainerImagesListResponse {
@@ -278,6 +294,12 @@ export interface PortainerImagesListResponse {
   matchedRepositories?: string[];
   images: PortainerImageSummary[];
   summary: PortainerImagesListSummary;
+  filterOptions?: PortainerImagesFilterOptions;
+  page?: number;
+  pageSize?: number;
+  offset?: number;
+  limit?: number;
+  total?: number;
   sampledAt: string;
 }
 

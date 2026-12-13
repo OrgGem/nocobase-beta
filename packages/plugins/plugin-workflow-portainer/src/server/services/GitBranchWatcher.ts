@@ -17,6 +17,31 @@ import { decryptIfNeeded } from '../instructions/helpers';
 import { PortainerApiError } from './PortainerClient';
 
 const execFileAsync = promisify(execFile);
+const GIT_HTTP_TIMEOUT_MS = 20_000;
+
+function createTimeoutSignal(
+  externalSignal?: AbortSignal,
+  timeoutMs = GIT_HTTP_TIMEOUT_MS,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal?.aborted) {
+    controller.abort(externalSignal.reason);
+  } else {
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Git remote request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
 
 export interface RemoteBranchHead {
   sha: string;
@@ -341,11 +366,17 @@ export async function fetchRemoteBranchHead(
       if (creds.pat) {
         headers.Authorization = `Bearer ${creds.pat}`;
       }
-      const res = await fetch(`${ghApiBase}/repos/${creds.projectPath}/commits/${encodeURIComponent(branch)}`, {
-        headers,
-        redirect: 'error',
-        signal,
-      });
+      const reqTimeout = createTimeoutSignal(signal);
+      let res: Response;
+      try {
+        res = await fetch(`${ghApiBase}/repos/${creds.projectPath}/commits/${encodeURIComponent(branch)}`, {
+          headers,
+          redirect: 'error',
+          signal: reqTimeout.signal,
+        });
+      } finally {
+        reqTimeout.cleanup();
+      }
       if (res.status === 404 || res.status === 422) {
         throw new PortainerApiError(`Branch "${branch}" was not found in repository "${creds.name}"`, {
           code: 'BRANCH_NOT_FOUND',
@@ -368,14 +399,20 @@ export async function fetchRemoteBranchHead(
         headers['PRIVATE-TOKEN'] = creds.pat;
       }
       const encodedProject = encodeURIComponent(creds.projectPath);
-      const res = await fetch(
-        `${creds.apiOrigin}/api/v4/projects/${encodedProject}/repository/branches/${encodeURIComponent(branch)}`,
-        {
-          headers,
-          redirect: 'error',
-          signal,
-        },
-      );
+      const reqTimeout = createTimeoutSignal(signal);
+      let res: Response;
+      try {
+        res = await fetch(
+          `${creds.apiOrigin}/api/v4/projects/${encodedProject}/repository/branches/${encodeURIComponent(branch)}`,
+          {
+            headers,
+            redirect: 'error',
+            signal: reqTimeout.signal,
+          },
+        );
+      } finally {
+        reqTimeout.cleanup();
+      }
       if (res.status === 404) {
         throw new PortainerApiError(`Branch "${branch}" was not found in repository "${creds.name}"`, {
           code: 'BRANCH_NOT_FOUND',
@@ -396,6 +433,9 @@ export async function fetchRemoteBranchHead(
     }
   } catch (error) {
     if (error instanceof PortainerApiError && error.code === 'BRANCH_NOT_FOUND') {
+      throw error;
+    }
+    if (signal?.aborted) {
       throw error;
     }
     const heads = await lsRemoteHeads(creds, branch, signal);
@@ -431,11 +471,17 @@ export async function listRemoteBranches(
       if (creds.pat) {
         headers.Authorization = `Bearer ${creds.pat}`;
       }
-      const res = await fetch(`${ghApiBase}/repos/${creds.projectPath}/branches?per_page=100`, {
-        headers,
-        redirect: 'error',
-        signal,
-      });
+      const reqTimeout = createTimeoutSignal(signal);
+      let res: Response;
+      try {
+        res = await fetch(`${ghApiBase}/repos/${creds.projectPath}/branches?per_page=100`, {
+          headers,
+          redirect: 'error',
+          signal: reqTimeout.signal,
+        });
+      } finally {
+        reqTimeout.cleanup();
+      }
       if (!res.ok) {
         throw new Error(`GitHub API returned ${res.status}`);
       }
@@ -455,11 +501,17 @@ export async function listRemoteBranches(
         headers['PRIVATE-TOKEN'] = creds.pat;
       }
       const encodedProject = encodeURIComponent(creds.projectPath);
-      const res = await fetch(`${creds.apiOrigin}/api/v4/projects/${encodedProject}/repository/branches?per_page=100`, {
-        headers,
-        redirect: 'error',
-        signal,
-      });
+      const reqTimeout = createTimeoutSignal(signal);
+      let res: Response;
+      try {
+        res = await fetch(`${creds.apiOrigin}/api/v4/projects/${encodedProject}/repository/branches?per_page=100`, {
+          headers,
+          redirect: 'error',
+          signal: reqTimeout.signal,
+        });
+      } finally {
+        reqTimeout.cleanup();
+      }
       if (!res.ok) {
         throw new Error(`GitLab API returned ${res.status}`);
       }

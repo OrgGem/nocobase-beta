@@ -62,6 +62,49 @@ import {
 
 const WORKFLOW_TIMEOUT_MS = 3_600_000;
 const SCHEDULER_TICK_MS = 30_000;
+const STARTUP_CATCHUP_DELAY_MS = 3_000;
+const ERROR_RETRY_INTERVAL_MS = 60_000;
+const ORPHANED_RUN_GRACE_MS = 60_000;
+const STOP_DRAIN_TIMEOUT_MS = 3_000;
+
+interface LockHandleLike {
+  runExclusive<T>(fn: () => Promise<T>, ttl: number): Promise<T>;
+}
+
+interface LockManagerLike {
+  tryAcquire?: (key: string, timeout?: number) => Promise<LockHandleLike>;
+}
+
+interface LoggerLike {
+  info?: (msg: string, meta?: Record<string, unknown>) => unknown;
+  warn?: (msg: string, meta?: Record<string, unknown>) => unknown;
+  error?: (msg: string, meta?: Record<string, unknown>) => unknown;
+}
+
+function toTimestampMs(raw: unknown): number {
+  if (raw instanceof Date) {
+    return raw.getTime();
+  }
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : Number.NaN;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return Date.parse(raw);
+  }
+  return Number.NaN;
+}
+
+function isLockContentionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const rec = error as { name?: unknown; message?: unknown };
+  if (rec.name === 'LockAcquireError') {
+    return true;
+  }
+  const msg = typeof rec.message === 'string' ? rec.message : '';
+  return /lock\s+(is\s+locked|acquire\s+timed\s+out)/i.test(msg);
+}
 
 export function clampPollIntervalSec(raw?: unknown): number {
   const num = Number(raw);
@@ -535,17 +578,67 @@ export class PortainerGitPipelineInstruction extends Instruction {
 
 export class GitPipelineService {
   private timer: NodeJS.Timeout | null = null;
+  private startupTimer: NodeJS.Timeout | null = null;
   private tickPromise: Promise<void> | null = null;
   private stopping = false;
+  private startedAtMs = 0;
+  private startupCatchUpPending = false;
   private activeControllers = new Set<AbortController>();
+  private activeRuns = new Set<Promise<unknown>>();
   private containerPollIntervalMs?: number;
+  private startupDelayMs?: number;
 
   constructor(
     private readonly app: Application,
     private readonly workflow?: WorkflowPlugin,
-    options?: { containerPollIntervalMs?: number },
+    options?: { containerPollIntervalMs?: number; startupDelayMs?: number },
   ) {
     this.containerPollIntervalMs = options?.containerPollIntervalMs;
+    this.startupDelayMs = options?.startupDelayMs;
+  }
+
+  private getLogger(): LoggerLike | undefined {
+    const appWithLog = this.app as unknown as { logger?: LoggerLike; log?: LoggerLike };
+    return appWithLog.logger ?? appWithLog.log;
+  }
+
+  private async runWithSchedulerLock(key: string, ttlMs: number, fn: () => Promise<void>): Promise<boolean> {
+    const lockManager = (this.app as unknown as { lockManager?: LockManagerLike }).lockManager;
+    if (!lockManager || typeof lockManager.tryAcquire !== 'function') {
+      await fn();
+      return true;
+    }
+
+    let lock: LockHandleLike;
+    try {
+      lock = await lockManager.tryAcquire(key, 0);
+    } catch (error) {
+      if (!isLockContentionError(error)) {
+        this.getLogger()?.warn?.('[plugin-workflow-portainer] Failed to acquire scheduler lock', {
+          lockKey: key,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return false;
+    }
+    if (!lock) {
+      return false;
+    }
+    await lock.runExclusive(fn, ttlMs);
+    return true;
+  }
+
+  private scheduleTick(): void {
+    if (this.stopping || this.tickPromise) {
+      return;
+    }
+    this.tickPromise = this.tick()
+      .catch((error) => {
+        this.getLogger()?.error?.('[plugin-workflow-portainer] git pipeline tick failed', { error });
+      })
+      .finally(() => {
+        this.tickPromise = null;
+      });
   }
 
   isStopping(): boolean {
@@ -554,27 +647,48 @@ export class GitPipelineService {
 
   async start(): Promise<void> {
     this.stopping = false;
+    if (!this.timer) {
+      this.startedAtMs = Date.now();
+      this.startupCatchUpPending = true;
+    }
     await this.provisionWorkflow().catch((error) => {
-      this.app.log?.error?.('[plugin-workflow-portainer] failed to provision git pipeline workflow', { error });
+      this.getLogger()?.error?.('[plugin-workflow-portainer] failed to provision git pipeline workflow', { error });
     });
+    if (this.stopping) {
+      return;
+    }
     if (!this.timer) {
       this.timer = setInterval(() => {
-        if (!this.tickPromise) {
-          this.tickPromise = this.tick()
-            .catch((error) => {
-              this.app.log?.error?.('[plugin-workflow-portainer] git pipeline tick failed', { error });
-            })
-            .finally(() => {
-              this.tickPromise = null;
-            });
-        }
+        this.scheduleTick();
       }, SCHEDULER_TICK_MS);
       this.timer.unref?.();
+
+      const delayMs =
+        typeof this.startupDelayMs === 'number' && Number.isFinite(this.startupDelayMs) && this.startupDelayMs >= 0
+          ? this.startupDelayMs
+          : STARTUP_CATCHUP_DELAY_MS;
+      if (this.startupTimer) {
+        clearTimeout(this.startupTimer);
+      }
+      this.startupTimer = setTimeout(() => {
+        this.startupTimer = null;
+        this.scheduleTick();
+      }, delayMs);
+      this.startupTimer.unref?.();
+
+      this.getLogger()?.info?.(
+        `[plugin-workflow-portainer] Git pipeline scheduler started (tick=${SCHEDULER_TICK_MS}ms, startupCatchUpDelay=${delayMs}ms)`,
+      );
     }
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.startupCatchUpPending = false;
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+    }
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -586,6 +700,22 @@ export class GitPipelineService {
     if (this.tickPromise) {
       await this.tickPromise.catch(() => {});
     }
+    if (this.activeRuns.size > 0) {
+      let drainTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([...this.activeRuns]),
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, STOP_DRAIN_TIMEOUT_MS);
+            drainTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (drainTimer) {
+          clearTimeout(drainTimer);
+        }
+      }
+    }
   }
 
   async tick(): Promise<void> {
@@ -594,7 +724,11 @@ export class GitPipelineService {
       return;
     }
     await this.reconcileRuns();
-    await this.pollDuePipelines();
+    const forceBeforeMs = this.startupCatchUpPending ? this.startedAtMs : undefined;
+    const completed = await this.pollDuePipelines(typeof forceBeforeMs === 'number' ? { forceBeforeMs } : undefined);
+    if (completed && !this.stopping && typeof forceBeforeMs === 'number' && this.startedAtMs === forceBeforeMs) {
+      this.startupCatchUpPending = false;
+    }
   }
 
   async provisionWorkflow(): Promise<WorkflowModel | null> {
@@ -836,39 +970,86 @@ export class GitPipelineService {
     return run;
   }
 
-  async pollDuePipelines(): Promise<void> {
+  async pollDuePipelines(options?: { forceBeforeMs?: number }): Promise<boolean> {
     if (!this.app.db.getCollection(PORTAINER_GIT_PIPELINES_COLLECTION)) {
-      return;
+      return false;
     }
-    const lock = await this.app.lockManager.tryAcquire('portainer-git-pipeline:poll', 60_000).catch(() => null);
-    if (!lock) return;
-    await lock.runExclusive(async () => {
+    let completed = false;
+    let startupRetryNeeded = false;
+    const acquired = await this.runWithSchedulerLock('portainer-git-pipeline:poll', 120_000, async () => {
       const rows = await this.app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION).find({
         filter: { enabled: true },
         sort: ['id'],
       });
       const nowMs = Date.now();
+      const forceBeforeMs = options?.forceBeforeMs;
       for (const row of rows) {
         if (this.stopping) return;
         const intervalMs = clampPollIntervalSec(row.get('pollIntervalSec')) * 1000;
-        const lastCheckedRaw = row.get('lastCheckedAt');
-        const lastCheckedMs = lastCheckedRaw ? Date.parse(String(lastCheckedRaw)) : 0;
-        if (lastCheckedMs && Number.isFinite(lastCheckedMs) && nowMs - lastCheckedMs < intervalMs) {
+        const lastCheckedMs = toTimestampMs(row.get('lastCheckedAt'));
+        const hasValidLastChecked = Number.isFinite(lastCheckedMs) && lastCheckedMs > 0;
+        const needsStartupCatchUp =
+          typeof forceBeforeMs === 'number' && (!hasValidLastChecked || lastCheckedMs < forceBeforeMs);
+        const hasLastCheckError = Boolean(String(row.get('lastCheckError') ?? '').trim());
+        const effectiveIntervalMs = hasLastCheckError ? Math.min(intervalMs, ERROR_RETRY_INTERVAL_MS) : intervalMs;
+
+        if (!needsStartupCatchUp && hasValidLastChecked && nowMs - lastCheckedMs < effectiveIntervalMs) {
           continue;
         }
         try {
-          await this.checkSinglePipeline(Number(row.get('id')));
+          const checkRes = await this.checkSinglePipeline(Number(row.get('id')));
+          if (checkRes.changed && checkRes.triggeredRun) {
+            this.getLogger()?.info?.(
+              `[plugin-workflow-portainer] Detected new commit ${checkRes.headSha.slice(0, 7)} on pipeline #${String(
+                row.get('id'),
+              )} (${String(row.get('branch') ?? 'main')})${
+                needsStartupCatchUp ? ' during startup catch-up' : ''
+              }; triggered run #${checkRes.triggeredRun.id}`,
+            );
+          }
         } catch (error) {
-          this.app.log?.warn?.('[plugin-workflow-portainer] git branch poll failed', {
+          if (needsStartupCatchUp && typeof forceBeforeMs === 'number') {
+            const refreshed = await this.app.db
+              .getRepository(PORTAINER_GIT_PIPELINES_COLLECTION)
+              .findOne({ filterByTk: Number(row.get('id')) })
+              .catch(() => null);
+            const refreshedCheckedMs = toTimestampMs(refreshed?.get('lastCheckedAt'));
+            if (!Number.isFinite(refreshedCheckedMs) || refreshedCheckedMs < forceBeforeMs) {
+              startupRetryNeeded = true;
+            }
+          }
+          this.getLogger()?.warn?.('[plugin-workflow-portainer] git branch poll failed', {
             pipelineId: row.get('id'),
+            startupCatchUp: needsStartupCatchUp,
             error: error instanceof Error ? error.message : String(error),
           });
         }
       }
-    }, 120_000);
+      if (!this.stopping) {
+        completed = !startupRetryNeeded;
+      }
+    });
+    return acquired && completed;
   }
 
   async executeRun(
+    runId: ID,
+    executionId: ID,
+    workflowId: ID,
+    externalSignal?: AbortSignal,
+    appendLog?: PortainerLogFn,
+  ): Promise<PortainerGitPipelineRunRecord> {
+    const runPromise = this.executeRunInternal(runId, executionId, workflowId, externalSignal, appendLog);
+    const tracked = runPromise.catch(() => undefined);
+    this.activeRuns.add(tracked);
+    try {
+      return await runPromise;
+    } finally {
+      this.activeRuns.delete(tracked);
+    }
+  }
+
+  private async executeRunInternal(
     runId: ID,
     executionId: ID,
     workflowId: ID,
@@ -1458,7 +1639,7 @@ export class GitPipelineService {
   private async finalizeRun(
     runId: number,
     pipelineId: number,
-    executionId: ID,
+    executionId: ID | null,
     outcome: {
       state: 'succeeded' | 'failed';
       currentStage: 'done';
@@ -1486,7 +1667,12 @@ export class GitPipelineService {
       if (!run) {
         throw new PortainerApiError('Pipeline run record disappeared', { code: 'NOT_FOUND' });
       }
-      if (run.get('state') === 'running' && String(run.get('executionId')) === String(executionId)) {
+      const storedExecId = run.get('executionId');
+      const execMatches =
+        executionId === null
+          ? storedExecId == null
+          : storedExecId != null && String(storedExecId) === String(executionId);
+      if (run.get('state') === 'running' && execMatches) {
         await run.update(
           {
             state: outcome.state,
@@ -1520,10 +1706,7 @@ export class GitPipelineService {
     if (!this.workflow || !this.app.db.getCollection(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION)) {
       return;
     }
-    const lock = await this.app.lockManager.tryAcquire('portainer-git-pipeline:reconcile', 60_000).catch(() => null);
-    if (!lock) return;
-
-    await lock.runExclusive(async () => {
+    await this.runWithSchedulerLock('portainer-git-pipeline:reconcile', 120_000, async () => {
       const runsRepo = this.app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION);
       const pendingRuns = await runsRepo.find({
         filter: { state: { $in: ['queued', 'running'] } },
@@ -1534,9 +1717,9 @@ export class GitPipelineService {
       for (const run of pendingRuns) {
         if (this.stopping) return;
         const state = String(run.get('state'));
-        const createdAtMs = Date.parse(String(run.get('createdAt') ?? ''));
+        const createdAtMs = toTimestampMs(run.get('createdAt'));
 
-        if (state === 'queued' && Number.isFinite(createdAtMs) && Date.now() - createdAtMs > 60_000) {
+        if (state === 'queued' && Number.isFinite(createdAtMs) && Date.now() - createdAtMs > ORPHANED_RUN_GRACE_MS) {
           const workflowId = run.get('workflowId');
           if (!workflowId) continue;
           const revision = (await this.app.db.getRepository('workflows').findOne({
@@ -1549,25 +1732,73 @@ export class GitPipelineService {
               { force: true, eventKey: `portainer-git-pipeline:${run.get('id')}` },
             );
           }
-        } else if (state === 'running' && run.get('executionId') != null) {
-          const execution = await this.app.db.getRepository('executions').findOne({
-            filterByTk: run.get('executionId'),
-          });
-          if (execution && typeof execution.status === 'number' && execution.status !== EXECUTION_STATUS.STARTED) {
-            await this.finalizeRun(
-              Number(run.get('id')),
-              Number(run.get('pipelineId')),
-              Number(run.get('executionId')),
-              {
+        } else if (state === 'running') {
+          const rawExecutionId = run.get('executionId');
+          const startedAtMs = toTimestampMs(run.get('startedAt') ?? run.get('updatedAt') ?? run.get('createdAt'));
+          const startedAtDate = Number.isFinite(startedAtMs) ? new Date(startedAtMs) : new Date();
+
+          if (rawExecutionId == null) {
+            if (Number.isFinite(startedAtMs) && Date.now() - startedAtMs > ORPHANED_RUN_GRACE_MS) {
+              await this.finalizeRun(Number(run.get('id')), Number(run.get('pipelineId')), null, {
                 state: 'failed',
                 currentStage: 'done',
-                errorMessage: 'Workflow execution ended unexpectedly before pipeline completion',
-                startedAt: run.get('startedAt') ? new Date(String(run.get('startedAt'))) : new Date(),
-              },
-            );
+                errorMessage: 'Pipeline run was interrupted without an active workflow execution',
+                startedAt: startedAtDate,
+              });
+            }
+            continue;
+          }
+
+          const execution = await this.app.db.getRepository('executions').findOne({
+            filterByTk: rawExecutionId,
+          });
+          if (!execution) {
+            await this.finalizeRun(Number(run.get('id')), Number(run.get('pipelineId')), Number(rawExecutionId), {
+              state: 'failed',
+              currentStage: 'done',
+              errorMessage: 'Workflow execution record was not found before pipeline completion',
+              startedAt: startedAtDate,
+            });
+            continue;
+          }
+
+          const execStatus =
+            typeof execution.get === 'function' ? execution.get('status') : (execution as { status?: unknown }).status;
+
+          if (typeof execStatus === 'number' && execStatus !== EXECUTION_STATUS.STARTED) {
+            await this.finalizeRun(Number(run.get('id')), Number(run.get('pipelineId')), Number(rawExecutionId), {
+              state: 'failed',
+              currentStage: 'done',
+              errorMessage: 'Workflow execution ended unexpectedly before pipeline completion',
+              startedAt: startedAtDate,
+            });
+            continue;
+          }
+
+          const pipeline = this.app.db.getCollection(PORTAINER_GIT_PIPELINES_COLLECTION)
+            ? await this.app.db
+                .getRepository(PORTAINER_GIT_PIPELINES_COLLECTION)
+                .findOne({ filterByTk: Number(run.get('pipelineId')) })
+            : null;
+          const buildTimeoutMs = clampTimeoutMs(
+            Number(pipeline?.get('buildTimeoutMs') ?? DEFAULT_BUILD_TIMEOUT_MS),
+            DEFAULT_BUILD_TIMEOUT_MS,
+          );
+          const deployTimeoutMs = pipeline?.get('deployEnabled')
+            ? clampTimeoutMs(Number(pipeline.get('deployTimeoutMs') ?? DEFAULT_TIMEOUT_MS), DEFAULT_TIMEOUT_MS)
+            : 0;
+          const maxRunDurationMs = Math.min(WORKFLOW_TIMEOUT_MS + 60_000, buildTimeoutMs + deployTimeoutMs + 120_000);
+
+          if (Number.isFinite(startedAtMs) && Date.now() - startedAtMs > maxRunDurationMs) {
+            await this.finalizeRun(Number(run.get('id')), Number(run.get('pipelineId')), Number(rawExecutionId), {
+              state: 'failed',
+              currentStage: 'done',
+              errorMessage: 'Pipeline run exceeded maximum execution time after server restart or worker interruption',
+              startedAt: startedAtDate,
+            });
           }
         }
       }
-    }, 120_000);
+    });
   }
 }

@@ -133,6 +133,24 @@ describe('Portainer workflow dual-runtime client registration', () => {
     expect(workflow.instructions.has(INSTRUCTION_TYPES.redeploy)).toBe(true);
     expect(workflow.instructions.has(INSTRUCTION_TYPES.control)).toBe(true);
     expect(workflow.instructions.has(INSTRUCTION_TYPES.gitPipeline)).toBe(true);
+    expect(pluginCtx.app.pluginSettingsManager.add).toHaveBeenCalledWith(
+      'plugin-workflow-portainer',
+      expect.objectContaining({
+        isTopLevel: false,
+        hidden: true,
+        hideInMenu: true,
+        link: '/admin/settings/ci-deployment/git-pipelines',
+      }),
+    );
+    expect(pluginCtx.app.pluginSettingsManager.add).toHaveBeenCalledWith(
+      'workflow-portainer',
+      expect.objectContaining({
+        isTopLevel: false,
+        hidden: true,
+        hideInMenu: true,
+        link: '/admin/settings/ci-deployment/git-pipelines',
+      }),
+    );
 
     const redeployInst = workflow.instructions.get(INSTRUCTION_TYPES.redeploy) as {
       useVariables: (node: { key: string; title: string }) => { children: Array<{ value: string }> };

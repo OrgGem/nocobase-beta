@@ -34,6 +34,7 @@ const METADATA_READ_ACTIONS = [
   'getStackDetail',
   'getStackOverview',
   'listContainers',
+  'getContainersStats',
   'getContainerLogs',
   'listImages',
 ] as const;
@@ -186,11 +187,21 @@ export class PluginWorkflowPortainerServer extends Plugin {
 
     this.app.on?.('afterStart', this.handleAfterStart);
     if (typeof this.app.prependListener === 'function') {
+      if (this.handleStop) {
+        (this.handleStop as unknown as { _reinitializable?: boolean })._reinitializable = true;
+      }
       this.app.prependListener('beforeStop', this.handleStop);
     } else {
       this.app.on?.('beforeStop', this.handleStop);
     }
     this.app.on?.('beforeDestroy', this.handleDestroy);
+
+    const alreadyStarted =
+      Boolean((this.app as unknown as { started?: unknown }).started) ||
+      (typeof this.app.isStarted === 'function' && Boolean(await this.app.isStarted()));
+    if (alreadyStarted) {
+      await this.handleAfterStart();
+    }
   }
 
   private handleAfterStart = async () => {
@@ -209,6 +220,10 @@ export class PluginWorkflowPortainerServer extends Plugin {
   };
 
   async beforeDisable() {
+    await this.handleDestroy();
+  }
+
+  async beforeUnload() {
     await this.handleDestroy();
   }
 }

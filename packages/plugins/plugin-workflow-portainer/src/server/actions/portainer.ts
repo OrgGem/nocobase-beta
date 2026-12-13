@@ -12,7 +12,10 @@ import type Application from '@nocobase/server';
 import {
   DEFAULT_IMAGE_KEEP_COUNT,
   DEFAULT_IMAGE_MAX_AGE_DAYS,
+  DEFAULT_LIST_PAGE_SIZE,
   DEFAULT_PROTECTED_IMAGE_TAGS,
+  LIST_SNAPSHOT_CACHE_TTL_MS,
+  MAX_LIST_PAGE_SIZE,
   PLUGIN_NAMESPACE,
   PORTAINER_GIT_PIPELINES_COLLECTION,
   PORTAINER_INSTANCES_COLLECTION,
@@ -24,7 +27,10 @@ import type {
   ID,
   ImageUsageFilter,
   PortainerContainersListResponse,
+  PortainerContainerStats,
+  PortainerContainerStatsBatchResponse,
   PortainerContainerSummary,
+  PortainerEndpointSummary,
   PortainerImageSummary,
   PortainerImagesListResponse,
   PortainerInstanceSummary,
@@ -49,6 +55,7 @@ import {
   collectCiProtectedImageRefs,
   correlateAndFilterPipelineImages,
   evaluateAndCleanupImages,
+  extractImageFilterOptions,
   filterImagesByQuery,
   parsePatternList,
   resolvePipelineImageScope,
@@ -104,7 +111,164 @@ async function mapWithConcurrency<T, R>(items: T[], limit: number, worker: (item
   return results;
 }
 
+interface PaginationRequest {
+  page: number;
+  pageSize: number;
+  offset: number;
+  explicitOffset: boolean;
+}
+
+function isDefinedParam(value: unknown): boolean {
+  return value !== null && typeof value !== 'undefined' && String(value).trim() !== '';
+}
+
+function parseBooleanFlag(value: unknown): boolean {
+  return value === true || value === 'true' || value === '1' || value === 1;
+}
+
+function parsePaginationParams(ctx: Context, defaultLimit = DEFAULT_LIST_PAGE_SIZE): PaginationRequest {
+  const rawLimitParam = getRequestParam(ctx, 'limit');
+  const rawPageSizeParam = getRequestParam(ctx, 'pageSize');
+  const rawSize = Number(isDefinedParam(rawLimitParam) ? rawLimitParam : rawPageSizeParam);
+  const pageSize =
+    Number.isFinite(rawSize) && rawSize >= 1 ? Math.min(MAX_LIST_PAGE_SIZE, Math.trunc(rawSize)) : defaultLimit;
+
+  const rawPageParam = getRequestParam(ctx, 'page');
+  const rawOffsetParam = getRequestParam(ctx, 'offset');
+  const hasExplicitPage = isDefinedParam(rawPageParam);
+  const hasExplicitOffset = !hasExplicitPage && isDefinedParam(rawOffsetParam);
+
+  if (hasExplicitOffset) {
+    const parsedOffset = Number(rawOffsetParam);
+    const offset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? Math.trunc(parsedOffset) : 0;
+    return {
+      page: Math.floor(offset / pageSize) + 1,
+      pageSize,
+      offset,
+      explicitOffset: true,
+    };
+  }
+
+  const parsedPage = Number(rawPageParam);
+  const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? Math.trunc(parsedPage) : 1;
+  return {
+    page,
+    pageSize,
+    offset: (page - 1) * pageSize,
+    explicitOffset: false,
+  };
+}
+
+function paginateItems<T>(
+  items: T[],
+  pagination: PaginationRequest,
+): { slice: T[]; page: number; pageSize: number; offset: number; limit: number; total: number } {
+  const total = items.length;
+  const pageSize = pagination.pageSize;
+
+  if (pagination.explicitOffset) {
+    const offset = pagination.offset;
+    const slice = items.slice(offset, offset + pageSize);
+    return {
+      slice,
+      page: Math.floor(offset / pageSize) + 1,
+      pageSize,
+      offset,
+      limit: pageSize,
+      total,
+    };
+  }
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const effectivePage = Math.min(pagination.page, totalPages);
+  const offset = (effectivePage - 1) * pageSize;
+  return {
+    slice: items.slice(offset, offset + pageSize),
+    page: effectivePage,
+    pageSize,
+    offset,
+    limit: pageSize,
+    total,
+  };
+}
+
+function stripImageLabels(image: PortainerImageSummary): PortainerImageSummary {
+  if (!image.labels) {
+    return image;
+  }
+  const { labels: _ignoredLabels, ...rest } = image;
+  return rest;
+}
+
+interface SnapshotCacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+interface ContainersSnapshot {
+  endpoints: PortainerEndpointSummary[];
+  containers: PortainerContainerSummary[];
+}
+
+interface ImagesSnapshot {
+  endpoints: PortainerEndpointSummary[];
+  images: PortainerImageSummary[];
+}
+
+const MAX_SNAPSHOT_CACHE_ENTRIES = 60;
+
 export function createPortainerResourceActions(app: Application) {
+  const snapshotCache = new Map<string, SnapshotCacheEntry<unknown>>();
+  const snapshotInFlight = new Map<string, Promise<unknown>>();
+
+  const getOrFetchSnapshot = async <T>(key: string, forceRefresh: boolean, loader: () => Promise<T>): Promise<T> => {
+    const now = Date.now();
+    if (!forceRefresh) {
+      const cached = snapshotCache.get(key);
+      if (cached && cached.expiresAt > now) {
+        return cached.value as T;
+      }
+      const inFlight = snapshotInFlight.get(key);
+      if (inFlight) {
+        return inFlight as Promise<T>;
+      }
+    }
+
+    const pending = loader()
+      .then((value) => {
+        if (snapshotCache.size >= MAX_SNAPSHOT_CACHE_ENTRIES) {
+          const firstKey = snapshotCache.keys().next().value;
+          if (typeof firstKey === 'string') {
+            snapshotCache.delete(firstKey);
+          }
+        }
+        snapshotCache.set(key, {
+          value,
+          expiresAt: Date.now() + LIST_SNAPSHOT_CACHE_TTL_MS,
+        });
+        return value;
+      })
+      .finally(() => {
+        if (snapshotInFlight.get(key) === pending) {
+          snapshotInFlight.delete(key);
+        }
+      });
+
+    snapshotInFlight.set(key, pending);
+    return pending;
+  };
+
+  const invalidateInstanceSnapshots = (instanceId: number, scope?: 'containers' | 'images') => {
+    const prefixes = scope ? [`${scope}:${instanceId}:`] : [`containers:${instanceId}:`, `images:${instanceId}:`];
+    for (const map of [snapshotCache, snapshotInFlight]) {
+      for (const key of Array.from(map.keys())) {
+        if (prefixes.some((prefix) => key.startsWith(prefix))) {
+          map.delete(key);
+        }
+      }
+    }
+  };
+
   return {
     async listInstances(ctx: Context, next: Next) {
       const repo = app.db.getRepository(PORTAINER_INSTANCES_COLLECTION);
@@ -391,10 +555,8 @@ export function createPortainerResourceActions(app: Application) {
         .toLowerCase();
       const includeStatsParam = getRequestParam(ctx, 'includeStats');
       const includeStats = includeStatsParam !== false && includeStatsParam !== 'false';
-      const rawPage = Number(getRequestParam(ctx, 'page') ?? 1);
-      const rawPageSize = Number(getRequestParam(ctx, 'pageSize') ?? 15);
-      const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.trunc(rawPage) : 1;
-      const pageSize = Number.isFinite(rawPageSize) && rawPageSize >= 1 ? Math.min(100, Math.trunc(rawPageSize)) : 15;
+      const forceRefresh = parseBooleanFlag(getRequestParam(ctx, 'refresh'));
+      const pagination = parsePaginationParams(ctx, DEFAULT_LIST_PAGE_SIZE);
 
       try {
         const instance = await resolvePortainerInstance(app, instanceId ?? null);
@@ -404,29 +566,33 @@ export function createPortainerResourceActions(app: Application) {
           String(rawEndpointId).trim() !== '' &&
           String(rawEndpointId).trim().toLowerCase() !== 'all';
 
-        const [endpoints, stacks] = await Promise.all([
-          instance.client.listEndpoints().catch(() => []),
-          instance.client.listStacks().catch(() => []),
-        ]);
+        const resolvedEndpointId = hasSpecificEndpoint
+          ? assertPositiveInt(rawEndpointId as ID, 'Environment (Endpoint) ID')
+          : null;
 
-        const stackMapByEndpoint = new Map<number, Map<string, number>>();
-        for (const st of stacks) {
-          const epMap = stackMapByEndpoint.get(st.endpointId) ?? new Map<string, number>();
-          epMap.set(st.name.toLowerCase(), st.id);
-          stackMapByEndpoint.set(st.endpointId, epMap);
-        }
+        const cacheKey = `containers:${instance.id}:${resolvedEndpointId ?? 'all'}`;
+        const snapshot = await getOrFetchSnapshot<ContainersSnapshot>(cacheKey, forceRefresh, async () => {
+          const [endpoints, stacks] = await Promise.all([
+            instance.client.listEndpoints().catch(() => []),
+            instance.client.listStacks(resolvedEndpointId).catch(() => []),
+          ]);
 
-        let resolvedEndpointId: number | null = null;
-        let allContainers: PortainerContainerSummary[] = [];
+          const stackMapByEndpoint = new Map<number, Map<string, number>>();
+          for (const st of stacks) {
+            const epMap = stackMapByEndpoint.get(st.endpointId) ?? new Map<string, number>();
+            epMap.set(st.name.toLowerCase(), st.id);
+            stackMapByEndpoint.set(st.endpointId, epMap);
+          }
 
-        if (hasSpecificEndpoint) {
-          resolvedEndpointId = assertPositiveInt(rawEndpointId as ID, 'Environment (Endpoint) ID');
-          const epMeta = endpoints.find((ep) => ep.id === resolvedEndpointId);
-          allContainers = await instance.client.listEndpointContainers(resolvedEndpointId, {
-            endpointName: epMeta?.name,
-            stackIdByLowerName: stackMapByEndpoint.get(resolvedEndpointId),
-          });
-        } else {
+          if (resolvedEndpointId !== null) {
+            const epMeta = endpoints.find((ep) => ep.id === resolvedEndpointId);
+            const containers = await instance.client.listEndpointContainers(resolvedEndpointId, {
+              endpointName: epMeta?.name,
+              stackIdByLowerName: stackMapByEndpoint.get(resolvedEndpointId),
+            });
+            return { endpoints, containers };
+          }
+
           if (endpoints.length === 0) {
             ctx.throw(400, ctx.t('No environments found on Portainer instance', { ns: PLUGIN_NAMESPACE }));
           }
@@ -440,8 +606,10 @@ export function createPortainerResourceActions(app: Application) {
                 .catch((): PortainerContainerSummary[] => []),
             ),
           );
-          allContainers = perEndpoint.flat();
-        }
+          return { endpoints, containers: perEndpoint.flat() };
+        });
+
+        const { endpoints, containers: allContainers } = snapshot;
 
         const stackSet = new Set<string>();
         const serviceSet = new Set<string>();
@@ -547,22 +715,19 @@ export function createPortainerResourceActions(app: Application) {
           return a.name.localeCompare(b.name);
         });
 
-        const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-        const effectivePage = Math.min(page, totalPages);
-        const startIdx = (effectivePage - 1) * pageSize;
-        const pageSlice = filtered.slice(startIdx, startIdx + pageSize);
+        const paged = paginateItems(filtered, pagination);
 
         const hydratedContainers = includeStats
-          ? await mapWithConcurrency(pageSlice, 8, async (container) => {
+          ? await mapWithConcurrency(paged.slice, 10, async (container) => {
               if (container.state !== 'running' || !container.endpointId) {
                 return { ...container, stats: null };
               }
               const stats = await instance.client
-                .getContainerLiveStats(container.endpointId, container.fullId || container.id)
+                .getContainerLiveStats(container.endpointId, container.fullId || container.id, undefined, 6_000)
                 .catch(() => null);
               return { ...container, stats };
             })
-          : pageSlice;
+          : paged.slice;
 
         const response: PortainerContainersListResponse = {
           instanceId: instance.id,
@@ -585,11 +750,75 @@ export function createPortainerResourceActions(app: Application) {
             images: Array.from(imageSet).sort((a, b) => a.localeCompare(b)),
             volumes: Array.from(volumeSet).sort((a, b) => a.localeCompare(b)),
           },
-          page: effectivePage,
-          pageSize,
+          page: paged.page,
+          pageSize: paged.pageSize,
+          offset: paged.offset,
+          limit: paged.limit,
+          total: paged.total,
           sampledAt: new Date().toISOString(),
         };
 
+        ctx.body = response;
+      } catch (error) {
+        sendPortainerError(ctx, error);
+      }
+      await next();
+    },
+
+    async getContainersStats(ctx: Context, next: Next) {
+      const instanceId = getRequestParam(ctx, 'instanceId') as ID | undefined;
+      const rawItems = getRequestParam(ctx, 'items');
+
+      try {
+        const instance = await resolvePortainerInstance(app, instanceId ?? null);
+        let parsedItems: unknown[] = [];
+        if (Array.isArray(rawItems)) {
+          parsedItems = rawItems;
+        } else if (typeof rawItems === 'string' && rawItems.trim()) {
+          try {
+            const decoded = JSON.parse(rawItems);
+            if (Array.isArray(decoded)) {
+              parsedItems = decoded;
+            }
+          } catch {
+            ctx.throw(400, ctx.t('Invalid container stats request items', { ns: PLUGIN_NAMESPACE }));
+          }
+        }
+
+        const uniqueTargets = new Map<string, { endpointId: number; containerId: string }>();
+        for (const item of parsedItems) {
+          if (!isPlainRecord(item)) {
+            continue;
+          }
+          const endpointId = assertPositiveInt(item.endpointId as ID, 'Environment (Endpoint) ID');
+          const containerId = assertValidContainerId(String(item.containerId ?? ''));
+          const key = `${endpointId}:${containerId}`;
+          if (!uniqueTargets.has(key)) {
+            uniqueTargets.set(key, { endpointId, containerId });
+            if (uniqueTargets.size >= 50) {
+              break;
+            }
+          }
+        }
+
+        const entries = Array.from(uniqueTargets.entries());
+        const resolved = await mapWithConcurrency(entries, 10, async ([key, target]) => {
+          const stats = await instance.client
+            .getContainerLiveStats(target.endpointId, target.containerId, undefined, 6_000)
+            .catch(() => null);
+          return [key, stats] as const;
+        });
+
+        const statsByKey: Record<string, PortainerContainerStats | null> = {};
+        for (const [key, stats] of resolved) {
+          statsByKey[key] = stats;
+        }
+
+        const response: PortainerContainerStatsBatchResponse = {
+          instanceId: instance.id,
+          statsByKey,
+          sampledAt: new Date().toISOString(),
+        };
         ctx.body = response;
       } catch (error) {
         sendPortainerError(ctx, error);
@@ -632,6 +861,8 @@ export function createPortainerResourceActions(app: Application) {
           await instance.client.removeContainer(endpointId, containerId, { force, removeVolumes });
         }
 
+        invalidateInstanceSnapshots(instance.id);
+
         ctx.body = {
           ok: true,
           instanceId: instance.id,
@@ -666,6 +897,7 @@ export function createPortainerResourceActions(app: Application) {
             ? await instance.client.startStack(stackId, endpointId)
             : await instance.client.stopStack(stackId, endpointId);
         const settled = await instance.client.waitForStackSettlement(stackId, initial, { timeoutMs: 60_000 });
+        invalidateInstanceSnapshots(instance.id);
 
         ctx.body = {
           ok: true,
@@ -691,6 +923,8 @@ export function createPortainerResourceActions(app: Application) {
       const tag = String(getRequestParam(ctx, 'tag') ?? '').trim();
       const containerService = String(getRequestParam(ctx, 'containerService') ?? '').trim();
       const search = String(getRequestParam(ctx, 'search') ?? '').trim();
+      const forceRefresh = parseBooleanFlag(getRequestParam(ctx, 'refresh'));
+      const pagination = parsePaginationParams(ctx, DEFAULT_LIST_PAGE_SIZE);
 
       try {
         if (rawPipelineId !== null && typeof rawPipelineId !== 'undefined' && String(rawPipelineId).trim() !== '') {
@@ -709,13 +943,18 @@ export function createPortainerResourceActions(app: Application) {
             overrideInstanceId: instanceId ?? null,
             overrideEndpointId: (rawEndpointId as ID | undefined) ?? null,
           });
-          const endpoints = await scope.instance.client.listEndpoints().catch(() => []);
-          const epMeta = endpoints.find((ep) => ep.id === scope.endpointId);
-          const rawImages = await scope.instance.client.listImages(scope.endpointId, {
-            endpointName: epMeta?.name,
+          const cacheKey = `images:${scope.instance.id}:${scope.endpointId}`;
+          const snapshot = await getOrFetchSnapshot<ImagesSnapshot>(cacheKey, forceRefresh, async () => {
+            const endpoints = await scope.instance.client.listEndpoints().catch(() => []);
+            const epMeta = endpoints.find((ep) => ep.id === scope.endpointId);
+            const images = await scope.instance.client.listImages(scope.endpointId, {
+              endpointName: epMeta?.name,
+            });
+            return { endpoints, images };
           });
-          const pipelineImages = correlateAndFilterPipelineImages(rawImages, scope, { filterToPipeline: true });
-          const summary = summarizeImages(pipelineImages);
+
+          const pipelineImages = correlateAndFilterPipelineImages(snapshot.images, scope, { filterToPipeline: true });
+          const filterOptions = extractImageFilterOptions(pipelineImages);
           const filtered = filterImagesByQuery(pipelineImages, {
             usageFilter,
             repository,
@@ -723,16 +962,27 @@ export function createPortainerResourceActions(app: Application) {
             containerService,
             search,
           });
+          const summary = {
+            ...summarizeImages(pipelineImages),
+            filteredCount: filtered.length,
+          };
+          const paged = paginateItems(filtered, pagination);
 
           const response: PortainerImagesListResponse = {
             instanceId: scope.instance.id,
             instanceName: scope.instance.name,
             endpointId: scope.endpointId,
-            endpoints,
+            endpoints: snapshot.endpoints,
             pipelineId,
             matchedRepositories: scope.matchedRepositories,
-            images: filtered,
+            images: paged.slice.map(stripImageLabels),
             summary,
+            filterOptions,
+            page: paged.page,
+            pageSize: paged.pageSize,
+            offset: paged.offset,
+            limit: paged.limit,
+            total: paged.total,
             sampledAt: new Date().toISOString(),
           };
           ctx.body = response;
@@ -744,15 +994,18 @@ export function createPortainerResourceActions(app: Application) {
             String(rawEndpointId).trim() !== '' &&
             String(rawEndpointId).trim().toLowerCase() !== 'all';
 
-          let resolvedEndpointId: number | null = null;
-          let rawImages: PortainerImageSummary[] = [];
-          const endpoints = await instance.client.listEndpoints().catch(() => []);
+          const specificEndpointId = hasSpecificEndpoint
+            ? assertPositiveInt(rawEndpointId as ID, 'Environment (Endpoint) ID')
+            : null;
+          const cacheKey = `images:${instance.id}:${specificEndpointId ?? 'all'}`;
 
-          if (hasSpecificEndpoint) {
-            resolvedEndpointId = assertPositiveInt(rawEndpointId as ID, 'Environment (Endpoint) ID');
-            const epMeta = endpoints.find((ep) => ep.id === resolvedEndpointId);
-            rawImages = await instance.client.listImages(resolvedEndpointId, { endpointName: epMeta?.name });
-          } else {
+          const snapshot = await getOrFetchSnapshot<ImagesSnapshot>(cacheKey, forceRefresh, async () => {
+            const endpoints = await instance.client.listEndpoints().catch(() => []);
+            if (specificEndpointId !== null) {
+              const epMeta = endpoints.find((ep) => ep.id === specificEndpointId);
+              const images = await instance.client.listImages(specificEndpointId, { endpointName: epMeta?.name });
+              return { endpoints, images };
+            }
             if (endpoints.length === 0) {
               ctx.throw(400, ctx.t('No environments found on Portainer instance', { ns: PLUGIN_NAMESPACE }));
             }
@@ -761,27 +1014,45 @@ export function createPortainerResourceActions(app: Application) {
                 instance.client.listImages(ep.id, { endpointName: ep.name }).catch((): PortainerImageSummary[] => []),
               ),
             );
-            rawImages = perEndpoint.flat().sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
-            resolvedEndpointId = endpoints.length === 1 ? endpoints[0].id : null;
-          }
+            const images = perEndpoint.flat().sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
+            return { endpoints, images };
+          });
 
-          const summary = summarizeImages(rawImages);
-          const filtered = filterImagesByQuery(rawImages, {
+          const resolvedEndpointId =
+            specificEndpointId !== null
+              ? specificEndpointId
+              : snapshot.endpoints.length === 1
+                ? snapshot.endpoints[0].id
+                : null;
+
+          const filterOptions = extractImageFilterOptions(snapshot.images);
+          const filtered = filterImagesByQuery(snapshot.images, {
             usageFilter,
             repository,
             tag,
             containerService,
             search,
           });
+          const summary = {
+            ...summarizeImages(snapshot.images),
+            filteredCount: filtered.length,
+          };
+          const paged = paginateItems(filtered, pagination);
 
           const response: PortainerImagesListResponse = {
             instanceId: instance.id,
             instanceName: instance.name,
             endpointId: resolvedEndpointId,
-            endpoints,
+            endpoints: snapshot.endpoints,
             pipelineId: null,
-            images: filtered,
+            images: paged.slice.map(stripImageLabels),
             summary,
+            filterOptions,
+            page: paged.page,
+            pageSize: paged.pageSize,
+            offset: paged.offset,
+            limit: paged.limit,
+            total: paged.total,
             sampledAt: new Date().toISOString(),
           };
           ctx.body = response;
@@ -818,6 +1089,8 @@ export function createPortainerResourceActions(app: Application) {
             removedSourceTag = cleanOld;
           }
         }
+
+        invalidateInstanceSnapshots(instance.id, 'images');
 
         ctx.body = {
           ok: true,
@@ -863,6 +1136,7 @@ export function createPortainerResourceActions(app: Application) {
           force: effectiveForce,
           noprune: false,
         });
+        invalidateInstanceSnapshots(instance.id, 'images');
         ctx.body = {
           ok: true,
           instanceId: instance.id,
@@ -942,6 +1216,9 @@ export function createPortainerResourceActions(app: Application) {
                 : Boolean(pipeline.get('imagePruneBuildCache')),
             dryRun,
           });
+          if (!dryRun) {
+            invalidateInstanceSnapshots(scope.instance.id, 'images');
+          }
         } else {
           const instance = await resolvePortainerInstance(app, instanceId ?? null);
           const endpointId = assertPositiveInt(rawEndpointId as ID, 'Environment (Endpoint) ID');
@@ -962,6 +1239,9 @@ export function createPortainerResourceActions(app: Application) {
             pruneBuildCache: Boolean(rawBuildCache && rawBuildCache !== 'false'),
             dryRun,
           });
+          if (!dryRun) {
+            invalidateInstanceSnapshots(instance.id, 'images');
+          }
         }
       } catch (error) {
         sendPortainerError(ctx, error);

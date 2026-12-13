@@ -513,8 +513,8 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
     builderPollCount = 0;
     builderLogOutput = 'Step 4/4: pushed registry.local/portal:main-2222222\n';
     resetMockImages();
-    await app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION).destroy({ filter: {} });
-    await app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION).destroy({ filter: {} });
+    await app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION).destroy({ filter: { id: { $gt: 0 } } });
+    await app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION).destroy({ filter: { id: { $gt: 0 } } });
   });
 
   it('records baseline SHA, skips unchanged polls, and runs Build (ExitCode=0) -> Runtime Compose Deploy when branch SHA changes', async () => {
@@ -941,5 +941,184 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
     expect(protectedPreviewRes.status).toBe(200);
     expect(protectedPreviewRes.body.data.deletedImagesCount).toBe(0);
     expect(protectedPreviewRes.body.data.untaggedCount).toBe(0);
+  });
+
+  it('automatically catches up merged commits on server restart even when lastCheckedAt is within pollIntervalSec', async () => {
+    const agent = await app.agent().login(adminUser);
+    currentGitHeadSha = '1111111111111111111111111111111111111111';
+    currentGitCommitMsg = 'Pre-restart baseline';
+
+    const createRes = await agent.resource('portainerWorkflow').createPipeline({
+      values: {
+        name: 'Restart Catch-Up Pipeline',
+        enabled: true,
+        gitRepositoryId: 1,
+        branch: 'main',
+        pollIntervalSec: 3600,
+        buildStackId: 10,
+        buildStackName: 'portal-builder',
+        buildWaitMode: 'settlement',
+        deployEnabled: false,
+      },
+    });
+    expect(createRes.status).toBe(200);
+    const pipelineId = createRes.body.data.id as number;
+
+    // Simulate a recent poll just 10s ago (far below the 3600s pollIntervalSec), followed by a new merged commit before/during server restart.
+    await app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION).update({
+      filterByTk: pipelineId,
+      values: { lastCheckedAt: new Date(Date.now() - 10_000) },
+    });
+    currentGitHeadSha = '5555555555555555555555555555555555555555';
+    currentGitCommitMsg = 'Merge feature branch while server was restarting';
+
+    const plugin = app.pm.get('workflow-portainer') as PluginWorkflowPortainerServer;
+    const svc = plugin.gitPipelineService as unknown as {
+      startupDelayMs?: number;
+      start: () => Promise<void>;
+      stop: () => Promise<void>;
+    };
+    await svc.stop();
+    svc.startupDelayMs = 30;
+    await svc.start();
+
+    const settledRun = await waitFor(
+      async () => {
+        const res = await agent.resource('portainerWorkflow').listPipelineRuns({ pipelineId });
+        const rows = Array.isArray(res.body.data) ? res.body.data : res.body.data?.rows;
+        return rows?.[0] as {
+          id: number;
+          executionId: number | null;
+          state: string;
+          triggeredBy: string;
+          commitSha: string;
+        };
+      },
+      (row) => Boolean(row && row.state === 'succeeded'),
+      'startup catch-up run to succeed after restart',
+    );
+    await waitFor(
+      async () => {
+        const ex = await app.db.getRepository('executions').findOne({ filterByTk: settledRun.executionId });
+        return Number(ex?.get('status'));
+      },
+      (st) => Number.isFinite(st) && st !== 0,
+      'startup catch-up execution to settle',
+    );
+
+    expect(settledRun.triggeredBy).toBe('schedule');
+    expect(settledRun.commitSha).toBe('5555555555555555555555555555555555555555');
+
+    // A second HA node starting right after must see the fresh lastCheckedAt and NOT trigger a duplicate run.
+    const runsBeforeSecondNode = await agent.resource('portainerWorkflow').listPipelineRuns({ pipelineId });
+    const countBefore = Array.isArray(runsBeforeSecondNode.body.data)
+      ? runsBeforeSecondNode.body.data.length
+      : Number(runsBeforeSecondNode.body.data?.count ?? 0);
+
+    await plugin.gitPipelineService.pollDuePipelines({ forceBeforeMs: Date.now() - 5_000 });
+    const runsAfterSecondNode = await agent.resource('portainerWorkflow').listPipelineRuns({ pipelineId });
+    const countAfter = Array.isArray(runsAfterSecondNode.body.data)
+      ? runsAfterSecondNode.body.data.length
+      : Number(runsAfterSecondNode.body.data?.count ?? 0);
+    expect(countAfter).toBe(countBefore);
+  });
+
+  it('retains startup catch-up when initial lock is busy and recovers orphaned running runs missing executions', async () => {
+    const agent = await app.agent().login(adminUser);
+    currentGitHeadSha = '1111111111111111111111111111111111111111';
+
+    const createRes = await agent.resource('portainerWorkflow').createPipeline({
+      values: {
+        name: 'Lock Retry & Orphan Recovery Pipeline',
+        enabled: true,
+        gitRepositoryId: 1,
+        branch: 'main',
+        pollIntervalSec: 3600,
+        buildStackId: 10,
+        buildStackName: 'portal-builder',
+        buildWaitMode: 'settlement',
+        deployEnabled: false,
+      },
+    });
+    expect(createRes.status).toBe(200);
+    const pipelineId = createRes.body.data.id as number;
+
+    // Seed an orphaned 'running' run whose execution row disappeared across a crash.
+    const orphanRun = await app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION).create({
+      values: {
+        pipelineId,
+        gitRepositoryId: 1,
+        branch: 'main',
+        commitSha: '1111111111111111111111111111111111111111',
+        triggeredBy: 'schedule',
+        state: 'running',
+        currentStage: 'build',
+        executionId: 999999999,
+        startedAt: new Date(Date.now() - 120_000),
+      },
+    });
+
+    await app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION).update({
+      filterByTk: pipelineId,
+      values: { lastCheckedAt: new Date(Date.now() - 15_000) },
+    });
+    currentGitHeadSha = '6666666666666666666666666666666666666666';
+
+    const plugin = app.pm.get('workflow-portainer') as PluginWorkflowPortainerServer;
+    const svc = plugin.gitPipelineService as unknown as {
+      startupDelayMs?: number;
+      start: () => Promise<void>;
+      stop: () => Promise<void>;
+      tick: () => Promise<void>;
+    };
+    await svc.stop();
+    // Large delay so we can drive ticks deterministically while testing lock contention first.
+    svc.startupDelayMs = 60_000;
+    await svc.start();
+
+    const lockSpy = vi.spyOn(app.lockManager, 'tryAcquire').mockRejectedValueOnce(new Error('lock is locked'));
+    try {
+      // First tick: reconcileRuns lock fails -> pollDuePipelines still acquires? Wait: make poll lock fail too!
+      lockSpy.mockRejectedValueOnce(new Error('lock is locked'));
+      await svc.tick();
+    } finally {
+      lockSpy.mockRestore();
+    }
+
+    // Orphan run is still running and new commit was not checked yet because the lock was busy.
+    const orphanStillRunning = await app.db
+      .getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION)
+      .findOne({ filterByTk: orphanRun.get('id') });
+    expect(orphanStillRunning?.get('state')).toBe('running');
+
+    // Second tick after lock clears: reconciles the orphaned run to failed AND executes the retained startup catch-up!
+    await svc.tick();
+
+    const recoveredOrphan = await app.db
+      .getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION)
+      .findOne({ filterByTk: orphanRun.get('id') });
+    expect(recoveredOrphan?.get('state')).toBe('failed');
+    expect(String(recoveredOrphan?.get('errorMessage') ?? '')).toContain('not found');
+
+    const newRun = await waitFor(
+      async () => {
+        const res = await agent.resource('portainerWorkflow').listPipelineRuns({ pipelineId });
+        const rows = Array.isArray(res.body.data) ? res.body.data : res.body.data?.rows;
+        return (rows as Array<{ id: number; executionId: number | null; state: string; commitSha: string }>)?.find(
+          (r) => r.commitSha === '6666666666666666666666666666666666666666',
+        );
+      },
+      (row) => Boolean(row && row.state === 'succeeded'),
+      'retained startup catch-up run after lock release',
+    );
+    await waitFor(
+      async () => {
+        const ex = await app.db.getRepository('executions').findOne({ filterByTk: newRun?.executionId });
+        return Number(ex?.get('status'));
+      },
+      (st) => Number.isFinite(st) && st !== 0,
+      'retained startup catch-up execution to settle',
+    );
+    expect(newRun?.commitSha).toBe('6666666666666666666666666666666666666666');
   });
 });

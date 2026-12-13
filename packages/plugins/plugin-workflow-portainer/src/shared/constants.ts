@@ -35,3 +35,7 @@ export const MAX_TIMEOUT_MS = 3_600_000;
 export const DEFAULT_IMAGE_KEEP_COUNT = 5;
 export const DEFAULT_IMAGE_MAX_AGE_DAYS = 0;
 export const DEFAULT_PROTECTED_IMAGE_TAGS = 'latest,prod,production,stable';
+
+export const DEFAULT_LIST_PAGE_SIZE = 10;
+export const MAX_LIST_PAGE_SIZE = 100;
+export const LIST_SNAPSHOT_CACHE_TTL_MS = 15_000;

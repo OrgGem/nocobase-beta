@@ -101,12 +101,21 @@ export function resolveWorkflowHref(
   const win = getRuntimeWindow();
   if (isModernWorkflowRuntime(app)) {
     const prefix = getInjectedModernPrefix() || 'v';
-    const base =
-      app?.router?.getBasename?.() || app?.getPublicPath?.() || win?.__nocobase_public_path__ || `/${prefix}/`;
+    const rawBasename = app?.router?.getBasename?.()?.trim();
+    const normalizedBasename = rawBasename ? normalizePublicPath(rawBasename) : '';
+    const hasModernBasename =
+      Boolean(normalizedBasename) &&
+      normalizedBasename !== '/' &&
+      (normalizedBasename.includes(`/${prefix}/`) || normalizedBasename === `/${prefix}/`);
+    const base = hasModernBasename
+      ? normalizedBasename
+      : app?.getPublicPath?.() || win?.__nocobase_public_path__ || `/${prefix}/`;
     return joinBaseAndPath(normalizePublicPath(base), `/admin/workflow/${segment}/${encodedId}`);
   }
   const configuredPublicPath = win?.__nocobase_public_path__;
-  const base = stripModernPrefix(configuredPublicPath || app?.getPublicPath?.() || '/');
+  const rawBasename = app?.router?.getBasename?.()?.trim();
+  const nonRootBasename = rawBasename && normalizePublicPath(rawBasename) !== '/' ? rawBasename : '';
+  const base = stripModernPrefix(nonRootBasename || configuredPublicPath || app?.getPublicPath?.() || '/');
   return joinBaseAndPath(base, `/admin/settings/workflow/${segment}/${encodedId}`);
 }
 

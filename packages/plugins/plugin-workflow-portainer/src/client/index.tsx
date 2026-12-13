@@ -101,6 +101,23 @@ export class PluginWorkflowPortainerClient extends Plugin {
       sort: 100,
       aclSnippet: PORTAINER_ACL_SNIPPET,
     });
+
+    // Legacy v1 Plugin Manager checks pluginSettingsManager.has(pluginName) to show the Settings link; register hidden
+    // alias entries that redirect inside the v1 router to the shared CI & Deployment tab without duplicating menus.
+    const pluginName = this.options?.name || 'plugin-workflow-portainer';
+    const targetSettingsPath = `/admin/settings/${sharedMenuKey}/git-pipelines`;
+    for (const aliasKey of Array.from(new Set([pluginName, 'workflow-portainer']))) {
+      if (!this.app.pluginSettingsManager.getSetting?.(aliasKey)) {
+        this.app.pluginSettingsManager.add(aliasKey, {
+          title: this.t('Portainer Workflows'),
+          aclSnippet: PORTAINER_ACL_SNIPPET,
+          isTopLevel: false,
+          hidden: true,
+          hideInMenu: true,
+          link: targetSettingsPath,
+        });
+      }
+    }
   }
 }
 

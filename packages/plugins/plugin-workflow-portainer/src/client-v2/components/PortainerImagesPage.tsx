@@ -12,8 +12,10 @@ import {
   CheckCircleOutlined,
   ClearOutlined,
   DeleteOutlined,
+  DownOutlined,
   EyeOutlined,
   ReloadOutlined,
+  RightOutlined,
   TagOutlined,
 } from '@ant-design/icons';
 import { useApp } from '@nocobase/client-v2';
@@ -22,6 +24,7 @@ import {
   Button,
   Card,
   Checkbox,
+  Descriptions,
   Empty,
   Flex,
   Form,
@@ -34,14 +37,16 @@ import {
   Statistic,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_IMAGE_KEEP_COUNT,
   DEFAULT_IMAGE_MAX_AGE_DAYS,
+  DEFAULT_LIST_PAGE_SIZE,
   DEFAULT_PROTECTED_IMAGE_TAGS,
   PORTAINER_RESOURCE,
 } from '../../shared/constants';
@@ -73,6 +78,43 @@ interface CleanupFormValues {
   protectedTags: string;
   removeDangling: boolean;
   pruneBuildCache: boolean;
+}
+
+const SEARCH_DEBOUNCE_MS = 300;
+
+const CELL_CLAMP_STYLE: React.CSSProperties = {
+  maxHeight: 66,
+  overflow: 'hidden',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 2,
+  minWidth: 0,
+};
+
+const SINGLE_LINE_TEXT_STYLE: React.CSSProperties = {
+  display: 'block',
+  whiteSpace: 'nowrap',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  minWidth: 0,
+  maxWidth: '100%',
+  lineHeight: '20px',
+};
+
+const SHOW_MORE_BTN_STYLE: React.CSSProperties = {
+  padding: 0,
+  height: 18,
+  lineHeight: '18px',
+  fontSize: 12,
+  alignSelf: 'flex-start',
+};
+
+function getImageRowKey(img: PortainerImageSummary): string {
+  return `${img.endpointId ?? 0}:${img.id}`;
+}
+
+function getImageDetailPanelId(rowKey: string): string {
+  return `portainer-image-detail-${rowKey.replace(/[^A-Za-z0-9_-]/g, '_')}`;
 }
 
 function splitTagDisplay(repoTag: string): { repository: string; tag: string } {
@@ -121,10 +163,14 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
   const [tagFilter, setTagFilter] = useState<string | undefined>(undefined);
   const [serviceFilter, setServiceFilter] = useState<string | undefined>(undefined);
   const [searchText, setSearchText] = useState<string>('');
-  const [pageSize, setPageSize] = useState<number>(15);
+  const [debouncedSearch, setDebouncedSearch] = useState<string>('');
+  const [page, setPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_LIST_PAGE_SIZE);
+  const [expandedRowKeys, setExpandedRowKeys] = useState<string[]>([]);
 
   const [listData, setListData] = useState<PortainerImagesListResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const listSeqRef = useRef<number>(0);
 
   const [retagTarget, setRetagTarget] = useState<PortainerImageSummary | null>(null);
   const [retagging, setRetagging] = useState(false);
@@ -134,6 +180,34 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
   const [previewingCleanup, setPreviewingCleanup] = useState(false);
   const [executingCleanup, setExecutingCleanup] = useState(false);
   const [cleanupPreview, setCleanupPreview] = useState<PortainerImageCleanupResult | null>(null);
+
+  useEffect(() => {
+    const trimmed = searchText.trim();
+    if (!trimmed) {
+      setDebouncedSearch((prev) => {
+        if (prev !== '') {
+          setPage(1);
+          setExpandedRowKeys([]);
+        }
+        return '';
+      });
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch((prev) => {
+        if (prev !== trimmed) {
+          setPage(1);
+          setExpandedRowKeys([]);
+        }
+        return trimmed;
+      });
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [searchText]);
+
+  const toggleRowExpanded = useCallback((rowKey: string) => {
+    setExpandedRowKeys((prev) => (prev.includes(rowKey) ? prev.filter((k) => k !== rowKey) : [...prev, rowKey]));
+  }, []);
 
   const activePipeline = useMemo(() => {
     if (fixedPipeline) return fixedPipeline;
@@ -182,86 +256,87 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
       setSelectedPipelineId(fixedPipeline.id);
       setSelectedInstanceId(fixedPipeline.buildInstanceId ?? undefined);
       setSelectedEndpointId(fixedPipeline.buildEndpointId ?? undefined);
+      setPage(1);
+      setExpandedRowKeys([]);
     }
   }, [fixedPipeline]);
 
-  const loadEndpoints = useCallback(
-    async (instId?: number) => {
-      if (fixedPipeline) return;
-      try {
-        const res = await api.request<{ data?: PortainerEndpointSummary[] }>({
-          url: `${PORTAINER_RESOURCE}:listEndpoints`,
-          method: 'get',
-          params: instId ? { instanceId: instId } : {},
-        });
-        const epList = Array.isArray(res?.data?.data) ? res.data.data : [];
-        setEndpoints(epList);
-      } catch {
-        setEndpoints([]);
+  const loadImages = useCallback(
+    async (options?: { refresh?: boolean }) => {
+      const effectivePipelineId = fixedPipeline?.id ?? selectedPipelineId;
+      if (!effectivePipelineId && !selectedInstanceId && instances.length === 0) {
+        return;
       }
-    },
-    [api, fixedPipeline],
-  );
-
-  useEffect(() => {
-    if (!fixedPipeline && (selectedInstanceId || instances.length > 0)) {
-      loadEndpoints(selectedInstanceId);
-    }
-  }, [fixedPipeline, instances.length, loadEndpoints, selectedInstanceId]);
-
-  const loadImages = useCallback(async () => {
-    const effectivePipelineId = fixedPipeline?.id ?? selectedPipelineId;
-    if (!effectivePipelineId && !selectedInstanceId && instances.length === 0) {
-      return;
-    }
-    setLoading(true);
-    try {
-      const res = await api.request<{ data?: PortainerImagesListResponse }>({
-        url: `${PORTAINER_RESOURCE}:listImages`,
-        method: 'get',
-        params: {
-          ...(effectivePipelineId ? { pipelineId: effectivePipelineId } : {}),
-          ...(selectedInstanceId ? { instanceId: selectedInstanceId } : {}),
-          ...(selectedEndpointId ? { endpointId: selectedEndpointId } : {}),
-          usageFilter,
-          ...(repositoryFilter ? { repository: repositoryFilter } : {}),
-          ...(tagFilter ? { tag: tagFilter } : {}),
-          ...(serviceFilter ? { containerService: serviceFilter } : {}),
-          ...(searchText.trim() ? { search: searchText.trim() } : {}),
-        },
-      });
-      const data = res?.data?.data;
-      if (data) {
-        setListData(data);
-        if (Array.isArray(data.endpoints) && data.endpoints.length > 0) {
-          setEndpoints(data.endpoints);
+      listSeqRef.current += 1;
+      const listSeq = listSeqRef.current;
+      setLoading(true);
+      try {
+        const res = await api.request<{ data?: PortainerImagesListResponse }>({
+          url: `${PORTAINER_RESOURCE}:listImages`,
+          method: 'get',
+          params: {
+            ...(effectivePipelineId ? { pipelineId: effectivePipelineId } : {}),
+            ...(selectedInstanceId ? { instanceId: selectedInstanceId } : {}),
+            ...(selectedEndpointId ? { endpointId: selectedEndpointId } : {}),
+            usageFilter,
+            ...(repositoryFilter ? { repository: repositoryFilter } : {}),
+            ...(tagFilter ? { tag: tagFilter } : {}),
+            ...(serviceFilter ? { containerService: serviceFilter } : {}),
+            ...(debouncedSearch ? { search: debouncedSearch } : {}),
+            ...(options?.refresh ? { refresh: 'true' } : {}),
+            page,
+            pageSize,
+          },
+        });
+        if (listSeqRef.current !== listSeq) {
+          return;
+        }
+        const data = res?.data?.data;
+        if (data) {
+          setListData(data);
+          if (typeof data.page === 'number' && data.page !== page) {
+            setPage(data.page);
+          }
+          if (Array.isArray(data.endpoints) && data.endpoints.length > 0) {
+            setEndpoints(data.endpoints);
+          }
+        }
+      } catch (error) {
+        if (listSeqRef.current === listSeq) {
+          message.error(extractErrorMsg(error, t('Failed to load Docker images from Portainer')));
+        }
+      } finally {
+        if (listSeqRef.current === listSeq) {
+          setLoading(false);
         }
       }
-    } catch (error) {
-      message.error(extractErrorMsg(error, t('Failed to load Docker images from Portainer')));
-    } finally {
-      setLoading(false);
-    }
-  }, [
-    api,
-    fixedPipeline?.id,
-    instances.length,
-    repositoryFilter,
-    searchText,
-    selectedEndpointId,
-    selectedInstanceId,
-    selectedPipelineId,
-    serviceFilter,
-    t,
-    tagFilter,
-    usageFilter,
-  ]);
+    },
+    [
+      api,
+      debouncedSearch,
+      fixedPipeline?.id,
+      instances.length,
+      page,
+      pageSize,
+      repositoryFilter,
+      selectedEndpointId,
+      selectedInstanceId,
+      selectedPipelineId,
+      serviceFilter,
+      t,
+      tagFilter,
+      usageFilter,
+    ],
+  );
 
   useEffect(() => {
     loadImages();
   }, [loadImages]);
 
   const derivedFilterOptions = useMemo(() => {
+    if (listData?.filterOptions) {
+      return listData.filterOptions;
+    }
     const repoSet = new Set<string>();
     const tagSet = new Set<string>();
     const svcSet = new Set<string>();
@@ -283,7 +358,7 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
       tags: Array.from(tagSet).sort((a, b) => a.localeCompare(b)),
       services: Array.from(svcSet).sort((a, b) => a.localeCompare(b)),
     };
-  }, [listData?.images]);
+  }, [listData?.filterOptions, listData?.images]);
 
   const openRetagModal = (img: PortainerImageSummary) => {
     setRetagTarget(img);
@@ -334,7 +409,7 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
         }),
       );
       setRetagTarget(null);
-      await loadImages();
+      await loadImages({ refresh: true });
     } catch (error) {
       message.error(extractErrorMsg(error, t('Failed to retag image')));
     } finally {
@@ -363,7 +438,7 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
         },
       });
       message.success(t('Deleted {{ref}}', { ref: targetRef }));
-      await loadImages();
+      await loadImages({ refresh: true });
     } catch (error) {
       message.error(extractErrorMsg(error, t('Failed to delete image')));
     } finally {
@@ -437,7 +512,7 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
               size: formatBytes(result.totalReclaimedBytes),
             }),
           );
-          await loadImages();
+          await loadImages({ refresh: true });
         }
       }
     } catch (error) {
@@ -452,23 +527,45 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
     {
       title: t('Image'),
       key: 'image',
-      width: 220,
-      render: (_val, img) => (
-        <Space direction="vertical" size={2}>
-          {img.repositories.length > 0 ? (
-            img.repositories.map((repo) => (
-              <Typography.Text key={repo} strong style={{ wordBreak: 'break-all' }}>
-                {repo}
+      width: 225,
+      render: (_val, img) => {
+        const rowKey = getImageRowKey(img);
+        const isExpanded = expandedRowKeys.includes(rowKey);
+        const panelId = getImageDetailPanelId(rowKey);
+        const primaryRepo = img.repositories[0];
+        const hiddenRepos = Math.max(0, img.repositories.length - 1);
+        return (
+          <div style={CELL_CLAMP_STYLE}>
+            {primaryRepo ? (
+              <Tooltip title={primaryRepo}>
+                <Typography.Text strong style={SINGLE_LINE_TEXT_STYLE}>
+                  {primaryRepo}
+                </Typography.Text>
+              </Tooltip>
+            ) : (
+              <Typography.Text type="secondary" style={SINGLE_LINE_TEXT_STYLE}>
+                {'<none>'}
               </Typography.Text>
-            ))
-          ) : (
-            <Typography.Text type="secondary">{'<none>'}</Typography.Text>
-          )}
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            ID: <Typography.Text code>{img.shortId}</Typography.Text>
-          </Typography.Text>
-        </Space>
-      ),
+            )}
+            <Typography.Text type="secondary" style={{ ...SINGLE_LINE_TEXT_STYLE, fontSize: 12 }}>
+              ID: <Typography.Text code>{img.shortId}</Typography.Text>
+            </Typography.Text>
+            {hiddenRepos > 0 ? (
+              <Button
+                type="link"
+                size="small"
+                htmlType="button"
+                aria-expanded={isExpanded}
+                aria-controls={panelId}
+                style={SHOW_MORE_BTN_STYLE}
+                onClick={() => toggleRowExpanded(rowKey)}
+              >
+                {isExpanded ? t('Show less') : t('Show more (+{{count}})', { count: hiddenRepos })}
+              </Button>
+            ) : null}
+          </div>
+        );
+      },
     },
     {
       title: t('Repository & Tags'),
@@ -476,53 +573,77 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
       width: 280,
       render: (_val, img) => {
         const epId = img.endpointId ?? selectedEndpointId ?? listData?.endpointId ?? 0;
+        const rowKey = getImageRowKey(img);
+        const isExpanded = expandedRowKeys.includes(rowKey);
+        const panelId = getImageDetailPanelId(rowKey);
+        const visibleTags = img.repoTags.slice(0, 2);
+        const hiddenTags = Math.max(0, img.repoTags.length - visibleTags.length);
+
         return (
-          <Space direction="vertical" size={4} style={{ maxWidth: '100%' }}>
+          <div style={CELL_CLAMP_STYLE}>
             {img.dangling ? (
-              <Tag color="warning">
+              <Tag color="warning" style={{ marginInlineEnd: 0, alignSelf: 'flex-start' }}>
                 {'<none>:<none>'} ({t('Dangling')})
               </Tag>
             ) : (
-              <Space direction="vertical" size={4} style={{ maxWidth: '100%' }}>
-                {img.repoTags.map((rt) => {
-                  const { tag } = splitTagDisplay(rt);
-                  return (
-                    <Space key={rt} size={4} wrap>
-                      <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-                        {tag}
-                      </Tag>
+              <>
+                {visibleTags.map((rt) => (
+                  <div
+                    key={rt}
+                    style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%' }}
+                  >
+                    <Tooltip title={rt}>
                       <Tag
                         color="geekblue"
-                        style={{ marginInlineEnd: 0, whiteSpace: 'normal', wordBreak: 'break-all' }}
+                        style={{
+                          marginInlineEnd: 0,
+                          maxWidth: img.repoTags.length > 1 ? 'calc(100% - 54px)' : '100%',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
                       >
                         {rt}
                       </Tag>
-                      {img.repoTags.length > 1 ? (
-                        <Popconfirm
-                          title={t('Remove tag {{tag}} from this image?', { tag: rt })}
-                          onConfirm={() => {
-                            handleDeleteRef(img, rt);
-                          }}
+                    </Tooltip>
+                    {img.repoTags.length > 1 ? (
+                      <Popconfirm
+                        title={t('Remove tag {{tag}} from this image?', { tag: rt })}
+                        onConfirm={() => {
+                          handleDeleteRef(img, rt);
+                        }}
+                      >
+                        <Button
+                          size="small"
+                          type="text"
+                          danger
+                          htmlType="button"
+                          loading={deletingRef === `${epId}:${rt}`}
+                          aria-label={`${t('Untag')} ${rt}`}
+                          style={{ paddingInline: 4, height: 20, lineHeight: '18px', flexShrink: 0 }}
                         >
-                          <Button
-                            size="small"
-                            type="text"
-                            danger
-                            htmlType="button"
-                            loading={deletingRef === `${epId}:${rt}`}
-                            aria-label={`${t('Untag')} ${rt}`}
-                            style={{ paddingInline: 4 }}
-                          >
-                            {t('Untag')}
-                          </Button>
-                        </Popconfirm>
-                      ) : null}
-                    </Space>
-                  );
-                })}
-              </Space>
+                          {t('Untag')}
+                        </Button>
+                      </Popconfirm>
+                    ) : null}
+                  </div>
+                ))}
+                {hiddenTags > 0 ? (
+                  <Button
+                    type="link"
+                    size="small"
+                    htmlType="button"
+                    aria-expanded={isExpanded}
+                    aria-controls={panelId}
+                    style={SHOW_MORE_BTN_STYLE}
+                    onClick={() => toggleRowExpanded(rowKey)}
+                  >
+                    {isExpanded ? t('Show less') : t('Show more (+{{count}})', { count: hiddenTags })}
+                  </Button>
+                ) : null}
+              </>
             )}
-          </Space>
+          </div>
         );
       },
     },
@@ -536,39 +657,92 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
         if (!epId && !epName) {
           return <Typography.Text type="secondary">-</Typography.Text>;
         }
-        return <Tag color="cyan">{epName ? `${epName} (#${epId})` : `#${epId}`}</Tag>;
+        const epLabel = epName ? `${epName} (#${epId})` : `#${epId}`;
+        return (
+          <Tooltip title={epLabel}>
+            <Tag
+              color="cyan"
+              style={{
+                marginInlineEnd: 0,
+                maxWidth: '100%',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {epLabel}
+            </Tag>
+          </Tooltip>
+        );
       },
     },
     {
       title: t('Usage & Container Service'),
       key: 'usage',
-      width: 250,
-      render: (_val, img) =>
-        img.inUse ? (
-          <Space direction="vertical" size={4}>
-            <Tag color="success" icon={<CheckCircleOutlined aria-hidden="true" />}>
-              {t('In Use')}
-            </Tag>
-            {img.usedByContainers.length > 0 ? (
-              <Space direction="vertical" size={2}>
-                {img.usedByContainers.map((c) => (
-                  <Space key={c.id || c.name} size={4} wrap>
-                    {c.serviceName ? <Tag color="geekblue">{c.serviceName}</Tag> : null}
-                    <Typography.Text style={{ fontSize: 12 }}>{c.name}</Typography.Text>
-                    {c.stackName ? (
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                        ({c.stackName})
-                      </Typography.Text>
-                    ) : null}
-                    <Tag color={c.state === 'running' ? 'green' : 'default'}>{c.state}</Tag>
-                  </Space>
-                ))}
-              </Space>
+      width: 255,
+      render: (_val, img) => {
+        if (!img.inUse) {
+          return <Tag>{t('Unused')}</Tag>;
+        }
+        const rowKey = getImageRowKey(img);
+        const isExpanded = expandedRowKeys.includes(rowKey);
+        const panelId = getImageDetailPanelId(rowKey);
+        const containers = img.usedByContainers ?? [];
+        const maxInline = containers.length <= 2 ? containers.length : 1;
+        const visibleContainers = containers.slice(0, maxInline);
+        const hiddenContainers = Math.max(0, containers.length - visibleContainers.length);
+
+        return (
+          <div style={CELL_CLAMP_STYLE}>
+            <div>
+              <Tag color="success" style={{ marginInlineEnd: 0 }} icon={<CheckCircleOutlined aria-hidden="true" />}>
+                {containers.length > 1 ? `${t('In Use')} (${containers.length})` : t('In Use')}
+              </Tag>
+            </div>
+            {visibleContainers.map((c) => {
+              const label = `${c.serviceName ? `[${c.serviceName}] ` : ''}${c.name}${
+                c.stackName ? ` (${c.stackName})` : ''
+              } - ${c.state}`;
+              return (
+                <div
+                  key={c.id || c.name}
+                  style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%' }}
+                >
+                  {c.serviceName ? (
+                    <Tag color="geekblue" style={{ marginInlineEnd: 0, flexShrink: 0 }}>
+                      {c.serviceName}
+                    </Tag>
+                  ) : null}
+                  <Tooltip title={label}>
+                    <Typography.Text style={{ ...SINGLE_LINE_TEXT_STYLE, fontSize: 12, flex: 1 }}>
+                      {c.name}
+                    </Typography.Text>
+                  </Tooltip>
+                  <Tag
+                    color={c.state === 'running' ? 'green' : 'default'}
+                    style={{ marginInlineEnd: 0, flexShrink: 0 }}
+                  >
+                    {c.state}
+                  </Tag>
+                </div>
+              );
+            })}
+            {hiddenContainers > 0 ? (
+              <Button
+                type="link"
+                size="small"
+                htmlType="button"
+                aria-expanded={isExpanded}
+                aria-controls={panelId}
+                style={SHOW_MORE_BTN_STYLE}
+                onClick={() => toggleRowExpanded(rowKey)}
+              >
+                {isExpanded ? t('Show less') : t('Show more (+{{count}})', { count: hiddenContainers })}
+              </Button>
             ) : null}
-          </Space>
-        ) : (
-          <Tag>{t('Unused')}</Tag>
-        ),
+          </div>
+        );
+      },
     },
     {
       title: t('Flow / Commit Build'),
@@ -576,21 +750,29 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
       width: 195,
       render: (_val, img) =>
         img.matchedRun ? (
-          <Space direction="vertical" size={2}>
-            <Space size={4} wrap>
-              <Tag color="purple">#{img.matchedRun.runId}</Tag>
-              <BranchesOutlined aria-hidden="true" />
-              <Typography.Text style={{ fontSize: 12 }}>{img.matchedRun.branch}</Typography.Text>
-              <Typography.Text code style={{ fontSize: 12 }}>
+          <div style={CELL_CLAMP_STYLE}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, overflow: 'hidden' }}>
+              <Tag color="purple" style={{ marginInlineEnd: 0, flexShrink: 0 }}>
+                #{img.matchedRun.runId}
+              </Tag>
+              <BranchesOutlined aria-hidden="true" style={{ flexShrink: 0 }} />
+              <Tooltip title={`${img.matchedRun.branch} @ ${img.matchedRun.commitSha}`}>
+                <Typography.Text style={{ ...SINGLE_LINE_TEXT_STYLE, fontSize: 12 }}>
+                  {img.matchedRun.branch}
+                </Typography.Text>
+              </Tooltip>
+              <Typography.Text code style={{ fontSize: 12, flexShrink: 0 }}>
                 {img.matchedRun.commitSha.slice(0, 7)}
               </Typography.Text>
-            </Space>
+            </div>
             {img.matchedRun.pipelineName ? (
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                {img.matchedRun.pipelineName}
-              </Typography.Text>
+              <Tooltip title={img.matchedRun.pipelineName}>
+                <Typography.Text type="secondary" style={{ ...SINGLE_LINE_TEXT_STYLE, fontSize: 12 }}>
+                  {img.matchedRun.pipelineName}
+                </Typography.Text>
+              </Tooltip>
             ) : null}
-          </Space>
+          </div>
         ) : (
           <Typography.Text type="secondary">-</Typography.Text>
         ),
@@ -720,6 +902,11 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
                     setSelectedInstanceId(instId);
                     setSelectedEndpointId(undefined);
                     setSelectedPipelineId(undefined);
+                    setRepositoryFilter(undefined);
+                    setTagFilter(undefined);
+                    setServiceFilter(undefined);
+                    setPage(1);
+                    setExpandedRowKeys([]);
                   }}
                 />
 
@@ -735,6 +922,8 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
                   }))}
                   onChange={(epId) => {
                     setSelectedEndpointId(epId);
+                    setPage(1);
+                    setExpandedRowKeys([]);
                   }}
                 />
 
@@ -755,6 +944,8 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
                       if (matched.buildInstanceId) setSelectedInstanceId(matched.buildInstanceId);
                       setSelectedEndpointId(matched.buildEndpointId ?? undefined);
                     }
+                    setPage(1);
+                    setExpandedRowKeys([]);
                   }}
                 />
               </>
@@ -770,7 +961,11 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
                 { value: 'in_use', label: t('In use only') },
                 { value: 'dangling', label: t('Dangling (<none>)') },
               ]}
-              onChange={(val) => setUsageFilter(val)}
+              onChange={(val) => {
+                setUsageFilter(val);
+                setPage(1);
+                setExpandedRowKeys([]);
+              }}
             />
 
             <Select<string>
@@ -781,7 +976,11 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
               aria-label={t('Filter by Image')}
               value={repositoryFilter}
               options={derivedFilterOptions.repositories.map((repo) => ({ value: repo, label: repo }))}
-              onChange={(val) => setRepositoryFilter(val)}
+              onChange={(val) => {
+                setRepositoryFilter(val);
+                setPage(1);
+                setExpandedRowKeys([]);
+              }}
             />
 
             <Select<string>
@@ -792,7 +991,11 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
               aria-label={t('Filter by Tag')}
               value={tagFilter}
               options={derivedFilterOptions.tags.map((tg) => ({ value: tg, label: tg }))}
-              onChange={(val) => setTagFilter(val)}
+              onChange={(val) => {
+                setTagFilter(val);
+                setPage(1);
+                setExpandedRowKeys([]);
+              }}
             />
 
             <Select<string>
@@ -803,7 +1006,11 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
               aria-label={t('Filter by Container / Service')}
               value={serviceFilter}
               options={derivedFilterOptions.services.map((svc) => ({ value: svc, label: svc }))}
-              onChange={(val) => setServiceFilter(val)}
+              onChange={(val) => {
+                setServiceFilter(val);
+                setPage(1);
+                setExpandedRowKeys([]);
+              }}
             />
 
             <Input
@@ -825,7 +1032,7 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
               icon={<ReloadOutlined aria-hidden="true" />}
               loading={loading}
               onClick={() => {
-                loadImages();
+                loadImages({ refresh: true });
               }}
             >
               {t('Refresh')}
@@ -865,6 +1072,9 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
           <Statistic title={t('Total Images')} value={summary?.totalCount ?? 0} />
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             {formatBytes(summary?.totalSizeBytes ?? 0)}
+            {typeof summary?.filteredCount === 'number' && summary.filteredCount !== summary.totalCount
+              ? ` · ${t('Matching filter')}: ${summary.filteredCount}`
+              : ''}
           </Typography.Text>
         </Card>
         <Card size="small" style={{ flex: '1 1 180px' }}>
@@ -899,16 +1109,170 @@ export function PortainerImagesPanel({ fixedPipeline = null }: PortainerImagesPa
           style={{ overflowX: 'auto', maxInlineSize: '100%' }}
         >
           <Table<PortainerImageSummary>
-            rowKey={(img) => `${img.endpointId ?? 0}:${img.id}`}
+            rowKey={getImageRowKey}
             size="small"
             loading={loading}
             columns={columns}
             dataSource={listData?.images ?? []}
+            expandable={{
+              expandedRowKeys,
+              columnWidth: 36,
+              onExpand: (_expanded, img) => toggleRowExpanded(getImageRowKey(img)),
+              expandIcon: ({ expanded, onExpand, record }) => {
+                const label = record.repoTags[0] || record.shortId;
+                const rowKey = getImageRowKey(record);
+                return (
+                  <Tooltip title={expanded ? t('Collapse details') : t('Expand details')}>
+                    <Button
+                      size="small"
+                      type="text"
+                      htmlType="button"
+                      icon={expanded ? <DownOutlined aria-hidden="true" /> : <RightOutlined aria-hidden="true" />}
+                      aria-expanded={expanded}
+                      aria-controls={getImageDetailPanelId(rowKey)}
+                      aria-label={`${expanded ? t('Collapse details') : t('Expand details')} ${label}`}
+                      onClick={(event) => onExpand(record, event)}
+                      style={{ paddingInline: 4 }}
+                    />
+                  </Tooltip>
+                );
+              },
+              expandedRowRender: (img, _index, _indent, expanded) => {
+                if (!expanded) {
+                  return null;
+                }
+                const rowKey = getImageRowKey(img);
+                const epId = img.endpointId ?? selectedEndpointId ?? listData?.endpointId ?? 0;
+                return (
+                  <div id={getImageDetailPanelId(rowKey)} style={{ padding: '4px 8px' }}>
+                    <Descriptions size="small" bordered column={{ xs: 1, sm: 2, lg: 3 }}>
+                      <Descriptions.Item label={t('Image ID')} span={2}>
+                        <Typography.Text code style={{ wordBreak: 'break-all', fontSize: 12 }}>
+                          {img.id}
+                        </Typography.Text>
+                      </Descriptions.Item>
+                      <Descriptions.Item label={t('Shared Size')}>
+                        {img.sharedSizeBytes > 0 ? formatBytes(img.sharedSizeBytes) : '-'}
+                      </Descriptions.Item>
+                      <Descriptions.Item label={t('All Tags')} span={3}>
+                        {img.dangling ? (
+                          <Tag color="warning">
+                            {'<none>:<none>'} ({t('Dangling')})
+                          </Tag>
+                        ) : (
+                          <Space size={[6, 6]} wrap>
+                            {img.repoTags.map((rt) => {
+                              const { tag } = splitTagDisplay(rt);
+                              return (
+                                <Space key={rt} size={4} wrap>
+                                  <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                                    {tag}
+                                  </Tag>
+                                  <Tag
+                                    color="geekblue"
+                                    style={{ marginInlineEnd: 0, whiteSpace: 'normal', wordBreak: 'break-all' }}
+                                  >
+                                    {rt}
+                                  </Tag>
+                                  {img.repoTags.length > 1 ? (
+                                    <Popconfirm
+                                      title={t('Remove tag {{tag}} from this image?', { tag: rt })}
+                                      onConfirm={() => {
+                                        handleDeleteRef(img, rt);
+                                      }}
+                                    >
+                                      <Button
+                                        size="small"
+                                        type="text"
+                                        danger
+                                        htmlType="button"
+                                        loading={deletingRef === `${epId}:${rt}`}
+                                        aria-label={`${t('Untag')} ${rt}`}
+                                        style={{ paddingInline: 4 }}
+                                      >
+                                        {t('Untag')}
+                                      </Button>
+                                    </Popconfirm>
+                                  ) : null}
+                                </Space>
+                              );
+                            })}
+                          </Space>
+                        )}
+                      </Descriptions.Item>
+                      <Descriptions.Item label={t('Used by Containers')} span={3}>
+                        {img.usedByContainers.length > 0 ? (
+                          <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                            {img.usedByContainers.map((c) => (
+                              <Space key={c.id || c.name} size={6} wrap>
+                                {c.serviceName ? <Tag color="geekblue">{c.serviceName}</Tag> : null}
+                                <Typography.Text strong style={{ fontSize: 12 }}>
+                                  {c.name}
+                                </Typography.Text>
+                                {c.id ? (
+                                  <Typography.Text code style={{ fontSize: 12 }}>
+                                    {c.id}
+                                  </Typography.Text>
+                                ) : null}
+                                {c.stackName ? (
+                                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                    ({c.stackName})
+                                  </Typography.Text>
+                                ) : null}
+                                <Tag color={c.state === 'running' ? 'green' : 'default'}>{c.state}</Tag>
+                              </Space>
+                            ))}
+                          </Space>
+                        ) : (
+                          '-'
+                        )}
+                      </Descriptions.Item>
+                      {img.repoDigests.length > 0 ? (
+                        <Descriptions.Item label={t('Repo Digests')} span={3}>
+                          <Space direction="vertical" size={2} style={{ width: '100%' }}>
+                            {img.repoDigests.map((digest) => (
+                              <Typography.Text key={digest} code style={{ fontSize: 12, wordBreak: 'break-all' }}>
+                                {digest}
+                              </Typography.Text>
+                            ))}
+                          </Space>
+                        </Descriptions.Item>
+                      ) : null}
+                      {img.matchedRun ? (
+                        <Descriptions.Item label={t('Flow / Commit Build')} span={3}>
+                          <Space size="middle" wrap>
+                            <Tag color="purple">#{img.matchedRun.runId}</Tag>
+                            {img.matchedRun.pipelineName ? <span>{img.matchedRun.pipelineName}</span> : null}
+                            <span>
+                              <BranchesOutlined aria-hidden="true" /> {img.matchedRun.branch}
+                            </span>
+                            <Typography.Text code style={{ fontSize: 12 }}>
+                              {img.matchedRun.commitSha}
+                            </Typography.Text>
+                            <Tag>{img.matchedRun.state}</Tag>
+                          </Space>
+                        </Descriptions.Item>
+                      ) : null}
+                    </Descriptions>
+                  </div>
+                );
+              },
+            }}
             pagination={{
-              pageSize,
+              current: listData?.page ?? page,
+              pageSize: listData?.pageSize ?? pageSize,
+              total: listData?.total ?? summary?.filteredCount ?? summary?.totalCount ?? listData?.images?.length ?? 0,
               showSizeChanger: true,
-              pageSizeOptions: ['10', '15', '30', '50'],
-              onChange: (_page, nextSize) => setPageSize(nextSize),
+              pageSizeOptions: ['10', '20', '30', '50'],
+              onChange: (nextPage, nextSize) => {
+                setExpandedRowKeys([]);
+                if (nextSize !== pageSize) {
+                  setPageSize(nextSize);
+                  setPage(1);
+                } else {
+                  setPage(nextPage);
+                }
+              },
             }}
             scroll={{ x: 'max-content' }}
             locale={{ emptyText: <Empty description={t('No Docker images found matching current filter')} /> }}

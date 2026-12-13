@@ -259,8 +259,34 @@ const mocks = vi.hoisted(() => {
               volumes: ['portal_uploads'],
             },
             page: 1,
-            pageSize: 15,
+            pageSize: 10,
+            offset: 0,
+            limit: 10,
+            total: 2,
             sampledAt: '2026-12-05T09:00:00Z',
+          },
+        },
+      };
+    }
+    if (cfg.url === 'portainerWorkflow:getContainersStats') {
+      return {
+        data: {
+          data: {
+            instanceId: 1,
+            statsByKey: {
+              '2:99999912345678909999991234567890': {
+                cpuPercent: 12.5,
+                memUsageBytes: 268_435_456,
+                memLimitBytes: 1_073_741_824,
+                memPercent: 25,
+                netRxBytes: 4096,
+                netTxBytes: 2048,
+                blockReadBytes: 0,
+                blockWriteBytes: 0,
+                pids: 14,
+              },
+            },
+            sampledAt: '2026-12-05T09:00:01Z',
           },
         },
       };
@@ -331,12 +357,23 @@ const mocks = vi.hoisted(() => {
             ],
             summary: {
               totalCount: 2,
+              filteredCount: 2,
               inUseCount: 1,
               unusedCount: 1,
               danglingCount: 0,
               totalSizeBytes: 212_857_600,
               unusedSizeBytes: 104_857_600,
             },
+            filterOptions: {
+              repositories: ['registry.local/portal'],
+              tags: ['18770ad', 'latest'],
+              services: ['portal-runtime-web-1', 'web'],
+            },
+            page: 1,
+            pageSize: 10,
+            offset: 0,
+            limit: 10,
+            total: 2,
             sampledAt: '2026-12-05T09:00:00Z',
           },
         },
@@ -400,6 +437,7 @@ vi.mock('@ant-design/icons', () => ({
   ClearOutlined: () => null,
   CloseCircleOutlined: () => null,
   DeleteOutlined: () => null,
+  DownOutlined: () => null,
   EditOutlined: () => null,
   EyeOutlined: () => null,
   FileTextOutlined: () => null,
@@ -408,6 +446,7 @@ vi.mock('@ant-design/icons', () => ({
   PlayCircleOutlined: () => null,
   PlusOutlined: () => null,
   ReloadOutlined: () => null,
+  RightOutlined: () => null,
   SyncOutlined: () => null,
   TagOutlined: () => null,
 }));
@@ -634,5 +673,289 @@ describe('GitDeployPipelinesPage UI', () => {
         }),
       );
     });
+  });
+
+  it('paginates containers with default pageSize 10, hydrates stats asynchronously, and expands clamped cells via Show more', async () => {
+    const defaultImpl = mocks.apiClient.request.getMockImplementation();
+    mocks.apiClient.request.mockImplementation(
+      async (cfg: { url: string; method?: string; params?: unknown; data?: unknown }) => {
+        if (cfg.url === 'portainerWorkflow:listContainers') {
+          mocks.calls.push({
+            url: cfg.url,
+            method: String(cfg.method ?? 'get').toUpperCase(),
+            params: cfg.params,
+            data: cfg.data,
+          });
+          return {
+            data: {
+              data: {
+                instanceId: 1,
+                instanceName: 'Main Portainer',
+                endpointId: 2,
+                endpoints: [{ id: 2, name: 'Prod Docker', type: 1, status: 1 }],
+                containers: [
+                  {
+                    id: 'aaaa00001111',
+                    fullId: 'aaaa0000111122223333444455556666',
+                    name: 'multi-net-app',
+                    service: 'app',
+                    stackName: 'ha-stack',
+                    endpointId: 2,
+                    endpointName: 'Prod Docker',
+                    image: 'registry.local/org/ha-app:v2.0.0',
+                    state: 'running',
+                    status: 'Up 1 hour (healthy)',
+                    healthy: true,
+                    networks: [
+                      { name: 'frontend_net', ipAddress: '172.18.0.10' },
+                      { name: 'backend_net', ipAddress: '172.19.0.10' },
+                    ],
+                    ports: ['0.0.0.0:8080->80/tcp', '0.0.0.0:8443->443/tcp'],
+                    mounts: [
+                      { type: 'volume', name: 'vol_uploads', destination: '/uploads', rw: true },
+                      { type: 'volume', name: 'vol_cache', destination: '/cache', rw: true },
+                      { type: 'bind', source: '/etc/ssl/certs', destination: '/certs', rw: false },
+                    ],
+                  },
+                ],
+                summary: {
+                  totalCount: 12,
+                  filteredCount: 12,
+                  runningCount: 12,
+                  stoppedCount: 0,
+                  unhealthyCount: 0,
+                },
+                filterOptions: {
+                  stacks: ['ha-stack'],
+                  services: ['app'],
+                  states: ['running'],
+                  networks: ['frontend_net', 'backend_net'],
+                  images: ['registry.local/org/ha-app:v2.0.0'],
+                  volumes: ['vol_uploads', 'vol_cache', '/etc/ssl/certs'],
+                },
+                page: 1,
+                pageSize: 10,
+                offset: 0,
+                limit: 10,
+                total: 12,
+                sampledAt: '2026-12-05T09:00:00Z',
+              },
+            },
+          };
+        }
+        if (cfg.url === 'portainerWorkflow:getContainersStats') {
+          mocks.calls.push({
+            url: cfg.url,
+            method: String(cfg.method ?? 'get').toUpperCase(),
+            params: cfg.params,
+            data: cfg.data,
+          });
+          return {
+            data: {
+              data: {
+                instanceId: 1,
+                statsByKey: {
+                  '2:aaaa0000111122223333444455556666': {
+                    cpuPercent: 7.25,
+                    memUsageBytes: 134_217_728,
+                    memLimitBytes: 1_073_741_824,
+                    memPercent: 12.5,
+                    netRxBytes: 8192,
+                    netTxBytes: 4096,
+                    blockReadBytes: 1024,
+                    blockWriteBytes: 2048,
+                    pids: 9,
+                  },
+                },
+                sampledAt: '2026-12-05T09:00:01Z',
+              },
+            },
+          };
+        }
+        return defaultImpl ? defaultImpl(cfg) : { data: { data: {} } };
+      },
+    );
+
+    try {
+      render(<PortainerContainersPage />);
+      expect(await screen.findByText('multi-net-app')).toBeInTheDocument();
+
+      // Default pageSize is 10 and initial list request does not block on live stats
+      expect(mocks.calls).toContainEqual(
+        expect.objectContaining({
+          url: 'portainerWorkflow:listContainers',
+          params: expect.objectContaining({ page: 1, pageSize: 10, includeStats: 'false' }),
+        }),
+      );
+
+      // Background stats hydration populates live CPU%
+      expect(await screen.findByText('7.25%')).toBeInTheDocument();
+      expect(mocks.calls).toContainEqual(
+        expect.objectContaining({
+          url: 'portainerWorkflow:getContainersStats',
+          method: 'POST',
+        }),
+      );
+
+      // Overflowing network/port/mount entries stay hidden until Show more is clicked
+      expect(screen.queryByText('backend_net: 172.19.0.10')).not.toBeInTheDocument();
+      expect(screen.queryByText('/etc/ssl/certs')).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Show more (+2)' }));
+
+      // Expanded detail panel reveals all networks, ports, mounts, and full ID
+      expect(await screen.findByText('backend_net: 172.19.0.10')).toBeInTheDocument();
+      expect(screen.getByText('0.0.0.0:8443->443/tcp')).toBeInTheDocument();
+      expect(screen.getByText('/etc/ssl/certs')).toBeInTheDocument();
+      expect(screen.getByText('aaaa0000111122223333444455556666')).toBeInTheDocument();
+
+      // Clicking Show less collapses back cleanly
+      const showLessBtns = screen.getAllByRole('button', { name: 'Show less' });
+      fireEvent.click(showLessBtns[0]);
+      await waitFor(() => {
+        expect(screen.queryByText('backend_net: 172.19.0.10')).not.toBeInTheDocument();
+      });
+    } finally {
+      if (defaultImpl) {
+        mocks.apiClient.request.mockImplementation(defaultImpl);
+      }
+    }
+  });
+
+  it('paginates images server-side with default pageSize 10 and expands hidden tags/containers via Show more', async () => {
+    const defaultImpl = mocks.apiClient.request.getMockImplementation();
+    mocks.apiClient.request.mockImplementation(
+      async (cfg: { url: string; method?: string; params?: unknown; data?: unknown }) => {
+        if (cfg.url === 'portainerWorkflow:listImages') {
+          mocks.calls.push({
+            url: cfg.url,
+            method: String(cfg.method ?? 'get').toUpperCase(),
+            params: cfg.params,
+            data: cfg.data,
+          });
+          const reqParams = (cfg.params as { page?: number; pageSize?: number } | undefined) ?? {};
+          const reqPage = Number(reqParams.page ?? 1);
+          return {
+            data: {
+              data: {
+                instanceId: 1,
+                instanceName: 'Main Portainer',
+                endpointId: 2,
+                endpoints: [{ id: 2, name: 'Prod Docker', type: 1, status: 1 }],
+                pipelineId: null,
+                images:
+                  reqPage === 2
+                    ? [
+                        {
+                          id: 'sha256:page2222222222222222',
+                          shortId: 'page22222222',
+                          endpointId: 2,
+                          endpointName: 'Prod Docker',
+                          repoTags: ['registry.local/page2:v2'],
+                          repositories: ['registry.local/page2'],
+                          repoDigests: [],
+                          sizeBytes: 50_000_000,
+                          sharedSizeBytes: 0,
+                          created: 1764800000,
+                          dangling: false,
+                          inUse: false,
+                          usedByContainers: [],
+                        },
+                      ]
+                    : [
+                        {
+                          id: 'sha256:multi111122223333444455556666',
+                          shortId: 'multi1111222',
+                          endpointId: 2,
+                          endpointName: 'Prod Docker',
+                          repoTags: [
+                            'registry.local/portal:latest',
+                            'registry.local/portal:prod',
+                            'registry.local/portal:v1.9.0',
+                            'registry.local/portal:sha-abcdef1',
+                          ],
+                          repositories: ['registry.local/portal'],
+                          repoDigests: ['registry.local/portal@sha256:digest99998888'],
+                          sizeBytes: 120_000_000,
+                          sharedSizeBytes: 20_000_000,
+                          created: 1764800100,
+                          dangling: false,
+                          inUse: true,
+                          usedByContainers: [
+                            { id: 'c1', name: 'portal-node-1', serviceName: 'web', state: 'running' },
+                            { id: 'c2', name: 'portal-node-2', serviceName: 'web', state: 'running' },
+                            { id: 'c3', name: 'portal-node-3', serviceName: 'worker', state: 'running' },
+                          ],
+                        },
+                      ],
+                summary: {
+                  totalCount: 11,
+                  filteredCount: 11,
+                  inUseCount: 1,
+                  unusedCount: 10,
+                  danglingCount: 0,
+                  totalSizeBytes: 500_000_000,
+                  unusedSizeBytes: 380_000_000,
+                },
+                filterOptions: {
+                  repositories: ['registry.local/portal', 'registry.local/page2'],
+                  tags: ['latest', 'prod', 'v1.9.0', 'sha-abcdef1', 'v2'],
+                  services: ['web', 'worker'],
+                },
+                page: reqPage,
+                pageSize: Number(reqParams.pageSize ?? 10),
+                offset: (reqPage - 1) * Number(reqParams.pageSize ?? 10),
+                limit: Number(reqParams.pageSize ?? 10),
+                total: 11,
+                sampledAt: '2026-12-05T09:00:00Z',
+              },
+            },
+          };
+        }
+        return defaultImpl ? defaultImpl(cfg) : { data: { data: {} } };
+      },
+    );
+
+    try {
+      render(<PortainerImagesPage />);
+      expect(await screen.findByText('registry.local/portal:latest')).toBeInTheDocument();
+
+      // Requests default pageSize=10 from server
+      expect(mocks.calls).toContainEqual(
+        expect.objectContaining({
+          url: 'portainerWorkflow:listImages',
+          params: expect.objectContaining({ page: 1, pageSize: 10 }),
+        }),
+      );
+
+      // Extra tags and containers beyond the 3-line budget stay collapsed until Show more is clicked
+      expect(screen.queryByText('registry.local/portal:v1.9.0')).not.toBeInTheDocument();
+      expect(screen.queryByText('portal-node-3')).not.toBeInTheDocument();
+      expect(screen.queryByText('registry.local/portal@sha256:digest99998888')).not.toBeInTheDocument();
+
+      const showMoreBtns = screen.getAllByRole('button', { name: 'Show more (+2)' });
+      expect(showMoreBtns.length).toBeGreaterThanOrEqual(1);
+      fireEvent.click(showMoreBtns[0]);
+
+      // Expanded detail panel reveals all tags, containers, and digests
+      expect(await screen.findByText('registry.local/portal:v1.9.0')).toBeInTheDocument();
+      expect(screen.getByText('registry.local/portal:sha-abcdef1')).toBeInTheDocument();
+      expect(screen.getByText('portal-node-3')).toBeInTheDocument();
+      expect(screen.getByText('registry.local/portal@sha256:digest99998888')).toBeInTheDocument();
+
+      // Navigating to page 2 triggers a server-side listImages request for page 2
+      fireEvent.click(screen.getByTitle('2'));
+      expect(await screen.findByText('registry.local/page2:v2')).toBeInTheDocument();
+      expect(mocks.calls).toContainEqual(
+        expect.objectContaining({
+          url: 'portainerWorkflow:listImages',
+          params: expect.objectContaining({ page: 2, pageSize: 10 }),
+        }),
+      );
+    } finally {
+      if (defaultImpl) {
+        mocks.apiClient.request.mockImplementation(defaultImpl);
+      }
+    }
   });
 });

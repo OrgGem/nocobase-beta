@@ -51,4 +51,17 @@ describe('plugin-workflow-portainer workflowRoutes', () => {
 
     expect(resolveWorkflowExecutionHref(987, app)).toBe('/admin/settings/workflow/executions/987');
   });
+
+  it('preserves v1 sub-app basename and ignores bare root basename in v2 modern runtime', () => {
+    win.__nocobase_modern_client_prefix__ = 'v';
+    win.__nocobase_public_path__ = '/';
+    window.history.replaceState({}, '', '/apps/ops/admin/settings/ci-deployment/git-pipelines');
+    const v1SubApp = { getPublicPath: () => '/', router: { getBasename: () => '/apps/ops' } };
+    expect(resolveWorkflowExecutionHref(987, v1SubApp)).toBe('/apps/ops/admin/settings/workflow/executions/987');
+
+    win.__nocobase_public_path__ = '/v/';
+    window.history.replaceState({}, '', '/v/admin/settings/ci-deployment/git-pipelines');
+    const v2BareBasenameApp = { getPublicPath: () => '/v/', router: { getBasename: () => '/' } };
+    expect(resolveWorkflowExecutionHref(987, v2BareBasenameApp)).toBe('/v/admin/workflow/executions/987');
+  });
 });
