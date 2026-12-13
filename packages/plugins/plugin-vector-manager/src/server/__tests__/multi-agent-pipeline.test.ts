@@ -22,10 +22,11 @@ import {
   compilePipelineSpecToYaml,
   createDefaultPipelineSpec,
   createS3SinkPreset,
+  generateAgentComposeSnippet,
   parseYamlToPipelineSpec,
 } from '../../shared/pipeline';
 import { ConnectionService } from '../connection';
-import { compileAndValidatePipeline, VectorManagerError } from '../domain';
+import { compileAndValidatePipeline, validateYamlSyntax, VectorManagerError } from '../domain';
 import MultiConnectionPipelineMigration from '../migrations/20261209000000-multi-connection-pipeline';
 import { createHandlers } from '../plugin';
 import {
@@ -432,7 +433,7 @@ describe('Multi-environment Vector agents, 1:1 pipeline builder & ETag config sy
     expect(dockerSpec.sinks[0]).toMatchObject({
       id: 'nocobase_http',
       type: 'nocobase_http',
-      uri: 'http://nginx/api/vectorManager:ingestLogs',
+      uri: 'http://haproxy/api/vectorManager:ingestLogs',
       batchTimeoutSecs: 1,
     });
     expect(dockerSpec.customRemapVrl).toBeUndefined();
@@ -662,5 +663,239 @@ sinks:
     // Rejects broken or non-Vector YAML cleanly without silent overwrite
     expect(() => parseYamlToPipelineSpec('broken: [')).toThrow();
     expect(() => parseYamlToPipelineSpec('just a string')).toThrow();
+  });
+
+  it('handles Rust inline regex, chained filters, sink preservedOptions, trailing colons, multiline edits, tag collisions, and strict YAML validation', () => {
+    // 1. Rust (?i) regex + case-sensitive contains + chained filters f1 -> f2 + S3 assume_role / text / drop_newest + trailing colon
+    const edgeYaml = `
+data_dir: /var/lib/vector
+sources:
+  app:
+    type: file
+    include:
+      - "/var/log/app:"
+    multiline:
+      start_pattern: '^\\d{4}'
+      mode: continue_through
+      condition_pattern: '^\\s+'
+      timeout_ms: 2500
+transforms:
+  f1:
+    type: filter
+    inputs: [app]
+    condition: |
+      match(string(.message) ?? "", r'(?i)error|exception') && contains(string(.message) ?? "", "FATAL")
+  f2:
+    type: filter
+    inputs: [f1]
+    condition: 'contains(string(.message) ?? "", "db", case_sensitive: false)'
+  redact_bearer:
+    type: remap
+    inputs: [f2]
+    source: |
+      .message = replace(string(.message) ?? "", r'Bearer \\S+', "Bearer [REDACTED]")
+sinks:
+  s3_iam:
+    type: aws_s3
+    inputs: [redact_bearer]
+    bucket: audit-bucket
+    region: ap-southeast-1
+    encoding:
+      codec: text
+    auth:
+      assume_role: arn:aws:iam::123456789012:role/VectorRole
+    buffer:
+      type: disk
+      max_size: 536870912
+      when_full: drop_newest
+    batch:
+      timeout_secs: 60
+  loki_basic:
+    type: loki
+    inputs: [f2]
+    endpoint: http://loki:3100
+    auth:
+      strategy: basic
+      user: "\${LOKI_USER}"
+      password: "SECRET[aws_sm.prod/vector/loki_pass]"
+    batch:
+      timeout_secs: 5
+`;
+    expect(validateYamlSyntax(edgeYaml).valid).toBe(true);
+    const parsed = parseYamlToPipelineSpec(edgeYaml);
+    expect(parsed.filters.find((f) => f.id === 'f1')).toMatchObject({
+      regexMatch: '(?i)error|exception',
+      customVrlCondition: 'contains(string(.message) ?? "", "FATAL")',
+    });
+    // Chained filter f2 stays in extraTransforms so its input `f1` is never bypassed
+    expect(parsed.extraTransforms).toHaveProperty('f2');
+    expect(parsed.extraTransforms?.f2.inputs).toEqual(['f1']);
+
+    // Editing multilineStartPattern replaces preserved raw multiline without duplicate YAML key
+    parsed.sources[0].multilineStartPattern = '^ERROR';
+    const compiled = compilePipelineSpecToYaml(parsed);
+    const doc = parseDocument(compiled);
+    expect(doc.errors).toEqual([]);
+    const obj = doc.toJSON() as {
+      sources: { app: { include: unknown[] } };
+      transforms: Record<string, { inputs: string[]; condition?: string }>;
+      sinks: {
+        s3_iam: { encoding: { codec: string }; auth: { assume_role: string }; buffer: { when_full: string } };
+        loki_basic: { auth: { strategy: string; password: string } };
+      };
+    };
+    expect(obj.sources.app.include).toEqual(['/var/log/app:']);
+    expect(obj.transforms.f1.condition).toContain('contains(string(.message) ?? "", "FATAL")');
+    expect(obj.transforms.f1.condition).not.toContain('case_sensitive: false');
+    expect(obj.transforms.f2.inputs).toEqual(['f1']);
+    expect(obj.sinks.s3_iam.encoding).toEqual({ codec: 'text' });
+    expect(obj.sinks.s3_iam.auth).toEqual({ assume_role: 'arn:aws:iam::123456789012:role/VectorRole' });
+    expect(obj.sinks.s3_iam.buffer.when_full).toBe('drop_newest');
+    expect(obj.sinks.loki_basic.auth).toMatchObject({
+      strategy: 'basic',
+      password: 'SECRET[aws_sm.prod/vector/loki_pass]',
+    });
+
+    // 2. `<srcId>_tag` collision is rejected cleanly instead of generating duplicate keys
+    const tagCollision = createDefaultPipelineSpec();
+    tagCollision.sources[0].defaultService = 'svc-a';
+    tagCollision.filters.push({ id: `${tagCollision.sources[0].id}_tag`, enabled: true });
+    expect(() => compilePipelineSpecToYaml(tagCollision)).toThrow(/collides with generated source tagger/);
+
+    // 3. Strict YAML validation catches non-Vector YAML, bad inputs, gzip on ingestLogs, and `${VAR:-literal}` secrets
+    expect(() => validateYamlSyntax('foo: bar\n')).toThrow(/at least one source and one sink/);
+    expect(() =>
+      validateYamlSyntax(`sources:\n  a:\n    type: file\nsinks:\n  b:\n    type: console\n    inputs: [typo_src]\n`),
+    ).toThrow(/Invalid component inputs reference/);
+    expect(() =>
+      validateYamlSyntax(
+        `sources:\n  a:\n    type: file\nsinks:\n  nb:\n    type: http\n    inputs: [a]\n    uri: http://nginx/api/vectorManager:ingestLogs\n    compression: gzip\n`,
+      ),
+    ).toThrow(/compression: none/);
+    expect(() =>
+      validateYamlSyntax(
+        `sources:\n  a:\n    type: file\nsinks:\n  s3:\n    type: aws_s3\n    inputs: [a]\n    bucket: b\n    region: us-east-1\n    auth:\n      secret_access_key: "\${AWS_SECRET:-AKIAIOSFODNN7EXAMPLE}"\n`,
+      ),
+    ).toThrow(/Literal secrets are not allowed/);
+  });
+
+  it('rewrites cloned ingest URIs, demotes previous published revisions, isolates deleted slugs, fixes outbound probe recency, and builds validated agent compose', async () => {
+    const db = await setupMultiAgentDb();
+    cleanups.push(() => db.close());
+
+    const store = createDatabaseConnectionStore(db);
+    const connection = new ConnectionService(
+      store,
+      { APP_KEY: 'k'.repeat(64) },
+      vi.fn(async () => new Response('{"ok":true}', { status: 200 })) as unknown as typeof fetch,
+    );
+    const handlers = createHandlers({ connection, db, t: (k) => k });
+
+    const prodToken = 'p'.repeat(64);
+    const stagingToken = 's'.repeat(64);
+    await connection.save(
+      {
+        connectionId: 'prod-01',
+        name: 'Prod 01',
+        environment: 'production',
+        mode: 'outbound',
+        ingestToken: prodToken,
+        revision: 0,
+      },
+      '1',
+    );
+    await connection.save(
+      {
+        connectionId: 'stg-01',
+        name: 'Staging 01',
+        environment: 'staging',
+        mode: 'outbound',
+        ingestToken: stagingToken,
+        revision: 0,
+      },
+      '1',
+    );
+
+    // 1. Fresh agent config preview YAML matches compiled pipelineSpec (with `?connectionId=prod-01`)
+    const freshProdCfg = await getConfigurationState(db, { connectionId: 'prod-01' });
+    expect(freshProdCfg.yaml).toContain('vectorManager:ingestLogs?connectionId=prod-01');
+    if (!freshProdCfg.pipelineSpec) {
+      throw new Error('Expected default pipelineSpec');
+    }
+    expect(freshProdCfg.yaml).toBe(compilePipelineSpecToYaml(freshProdCfg.pipelineSpec));
+
+    // 2. Save & publish r1 and r2 for prod-01; publishing r1 demotes r2 back to `saved`
+    const prodSpec = freshProdCfg.pipelineSpec;
+    prodSpec.sinks.push(createS3SinkPreset('production'));
+    const r1 = await saveConfigVersion(
+      db,
+      { connectionId: 'prod-01', configMode: 'builder', pipelineSpec: prodSpec, publish: true, expectedRevision: 0 },
+      '1',
+    );
+    const prodSpec2 = structuredClone(prodSpec);
+    prodSpec2.sinks[0].batchTimeoutSecs = 3;
+    await saveConfigVersion(
+      db,
+      { connectionId: 'prod-01', configMode: 'builder', pipelineSpec: prodSpec2, publish: true, expectedRevision: 1 },
+      '1',
+    );
+    await publishConfigVersion(db, { connectionId: 'prod-01', revision: r1.revision }, '1');
+    const histAfterRollback = await getConfigurationState(db, { connectionId: 'prod-01' });
+    expect(histAfterRollback.history.filter((h) => h.status === 'published').map((h) => h.revision)).toEqual([1]);
+
+    // 3. Cloning prod-01 -> stg-01 rewrites `?connectionId=prod-01` to `?connectionId=stg-01` and `env=production/` -> `env=staging/`
+    const cloned = await cloneConfigVersion(
+      db,
+      { sourceConnectionId: 'prod-01', targetConnectionId: 'stg-01', publish: true, expectedRevision: 0 },
+      '1',
+    );
+    expect(cloned.yaml).toContain('vectorManager:ingestLogs?connectionId=stg-01');
+    expect(cloned.yaml).not.toContain('connectionId=prod-01');
+    expect(cloned.yaml).toContain('env=staging/');
+
+    // 4. Deleting & recreating stg-01 must NOT leak the deleted agent's published config
+    await connection.deleteConnection({ connectionId: 'stg-01' }, '1');
+    await connection.save(
+      {
+        connectionId: 'stg-01',
+        name: 'Staging 01 Reborn',
+        environment: 'staging',
+        mode: 'outbound',
+        ingestToken: stagingToken,
+        revision: 0,
+      },
+      '1',
+    );
+    const pullReborn = mockContext({
+      method: 'GET',
+      headers: { authorization: `Bearer ${stagingToken}` },
+      params: { connectionId: 'stg-01' },
+    });
+    await expect(handlers.agentConfig(pullReborn, async () => undefined)).rejects.toMatchObject({ status: 404 });
+
+    // 5. Outbound probeCurrent considers max(lastHeartbeatAt, lastIngestAt)
+    const now = new Date('2026-12-12T12:00:00.000Z');
+    const oldHb = new Date(now.getTime() - 10 * 86400000);
+    const recentIngest = new Date(now.getTime() - 5000);
+    await connection.recordHeartbeat('stg-01', { status: 'applied' }, oldHb);
+    await connection.touchIngest('stg-01', recentIngest);
+    const probe = await connection.probeCurrent('stg-01', now);
+    expect(probe.probe.reachable).toBe(true);
+    expect(probe.probe.vectorHealthy).toBe(true);
+
+    // 6. Generated compose snippet includes validated 2-phase sync, root user on curl sync, dynamic docker.sock mount, and localhost replacement
+    const compose = generateAgentComposeSnippet({
+      connectionId: 'stg-01',
+      environment: 'staging',
+      nocobaseBaseUrl: 'http://localhost:13000',
+      mode: 'outbound',
+      sources: [{ id: 'docker_src', enabled: true, type: 'docker_logs' }],
+    });
+    expect(compose).toContain('user: "0:0"');
+    expect(compose).toContain('condition: service_healthy');
+    expect(compose).toContain('vector validate --skip-healthchecks /etc/vector/.candidate.yaml');
+    expect(compose).toContain('--connect-timeout 10 --max-time 30');
+    expect(compose).toContain('/var/run/docker.sock:/var/run/docker.sock:ro');
+    expect(compose).toContain('http://host.docker.internal:13000');
   });
 });

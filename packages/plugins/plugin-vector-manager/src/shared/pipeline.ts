@@ -63,6 +63,18 @@ export interface PipelineFilterSpec {
 
 export type PipelineSinkType = 'nocobase_http' | 'aws_s3' | 'loki' | 'elasticsearch' | 'http_webhook';
 
+export interface PipelineSinkPreservedOptions {
+  method?: string;
+  encoding?: Record<string, unknown>;
+  framing?: Record<string, unknown>;
+  auth?: Record<string, unknown>;
+  healthcheck?: Record<string, unknown>;
+  request?: Record<string, unknown>;
+  batchExtra?: Record<string, unknown>;
+  bulkExtra?: Record<string, unknown>;
+  bufferWhenFull?: string;
+}
+
 export interface PipelineSinkSpec {
   id: string;
   enabled: boolean;
@@ -97,6 +109,7 @@ export interface PipelineSinkSpec {
   authPasswordRef?: string;
   // extra native Vector sink options preserved from Raw YAML
   extraConfig?: Record<string, unknown>;
+  preservedOptions?: PipelineSinkPreservedOptions;
 }
 
 export interface PipelineSpec {
@@ -125,7 +138,11 @@ export interface PipelineSpec {
 
 const COMPONENT_ID_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
 const RESERVED_COMPONENT_IDS = new Set(['internal_metrics', 'drop_ingest_loop', 'log_envelope', 'prometheus']);
-const SAFE_REF_PATTERN = /^(?:SECRET\[[A-Za-z0-9_.-]+\]|\$\{[A-Za-z0-9_]+(?:(?::-|:\?)[^}]*)?\})$/;
+const CUSTOM_REMAP_MARKER = '# --- custom_remap_vrl ---';
+
+// Shared allowlist for Vector secret/env references. Supports backend paths with `/` or `:` (Vault, AWS SM)
+// and `${ENV_VAR}` / `${ENV_VAR:?msg}` / `${ENV_VAR:-}` while blocking literal secrets hidden in `${VAR:-secret}`.
+export const SAFE_SECRET_REFERENCE = /^(?:SECRET\[[A-Za-z0-9_./:-]+\]|\$\{[A-Za-z0-9_]+(?:(?::\?[^}]*)|(?::-))?\})$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -160,7 +177,7 @@ export function createDefaultPipelineSpec(options?: {
   nocobaseIngestUri?: string;
   defaultEnvironment?: string;
 }): PipelineSpec {
-  const uri = options?.nocobaseIngestUri || 'http://nginx/api/vectorManager:ingestLogs';
+  const uri = options?.nocobaseIngestUri || 'http://haproxy/api/vectorManager:ingestLogs';
   return {
     dataDir: '/var/lib/vector',
     secretDir: '/run/secrets',
@@ -234,17 +251,36 @@ function unescapeVrlString(raw: string): string {
 }
 
 function escapeVrlRegex(pattern: string): string {
-  // Validate regex syntax eagerly and escape single quotes for VRL raw regex literals `r'...'`.
-  new RegExp(pattern);
+  // Validate regex syntax while accepting Rust/VRL inline flags `(?i)` and named captures `(?P<name>...)`.
+  const normalizedForJsCheck = pattern.replace(/\(\?[imsxUu-]+\)/g, '').replace(/\(\?P<([a-zA-Z_]\w*)>/g, '(?<$1>');
+  new RegExp(normalizedForJsCheck);
   return pattern.replace(/'/g, '\\x27').replace(/\r?\n/g, '');
 }
+
+const YAML_RESERVED_SCALARS = new Set([
+  'true',
+  'false',
+  'null',
+  'yes',
+  'no',
+  'on',
+  'off',
+  '~',
+  '.inf',
+  '-.inf',
+  '+.inf',
+  '.nan',
+]);
 
 function yamlScalar(value: string | number | boolean): string {
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   if (
     /^[a-zA-Z0-9_./:-]+$/.test(value) &&
-    !['true', 'false', 'null', 'yes', 'no', 'on', 'off'].includes(value.toLowerCase()) &&
-    !/^\d+(\.\d+)?$/.test(value)
+    !value.startsWith(':') &&
+    !value.startsWith('-') &&
+    !value.endsWith(':') &&
+    !YAML_RESERVED_SCALARS.has(value.toLowerCase()) &&
+    !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)
   ) {
     return value;
   }
@@ -258,7 +294,7 @@ function cleanStringList(items?: string[]): string[] {
 
 function assertValidSecretRef(ref: string | undefined, fieldLabel: string): void {
   if (!ref || !ref.trim()) return;
-  if (!SAFE_REF_PATTERN.test(ref.trim())) {
+  if (!SAFE_SECRET_REFERENCE.test(ref.trim())) {
     throw new Error(`${fieldLabel} must use SECRET[...] or \${ENV_VAR} reference`);
   }
 }
@@ -390,6 +426,25 @@ export function validatePipelineSpec(spec: unknown): PipelineSpec {
     } else if (snk.type === 'http_webhook') {
       if (!snk.uri?.trim()) throw new Error(`HTTP sink "${snk.id}" requires a URI`);
       assertValidSecretRef(snk.tokenSecretRef, 'HTTP bearer token');
+    }
+  }
+
+  // Reserve auto-generated `<source>_tag` transform IDs to prevent duplicate transform keys.
+  const needsSourceTagging = filters.some((f) => f.enabled && cleanStringList(f.sourceIds).length > 0);
+  for (const src of enabledSources) {
+    if (src.defaultService?.trim() || needsSourceTagging) {
+      const tagId = `${src.id.trim()}_tag`;
+      if (usedIds.has(tagId)) {
+        throw new Error(`Component ID "${tagId}" collides with generated source tagger`);
+      }
+    }
+  }
+  if (needsSourceTagging) {
+    for (const extraSrcId of extraSourceIds) {
+      const tagId = `${extraSrcId}_tag`;
+      if (usedIds.has(tagId)) {
+        throw new Error(`Component ID "${tagId}" collides with generated source tagger`);
+      }
     }
   }
 
@@ -544,7 +599,11 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
         lines.push('    current_boot_only: true');
       }
     }
-    appendExtraYamlBlock(lines, src.extraConfig, 4);
+    const srcExtra =
+      src.type === 'file' && src.multilineStartPattern?.trim() && src.extraConfig
+        ? omitKeys(src.extraConfig, ['multiline'])
+        : src.extraConfig;
+    appendExtraYamlBlock(lines, srcExtra, 4);
   }
 
   appendExtraYamlBlock(lines, spec.extraSources, 2);
@@ -559,116 +618,176 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
   lines.push('');
 
   // Transforms: optional per-source service tagger -> drop_ingest_loop -> log_envelope -> user filter profiles
+  const enabledFilters = (spec.filters || []).filter((item) => item.enabled);
+  const enabledSinks = spec.sinks.filter((item) => item.enabled);
+  const extraTransformEntries = isRecord(spec.extraTransforms) ? Object.entries(spec.extraTransforms) : [];
+  const extraSinkEntries = isRecord(spec.extraSinks) ? Object.entries(spec.extraSinks) : [];
+  const filterIds = new Set(enabledFilters.map((item) => item.id.trim()));
+  const needsEnvelope =
+    enabledFilters.length > 0 ||
+    Boolean(spec.customRemapVrl?.trim()) ||
+    enabledSinks.some((snk) =>
+      cleanStringList(snk.inputs).some((inp) => inp === 'log_envelope' || filterIds.has(inp)),
+    ) ||
+    extraTransformEntries.some(([, rawTr]) =>
+      toStringArray(rawTr.inputs).some((inp) => inp === 'log_envelope' || inp === 'drop_ingest_loop'),
+    ) ||
+    extraSinkEntries.some(([, rawSnk]) =>
+      toStringArray(rawSnk.inputs).some(
+        (inp) => inp === 'log_envelope' || inp === 'drop_ingest_loop' || filterIds.has(inp),
+      ),
+    );
+
+  const transformLines: string[] = [];
   const loopInputs: string[] = [];
-  const needsSourceTagging = (spec.filters || []).some((f) => f.enabled && cleanStringList(f.sourceIds).length > 0);
-  lines.push('transforms:');
-  for (const src of enabledSources) {
-    const id = src.id.trim();
-    if (src.defaultService?.trim() || needsSourceTagging) {
-      const tagId = `${id}_tag`;
-      loopInputs.push(tagId);
-      lines.push(`  ${tagId}:`, '    type: remap', `    inputs: [${id}]`, '    source: |');
-      lines.push(`      .vector_source_id = "${escapeVrlString(id)}"`);
-      if (src.defaultService?.trim()) {
-        lines.push(
-          `      if is_null(.service) || (string(.service) ?? "") == "" { .service = "${escapeVrlString(
-            src.defaultService.trim(),
-          )}" }`,
+  const needsSourceTagging = enabledFilters.some((f) => cleanStringList(f.sourceIds).length > 0);
+  if (needsEnvelope) {
+    for (const src of enabledSources) {
+      const id = src.id.trim();
+      if (src.defaultService?.trim() || needsSourceTagging) {
+        const tagId = `${id}_tag`;
+        loopInputs.push(tagId);
+        transformLines.push(`  ${tagId}:`, '    type: remap', `    inputs: [${id}]`, '    source: |');
+        transformLines.push(`      .vector_source_id = "${escapeVrlString(id)}"`);
+        if (src.defaultService?.trim()) {
+          transformLines.push(
+            `      if is_null(.service) || (string(.service) ?? "") == "" { .service = "${escapeVrlString(
+              src.defaultService.trim(),
+            )}" }`,
+          );
+        }
+      } else {
+        loopInputs.push(id);
+      }
+    }
+    for (const extraSrcId of extraSourceIds) {
+      if (needsSourceTagging) {
+        const tagId = `${extraSrcId}_tag`;
+        loopInputs.push(tagId);
+        transformLines.push(
+          `  ${tagId}:`,
+          '    type: remap',
+          `    inputs: [${extraSrcId}]`,
+          '    source: |',
+          `      .vector_source_id = "${escapeVrlString(extraSrcId)}"`,
         );
+      } else {
+        loopInputs.push(extraSrcId);
       }
-    } else {
-      loopInputs.push(id);
     }
-  }
-  for (const extraSrcId of extraSourceIds) {
-    if (needsSourceTagging) {
-      const tagId = `${extraSrcId}_tag`;
-      loopInputs.push(tagId);
-      lines.push(
-        `  ${tagId}:`,
-        '    type: remap',
-        `    inputs: [${extraSrcId}]`,
-        '    source: |',
-        `      .vector_source_id = "${escapeVrlString(extraSrcId)}"`,
+
+    if (loopInputs.length > 0) {
+      transformLines.push(
+        '  drop_ingest_loop:',
+        '    type: filter',
+        `    inputs: [${loopInputs.join(', ')}]`,
+        `    condition: '!contains(string(.message) ?? "", "vectorManager:ingestLogs")'`,
       );
-    } else {
-      loopInputs.push(extraSrcId);
-    }
-  }
 
-  if (loopInputs.length > 0) {
-    lines.push(
-      '  drop_ingest_loop:',
-      '    type: filter',
-      `    inputs: [${loopInputs.join(', ')}]`,
-      `    condition: '!contains(string(.message) ?? "", "vectorManager:ingestLogs")'`,
-    );
-
-    lines.push(
-      '  log_envelope:',
-      '    type: remap',
-      '    inputs: [drop_ingest_loop]',
-      '    source: |',
-      '      parsed, err = parse_json(string(.message) ?? "")',
-      '      if err == null && is_object(parsed) {',
-      '        if is_null(.level) && !is_null(parsed.level) { .level = to_string!(parsed.level) }',
-      '        if is_null(.service) && !is_null(parsed.app) { .service = to_string!(parsed.app) }',
-      '      }',
-      '      .event_id = sha2(encode_json([.file, .container_id, .host, .timestamp, .stream, .message]))',
-      '      .message = truncate(string!(.message), limit: 32768)',
-    );
-    if (spec.customRemapVrl?.trim()) {
-      for (const vrlLine of spec.customRemapVrl.trim().split(/\r?\n/)) {
-        lines.push(`      ${vrlLine}`);
+      transformLines.push(
+        '  log_envelope:',
+        '    type: remap',
+        '    inputs: [drop_ingest_loop]',
+        '    source: |',
+        '      raw_msg = string(.message) ?? encode_json(.message)',
+        '      parsed, err = parse_json(raw_msg)',
+        '      if err == null && is_object(parsed) {',
+        '        if is_null(.level) && !is_null(parsed.level) {',
+        '          if is_integer(parsed.level) || is_float(parsed.level) {',
+        '            lvl_num = to_int(parsed.level) ?? 0',
+        '            .level = if lvl_num <= 10 { "trace" } else if lvl_num <= 20 { "debug" } else if lvl_num <= 30 { "info" } else if lvl_num <= 40 { "warn" } else if lvl_num <= 50 { "error" } else { "fatal" }',
+        '          } else if is_string(parsed.level) {',
+        '            .level = downcase(string(parsed.level) ?? "")',
+        '          }',
+        '        }',
+        '        if is_null(.service) || (string(.service) ?? "") == "" {',
+        '          if is_string(parsed.service) && parsed.service != "" { .service = parsed.service } else if is_string(parsed.app) && parsed.app != "" { .service = parsed.app }',
+        '        }',
+        '      }',
+        '      if is_null(.service) || (string(.service) ?? "") == "" {',
+        '        compose_svc = string(.label."com.docker.compose.service") ?? ""',
+        '        if compose_svc != "" {',
+        '          .service = compose_svc',
+        '        } else if is_string(.container_name) && .container_name != "" {',
+        '          .service = .container_name',
+        '        } else if is_string(._SYSTEMD_UNIT) && ._SYSTEMD_UNIT != "" {',
+        '          .service = ._SYSTEMD_UNIT',
+        '        } else if is_string(.file) && .file != "" {',
+        '          file_base = replace(string(.file) ?? "", r\'^.*/\', "")',
+        '          file_svc = replace(file_base, r\'(?:[_-]\\d{4}-\\d{2}-\\d{2})?\\.log.*$\', "")',
+        '          .service = if file_svc != "" { file_svc } else { "unknown" }',
+        '        } else {',
+        '          .service = "unknown"',
+        '        }',
+        '      }',
+        '      if is_null(.level) || (string(.level) ?? "") == "" {',
+        "        lvl_match, lvl_err = parse_regex(raw_msg, r'(?i)\\b(?P<lvl>fatal|error|warn(?:ing)?|info|debug|trace)\\b')",
+        '        .level = if lvl_err == null { downcase(string(lvl_match.lvl) ?? "unknown") } else { "unknown" }',
+        '      }',
+        '      if (string(.level) ?? "") == "warning" { .level = "warn" }',
+        '      .event_id = sha2(encode_json([.file, .container_id, .host, .timestamp, .stream, raw_msg]))',
+        '      .message = truncate(raw_msg, limit: 32768)',
+      );
+      if (spec.customRemapVrl?.trim()) {
+        transformLines.push(`      ${CUSTOM_REMAP_MARKER}`);
+        for (const vrlLine of spec.customRemapVrl.trim().split(/\r?\n/)) {
+          transformLines.push(`      ${vrlLine}`);
+        }
       }
     }
   }
 
-  for (const flt of (spec.filters || []).filter((item) => item.enabled)) {
+  for (const flt of enabledFilters) {
     const condition = buildFilterVrlCondition(flt);
-    lines.push(
+    transformLines.push(
       `  ${flt.id.trim()}:`,
       '    type: filter',
       '    inputs: [log_envelope]',
       `    condition: ${JSON.stringify(condition)}`,
     );
   }
-  appendExtraYamlBlock(lines, spec.extraTransforms, 2);
-  lines.push('');
+  appendExtraYamlBlock(transformLines, spec.extraTransforms, 2);
+  if (transformLines.length > 0) {
+    lines.push('transforms:', ...transformLines, '');
+  }
 
   // Sinks
   lines.push('sinks:');
-  for (const snk of spec.sinks.filter((item) => item.enabled)) {
+  for (const snk of enabledSinks) {
     const id = snk.id.trim();
     const inputs = cleanStringList(snk.inputs).join(', ');
+    const preserved = snk.preservedOptions;
     if (snk.type === 'nocobase_http') {
       lines.push(
         `  ${id}:`,
         '    type: http',
         `    inputs: [${inputs}]`,
         `    uri: ${yamlScalar((snk.uri || '').trim())}`,
-        '    method: post',
-        '    auth:',
-        '      strategy: bearer',
-        `      token: ${yamlScalar((snk.tokenSecretRef || 'SECRET[local.vector_ingest]').trim())}`,
-        '    encoding:',
-        '      codec: json',
-        '    framing:',
-        '      method: newline_delimited',
-        '    compression: none',
-        '    batch:',
-        `      max_events: ${snk.batchMaxEvents ?? 100}`,
-        `      max_bytes: ${snk.batchMaxBytes ?? 262144}`,
-        `      timeout_secs: ${snk.batchTimeoutSecs}`,
+        `    method: ${yamlScalar(preserved?.method || 'post')}`,
+      );
+      const authBlock: Record<string, unknown> = {
+        ...(preserved?.auth || {}),
+        strategy: 'bearer',
+        token: (snk.tokenSecretRef || 'SECRET[local.vector_ingest]').trim(),
+      };
+      appendNamedYamlBlock(lines, 'auth', authBlock, 4);
+      appendNamedYamlBlock(lines, 'encoding', preserved?.encoding || { codec: 'json' }, 4);
+      appendNamedYamlBlock(lines, 'framing', preserved?.framing || { method: 'newline_delimited' }, 4);
+      lines.push('    compression: none');
+      appendNamedYamlBlock(
+        lines,
+        'batch',
+        {
+          ...(preserved?.batchExtra || {}),
+          max_events: snk.batchMaxEvents ?? 100,
+          max_bytes: snk.batchMaxBytes ?? 262144,
+          timeout_secs: snk.batchTimeoutSecs,
+        },
+        4,
       );
       appendBufferLines(lines, snk);
-      lines.push(
-        '    healthcheck:',
-        '      enabled: false',
-        '    request:',
-        '      concurrency: 2',
-        '      timeout_secs: 30',
-      );
+      appendNamedYamlBlock(lines, 'healthcheck', preserved?.healthcheck || { enabled: false }, 4);
+      appendNamedYamlBlock(lines, 'request', preserved?.request || { concurrency: 2, timeout_secs: 30 }, 4);
     } else if (snk.type === 'aws_s3') {
       lines.push(
         `  ${id}:`,
@@ -686,23 +805,38 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
       lines.push(
         `    key_prefix: ${JSON.stringify(snk.keyPrefix?.trim() || 'logs/dt=%Y-%m-%d/')}`,
         `    compression: ${snk.compression === 'zstd' ? 'zstd' : snk.compression === 'none' ? 'none' : 'gzip'}`,
-        '    encoding:',
-        '      codec: json',
-        '    framing:',
-        '      method: newline_delimited',
-        '    batch:',
-        `      max_bytes: ${snk.batchMaxBytes ?? 10485760}`,
-        `      timeout_secs: ${snk.batchTimeoutSecs}`,
       );
-      if (snk.authMode === 'access_keys' && snk.accessKeyRef?.trim() && snk.secretKeyRef?.trim()) {
-        lines.push(
-          '    auth:',
-          `      access_key_id: ${JSON.stringify(snk.accessKeyRef.trim())}`,
-          `      secret_access_key: ${JSON.stringify(snk.secretKeyRef.trim())}`,
-        );
+      appendNamedYamlBlock(lines, 'encoding', preserved?.encoding || { codec: 'json' }, 4);
+      appendNamedYamlBlock(lines, 'framing', preserved?.framing || { method: 'newline_delimited' }, 4);
+      appendNamedYamlBlock(
+        lines,
+        'batch',
+        {
+          ...(preserved?.batchExtra || {}),
+          max_bytes: snk.batchMaxBytes ?? 10485760,
+          timeout_secs: snk.batchTimeoutSecs,
+        },
+        4,
+      );
+      const accessKeyRef = snk.accessKeyRef?.trim();
+      const secretKeyRef = snk.secretKeyRef?.trim();
+      const hasExplicitKeys = snk.authMode === 'access_keys' && Boolean(accessKeyRef && secretKeyRef);
+      const extraS3Auth = preserved?.auth;
+      if (hasExplicitKeys || hasRecordEntries(extraS3Auth)) {
+        lines.push('    auth:');
+        if (hasExplicitKeys && accessKeyRef && secretKeyRef) {
+          lines.push(
+            `      access_key_id: ${JSON.stringify(accessKeyRef)}`,
+            `      secret_access_key: ${JSON.stringify(secretKeyRef)}`,
+          );
+        }
+        appendExtraYamlBlock(lines, extraS3Auth, 6);
       }
       appendBufferLines(lines, snk);
-      lines.push('    healthcheck:', '      enabled: false');
+      appendNamedYamlBlock(lines, 'healthcheck', preserved?.healthcheck || { enabled: false }, 4);
+      if (hasRecordEntries(preserved?.request)) {
+        appendNamedYamlBlock(lines, 'request', preserved?.request, 4);
+      }
     } else if (snk.type === 'loki') {
       lines.push(
         `  ${id}:`,
@@ -710,10 +844,9 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
         `    inputs: [${inputs}]`,
         `    endpoint: ${yamlScalar((snk.lokiEndpoint || '').trim())}`,
         `    compression: ${snk.compression === 'snappy' ? 'snappy' : snk.compression === 'none' ? 'none' : 'gzip'}`,
-        '    encoding:',
-        '      codec: json',
-        '    labels:',
       );
+      appendNamedYamlBlock(lines, 'encoding', preserved?.encoding || { codec: 'json' }, 4);
+      lines.push('    labels:');
       const labels =
         snk.lokiLabels && Object.keys(snk.lokiLabels).length > 0
           ? snk.lokiLabels
@@ -724,53 +857,115 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
         }
       }
       if (snk.tokenSecretRef?.trim()) {
-        lines.push('    auth:', '      strategy: bearer', `      token: ${yamlScalar(snk.tokenSecretRef.trim())}`);
+        appendNamedYamlBlock(
+          lines,
+          'auth',
+          { ...(preserved?.auth || {}), strategy: 'bearer', token: snk.tokenSecretRef.trim() },
+          4,
+        );
+      } else if (hasRecordEntries(preserved?.auth)) {
+        appendNamedYamlBlock(lines, 'auth', preserved?.auth, 4);
       }
-      lines.push(
-        '    batch:',
-        `      max_bytes: ${snk.batchMaxBytes ?? 1048576}`,
-        `      timeout_secs: ${snk.batchTimeoutSecs}`,
+      appendNamedYamlBlock(
+        lines,
+        'batch',
+        {
+          ...(preserved?.batchExtra || {}),
+          max_bytes: snk.batchMaxBytes ?? 1048576,
+          timeout_secs: snk.batchTimeoutSecs,
+        },
+        4,
       );
       appendBufferLines(lines, snk);
+      if (hasRecordEntries(preserved?.healthcheck)) {
+        appendNamedYamlBlock(lines, 'healthcheck', preserved?.healthcheck, 4);
+      }
+      if (hasRecordEntries(preserved?.request)) {
+        appendNamedYamlBlock(lines, 'request', preserved?.request, 4);
+      }
     } else if (snk.type === 'elasticsearch') {
       lines.push(`  ${id}:`, '    type: elasticsearch', `    inputs: [${inputs}]`, '    endpoints:');
       for (const ep of cleanStringList(snk.esEndpoints)) {
         lines.push(`      - ${yamlScalar(ep)}`);
       }
-      lines.push(
-        '    bulk:',
-        `      index: ${JSON.stringify(snk.esIndex?.trim() || 'vector-logs-%Y.%m.%d')}`,
-        '    batch:',
-        `      max_bytes: ${snk.batchMaxBytes ?? 5242880}`,
-        `      timeout_secs: ${snk.batchTimeoutSecs}`,
+      appendNamedYamlBlock(
+        lines,
+        'bulk',
+        { ...(preserved?.bulkExtra || {}), index: snk.esIndex?.trim() || 'vector-logs-%Y.%m.%d' },
+        4,
+      );
+      appendNamedYamlBlock(
+        lines,
+        'batch',
+        {
+          ...(preserved?.batchExtra || {}),
+          max_bytes: snk.batchMaxBytes ?? 5242880,
+          timeout_secs: snk.batchTimeoutSecs,
+        },
+        4,
       );
       if (snk.authUserRef?.trim() && snk.authPasswordRef?.trim()) {
-        lines.push(
-          '    auth:',
-          '      strategy: basic',
-          `      user: ${JSON.stringify(snk.authUserRef.trim())}`,
-          `      password: ${JSON.stringify(snk.authPasswordRef.trim())}`,
+        appendNamedYamlBlock(
+          lines,
+          'auth',
+          {
+            ...(preserved?.auth || {}),
+            strategy: 'basic',
+            user: snk.authUserRef.trim(),
+            password: snk.authPasswordRef.trim(),
+          },
+          4,
         );
+      } else if (hasRecordEntries(preserved?.auth)) {
+        appendNamedYamlBlock(lines, 'auth', preserved?.auth, 4);
       }
       appendBufferLines(lines, snk);
+      if (hasRecordEntries(preserved?.healthcheck)) {
+        appendNamedYamlBlock(lines, 'healthcheck', preserved?.healthcheck, 4);
+      }
+      if (hasRecordEntries(preserved?.request)) {
+        appendNamedYamlBlock(lines, 'request', preserved?.request, 4);
+      }
     } else if (snk.type === 'http_webhook') {
       lines.push(
         `  ${id}:`,
         '    type: http',
         `    inputs: [${inputs}]`,
         `    uri: ${yamlScalar((snk.uri || '').trim())}`,
-        '    method: post',
-        '    encoding:',
-        '      codec: json',
-        `    compression: ${snk.compression === 'gzip' ? 'gzip' : 'none'}`,
-        '    batch:',
-        `      max_events: ${snk.batchMaxEvents ?? 100}`,
-        `      timeout_secs: ${snk.batchTimeoutSecs}`,
+        `    method: ${yamlScalar(preserved?.method || 'post')}`,
+      );
+      appendNamedYamlBlock(lines, 'encoding', preserved?.encoding || { codec: 'json' }, 4);
+      if (hasRecordEntries(preserved?.framing)) {
+        appendNamedYamlBlock(lines, 'framing', preserved?.framing, 4);
+      }
+      lines.push(`    compression: ${snk.compression === 'gzip' ? 'gzip' : 'none'}`);
+      appendNamedYamlBlock(
+        lines,
+        'batch',
+        {
+          ...(preserved?.batchExtra || {}),
+          max_events: snk.batchMaxEvents ?? 100,
+          timeout_secs: snk.batchTimeoutSecs,
+        },
+        4,
       );
       if (snk.tokenSecretRef?.trim()) {
-        lines.push('    auth:', '      strategy: bearer', `      token: ${yamlScalar(snk.tokenSecretRef.trim())}`);
+        appendNamedYamlBlock(
+          lines,
+          'auth',
+          { ...(preserved?.auth || {}), strategy: 'bearer', token: snk.tokenSecretRef.trim() },
+          4,
+        );
+      } else if (hasRecordEntries(preserved?.auth)) {
+        appendNamedYamlBlock(lines, 'auth', preserved?.auth, 4);
       }
       appendBufferLines(lines, snk);
+      if (hasRecordEntries(preserved?.healthcheck)) {
+        appendNamedYamlBlock(lines, 'healthcheck', preserved?.healthcheck, 4);
+      }
+      if (hasRecordEntries(preserved?.request)) {
+        appendNamedYamlBlock(lines, 'request', preserved?.request, 4);
+      }
     }
     appendExtraYamlBlock(lines, snk.extraConfig, 4);
   }
@@ -789,13 +984,26 @@ export function compilePipelineSpecToYaml(rawSpec: PipelineSpec): string {
   return `${lines.join('\n')}\n`;
 }
 
+function appendNamedYamlBlock(
+  lines: string[],
+  name: string,
+  value: Record<string, unknown> | undefined,
+  indentSpaces: number,
+): void {
+  if (!hasRecordEntries(value)) return;
+  const pad = ' '.repeat(indentSpaces);
+  lines.push(`${pad}${name}:`);
+  appendExtraYamlBlock(lines, value, indentSpaces + 2);
+}
+
 function appendBufferLines(lines: string[], snk: PipelineSinkSpec): void {
+  const whenFull = snk.preservedOptions?.bufferWhenFull || 'block';
   if (snk.bufferType === 'memory') {
     lines.push(
       '    buffer:',
       '      type: memory',
       `      max_events: ${snk.bufferMaxEvents ?? 5000}`,
-      '      when_full: block',
+      `      when_full: ${yamlScalar(whenFull)}`,
     );
     return;
   }
@@ -803,7 +1011,7 @@ function appendBufferLines(lines: string[], snk: PipelineSinkSpec): void {
     '    buffer:',
     '      type: disk',
     `      max_size: ${snk.bufferMaxBytes ?? 536870912}`,
-    '      when_full: block',
+    `      when_full: ${yamlScalar(whenFull)}`,
   );
 }
 
@@ -961,7 +1169,7 @@ function parseVrlConditionToFilterSpec(id: string, rawCondition: string): Pipeli
     }
 
     const containsMatch = clause.match(
-      /^contains\((?:to_)?string!?\(\.message\)(?:\s*\?\?\s*"[^"]*")?,\s*"((?:\\.|[^"\\])*)"(?:,\s*case_sensitive:\s*false)?\)$/,
+      /^contains\((?:to_)?string!?\(\.message\)(?:\s*\?\?\s*"[^"]*")?,\s*"((?:\\.|[^"\\])*)",\s*case_sensitive:\s*false\)$/,
     );
     if (containsMatch && !flt.textContains) {
       flt.textContains = unescapeVrlString(containsMatch[1]);
@@ -974,7 +1182,7 @@ function parseVrlConditionToFilterSpec(id: string, rawCondition: string): Pipeli
     if (notContainsMatch) {
       const text = unescapeVrlString(notContainsMatch[1]);
       if (text === 'vectorManager:ingestLogs') continue;
-      if (!flt.textNotContains) {
+      if (clause.includes('case_sensitive: false') && !flt.textNotContains) {
         flt.textNotContains = text;
         continue;
       }
@@ -1001,33 +1209,118 @@ function parseVrlConditionToFilterSpec(id: string, rawCondition: string): Pipeli
   return flt;
 }
 
-function extractCustomEnvelopeVrlLines(rawSource: string): string[] {
-  const custom: string[] = [];
-  const lines = rawSource.replace(/\r\n/g, '\n').split('\n');
-  let insideBoilerplateIf = false;
+const MANAGED_EVENT_ID_LINES = new Set([
+  '.event_id = sha2(encode_json([.file, .container_id, .host, .timestamp, .stream, .message]))',
+  '.event_id = sha2(encode_json([.file, .container_id, .host, .timestamp, .stream, raw_msg]))',
+  '.event_id = sha2(encode_json([.container_id, .timestamp, .stream, .message]))',
+  '.event_id = sha2(encode_json([.file, .timestamp, .message]))',
+]);
 
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    if (/^parsed,\s*err\s*=\s*parse_json\(/.test(trimmed)) continue;
-    if (/^if\s+err\s*==\s*null\s*&&\s*is_object\(parsed\)\s*\{$/.test(trimmed)) {
-      insideBoilerplateIf = true;
+const MANAGED_ENVELOPE_SINGLE_LINES = new Set([
+  'raw_msg = string(.message) ?? encode_json(.message)',
+  'parsed, err = parse_json(string(.message) ?? "")',
+  'parsed, err = parse_json(raw_msg)',
+  'if (string(.level) ?? "") == "warning" { .level = "warn" }',
+  '.message = truncate(string!(.message), limit: 32768)',
+  '.message = truncate(raw_msg, limit: 32768)',
+]);
+
+const MANAGED_ENVELOPE_BLOCK_LINES = new Set([
+  'if is_null(.level) && !is_null(parsed.level) { .level = to_string!(parsed.level) }',
+  'if is_null(.service) && !is_null(parsed.app) { .service = to_string!(parsed.app) }',
+  'if is_null(.level) && !is_null(parsed.level) {',
+  'if is_integer(parsed.level) || is_float(parsed.level) {',
+  'lvl_num = to_int(parsed.level) ?? 0',
+  '.level = if lvl_num <= 10 { "trace" } else if lvl_num <= 20 { "debug" } else if lvl_num <= 30 { "info" } else if lvl_num <= 40 { "warn" } else if lvl_num <= 50 { "error" } else { "fatal" }',
+  '} else if is_string(parsed.level) {',
+  '.level = downcase(string(parsed.level) ?? "")',
+  'if is_null(.service) || (string(.service) ?? "") == "" {',
+  'if is_string(parsed.service) && parsed.service != "" { .service = parsed.service } else if is_string(parsed.app) && parsed.app != "" { .service = parsed.app }',
+  'compose_svc = string(.label."com.docker.compose.service") ?? ""',
+  'if compose_svc != "" {',
+  '.service = compose_svc',
+  '} else if is_string(.container_name) && .container_name != "" {',
+  '.service = .container_name',
+  '} else if is_string(._SYSTEMD_UNIT) && ._SYSTEMD_UNIT != "" {',
+  '.service = ._SYSTEMD_UNIT',
+  '} else if is_string(.file) && .file != "" {',
+  'file_base = replace(string(.file) ?? "", r\'^.*/\', "")',
+  'file_svc = replace(file_base, r\'(?:[_-]\\d{4}-\\d{2}-\\d{2})?\\.log.*$\', "")',
+  '.service = if file_svc != "" { file_svc } else { "unknown" }',
+  '} else {',
+  '.service = "unknown"',
+  "lvl_match, lvl_err = parse_regex(raw_msg, r'(?i)\\b(?P<lvl>fatal|error|warn(?:ing)?|info|debug|trace)\\b')",
+  '.level = if lvl_err == null { downcase(string(lvl_match.lvl) ?? "unknown") } else { "unknown" }',
+  '}',
+]);
+
+function countBraceDelta(line: string): number {
+  let delta = 0;
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inDouble) {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') inDouble = false;
       continue;
     }
-    if (insideBoilerplateIf) {
-      if (trimmed === '}') {
-        insideBoilerplateIf = false;
-        continue;
-      }
-      if (
-        /^if\s+is_null\(\.level\)\s*&&\s*!is_null\(parsed\.level\)/.test(trimmed) ||
-        /^if\s+is_null\(\.service\)\s*&&\s*!is_null\(parsed\.app\)/.test(trimmed)
-      ) {
-        continue;
-      }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
     }
-    if (/^\.event_id\s*=\s*sha2\(encode_json\(\[/.test(trimmed)) continue;
-    if (/^\.message\s*=\s*truncate\(string!\(\.message\),\s*limit:\s*32768\)$/.test(trimmed)) continue;
+    if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === '{') delta += 1;
+    else if (ch === '}') delta -= 1;
+  }
+  return delta;
+}
+
+function extractCustomEnvelopeVrlLines(rawSource: string): string[] {
+  const lines = rawSource.replace(/\r\n/g, '\n').split('\n');
+  const markerIdx = lines.findIndex((line) => line.trim() === CUSTOM_REMAP_MARKER);
+  if (markerIdx >= 0) {
+    return lines
+      .slice(markerIdx + 1)
+      .map((line) => line.trimEnd())
+      .filter((line, idx, arr) => line.trim() !== '' || (idx > 0 && idx < arr.length - 1));
+  }
+
+  const custom: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    if (MANAGED_ENVELOPE_SINGLE_LINES.has(trimmed) || MANAGED_EVENT_ID_LINES.has(trimmed)) {
+      continue;
+    }
+    if (
+      trimmed === 'if err == null && is_object(parsed) {' ||
+      trimmed === 'if is_null(.service) || (string(.service) ?? "") == "" {' ||
+      trimmed === 'if is_null(.level) || (string(.level) ?? "") == "" {'
+    ) {
+      const blockLines: string[] = [lines[i]];
+      let depth = countBraceDelta(trimmed);
+      let j = i + 1;
+      while (j < lines.length && depth > 0) {
+        blockLines.push(lines[j]);
+        depth += countBraceDelta(lines[j].trim());
+        j += 1;
+      }
+      const innerKnown = blockLines
+        .slice(1)
+        .every((line) => line.trim() === '' || MANAGED_ENVELOPE_BLOCK_LINES.has(line.trim()));
+      if (depth === 0 && innerKnown) {
+        i = j - 1;
+        continue;
+      }
+      // Block contains custom statements; keep the entire block intact so syntax stays valid.
+      for (const blkLine of blockLines) {
+        if (blkLine.trim()) custom.push(blkLine.trimEnd());
+      }
+      i = j - 1;
+      continue;
+    }
     custom.push(trimmed);
   }
   return custom;
@@ -1037,19 +1330,39 @@ function parseBufferSettings(rawBuffer: unknown): {
   bufferType: 'disk' | 'memory';
   bufferMaxBytes?: number;
   bufferMaxEvents?: number;
+  bufferWhenFull?: string;
 } {
+  const whenFull =
+    isRecord(rawBuffer) && typeof rawBuffer.when_full === 'string' && rawBuffer.when_full.trim() !== 'block'
+      ? rawBuffer.when_full.trim()
+      : undefined;
   if (isRecord(rawBuffer) && rawBuffer.type === 'memory') {
     const maxEv = Number(rawBuffer.max_events);
     return {
       bufferType: 'memory',
       bufferMaxEvents: Number.isInteger(maxEv) && maxEv > 0 ? maxEv : 5000,
+      ...(whenFull ? { bufferWhenFull: whenFull } : {}),
     };
   }
   const maxBytes = isRecord(rawBuffer) ? Number(rawBuffer.max_size) : NaN;
   return {
     bufferType: 'disk',
     bufferMaxBytes: Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : 536870912,
+    ...(whenFull ? { bufferWhenFull: whenFull } : {}),
   };
+}
+
+function compactPreservedOptions(opts: PipelineSinkPreservedOptions): PipelineSinkPreservedOptions | undefined {
+  const entries = Object.entries(opts).filter(([, val]) => {
+    if (val === undefined || val === null || val === '') return false;
+    if (isRecord(val)) return Object.keys(val).length > 0;
+    return true;
+  });
+  return entries.length > 0 ? (Object.fromEntries(entries) as PipelineSinkPreservedOptions) : undefined;
+}
+
+function isSimpleRecordWithSingleValue(val: unknown, key: string, expected: unknown): boolean {
+  return isRecord(val) && Object.keys(val).length === 1 && val[key] === expected;
 }
 
 export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
@@ -1120,9 +1433,21 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
         let multilineStartPattern: string | undefined;
         let preserveRawMultiline = false;
         if (isRecord(rawSrc.multiline)) {
+          const mlKeys = Object.keys(rawSrc.multiline);
+          const sameCondition =
+            rawSrc.multiline.condition_pattern === undefined ||
+            rawSrc.multiline.condition_pattern === rawSrc.multiline.start_pattern;
+          const defaultTimeout =
+            rawSrc.multiline.timeout_ms === undefined || Number(rawSrc.multiline.timeout_ms) === 1000;
+          const onlyStandardKeys = mlKeys.every((k) =>
+            ['start_pattern', 'mode', 'condition_pattern', 'timeout_ms'].includes(k),
+          );
           if (
             typeof rawSrc.multiline.start_pattern === 'string' &&
-            (!rawSrc.multiline.mode || rawSrc.multiline.mode === 'halt_before')
+            (!rawSrc.multiline.mode || rawSrc.multiline.mode === 'halt_before') &&
+            sameCondition &&
+            defaultTimeout &&
+            onlyStandardKeys
           ) {
             multilineStartPattern = rawSrc.multiline.start_pattern;
           } else {
@@ -1220,19 +1545,31 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
       if (id.endsWith('_tag') && trType === 'remap') {
         const baseSourceId = id.slice(0, -4);
         const targetSrc = structuredSourceById.get(baseSourceId);
-        if ((targetSrc || extraSources[baseSourceId]) && typeof rawTr.source === 'string') {
-          const svcMatch = rawTr.source.match(/\.service\s*=\s*"((?:\\.|[^"\\])*)"/);
-          if (svcMatch && targetSrc) {
-            targetSrc.defaultService = unescapeVrlString(svcMatch[1]);
+        const rawInputs = toStringArray(rawTr.inputs);
+        if (
+          (targetSrc || extraSources[baseSourceId]) &&
+          rawInputs.length === 1 &&
+          rawInputs[0] === baseSourceId &&
+          typeof rawTr.source === 'string'
+        ) {
+          const nonEmptyLines = rawTr.source
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+          const allStandardTaggerLines = nonEmptyLines.every(
+            (line) =>
+              /^\.vector_source_id\s*=\s*"(?:\\.|[^"\\])*"$/.test(line) ||
+              /^if\s+is_null\(\.service\)(?:\s*\|\|\s*\(string\(\.service\)\s*\?\?\s*""\)\s*==\s*"")?\s*\{\s*\.service\s*=\s*"(?:\\.|[^"\\])*"\s*\}$/.test(
+                line,
+              ),
+          );
+          if (allStandardTaggerLines) {
+            const svcMatch = rawTr.source.match(/\.service\s*=\s*"((?:\\.|[^"\\])*)"/);
+            if (svcMatch && targetSrc) {
+              targetSrc.defaultService = unescapeVrlString(svcMatch[1]);
+            }
+            continue;
           }
-          for (const line of rawTr.source.split(/\r?\n/)) {
-            const t = line.trim();
-            if (!t) continue;
-            if (/^\.vector_source_id\s*=/.test(t)) continue;
-            if (/^if\s+is_null\(\.service\)/.test(t)) continue;
-            customRemapLines.push(t);
-          }
-          continue;
         }
       }
       if (trType !== 'filter' || RESERVED_COMPONENT_IDS.has(id)) {
@@ -1242,16 +1579,31 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
       }
     }
 
-    // Second pass: convert user `filter` transforms to structured PipelineFilterSpec rules.
-    for (const [id, rawTr] of Object.entries(parsed.transforms)) {
-      if (!isRecord(rawTr) || rawTr.type !== 'filter' || RESERVED_COMPONENT_IDS.has(id)) continue;
-      const trInputs = toStringArray(rawTr.inputs).map((inp) =>
-        inp.endsWith('_tag') && allFlowSourceSet.has(inp.slice(0, -4)) ? inp.slice(0, -4) : inp,
-      );
-      if (trInputs.some((inp) => Boolean(extraTransforms[inp]))) {
-        extraTransforms[id] = rawTr;
-        continue;
+    // Second pass: keep chained filters (whose inputs reference another filter or extraTransform) verbatim
+    // in extraTransforms so upstream filtering topology is never bypassed.
+    const candidateFilters = Object.entries(parsed.transforms).filter(
+      ([id, rawTr]) => isRecord(rawTr) && rawTr.type === 'filter' && !RESERVED_COMPONENT_IDS.has(id),
+    ) as Array<[string, Record<string, unknown>]>;
+    const candidateFilterIds = new Set(candidateFilters.map(([id]) => id));
+    const absorbedTagToSource = (inp: string) =>
+      inp.endsWith('_tag') && allFlowSourceSet.has(inp.slice(0, -4)) && !extraTransforms[inp] ? inp.slice(0, -4) : inp;
+
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [id, rawTr] of candidateFilters) {
+        if (extraTransforms[id]) continue;
+        const trInputs = toStringArray(rawTr.inputs).map(absorbedTagToSource);
+        if (trInputs.some((inp) => Boolean(extraTransforms[inp]) || candidateFilterIds.has(inp))) {
+          extraTransforms[id] = rawTr;
+          changed = true;
+        }
       }
+    }
+
+    for (const [id, rawTr] of candidateFilters) {
+      if (extraTransforms[id]) continue;
+      const trInputs = toStringArray(rawTr.inputs).map(absorbedTagToSource);
       const flt = parseVrlConditionToFilterSpec(id, typeof rawTr.condition === 'string' ? rawTr.condition : 'true');
       const directSources = trInputs.filter((inp) => allFlowSourceSet.has(inp));
       if (
@@ -1345,8 +1697,21 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
 
       const batch = isRecord(rawSnk.batch) ? rawSnk.batch : {};
       const auth = isRecord(rawSnk.auth) ? rawSnk.auth : {};
-      const bufferProps = parseBufferSettings(rawSnk.buffer);
+      const { bufferWhenFull, ...bufferProps } = parseBufferSettings(rawSnk.buffer);
       const timeoutCandidate = Number(batch.timeout_secs);
+      const rawMethod = typeof rawSnk.method === 'string' && rawSnk.method !== 'post' ? rawSnk.method : undefined;
+      const customEncoding =
+        isRecord(rawSnk.encoding) && !isSimpleRecordWithSingleValue(rawSnk.encoding, 'codec', 'json')
+          ? rawSnk.encoding
+          : undefined;
+      const customFraming =
+        isRecord(rawSnk.framing) && !isSimpleRecordWithSingleValue(rawSnk.framing, 'method', 'newline_delimited')
+          ? rawSnk.framing
+          : undefined;
+      const customHealthcheck =
+        isRecord(rawSnk.healthcheck) && !isSimpleRecordWithSingleValue(rawSnk.healthcheck, 'enabled', false)
+          ? rawSnk.healthcheck
+          : undefined;
 
       if (snkType === 'http') {
         const uri = typeof rawSnk.uri === 'string' ? rawSnk.uri.trim() : '';
@@ -1354,6 +1719,25 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
         const maxEv = Number(batch.max_events);
         const maxBytes = Number(batch.max_bytes);
         if (isNocoBase) {
+          const customReq =
+            isRecord(rawSnk.request) &&
+            !(
+              Object.keys(rawSnk.request).length === 2 &&
+              rawSnk.request.concurrency === 2 &&
+              rawSnk.request.timeout_secs === 30
+            )
+              ? rawSnk.request
+              : undefined;
+          const preservedOptions = compactPreservedOptions({
+            method: rawMethod,
+            encoding: customEncoding,
+            framing: customFraming,
+            auth: omitKeys(auth, ['strategy', 'token']),
+            batchExtra: omitKeys(batch, ['max_events', 'max_bytes', 'timeout_secs']),
+            healthcheck: customHealthcheck,
+            request: customReq,
+            bufferWhenFull,
+          });
           sinks.push({
             id,
             enabled: true,
@@ -1367,6 +1751,7 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
             batchMaxBytes: Number.isInteger(maxBytes) && maxBytes >= 1024 && maxBytes <= 1048576 ? maxBytes : 262144,
             batchTimeoutSecs: Number.isInteger(timeoutCandidate) && timeoutCandidate >= 1 ? timeoutCandidate : 1,
             ...bufferProps,
+            ...(preservedOptions ? { preservedOptions } : {}),
             extraConfig: omitKeys(rawSnk, [
               'type',
               'inputs',
@@ -1383,33 +1768,57 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
             ]),
           });
         } else {
+          const isNonBearerAuth = hasRecordEntries(auth) && auth.strategy !== undefined && auth.strategy !== 'bearer';
+          const preservedOptions = compactPreservedOptions({
+            method: rawMethod,
+            encoding: customEncoding,
+            framing: isRecord(rawSnk.framing) ? rawSnk.framing : undefined,
+            auth: isNonBearerAuth ? auth : omitKeys(auth, ['strategy', 'token']),
+            batchExtra: omitKeys(batch, ['max_events', 'timeout_secs']),
+            healthcheck: isRecord(rawSnk.healthcheck) ? rawSnk.healthcheck : undefined,
+            request: isRecord(rawSnk.request) ? rawSnk.request : undefined,
+            bufferWhenFull,
+          });
           sinks.push({
             id,
             enabled: true,
             type: 'http_webhook',
             inputs: resolveSinkInputs(rawSnk.inputs),
             uri,
-            tokenSecretRef: typeof auth.token === 'string' ? auth.token.trim() : undefined,
+            tokenSecretRef: !isNonBearerAuth && typeof auth.token === 'string' ? auth.token.trim() : undefined,
             compression: rawSnk.compression === 'gzip' ? 'gzip' : 'none',
             batchMaxEvents: Number.isInteger(maxEv) && maxEv > 0 ? maxEv : 100,
             batchTimeoutSecs: Number.isInteger(timeoutCandidate) && timeoutCandidate >= 1 ? timeoutCandidate : 10,
             ...bufferProps,
+            ...(preservedOptions ? { preservedOptions } : {}),
             extraConfig: omitKeys(rawSnk, [
               'type',
               'inputs',
               'uri',
               'method',
               'encoding',
+              'framing',
               'compression',
               'batch',
               'auth',
               'buffer',
+              'healthcheck',
+              'request',
             ]),
           });
         }
       } else if (snkType === 'aws_s3') {
         const maxBytes = Number(batch.max_bytes);
         const hasKeys = Boolean(auth.access_key_id || auth.secret_access_key);
+        const preservedOptions = compactPreservedOptions({
+          encoding: customEncoding,
+          framing: customFraming,
+          auth: omitKeys(auth, ['access_key_id', 'secret_access_key']),
+          batchExtra: omitKeys(batch, ['max_bytes', 'timeout_secs']),
+          healthcheck: customHealthcheck,
+          request: isRecord(rawSnk.request) ? rawSnk.request : undefined,
+          bufferWhenFull,
+        });
         sinks.push({
           id,
           enabled: true,
@@ -1427,6 +1836,7 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
           accessKeyRef: typeof auth.access_key_id === 'string' ? auth.access_key_id.trim() : undefined,
           secretKeyRef: typeof auth.secret_access_key === 'string' ? auth.secret_access_key.trim() : undefined,
           ...bufferProps,
+          ...(preservedOptions ? { preservedOptions } : {}),
           extraConfig: omitKeys(rawSnk, [
             'type',
             'inputs',
@@ -1442,6 +1852,7 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
             'auth',
             'buffer',
             'healthcheck',
+            'request',
           ]),
         });
       } else if (snkType === 'loki') {
@@ -1449,6 +1860,15 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
         const labelsRecord = isRecord(rawSnk.labels)
           ? Object.fromEntries(Object.entries(rawSnk.labels).map(([k, v]) => [k, String(v ?? '')]))
           : undefined;
+        const isNonBearerAuth = hasRecordEntries(auth) && auth.strategy !== undefined && auth.strategy !== 'bearer';
+        const preservedOptions = compactPreservedOptions({
+          encoding: customEncoding,
+          auth: isNonBearerAuth ? auth : omitKeys(auth, ['strategy', 'token']),
+          batchExtra: omitKeys(batch, ['max_bytes', 'timeout_secs']),
+          healthcheck: isRecord(rawSnk.healthcheck) ? rawSnk.healthcheck : undefined,
+          request: isRecord(rawSnk.request) ? rawSnk.request : undefined,
+          bufferWhenFull,
+        });
         sinks.push({
           id,
           enabled: true,
@@ -1456,11 +1876,12 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
           inputs: resolveSinkInputs(rawSnk.inputs),
           lokiEndpoint: typeof rawSnk.endpoint === 'string' ? rawSnk.endpoint.trim() : '',
           lokiLabels: labelsRecord,
-          tokenSecretRef: typeof auth.token === 'string' ? auth.token.trim() : undefined,
+          tokenSecretRef: !isNonBearerAuth && typeof auth.token === 'string' ? auth.token.trim() : undefined,
           compression: rawSnk.compression === 'snappy' ? 'snappy' : rawSnk.compression === 'none' ? 'none' : 'gzip',
           batchTimeoutSecs: Number.isInteger(timeoutCandidate) && timeoutCandidate >= 1 ? timeoutCandidate : 5,
           batchMaxBytes: Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : 1048576,
           ...bufferProps,
+          ...(preservedOptions ? { preservedOptions } : {}),
           extraConfig: omitKeys(rawSnk, [
             'type',
             'inputs',
@@ -1471,11 +1892,22 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
             'auth',
             'batch',
             'buffer',
+            'healthcheck',
+            'request',
           ]),
         });
       } else if (snkType === 'elasticsearch') {
         const maxBytes = Number(batch.max_bytes);
         const bulk = isRecord(rawSnk.bulk) ? rawSnk.bulk : {};
+        const isNonBasicAuth = hasRecordEntries(auth) && auth.strategy !== undefined && auth.strategy !== 'basic';
+        const preservedOptions = compactPreservedOptions({
+          auth: isNonBasicAuth ? auth : omitKeys(auth, ['strategy', 'user', 'password']),
+          bulkExtra: omitKeys(bulk, ['index']),
+          batchExtra: omitKeys(batch, ['max_bytes', 'timeout_secs']),
+          healthcheck: isRecord(rawSnk.healthcheck) ? rawSnk.healthcheck : undefined,
+          request: isRecord(rawSnk.request) ? rawSnk.request : undefined,
+          bufferWhenFull,
+        });
         sinks.push({
           id,
           enabled: true,
@@ -1488,12 +1920,24 @@ export function parseYamlToPipelineSpec(yamlText: string): PipelineSpec {
               : typeof rawSnk.index === 'string'
                 ? rawSnk.index
                 : 'vector-logs-%Y.%m.%d',
-          authUserRef: typeof auth.user === 'string' ? auth.user.trim() : undefined,
-          authPasswordRef: typeof auth.password === 'string' ? auth.password.trim() : undefined,
+          authUserRef: !isNonBasicAuth && typeof auth.user === 'string' ? auth.user.trim() : undefined,
+          authPasswordRef: !isNonBasicAuth && typeof auth.password === 'string' ? auth.password.trim() : undefined,
           batchTimeoutSecs: Number.isInteger(timeoutCandidate) && timeoutCandidate >= 1 ? timeoutCandidate : 5,
           batchMaxBytes: Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : 5242880,
           ...bufferProps,
-          extraConfig: omitKeys(rawSnk, ['type', 'inputs', 'endpoints', 'bulk', 'index', 'batch', 'auth', 'buffer']),
+          ...(preservedOptions ? { preservedOptions } : {}),
+          extraConfig: omitKeys(rawSnk, [
+            'type',
+            'inputs',
+            'endpoints',
+            'bulk',
+            'index',
+            'batch',
+            'auth',
+            'buffer',
+            'healthcheck',
+            'request',
+          ]),
         });
       } else {
         extraSinks[id] = rawSnk;
@@ -1528,13 +1972,46 @@ export function generateAgentComposeSnippet(options: {
   connectionId: string;
   environment: string;
   nocobaseBaseUrl: string;
+  mode?: 'direct' | 'outbound';
+  sources?: PipelineSourceSpec[];
 }): string {
-  const base = options.nocobaseBaseUrl.replace(/\/+$/, '') || 'https://nocobase.example.com';
+  const rawBase = options.nocobaseBaseUrl.replace(/\/+$/, '') || 'https://nocobase.example.com';
+  const isLocalhost = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(rawBase);
+  const base = isLocalhost ? 'http://host.docker.internal:13000' : rawBase;
+  const activeSources = (options.sources || []).filter((src) => src.enabled);
+  const needsDockerSock = activeSources.some((src) => src.type === 'docker_logs');
+  const needsJournald = activeSources.some((src) => src.type === 'journald');
+  const needsNocoBaseStorage = activeSources.some(
+    (src) => src.type === 'file' && cleanStringList(src.include).some((p) => p.startsWith('/var/log/nocobase')),
+  );
+
+  const vectorVolumes = [
+    '      - vector-config:/etc/vector',
+    '      - vector-buffer:/var/lib/vector',
+    '      - /var/log:/var/log/host:ro',
+  ];
+  if (needsNocoBaseStorage) {
+    vectorVolumes.push('      # Mount NocoBase app storage (or your log dir) to /var/log/nocobase:ro');
+    vectorVolumes.push('      # - nocobase-storage:/var/log/nocobase:ro');
+  }
+  if (needsDockerSock) {
+    vectorVolumes.push('      - /var/run/docker.sock:/var/run/docker.sock:ro');
+  }
+  if (needsJournald) {
+    vectorVolumes.push('      - /var/log/journal:/var/log/journal:ro');
+    vectorVolumes.push('      - /run/log/journal:/run/log/journal:ro');
+  }
+
   return [
-    `# Deploy on remote server for Vector Agent: ${options.connectionId} (${options.environment})`,
-    `# 1. Put the 32+ char Ingest Token for "${options.connectionId}" into ./.secrets/ingest-token (chmod 600)`,
-    '# 2. Save an initial ./vector.bootstrap.yaml (or Export YAML from NocoBase UI)',
-    '# 3. Run: docker compose -f compose.agent.yml up -d',
+    `# Deploy on target server for Vector Agent: ${options.connectionId} (${options.environment})`,
+    ...(isLocalhost
+      ? [
+          `# NOTE: Replaced "${rawBase}" with "${base}" because containers cannot reach host localhost directly; update NOCOBASE_BASE_URL to your reachable NocoBase URL.`,
+        ]
+      : []),
+    `# 1. Put the 32+ char Ingest Token for "${options.connectionId}" into ./.secrets/ingest-token (chmod 600, owned by root)`,
+    '# 2. Save an initial ./vector.bootstrap.yaml (Export YAML from NocoBase UI)',
+    `# 3. Run: docker compose -f compose.agent-${options.connectionId}.yml up -d`,
     `name: vector-agent-${options.connectionId}`,
     '',
     'services:',
@@ -1542,28 +2019,62 @@ export function generateAgentComposeSnippet(options: {
     '    image: timberio/vector:0.63.0-debian',
     `    container_name: vector-${options.connectionId}`,
     '    restart: unless-stopped',
-    '    command:',
-    '      - --config',
-    '      - /etc/vector/vector.yaml',
-    '      - --watch-config',
-    '      - --watch-config-method',
-    '      - poll',
-    '      - --watch-config-poll-interval-seconds',
-    '      - "5"',
+    '    depends_on:',
+    '      vector-sync:',
+    '        condition: service_healthy',
+    '    entrypoint: ["/bin/sh", "-c"]',
+    ...(options.mode === 'direct'
+      ? [
+          '    # Direct mode: attach to the shared Docker/VPN network or expose :8686/:9598 to NocoBase',
+          '    # ports:',
+          '    #   - "8686:8686"',
+          '    #   - "9598:9598"',
+        ]
+      : []),
     '    secrets: [vector_ingest]',
     '    volumes:',
-    '      - vector-config:/etc/vector:ro',
-    '      - vector-buffer:/var/lib/vector',
-    '      - /var/log:/var/log/host:ro',
+    ...vectorVolumes,
+    '    command:',
+    '      - |',
+    '        set -eu',
+    "        VER=$$(vector --version 2>/dev/null | awk '{print $$2}')",
+    "        CUR_HASH=$$(sha256sum /etc/vector/vector.yaml | awk '{print $$1}')",
+    '        printf "applied|%s|%s|\\n" "$$CUR_HASH" "$$VER" > /etc/vector/.sync-status',
+    '        vector --config /etc/vector/vector.yaml --watch-config --watch-config-method poll --watch-config-poll-interval-seconds 5 &',
+    '        VPID=$$!',
+    "        trap 'kill -TERM $$VPID 2>/dev/null || true; wait $$VPID 2>/dev/null || true; exit 0' TERM INT",
+    '        while kill -0 $$VPID 2>/dev/null; do',
+    '          if [ -f /etc/vector/.candidate.yaml ]; then',
+    "            CAND_HASH=$$(sha256sum /etc/vector/.candidate.yaml | awk '{print $$1}')",
+    '            if ERR=$$(vector validate --skip-healthchecks /etc/vector/.candidate.yaml 2>&1); then',
+    '              mv /etc/vector/.candidate.yaml /etc/vector/vector.yaml',
+    '              CUR_HASH="$$CAND_HASH"',
+    '              printf "applied|%s|%s|\\n" "$$CUR_HASH" "$$VER" > /etc/vector/.sync-status',
+    '            else',
+    '              rm -f /etc/vector/.candidate.yaml',
+    "              SAFE_ERR=$$(printf '%s' \"$$ERR\" | tr '\\r\\n|' '   ' | cut -c1-400)",
+    '              printf "failed|%s|%s|%s\\n" "$$CAND_HASH" "$$VER" "$$SAFE_ERR" > /etc/vector/.sync-status',
+    '            fi',
+    '          fi',
+    '          sleep 2',
+    '        done',
+    '        wait $$VPID',
+    '    healthcheck:',
+    '      test: [CMD, vector, --version]',
+    '      interval: 15s',
+    '      timeout: 5s',
+    '      retries: 5',
     '    read_only: true',
     '    tmpfs: [/tmp]',
     '    cap_drop: [ALL]',
     '    security_opt: [no-new-privileges:true]',
+    '    mem_limit: 512m',
     '',
     '  vector-sync:',
     '    image: curlimages/curl:8.11.1',
     `    container_name: vector-sync-${options.connectionId}`,
     '    restart: unless-stopped',
+    '    user: "0:0"',
     '    entrypoint: ["/bin/sh", "-c"]',
     '    environment:',
     `      NOCOBASE_BASE_URL: "${base}"`,
@@ -1573,6 +2084,11 @@ export function generateAgentComposeSnippet(options: {
     '    volumes:',
     '      - vector-config:/etc/vector',
     '      - ./vector.bootstrap.yaml:/bootstrap/vector.yaml:ro',
+    '    healthcheck:',
+    '      test: ["CMD", "test", "-f", "/etc/vector/vector.yaml"]',
+    '      interval: 5s',
+    '      timeout: 3s',
+    '      retries: 10',
     '    command:',
     '      - |',
     '        set -eu',
@@ -1580,31 +2096,67 @@ export function generateAgentComposeSnippet(options: {
     '          cp /bootstrap/vector.yaml /etc/vector/vector.yaml',
     '        fi',
     '        ETAG=""',
+    '        ACTIVE_HASH=""',
+    '        if [ -f /etc/vector/vector.yaml ]; then',
+    "          ACTIVE_HASH=$$(sha256sum /etc/vector/vector.yaml | awk '{print $$1}')",
+    '          ETAG="\\"$$ACTIVE_HASH\\""',
+    '        fi',
+    '        post_hb() {',
+    '          H_STATUS="$$1"; H_HASH="$$2"; H_VER="$$3"; H_ERR="$$4"',
+    '          ESC_ERR=$$(printf \'%s\' "$$H_ERR" | sed \'s/\\\\/\\\\\\\\/g; s/"/\\\\"/g\')',
+    '          curl -sS --connect-timeout 10 --max-time 20 -X POST "$$NOCOBASE_BASE_URL/api/vectorManager:agentHeartbeat" \\',
+    '            -H "Authorization: Bearer $$TOKEN" \\',
+    '            -H "X-Vector-Connection: $$CONNECTION_ID" \\',
+    '            -H "Content-Type: application/json" \\',
+    '            -d "{\\"connectionId\\":\\"$$CONNECTION_ID\\",\\"activeHash\\":\\"$$H_HASH\\",\\"vectorVersion\\":\\"$$H_VER\\",\\"status\\":\\"$$H_STATUS\\",\\"error\\":\\"$$ESC_ERR\\"}" >/dev/null || true',
+    '        }',
     '        while true; do',
     "          TOKEN=$$(tr -d '\\r\\n' < /run/secrets/vector_ingest)",
-    '          CODE=$$(curl -sS -o /tmp/next.yaml -D /tmp/headers.txt -w "%{http_code}" \\',
+    '          CODE=$$(curl -sS --connect-timeout 10 --max-time 30 -o /tmp/next.yaml -D /tmp/headers.txt -w "%{http_code}" \\',
     '            -H "Authorization: Bearer $$TOKEN" \\',
     '            -H "X-Vector-Connection: $$CONNECTION_ID" \\',
     '            $${ETAG:+-H "If-None-Match: $$ETAG"} \\',
     '            "$$NOCOBASE_BASE_URL/api/vectorManager:agentConfig?connectionId=$$CONNECTION_ID" || echo "000")',
     '          if [ "$$CODE" = "200" ] && [ -s /tmp/next.yaml ]; then',
-    '            NEW_HASH=$$(awk \'tolower($$1)=="x-vector-config-sha256:" {gsub(/\\r/,"",$$2); print $$2}\' /tmp/headers.txt)',
-    '            cp /tmp/next.yaml /etc/vector/.staging.yaml',
-    '            mv /etc/vector/.staging.yaml /etc/vector/vector.yaml',
-    '            ETAG="\\"$$NEW_HASH\\""',
-    '            curl -sS -X POST "$$NOCOBASE_BASE_URL/api/vectorManager:agentHeartbeat" \\',
-    '              -H "Authorization: Bearer $$TOKEN" \\',
-    '              -H "Content-Type: application/json" \\',
-    '              -d "{\\"connectionId\\":\\"$$CONNECTION_ID\\",\\"activeHash\\":\\"$$NEW_HASH\\",\\"status\\":\\"applied\\"}" >/dev/null || true',
-    '          elif [ "$$CODE" = "304" ] && [ -n "$$ETAG" ]; then',
-    '            CLEAN_HASH=$$(printf "%s" "$$ETAG" | tr -d \'"\')',
-    '            curl -sS -X POST "$$NOCOBASE_BASE_URL/api/vectorManager:agentHeartbeat" \\',
-    '              -H "Authorization: Bearer $$TOKEN" \\',
-    '              -H "Content-Type: application/json" \\',
-    '              -d "{\\"connectionId\\":\\"$$CONNECTION_ID\\",\\"activeHash\\":\\"$$CLEAN_HASH\\",\\"status\\":\\"applied\\"}" >/dev/null || true',
+    '            CTYPE=$$(awk \'tolower($$1)=="content-type:" {gsub(/\\r/,"",$$2); print tolower($$2)}\' /tmp/headers.txt)',
+    '            NEW_HASH=$$(awk \'tolower($$1)=="x-vector-config-sha256:" {gsub(/\\r/,"",$$2); print tolower($$2)}\' /tmp/headers.txt)',
+    "            ACTUAL_HASH=$$(sha256sum /tmp/next.yaml | awk '{print $$1}')",
+    '            if ! printf "%s" "$$CTYPE" | grep -q "yaml" || ! printf "%s" "$$NEW_HASH" | grep -Eq "^[a-f0-9]{64}$$" || [ "$$ACTUAL_HASH" != "$$NEW_HASH" ]; then',
+    '              post_hb "failed" "$$ACTIVE_HASH" "" "Config download integrity check failed (hash or content-type mismatch)"',
+    '            else',
+    '              cp /tmp/next.yaml /etc/vector/.candidate.tmp',
+    '              mv /etc/vector/.candidate.tmp /etc/vector/.candidate.yaml',
+    '              WAITED=0',
+    '              while [ -f /etc/vector/.candidate.yaml ] && [ "$$WAITED" -lt 20 ]; do sleep 1; WAITED=$$((WAITED + 1)); done',
+    '              ST="applied"; SH="$$NEW_HASH"; SV=""; SE=""',
+    '              if [ -f /etc/vector/.sync-status ]; then',
+    '                IFS="|" read -r ST SH SV SE < /etc/vector/.sync-status || true',
+    '              fi',
+    '              if [ "$$ST" = "applied" ] && [ "$$SH" = "$$NEW_HASH" ]; then',
+    '                ACTIVE_HASH="$$NEW_HASH"',
+    '                ETAG="\\"$$NEW_HASH\\""',
+    '                post_hb "applied" "$$ACTIVE_HASH" "$$SV" ""',
+    '              elif [ "$$SH" = "$$NEW_HASH" ]; then',
+    '                ETAG="\\"$$NEW_HASH\\""',
+    '                post_hb "failed" "$$ACTIVE_HASH" "$$SV" "$${SE:-Vector config validation failed}"',
+    '              else',
+    '                post_hb "failed" "$$ACTIVE_HASH" "$$SV" "Timed out waiting for Vector container to validate candidate config"',
+    '              fi',
+    '            fi',
+    '          elif [ "$$CODE" = "304" ] || [ "$$CODE" = "404" ]; then',
+    '            ST="applied"; SH="$$ACTIVE_HASH"; SV=""; SE=""',
+    '            if [ -f /etc/vector/.sync-status ]; then',
+    '              IFS="|" read -r ST SH SV SE < /etc/vector/.sync-status || true',
+    '            fi',
+    '            post_hb "$${ST:-applied}" "$$ACTIVE_HASH" "$$SV" "$$SE"',
     '          fi',
     '          sleep "$$POLL_INTERVAL_SECS"',
     '        done',
+    '    read_only: true',
+    '    tmpfs: [/tmp]',
+    '    cap_drop: [ALL]',
+    '    security_opt: [no-new-privileges:true]',
+    '    mem_limit: 64m',
     '',
     'volumes:',
     '  vector-config:',

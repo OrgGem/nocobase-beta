@@ -9,7 +9,13 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { parseDocument } from 'yaml';
-import { compilePipelineSpecToYaml, PipelineSpec, validatePipelineSpec } from '../shared/pipeline';
+import {
+  compilePipelineSpecToYaml,
+  createDefaultPipelineSpec,
+  PipelineSpec,
+  SAFE_SECRET_REFERENCE,
+  validatePipelineSpec,
+} from '../shared/pipeline';
 
 export const MAX_INGEST_BYTES = 1024 * 1024;
 export const MAX_INGEST_EVENTS = 100;
@@ -342,11 +348,11 @@ export function configHash(yaml: string): string {
 
 const CREDENTIAL_FIELD_NAME =
   /^(?:token|password|passwd|secret|api[-_]?key|credential|private[-_]?key|access[-_]?key|access[-_]?key[-_]?id|secret[-_]?access[-_]?key|secret[-_]?key|authorization)$/i;
-const SAFE_SECRET_REFERENCE = /^(?:SECRET\[[A-Za-z0-9_.-]+\]|\$\{[A-Za-z0-9_]+(?:(?::-|:\?)[^}]*)?\})$/;
+const REDACTED_OR_REGEX_TOKEN = /^(?:\[REDACTED\]|<[^>]+>|\\S\+?|\\s\+?|[^\s]*[\\*+?()[\]])$/;
 
-function containsLiteralSecret(value: unknown, depth = 0): boolean {
+function containsLiteralSecret(value: unknown, depth = 0, parentKey = ''): boolean {
   if (depth > 20) return false;
-  if (Array.isArray(value)) return value.some((item) => containsLiteralSecret(item, depth + 1));
+  if (Array.isArray(value)) return value.some((item) => containsLiteralSecret(item, depth + 1, parentKey));
   if (isPlainObject(value)) {
     for (const [key, item] of Object.entries(value)) {
       if (CREDENTIAL_FIELD_NAME.test(key) && typeof item === 'string' && item.trim() !== '') {
@@ -356,13 +362,18 @@ function containsLiteralSecret(value: unknown, depth = 0): boolean {
           return true;
         }
       }
-      if (containsLiteralSecret(item, depth + 1)) return true;
+      if (containsLiteralSecret(item, depth + 1, key)) return true;
     }
     return false;
   }
   if (typeof value === 'string') {
-    const authMatch = value.match(/\b(?:Bearer|Basic)\s+([^\s"']+)/i);
-    if (authMatch && !SAFE_SECRET_REFERENCE.test(authMatch[1])) return true;
+    const isVrlCode = parentKey === 'source' || parentKey === 'condition';
+    for (const authMatch of value.matchAll(/\b(?:Bearer|Basic)\s+([^\s"']+)/gi)) {
+      const token = authMatch[1];
+      if (!SAFE_SECRET_REFERENCE.test(token) && !(isVrlCode && REDACTED_OR_REGEX_TOKEN.test(token))) {
+        return true;
+      }
+    }
     const urlCredMatch = value.match(/https?:\/\/([^\s/@]+:[^\s/@]+)@/i);
     if (urlCredMatch && !urlCredMatch[1].includes('SECRET[') && !urlCredMatch[1].includes('${')) return true;
   }
@@ -371,7 +382,7 @@ function containsLiteralSecret(value: unknown, depth = 0): boolean {
 
 export function validateYamlSyntax(
   yaml: unknown,
-  options: { checkSecrets?: boolean } = { checkSecrets: true },
+  options: { checkSecrets?: boolean; strictTopology?: boolean } = { checkSecrets: true, strictTopology: true },
 ): { valid: true; hash: string } {
   if (typeof yaml !== 'string' || !yaml.trim() || Buffer.byteLength(yaml, 'utf8') > MAX_YAML_BYTES) {
     throw new VectorManagerError(400, 'Invalid configuration size');
@@ -397,11 +408,51 @@ export function validateYamlSyntax(
   if (options.checkSecrets !== false && containsLiteralSecret(parsed)) {
     throw new VectorManagerError(400, 'Literal secrets are not allowed in YAML');
   }
-  if (isPlainObject(parsed.sinks)) {
-    for (const sink of Object.values(parsed.sinks)) {
+
+  const sourcesObj = isPlainObject(parsed.sources) ? parsed.sources : null;
+  const transformsObj = isPlainObject(parsed.transforms) ? parsed.transforms : null;
+  const sinksObj = isPlainObject(parsed.sinks) ? parsed.sinks : null;
+
+  if (options.strictTopology !== false) {
+    const sourceIds = sourcesObj ? Object.keys(sourcesObj) : [];
+    const sinkIds = sinksObj ? Object.keys(sinksObj) : [];
+    if (sourceIds.length === 0 || sinkIds.length === 0) {
+      throw new VectorManagerError(400, 'Vector configuration must define at least one source and one sink');
+    }
+    const knownProducerIds = new Set<string>([...sourceIds, ...(transformsObj ? Object.keys(transformsObj) : [])]);
+    for (const [sectionName, sectionObj] of [
+      ['sources', sourcesObj],
+      ['transforms', transformsObj],
+      ['sinks', sinksObj],
+    ] as const) {
+      if (!sectionObj) continue;
+      for (const [compId, compVal] of Object.entries(sectionObj)) {
+        if (!isPlainObject(compVal) || typeof compVal.type !== 'string' || !compVal.type.trim()) {
+          throw new VectorManagerError(400, 'Invalid Vector component definition');
+        }
+        if (sectionName !== 'sources' && Array.isArray(compVal.inputs)) {
+          for (const rawInput of compVal.inputs) {
+            const inp = String(rawInput ?? '').trim();
+            if (!inp || inp.includes('*')) continue;
+            // Vector allows `transform_id.output_name` routing notation; check the base component ID.
+            const baseId = inp.split('.')[0];
+            if (!knownProducerIds.has(baseId) || baseId === compId) {
+              throw new VectorManagerError(400, 'Invalid component inputs reference');
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (sinksObj) {
+    for (const sink of Object.values(sinksObj)) {
       if (!isPlainObject(sink) || sink.type !== 'http') continue;
       const uri = typeof sink.uri === 'string' ? sink.uri : '';
       if (!uri.includes('vectorManager:ingestLogs')) continue;
+      if (sink.compression !== undefined && sink.compression !== 'none') {
+        throw new VectorManagerError(400, 'NocoBase ingest sink must use compression: none');
+      }
       if (isPlainObject(sink.batch)) {
         const maxEvents = sink.batch.max_events;
         const maxBytes = sink.batch.max_bytes;
@@ -436,69 +487,4 @@ export function compileAndValidatePipeline(rawSpec: unknown): {
   return { spec, yaml, hash };
 }
 
-export const DEFAULT_VECTOR_YAML = `data_dir: /var/lib/vector
-
-secret:
-  local:
-    type: directory
-    path: /run/secrets
-    remove_trailing_whitespace: true
-
-api:
-  enabled: true
-  address: 0.0.0.0:8686
-
-sources:
-  nocobase_files:
-    type: file
-    include:
-      - /var/log/nocobase/logs/**/*.log
-    read_from: end
-  internal_metrics:
-    type: internal_metrics
-    scrape_interval_secs: 10
-
-transforms:
-  drop_ingest_loop:
-    type: filter
-    inputs: [nocobase_files]
-    condition: '!contains(string(.message) ?? "", "vectorManager:ingestLogs")'
-  log_envelope:
-    type: remap
-    inputs: [drop_ingest_loop]
-    source: |
-      .event_id = sha2(encode_json([.file, .timestamp, .message]))
-      .message = truncate(string!(.message), limit: 32768)
-
-sinks:
-  nocobase_http:
-    type: http
-    inputs: [log_envelope]
-    uri: http://nginx/api/vectorManager:ingestLogs
-    method: post
-    auth:
-      strategy: bearer
-      token: SECRET[local.vector_ingest]
-    encoding:
-      codec: json
-    framing:
-      method: newline_delimited
-    compression: none
-    batch:
-      max_events: 100
-      max_bytes: 262144
-      timeout_secs: 1
-    buffer:
-      type: disk
-      max_size: 536870912
-      when_full: block
-    healthcheck:
-      enabled: false
-    request:
-      concurrency: 2
-      timeout_secs: 30
-  prometheus:
-    type: prometheus_exporter
-    inputs: [internal_metrics]
-    address: 0.0.0.0:9598
-`;
+export const DEFAULT_VECTOR_YAML = compilePipelineSpecToYaml(createDefaultPipelineSpec());

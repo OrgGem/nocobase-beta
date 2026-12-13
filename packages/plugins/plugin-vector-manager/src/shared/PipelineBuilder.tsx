@@ -7,7 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -38,9 +38,9 @@ import {
   PipelineSpec,
 } from './pipeline';
 
-function splitCsvOrLines(raw: string): string[] {
+function splitLines(raw: string): string[] {
   return raw
-    .split(/[\r\n,]+/)
+    .split(/[\r\n]+/)
     .map((item) => item.trim())
     .filter(Boolean);
 }
@@ -49,8 +49,122 @@ function joinLines(items?: string[]): string {
   return Array.isArray(items) ? items.join('\n') : '';
 }
 
-function joinCsv(items?: string[]): string {
-  return Array.isArray(items) ? items.join(', ') : '';
+function formatKeyValueLines(record?: Record<string, string>): string {
+  if (!record) return '';
+  return Object.entries(record)
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
+}
+
+function parseKeyValueLines(raw: string): Record<string, string> | undefined {
+  const entries: Array<[string, string]> = [];
+  for (const line of splitLines(raw)) {
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim();
+    const val = line.slice(eqIdx + 1).trim();
+    if (key) entries.push([key, val]);
+  }
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+// Preserves raw draft text (newlines, spaces, trailing delimiters) while focused so typing Enter or commas never jumps.
+function LinesTextArea({
+  value,
+  onChange,
+  rows = 2,
+  disabled,
+  placeholder,
+  ariaLabel,
+}: {
+  value?: string[];
+  onChange: (items: string[]) => void;
+  rows?: number;
+  disabled?: boolean;
+  placeholder?: string;
+  ariaLabel?: string;
+}) {
+  const [text, setText] = useState(() => joinLines(value));
+  const focusedRef = useRef(false);
+  const serialized = joinLines(value);
+
+  useEffect(() => {
+    if (!focusedRef.current) {
+      setText(serialized);
+    }
+  }, [serialized]);
+
+  return (
+    <Input.TextArea
+      rows={rows}
+      disabled={disabled}
+      placeholder={placeholder}
+      aria-label={ariaLabel}
+      value={text}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        const parsed = splitLines(text);
+        setText(joinLines(parsed));
+        onChange(parsed);
+      }}
+      onChange={(e) => {
+        const nextText = e.target.value;
+        setText(nextText);
+        onChange(splitLines(nextText));
+      }}
+    />
+  );
+}
+
+function KeyValueTextArea({
+  value,
+  onChange,
+  disabled,
+  placeholder,
+  ariaLabel,
+}: {
+  value?: Record<string, string>;
+  onChange: (next: Record<string, string> | undefined) => void;
+  disabled?: boolean;
+  placeholder?: string;
+  ariaLabel?: string;
+}) {
+  const [text, setText] = useState(() => formatKeyValueLines(value));
+  const focusedRef = useRef(false);
+  const serialized = formatKeyValueLines(value);
+
+  useEffect(() => {
+    if (!focusedRef.current) {
+      setText(serialized);
+    }
+  }, [serialized]);
+
+  return (
+    <Input.TextArea
+      rows={2}
+      disabled={disabled}
+      placeholder={placeholder}
+      aria-label={ariaLabel}
+      value={text}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        const parsed = parseKeyValueLines(text);
+        setText(formatKeyValueLines(parsed));
+        onChange(parsed);
+      }}
+      onChange={(e) => {
+        const nextText = e.target.value;
+        setText(nextText);
+        onChange(parseKeyValueLines(nextText));
+      }}
+    />
+  );
 }
 
 function nextComponentId(prefix: string, existing: string[]): string {
@@ -113,8 +227,31 @@ export function PipelineBuilder({
   ];
 
   function updateSource(index: number, patch: Partial<PipelineSourceSpec>) {
-    const nextSources = spec.sources.map((item, idx) => (idx === index ? { ...item, ...patch } : item));
-    onChange({ ...spec, sources: nextSources });
+    const oldSource = spec.sources[index];
+    const nextSources = spec.sources.map((item, idx) => {
+      if (idx !== index) return item;
+      const updated = { ...item, ...patch };
+      if (patch.multilineStartPattern?.trim() && updated.extraConfig && 'multiline' in updated.extraConfig) {
+        const rest = Object.fromEntries(Object.entries(updated.extraConfig).filter(([k]) => k !== 'multiline'));
+        updated.extraConfig = Object.keys(rest).length > 0 ? rest : undefined;
+      }
+      return updated;
+    });
+    let nextFilters = spec.filters || [];
+    const nextId = patch.id;
+    if (oldSource && nextId !== undefined && nextId !== oldSource.id) {
+      nextFilters = nextFilters.map((flt) => ({
+        ...flt,
+        sourceIds: (flt.sourceIds || []).map((sid) => (sid === oldSource.id ? nextId : sid)),
+      }));
+    }
+    if (oldSource && patch.enabled === false) {
+      nextFilters = nextFilters.map((flt) => ({
+        ...flt,
+        sourceIds: (flt.sourceIds || []).filter((sid) => sid !== oldSource.id),
+      }));
+    }
+    onChange({ ...spec, sources: nextSources, filters: nextFilters });
   }
 
   function addSource(type: PipelineSourceType) {
@@ -163,8 +300,26 @@ export function PipelineBuilder({
   }
 
   function updateFilter(index: number, patch: Partial<PipelineFilterSpec>) {
+    const oldFilter = (spec.filters || [])[index];
     const nextFilters = (spec.filters || []).map((item, idx) => (idx === index ? { ...item, ...patch } : item));
-    onChange({ ...spec, filters: nextFilters });
+    let nextSinks = spec.sinks;
+    const nextFilterId = patch.id;
+    if (oldFilter && nextFilterId !== undefined && nextFilterId !== oldFilter.id) {
+      nextSinks = nextSinks.map((snk) => ({
+        ...snk,
+        inputs: (snk.inputs || []).map((inp) => (inp === oldFilter.id ? nextFilterId : inp)),
+      }));
+    }
+    if (oldFilter && patch.enabled === false) {
+      nextSinks = nextSinks.map((snk) => {
+        const remaining = (snk.inputs || []).filter((inp) => inp !== oldFilter.id);
+        return {
+          ...snk,
+          inputs: remaining.length > 0 ? remaining : ['log_envelope'],
+        };
+      });
+    }
+    onChange({ ...spec, filters: nextFilters, sinks: nextSinks });
   }
 
   function addFilter() {
@@ -221,7 +376,7 @@ export function PipelineBuilder({
             enabled: true,
             type: 'nocobase_http',
             inputs: ['log_envelope'],
-            uri: 'http://nginx/api/vectorManager:ingestLogs',
+            uri: 'http://haproxy/api/vectorManager:ingestLogs',
             tokenSecretRef: 'SECRET[local.vector_ingest]',
             compression: 'none',
             batchMaxEvents: 100,
@@ -412,22 +567,24 @@ export function PipelineBuilder({
                     </Col>
                     <Col xs={24} md={12}>
                       <Typography.Text strong>{t('Include file paths (one per line)')}</Typography.Text>
-                      <Input.TextArea
+                      <LinesTextArea
                         rows={2}
                         disabled={disabled}
+                        ariaLabel={t('Include file paths (one per line)')}
                         placeholder="/var/log/nocobase/logs/**/*.log"
-                        value={joinLines(src.include)}
-                        onChange={(e) => updateSource(idx, { include: splitCsvOrLines(e.target.value) })}
+                        value={src.include}
+                        onChange={(vals) => updateSource(idx, { include: vals })}
                       />
                     </Col>
                     <Col xs={24} md={12}>
                       <Typography.Text strong>{t('Exclude file paths (optional)')}</Typography.Text>
-                      <Input.TextArea
+                      <LinesTextArea
                         rows={2}
                         disabled={disabled}
+                        ariaLabel={t('Exclude file paths (optional)')}
                         placeholder="/var/log/**/*.gz"
-                        value={joinLines(src.exclude)}
-                        onChange={(e) => updateSource(idx, { exclude: splitCsvOrLines(e.target.value) })}
+                        value={src.exclude}
+                        onChange={(vals) => updateSource(idx, { exclude: vals })}
                       />
                     </Col>
                   </>
@@ -444,54 +601,88 @@ export function PipelineBuilder({
                     </Col>
                     <Col xs={24} md={8}>
                       <Typography.Text strong>{t('Include labels (key=value)')}</Typography.Text>
-                      <Input.TextArea
+                      <LinesTextArea
                         rows={2}
                         disabled={disabled}
+                        ariaLabel={t('Include labels (key=value)')}
                         placeholder="com.docker.compose.project=nocobase-portal"
-                        value={joinLines(src.includeLabels)}
-                        onChange={(e) => updateSource(idx, { includeLabels: splitCsvOrLines(e.target.value) })}
+                        value={src.includeLabels}
+                        onChange={(vals) => updateSource(idx, { includeLabels: vals })}
                       />
                     </Col>
                     <Col xs={24} md={8}>
                       <Typography.Text strong>{t('Include containers (optional)')}</Typography.Text>
-                      <Input.TextArea
-                        rows={2}
+                      <Select
+                        mode="tags"
+                        tokenSeparators={[',']}
+                        style={{ width: '100%' }}
                         disabled={disabled}
+                        aria-label={t('Include containers (optional)')}
                         placeholder="app-x, worker"
-                        value={joinCsv(src.includeContainers)}
-                        onChange={(e) => updateSource(idx, { includeContainers: splitCsvOrLines(e.target.value) })}
+                        value={src.includeContainers || []}
+                        onChange={(vals) =>
+                          updateSource(idx, { includeContainers: vals.map((v) => v.trim()).filter(Boolean) })
+                        }
                       />
                     </Col>
                     <Col xs={24} md={8}>
                       <Typography.Text strong>{t('Exclude containers (optional)')}</Typography.Text>
-                      <Input.TextArea
-                        rows={2}
+                      <Select
+                        mode="tags"
+                        tokenSeparators={[',']}
+                        style={{ width: '100%' }}
                         disabled={disabled}
+                        aria-label={t('Exclude containers (optional)')}
                         placeholder="nocobase-vector"
-                        value={joinCsv(src.excludeContainers)}
-                        onChange={(e) => updateSource(idx, { excludeContainers: splitCsvOrLines(e.target.value) })}
+                        value={src.excludeContainers || []}
+                        onChange={(vals) =>
+                          updateSource(idx, { excludeContainers: vals.map((v) => v.trim()).filter(Boolean) })
+                        }
                       />
                     </Col>
                   </>
                 )}
                 {src.type === 'journald' && (
                   <>
-                    <Col xs={24} md={8}>
+                    <Col xs={24} md={6}>
                       <Typography.Text strong>{t('Include systemd units')}</Typography.Text>
-                      <Input
+                      <Select
+                        mode="tags"
+                        tokenSeparators={[',']}
+                        style={{ width: '100%' }}
                         disabled={disabled}
+                        aria-label={t('Include systemd units')}
                         placeholder="nginx.service, app.service"
-                        value={joinCsv(src.includeUnits)}
-                        onChange={(e) => updateSource(idx, { includeUnits: splitCsvOrLines(e.target.value) })}
+                        value={src.includeUnits || []}
+                        onChange={(vals) =>
+                          updateSource(idx, { includeUnits: vals.map((v) => v.trim()).filter(Boolean) })
+                        }
                       />
                     </Col>
-                    <Col xs={24} md={8}>
+                    <Col xs={24} md={6}>
                       <Typography.Text strong>{t('Exclude systemd units')}</Typography.Text>
-                      <Input
+                      <Select
+                        mode="tags"
+                        tokenSeparators={[',']}
+                        style={{ width: '100%' }}
                         disabled={disabled}
-                        value={joinCsv(src.excludeUnits)}
-                        onChange={(e) => updateSource(idx, { excludeUnits: splitCsvOrLines(e.target.value) })}
+                        aria-label={t('Exclude systemd units')}
+                        value={src.excludeUnits || []}
+                        onChange={(vals) =>
+                          updateSource(idx, { excludeUnits: vals.map((v) => v.trim()).filter(Boolean) })
+                        }
                       />
+                    </Col>
+                    <Col xs={24} md={4}>
+                      <Typography.Text strong>{t('Current boot only')}</Typography.Text>
+                      <div>
+                        <Switch
+                          disabled={disabled}
+                          aria-label={t('Current boot only')}
+                          checked={Boolean(src.currentBootOnly)}
+                          onChange={(checked) => updateSource(idx, { currentBootOnly: checked })}
+                        />
+                      </div>
                     </Col>
                   </>
                 )}
@@ -582,20 +773,28 @@ export function PipelineBuilder({
                   </Col>
                   <Col xs={24} md={8}>
                     <Typography.Text strong>{t('Include apps / services')}</Typography.Text>
-                    <Input
+                    <Select
+                      mode="tags"
+                      tokenSeparators={[',']}
+                      style={{ width: '100%' }}
                       disabled={disabled}
+                      aria-label={t('Include apps / services')}
                       placeholder="app-x, payment-api"
-                      value={joinCsv(flt.appsInclude)}
-                      onChange={(e) => updateFilter(idx, { appsInclude: splitCsvOrLines(e.target.value) })}
+                      value={flt.appsInclude || []}
+                      onChange={(vals) => updateFilter(idx, { appsInclude: vals.map((v) => v.trim()).filter(Boolean) })}
                     />
                   </Col>
                   <Col xs={24} md={8}>
                     <Typography.Text strong>{t('Exclude apps / services')}</Typography.Text>
-                    <Input
+                    <Select
+                      mode="tags"
+                      tokenSeparators={[',']}
+                      style={{ width: '100%' }}
                       disabled={disabled}
+                      aria-label={t('Exclude apps / services')}
                       placeholder="health-probe"
-                      value={joinCsv(flt.appsExclude)}
-                      onChange={(e) => updateFilter(idx, { appsExclude: splitCsvOrLines(e.target.value) })}
+                      value={flt.appsExclude || []}
+                      onChange={(vals) => updateFilter(idx, { appsExclude: vals.map((v) => v.trim()).filter(Boolean) })}
                     />
                   </Col>
                   <Col xs={24} md={12}>
@@ -931,7 +1130,7 @@ export function PipelineBuilder({
 
                 {snk.type === 'loki' && (
                   <>
-                    <Col xs={24} md={12}>
+                    <Col xs={24} md={10}>
                       <Typography.Text strong>{t('Loki endpoint')}</Typography.Text>
                       <Input
                         disabled={disabled}
@@ -940,13 +1139,37 @@ export function PipelineBuilder({
                         onChange={(e) => updateSink(idx, { lokiEndpoint: e.target.value })}
                       />
                     </Col>
-                    <Col xs={24} md={12}>
+                    <Col xs={24} md={8}>
                       <Typography.Text strong>{t('Bearer secret reference (optional)')}</Typography.Text>
                       <Input
                         disabled={disabled}
                         placeholder="SECRET[local.loki_token]"
                         value={snk.tokenSecretRef || ''}
                         onChange={(e) => updateSink(idx, { tokenSecretRef: e.target.value })}
+                      />
+                    </Col>
+                    <Col xs={24} md={6}>
+                      <Typography.Text strong>{t('Compression')}</Typography.Text>
+                      <Select
+                        style={{ width: '100%' }}
+                        disabled={disabled}
+                        value={snk.compression || 'gzip'}
+                        onChange={(val) => updateSink(idx, { compression: val })}
+                        options={[
+                          { value: 'gzip', label: 'gzip' },
+                          { value: 'snappy', label: 'snappy' },
+                          { value: 'none', label: 'none' },
+                        ]}
+                      />
+                    </Col>
+                    <Col xs={24} md={16}>
+                      <Typography.Text strong>{t('Loki labels (key=value, one per line)')}</Typography.Text>
+                      <KeyValueTextArea
+                        disabled={disabled}
+                        ariaLabel={t('Loki labels (key=value, one per line)')}
+                        placeholder={'service={{ service }}\nlevel={{ level }}'}
+                        value={snk.lokiLabels}
+                        onChange={(nextLabels) => updateSink(idx, { lokiLabels: nextLabels })}
                       />
                     </Col>
                   </>
@@ -956,11 +1179,15 @@ export function PipelineBuilder({
                   <>
                     <Col xs={24} md={12}>
                       <Typography.Text strong>{t('Elasticsearch endpoints')}</Typography.Text>
-                      <Input
+                      <Select
+                        mode="tags"
+                        tokenSeparators={[',']}
+                        style={{ width: '100%' }}
                         disabled={disabled}
+                        aria-label={t('Elasticsearch endpoints')}
                         placeholder="http://elasticsearch:9200"
-                        value={joinCsv(snk.esEndpoints)}
-                        onChange={(e) => updateSink(idx, { esEndpoints: splitCsvOrLines(e.target.value) })}
+                        value={snk.esEndpoints || []}
+                        onChange={(vals) => updateSink(idx, { esEndpoints: vals.map((v) => v.trim()).filter(Boolean) })}
                       />
                     </Col>
                     <Col xs={24} md={12}>
@@ -972,12 +1199,30 @@ export function PipelineBuilder({
                         onChange={(e) => updateSink(idx, { esIndex: e.target.value })}
                       />
                     </Col>
+                    <Col xs={24} md={8}>
+                      <Typography.Text strong>{t('Basic auth user (optional)')}</Typography.Text>
+                      <Input
+                        disabled={disabled}
+                        placeholder="${ES_USER}"
+                        value={snk.authUserRef || ''}
+                        onChange={(e) => updateSink(idx, { authUserRef: e.target.value })}
+                      />
+                    </Col>
+                    <Col xs={24} md={8}>
+                      <Typography.Text strong>{t('Basic auth password reference (optional)')}</Typography.Text>
+                      <Input
+                        disabled={disabled}
+                        placeholder="${ES_PASSWORD}"
+                        value={snk.authPasswordRef || ''}
+                        onChange={(e) => updateSink(idx, { authPasswordRef: e.target.value })}
+                      />
+                    </Col>
                   </>
                 )}
 
                 {snk.type === 'http_webhook' && (
                   <>
-                    <Col xs={24} md={14}>
+                    <Col xs={24} md={10}>
                       <Typography.Text strong>{t('Webhook URI')}</Typography.Text>
                       <Input
                         disabled={disabled}
@@ -986,13 +1231,37 @@ export function PipelineBuilder({
                         onChange={(e) => updateSink(idx, { uri: e.target.value })}
                       />
                     </Col>
-                    <Col xs={24} md={10}>
+                    <Col xs={24} md={6}>
                       <Typography.Text strong>{t('Bearer secret reference (optional)')}</Typography.Text>
                       <Input
                         disabled={disabled}
                         placeholder="SECRET[local.webhook_token]"
                         value={snk.tokenSecretRef || ''}
                         onChange={(e) => updateSink(idx, { tokenSecretRef: e.target.value })}
+                      />
+                    </Col>
+                    <Col xs={12} md={4}>
+                      <Typography.Text strong>{t('Compression')}</Typography.Text>
+                      <Select<'gzip' | 'none'>
+                        style={{ width: '100%' }}
+                        disabled={disabled}
+                        value={snk.compression === 'gzip' ? 'gzip' : 'none'}
+                        onChange={(val) => updateSink(idx, { compression: val })}
+                        options={[
+                          { value: 'gzip', label: 'gzip' },
+                          { value: 'none', label: 'none' },
+                        ]}
+                      />
+                    </Col>
+                    <Col xs={12} md={4}>
+                      <Typography.Text strong>{t('Batch max events')}</Typography.Text>
+                      <InputNumber
+                        min={1}
+                        max={10000}
+                        style={{ width: '100%' }}
+                        disabled={disabled}
+                        value={snk.batchMaxEvents ?? 100}
+                        onChange={(val) => updateSink(idx, { batchMaxEvents: Number(val || 100) })}
                       />
                     </Col>
                   </>

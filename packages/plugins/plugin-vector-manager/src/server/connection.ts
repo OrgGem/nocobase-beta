@@ -906,11 +906,15 @@ export class ConnectionService {
     const environment = resolved.record?.environment || DEFAULT_ENVIRONMENT;
 
     if (resolved.mode === 'outbound') {
-      const lastSeenRaw = resolved.record?.lastHeartbeatAt || resolved.record?.lastIngestAt;
-      const lastSeen = lastSeenRaw ? new Date(lastSeenRaw) : null;
-      const recentlySeen =
-        Boolean(lastSeen && Number.isFinite(lastSeen.getTime())) &&
-        now.getTime() - (lastSeen as Date).getTime() <= OUTBOUND_LIVE_WINDOW_MS;
+      const hbMs = resolved.record?.lastHeartbeatAt ? new Date(resolved.record.lastHeartbeatAt).getTime() : NaN;
+      const ingestMs = resolved.record?.lastIngestAt ? new Date(resolved.record.lastIngestAt).getTime() : NaN;
+      const lastSeenMs =
+        Number.isFinite(hbMs) && Number.isFinite(ingestMs)
+          ? Math.max(hbMs, ingestMs)
+          : Number.isFinite(hbMs)
+            ? hbMs
+            : ingestMs;
+      const recentlySeen = Number.isFinite(lastSeenMs) && now.getTime() - lastSeenMs <= OUTBOUND_LIVE_WINDOW_MS;
       const healthy = recentlySeen && resolved.record?.syncStatus !== 'failed';
       return {
         connectionId: id,

@@ -83,6 +83,15 @@ interface ConnectionFormFields {
 
 const DEFAULT_CONNECTION_ID = 'default';
 
+function extractServerErrorDetail(err: unknown): string | null {
+  if (!err || typeof err !== 'object') return null;
+  const response = (err as { response?: { data?: { errors?: Array<{ message?: unknown }>; message?: unknown } } })
+    .response;
+  const firstMsg = response?.data?.errors?.[0]?.message ?? response?.data?.message;
+  if (typeof firstMsg === 'string' && firstMsg.trim()) return firstMsg.trim();
+  return null;
+}
+
 export function Configuration({ api }: { api: Api }) {
   const { t } = useTranslation('plugin-vector-manager');
   const { message } = App.useApp();
@@ -105,16 +114,19 @@ export function Configuration({ api }: { api: Api }) {
   const [cloneOpen, setCloneOpen] = useState(false);
   const rawYamlSnapshotRef = useRef<string | null>(null);
   const builderTouchedRef = useRef(false);
+  const loadSeqRef = useRef(0);
 
   const watchedMode = Form.useWatch('mode', form) || connection?.mode || 'direct';
 
   const loadConfig = useCallback(
-    async (connId = selectedConnectionId) => {
+    async (connId = selectedConnectionId, expectedSeq?: number) => {
+      const seq = expectedSeq ?? ++loadSeqRef.current;
       const response = await api.request(
         connId === DEFAULT_CONNECTION_ID
           ? { url: 'vectorManager:config', method: 'get' }
           : { url: 'vectorManager:config', method: 'get', params: { connectionId: connId } },
       );
+      if (seq !== loadSeqRef.current) return;
       const value = unwrap<ConfigurationState>(response);
       rawYamlSnapshotRef.current = null;
       builderTouchedRef.current = false;
@@ -138,6 +150,7 @@ export function Configuration({ api }: { api: Api }) {
 
   const load = useCallback(
     async (connId = selectedConnectionId) => {
+      const seq = ++loadSeqRef.current;
       setBusy(true);
       const results = await Promise.allSettled([
         api.request(
@@ -145,9 +158,10 @@ export function Configuration({ api }: { api: Api }) {
             ? { url: 'vectorManager:connection', method: 'get' }
             : { url: 'vectorManager:connection', method: 'get', params: { connectionId: connId } },
         ),
-        loadConfig(connId),
+        loadConfig(connId, seq),
         api.request({ url: 'vectorManager:connections', method: 'get' }),
       ]);
+      if (seq !== loadSeqRef.current) return;
       if (results[0].status === 'fulfilled') {
         const value = unwrap<ConnectionState>(results[0].value);
         setConnection(value);
@@ -176,6 +190,9 @@ export function Configuration({ api }: { api: Api }) {
 
   useEffect(() => {
     load(selectedConnectionId);
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [load, selectedConnectionId]);
 
   function handleSpecChange(nextSpec: PipelineSpec) {
@@ -198,8 +215,8 @@ export function Configuration({ api }: { api: Api }) {
         const freshSpec = createDefaultPipelineSpec({
           nocobaseIngestUri:
             selectedConnectionId === DEFAULT_CONNECTION_ID
-              ? 'http://nginx/api/vectorManager:ingestLogs'
-              : `http://nginx/api/vectorManager:ingestLogs?connectionId=${encodeURIComponent(selectedConnectionId)}`,
+              ? 'http://haproxy/api/vectorManager:ingestLogs'
+              : `http://haproxy/api/vectorManager:ingestLogs?connectionId=${encodeURIComponent(selectedConnectionId)}`,
           defaultEnvironment: connection?.environment || 'production',
         });
         rawYamlSnapshotRef.current = yaml;
@@ -223,8 +240,11 @@ export function Configuration({ api }: { api: Api }) {
         }
         setCompileError(null);
         setEditorMode('builder');
-      } catch {
-        message.warning(t('Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first'));
+      } catch (err) {
+        const detail = extractServerErrorDetail(err);
+        message.warning(
+          detail || t('Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first'),
+        );
       }
       return;
     }
@@ -287,8 +307,9 @@ export function Configuration({ api }: { api: Api }) {
           message.warning(t('Endpoint reached; Vector health reported unhealthy'));
         }
       }
-    } catch {
-      message.error(t('Connection failed; check URLs, NocoBase variables, ingest token and revision'));
+    } catch (err) {
+      const detail = extractServerErrorDetail(err);
+      message.error(detail || t('Connection failed; check URLs, NocoBase variables, ingest token and revision'));
     } finally {
       setBusy(false);
     }
@@ -365,8 +386,9 @@ export function Configuration({ api }: { api: Api }) {
       setValidated(nextYaml);
       setCompileError(null);
       message.success(t('YAML syntax validated'));
-    } catch {
-      message.error(t('Validation failed; check YAML syntax and remove literal secrets'));
+    } catch (err) {
+      const detail = extractServerErrorDetail(err);
+      message.error(detail || t('Validation failed; check YAML syntax and remove literal secrets'));
     } finally {
       setBusy(false);
     }
@@ -412,8 +434,9 @@ export function Configuration({ api }: { api: Api }) {
       );
       await load(selectedConnectionId);
       setError(false);
-    } catch {
-      message.error(t('Save failed or revision conflict; reload before saving again'));
+    } catch (err) {
+      const detail = extractServerErrorDetail(err);
+      message.error(detail || t('Save failed or revision conflict; reload before saving again'));
     } finally {
       setBusy(false);
     }
@@ -433,8 +456,8 @@ export function Configuration({ api }: { api: Api }) {
       });
       message.success(t('Revision published for Vector agent pull'));
       await load(selectedConnectionId);
-    } catch {
-      message.error(t('Unable to publish revision'));
+    } catch (err) {
+      message.error(extractServerErrorDetail(err) || t('Unable to publish revision'));
     } finally {
       setBusy(false);
     }
@@ -457,8 +480,8 @@ export function Configuration({ api }: { api: Api }) {
       message.success(t('Pipeline cloned to current Vector agent'));
       setCloneOpen(false);
       await load(selectedConnectionId);
-    } catch {
-      message.error(t('Unable to clone pipeline'));
+    } catch (err) {
+      message.error(extractServerErrorDetail(err) || t('Unable to clone pipeline'));
     } finally {
       setBusy(false);
     }
@@ -500,7 +523,8 @@ export function Configuration({ api }: { api: Api }) {
     </Tag>
   );
 
-  const originUrl = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'http://nginx';
+  const originUrl =
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'http://haproxy';
 
   return (
     <Space direction="vertical" size="middle" style={{ padding: 24, width: '100%' }}>
@@ -565,6 +589,9 @@ export function Configuration({ api }: { api: Api }) {
               <Typography.Text type="secondary">{`${t('Published')}: r${
                 connection.publishedRevision
               }`}</Typography.Text>
+            ) : null}
+            {connection?.reportedVectorVersion ? (
+              <Tag color="cyan">{`v${connection.reportedVectorVersion}`}</Tag>
             ) : null}
           </Space>
         }
@@ -726,12 +753,23 @@ export function Configuration({ api }: { api: Api }) {
         }
       >
         <Space direction="vertical" style={{ width: '100%' }}>
-          <Alert
-            type="info"
-            showIcon
-            message={t('Saved YAML does not auto-reload Vector')}
-            description={t('YAML offline workflow help')}
-          />
+          {connection?.syncStatus === 'synced' && connection.publishedRevision ? (
+            <Alert
+              type="success"
+              showIcon
+              message={`${t('Agent synced with published revision')} r${connection.publishedRevision}${
+                connection.reportedVectorVersion ? ` (Vector v${connection.reportedVectorVersion})` : ''
+              }`}
+              description={t('YAML offline workflow help')}
+            />
+          ) : (
+            <Alert
+              type="info"
+              showIcon
+              message={t('Saved YAML does not auto-reload Vector')}
+              description={t('YAML offline workflow help')}
+            />
+          )}
 
           {compileError && <Alert type="warning" showIcon message={compileError} />}
 
@@ -976,6 +1014,8 @@ export function Configuration({ api }: { api: Api }) {
                   connectionId: selectedConnectionId,
                   environment: connection?.environment || 'production',
                   nocobaseBaseUrl: originUrl,
+                  mode: connection?.mode || 'outbound',
+                  sources: pipelineSpec.sources,
                 }),
               )
             }
@@ -992,6 +1032,8 @@ export function Configuration({ api }: { api: Api }) {
             connectionId: selectedConnectionId,
             environment: connection?.environment || 'production',
             nocobaseBaseUrl: originUrl,
+            mode: connection?.mode || 'outbound',
+            sources: pipelineSpec.sources,
           })}
         </pre>
       </Modal>

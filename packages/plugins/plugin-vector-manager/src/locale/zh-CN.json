@@ -307,5 +307,19 @@
   "Custom VRL condition (optional)": "自定义 VRL 过滤条件（可选）",
   "Preserved advanced YAML sections": "已保留高级 YAML 配置块",
   "Custom Vector blocks kept from Raw YAML": "从原生 YAML 完整保留的自定义 Vector 组件",
-  "Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first": "无法切换至可视化构建器；请先修复 YAML 语法并确保至少包含一个采集源 (sources) 和输出目标 (sinks)"
+  "Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first": "无法切换至可视化构建器；请先修复 YAML 语法并确保至少包含一个采集源 (sources) 和输出目标 (sinks)",
+  "Vector configuration must define at least one source and one sink": "Vector 配置必须至少定义一个采集源 (sources) 和一个输出目标 (sinks)",
+  "Invalid Vector component definition": "Vector 组件定义无效（每个 source、transform、sink 都必须声明 type）",
+  "Invalid component inputs reference": "transform 或 sink 的 inputs 引用了不存在的组件",
+  "NocoBase ingest sink must use compression: none": "推送到 NocoBase 的 HTTP sink 必须使用 compression: none",
+  "Current boot only": "仅采集本次启动日志",
+  "Loki labels (key=value, one per line)": "Loki 标签（key=value，每行一条）",
+  "Basic auth user (optional)": "Basic 认证用户名（可选）",
+  "Basic auth password reference (optional)": "Basic 认证密码引用（可选）",
+  "Batch max events": "单批最大事件数",
+  "Agent synced with published revision": "Agent 已同步已发布版本",
+  "Infrastructure": "基础设施",
+  "Vector": "Vector",
+  "Vector — View logs": "Vector — 查看日志",
+  "Vector — Configuration": "Vector — 配置"
 }

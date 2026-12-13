@@ -10,7 +10,12 @@
 import { randomUUID } from 'node:crypto';
 import type Database from '@nocobase/database';
 import { col, fn, Op, QueryTypes, Transaction, where } from 'sequelize';
-import { createDefaultPipelineSpec, parseYamlToPipelineSpec, PipelineSpec } from '../shared/pipeline';
+import {
+  compilePipelineSpecToYaml,
+  createDefaultPipelineSpec,
+  parseYamlToPipelineSpec,
+  PipelineSpec,
+} from '../shared/pipeline';
 import type { AgentSyncStatus, ConfigEditorMode } from '../shared/types';
 import type {
   ConnectionRecordWriteValues,
@@ -282,12 +287,20 @@ export function createDatabaseConnectionStore(db: Database): ConnectionStore {
     },
     async deleteConnection(id: string, actor: string, requestId?: string): Promise<boolean> {
       const connModel = safeGetModel(db, 'vectorManagerConnections');
+      const configModel = safeGetModel(db, 'vectorManagerConfigs');
       const auditModel = db.getModel('vectorManagerAudits');
       if (!connModel || id === DEFAULT_CONNECTION_ID) return false;
       const now = new Date();
       return db.sequelize.transaction(async (transaction) => {
         const deleted = await connModel.destroy({ where: { id }, transaction });
         if (!deleted) return false;
+        // Demote any previously published revisions so recreating the same agent slug cannot inherit stale configs.
+        if (configModel) {
+          await configModel.update(
+            { status: 'saved' },
+            { where: { connectionId: id, status: 'published' }, transaction },
+          );
+        }
         await auditModel.create(
           {
             requestId: requestId || randomUUID(),
@@ -652,12 +665,12 @@ export async function getConfigurationState(db: Database, params: Record<string,
   const model = db.getModel('vectorManagerConfigs');
   const connModel = safeGetModel(db, 'vectorManagerConnections');
 
-  const [historyRows, latestActive, connRow] = await Promise.all([
+  const [historyRows, latestActive, latestRevisionRow, connRow] = await Promise.all([
     model.findAll({
       where: { connectionId },
       order: [
-        ['createdAt', 'DESC'],
         ['revision', 'DESC'],
+        ['createdAt', 'DESC'],
       ],
       limit: 20,
       raw: true,
@@ -667,6 +680,12 @@ export async function getConfigurationState(db: Database, params: Record<string,
       order: [['revision', 'DESC']],
       raw: true,
     }) as unknown as Promise<Record<string, unknown> | null>,
+    model.findOne({
+      attributes: ['revision'],
+      where: { connectionId },
+      order: [['revision', 'DESC']],
+      raw: true,
+    }) as unknown as Promise<{ revision?: number } | null>,
     connModel
       ? (connModel.findByPk(connectionId, { raw: true }) as unknown as Promise<Record<string, unknown> | null>)
       : Promise.resolve(null),
@@ -685,16 +704,17 @@ export async function getConfigurationState(db: Database, params: Record<string,
     const defaultSpec = createDefaultPipelineSpec({
       nocobaseIngestUri:
         connectionId === DEFAULT_CONNECTION_ID
-          ? 'http://nginx/api/vectorManager:ingestLogs'
-          : `http://nginx/api/vectorManager:ingestLogs?connectionId=${encodeURIComponent(connectionId)}`,
+          ? 'http://haproxy/api/vectorManager:ingestLogs'
+          : `http://haproxy/api/vectorManager:ingestLogs?connectionId=${encodeURIComponent(connectionId)}`,
       defaultEnvironment: connRow?.environment ? String(connRow.environment) : DEFAULT_ENVIRONMENT,
     });
+    const compiledDefaultYaml = compilePipelineSpecToYaml(defaultSpec);
     return {
       connectionId,
       configMode: 'builder' as ConfigEditorMode,
       pipelineSpec: defaultSpec,
-      yaml: DEFAULT_VECTOR_YAML,
-      hash: configHash(DEFAULT_VECTOR_YAML),
+      yaml: compiledDefaultYaml,
+      hash: configHash(compiledDefaultYaml),
       revision: 0,
       status: 'draft',
       publishedRevision,
@@ -706,7 +726,9 @@ export async function getConfigurationState(db: Database, params: Record<string,
     };
   }
 
-  const maxRevision = Math.max(...historyRows.map((row) => Number(row.revision)));
+  const maxRevision = latestRevisionRow?.revision
+    ? Number(latestRevisionRow.revision)
+    : Number(historyRows[0].revision);
   const active = latestActive ?? historyRows[0];
   const rawYaml = String(active.yaml);
   const storedSpec = parsePipelineSpecColumn(active.pipelineSpec);
@@ -863,6 +885,10 @@ export async function saveConfigVersion(db: Database, values: Record<string, unk
     const nextRevision = currentRevision + 1;
     const now = new Date();
 
+    if (publish) {
+      await configModel.update({ status: 'saved' }, { where: { connectionId, status: 'published' }, transaction });
+    }
+
     await configModel.create(
       {
         requestId,
@@ -941,10 +967,12 @@ export async function publishConfigVersion(db: Database, values: Record<string, 
     const revision = Number(target.get('revision'));
     const now = new Date();
 
+    const targetId = String(target.get('requestId'));
     await configModel.update(
-      { status: 'published' },
-      { where: { requestId: String(target.get('requestId')) }, transaction },
+      { status: 'saved' },
+      { where: { connectionId, status: 'published', requestId: { [Op.ne]: targetId } }, transaction },
     );
+    await configModel.update({ status: 'published' }, { where: { requestId: targetId }, transaction });
     await applyPublishedStateInTx(db, transaction, connectionId, revision, hash, now);
 
     const existingAudit = await auditModel.findByPk(requestId, { transaction });
@@ -967,6 +995,29 @@ export async function publishConfigVersion(db: Database, values: Record<string, 
   });
 }
 
+function rewriteIngestConnectionUri(rawUri: string, targetConnectionId: string): string {
+  if (!rawUri || !rawUri.includes('vectorManager:ingestLogs')) return rawUri;
+  try {
+    const parsed = new URL(rawUri);
+    if (targetConnectionId === DEFAULT_CONNECTION_ID) {
+      parsed.searchParams.delete('connectionId');
+      parsed.searchParams.delete('connection');
+    } else {
+      parsed.searchParams.delete('connection');
+      parsed.searchParams.set('connectionId', targetConnectionId);
+    }
+    return parsed.toString();
+  } catch {
+    return rawUri;
+  }
+}
+
+function rewriteClonedYaml(rawYaml: string, targetConnectionId: string): string {
+  return rawYaml.replace(/https?:\/\/[^\s"'#]+vectorManager:ingestLogs[^\s"'#]*/g, (matchedUrl) =>
+    rewriteIngestConnectionUri(matchedUrl, targetConnectionId),
+  );
+}
+
 export async function cloneConfigVersion(db: Database, values: Record<string, unknown>, actor: string) {
   const sourceConnectionId = normalizeConnectionId(values.sourceConnectionId, '');
   const targetConnectionId = normalizeConnectionId(values.targetConnectionId, '');
@@ -974,13 +1025,36 @@ export async function cloneConfigVersion(db: Database, values: Record<string, un
     throw new VectorManagerError(400, 'Invalid connection ID');
   }
   const sourceState = await getConfigurationState(db, { connectionId: sourceConnectionId });
+  const connModel = safeGetModel(db, 'vectorManagerConnections');
+  const [sourceConn, targetConn] = connModel
+    ? await Promise.all([
+        connModel.findByPk(sourceConnectionId, { raw: true }) as unknown as Promise<Record<string, unknown> | null>,
+        connModel.findByPk(targetConnectionId, { raw: true }) as unknown as Promise<Record<string, unknown> | null>,
+      ])
+    : [null, null];
+  const sourceEnv = sourceConn?.environment ? String(sourceConn.environment) : '';
+  const targetEnv = targetConn?.environment ? String(targetConn.environment) : '';
+
+  let clonedSpec = sourceState.pipelineSpec;
+  if (clonedSpec) {
+    clonedSpec = structuredClone(clonedSpec);
+    for (const snk of clonedSpec.sinks) {
+      if (snk.type === 'nocobase_http' && snk.uri) {
+        snk.uri = rewriteIngestConnectionUri(snk.uri, targetConnectionId);
+      } else if (snk.type === 'aws_s3' && snk.keyPrefix && sourceEnv && targetEnv && sourceEnv !== targetEnv) {
+        snk.keyPrefix = snk.keyPrefix.replace(`env=${sourceEnv}/`, `env=${targetEnv}/`);
+      }
+    }
+  }
+  const clonedYaml = rewriteClonedYaml(sourceState.yaml, targetConnectionId);
+
   return saveConfigVersion(
     db,
     {
       connectionId: targetConnectionId,
       configMode: sourceState.configMode,
-      pipelineSpec: sourceState.pipelineSpec,
-      yaml: sourceState.yaml,
+      pipelineSpec: clonedSpec,
+      yaml: clonedYaml,
       publish: Boolean(values.publish),
       expectedRevision: values.expectedRevision,
       requestId: values.requestId,
@@ -1042,6 +1116,10 @@ export async function restoreConfigVersion(db: Database, values: Record<string, 
     const nextRevision = currentRevision + 1;
     const now = new Date();
     const targetStatus = publish ? 'published' : 'saved';
+
+    if (publish) {
+      await configModel.update({ status: 'saved' }, { where: { connectionId, status: 'published' }, transaction });
+    }
 
     await configModel.create(
       {
@@ -1144,7 +1222,10 @@ export async function getPublishedAgentConfig(
   let targetRevision: number | null = null;
   if (connModel) {
     const conn = (await connModel.findByPk(id, { raw: true })) as unknown as Record<string, unknown> | null;
-    if (conn?.publishedRevision !== undefined && conn?.publishedRevision !== null) {
+    if (conn) {
+      if (conn.publishedRevision === undefined || conn.publishedRevision === null) {
+        return null;
+      }
       targetRevision = Number(conn.publishedRevision);
     }
   }
@@ -1239,7 +1320,7 @@ export async function importHistoryBatch(
     const reqId = String(item.request_id ?? '');
     if (!UUID_PATTERN.test(reqId)) throw new VectorManagerError(400, 'Invalid legacy revision');
     const yaml = String(item.yaml ?? '');
-    validateYamlSyntax(yaml, { checkSecrets: false });
+    validateYamlSyntax(yaml, { checkSecrets: false, strictTopology: false });
     const createdAt = new Date(String(item.created_at ?? now));
     if (!Number.isFinite(createdAt.getTime())) throw new VectorManagerError(400, 'Invalid legacy revision');
     const rawStatus = String(item.status ?? 'applied');

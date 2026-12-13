@@ -260,4 +260,40 @@ describe('Configuration editor (direct Vector & offline YAML versioning)', () =>
       }),
     );
   });
+
+  it('preserves newlines while typing multiline file paths, auto-updates filter/sink references on rename/disable, and shows exact server validation errors', async () => {
+    const request = fixture(false, CUSTOM_RAW_VECTOR_YAML);
+    await screen.findByLabelText('Vector YAML', { selector: 'textarea' });
+
+    fireEvent.click(screen.getByText('Visual Builder (1:1 Vector)'));
+    await screen.findByText('1. Log sources (Vector sources)');
+
+    // Add a File source and type a trailing newline in Include file paths -> must NOT strip the newline while focused
+    fireEvent.click(screen.getByRole('button', { name: '+ File source' }));
+    const includeArea = (await screen.findByLabelText('Include file paths (one per line)')) as HTMLTextAreaElement;
+    fireEvent.focus(includeArea);
+    fireEvent.change(includeArea, { target: { value: '/var/log/a.log\n' } });
+    expect(includeArea.value).toBe('/var/log/a.log\n');
+    fireEvent.change(includeArea, { target: { value: '/var/log/a.log\n/var/log/b.log' } });
+    fireEvent.blur(includeArea);
+
+    const preview = screen.getByLabelText('Vector YAML', { selector: 'textarea' }) as HTMLTextAreaElement;
+    await waitFor(() => {
+      expect(preview.value).toContain('/var/log/a.log');
+      expect(preview.value).toContain('/var/log/b.log');
+    });
+
+    // Add a filter, toggle it off -> must NOT produce a compile error even if sinks referenced it
+    fireEvent.click(screen.getByRole('button', { name: '+ Add filter rule' }));
+    const filterSwitch = await screen.findByLabelText('Enable filter app_filter');
+    fireEvent.click(filterSwitch);
+    expect(screen.queryByText(/references unknown or disabled filter/)).toBeNull();
+
+    // Server validation error message is surfaced directly
+    request.mockRejectedValueOnce({
+      response: { data: { errors: [{ message: 'NocoBase ingest sink must use compression: none' }] } },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Validate YAML' }));
+    await screen.findByText('NocoBase ingest sink must use compression: none');
+  });
 });

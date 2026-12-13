@@ -307,5 +307,19 @@
   "Custom VRL condition (optional)": "Điều kiện VRL tùy chỉnh (tùy chọn)",
   "Preserved advanced YAML sections": "Đã bảo toàn các khối YAML nâng cao",
   "Custom Vector blocks kept from Raw YAML": "Các khối Vector tùy chỉnh được giữ nguyên từ Raw YAML",
-  "Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first": "Không thể chuyển sang Thiết kế trực quan; hãy sửa lỗi cú pháp YAML và đảm bảo có ít nhất 1 source và 1 sink trước"
+  "Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first": "Không thể chuyển sang Thiết kế trực quan; hãy sửa lỗi cú pháp YAML và đảm bảo có ít nhất 1 source và 1 sink trước",
+  "Vector configuration must define at least one source and one sink": "Cấu hình Vector bắt buộc phải có ít nhất 1 nguồn thu (sources) và 1 đích nhận (sinks)",
+  "Invalid Vector component definition": "Định nghĩa thành phần Vector không hợp lệ (mỗi source, transform, sink phải khai báo type)",
+  "Invalid component inputs reference": "Có transform hoặc sink tham chiếu tới component không tồn tại trong inputs",
+  "NocoBase ingest sink must use compression: none": "Sink đẩy log về NocoBase bắt buộc đặt compression: none",
+  "Current boot only": "Chỉ lần khởi động hiện tại",
+  "Loki labels (key=value, one per line)": "Nhãn Loki (key=value, mỗi dòng một nhãn)",
+  "Basic auth user (optional)": "Tài khoản Basic auth (tùy chọn)",
+  "Basic auth password reference (optional)": "Tham chiếu mật khẩu Basic auth (tùy chọn)",
+  "Batch max events": "Số sự kiện tối đa mỗi lô",
+  "Agent synced with published revision": "Agent đã đồng bộ với phiên bản phát hành",
+  "Infrastructure": "Hạ tầng",
+  "Vector": "Vector",
+  "Vector — View logs": "Vector — Xem log",
+  "Vector — Configuration": "Vector — Cấu hình"
 }

@@ -7,14 +7,15 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import React, { useEffect } from 'react';
+import { useEffect } from 'react';
 import { useApp } from '@nocobase/client-v2';
-import { Dashboard } from '../shared/Dashboard';
 
 export default function ControlPage() {
   const app = useApp();
   useEffect(() => {
-    app?.router?.navigate?.('/admin/settings/vector-manager', { replace: true });
+    const pathname = typeof window !== 'undefined' ? window.location.pathname : '';
+    const sub = pathname.endsWith('/configuration') ? 'configuration' : 'logs';
+    app?.router?.navigate?.(`/admin/settings/infrastructure/vector?sub=${sub}`, { replace: true });
   }, [app]);
-  return <Dashboard api={app.apiClient} />;
+  return null;
 }

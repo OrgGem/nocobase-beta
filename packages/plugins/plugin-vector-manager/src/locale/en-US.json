@@ -307,5 +307,19 @@
   "Custom VRL condition (optional)": "Custom VRL condition (optional)",
   "Preserved advanced YAML sections": "Preserved advanced YAML sections",
   "Custom Vector blocks kept from Raw YAML": "Custom Vector blocks kept intact from Raw YAML",
-  "Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first": "Cannot switch to Visual Builder; fix YAML syntax and ensure at least one source and sink exist first"
+  "Cannot switch to Visual Builder; fix YAML syntax and ensure sources/sinks exist first": "Cannot switch to Visual Builder; fix YAML syntax and ensure at least one source and sink exist first",
+  "Vector configuration must define at least one source and one sink": "Vector configuration must define at least one source and one sink",
+  "Invalid Vector component definition": "Invalid Vector component definition (each source, transform, and sink requires a type)",
+  "Invalid component inputs reference": "A transform or sink references an unknown component in inputs",
+  "NocoBase ingest sink must use compression: none": "NocoBase ingest HTTP sink must use compression: none",
+  "Current boot only": "Current boot only",
+  "Loki labels (key=value, one per line)": "Loki labels (key=value, one per line)",
+  "Basic auth user (optional)": "Basic auth user (optional)",
+  "Basic auth password reference (optional)": "Basic auth password reference (optional)",
+  "Batch max events": "Batch max events",
+  "Agent synced with published revision": "Agent synced with published revision",
+  "Infrastructure": "Infrastructure",
+  "Vector": "Vector",
+  "Vector — View logs": "Vector — View logs",
+  "Vector — Configuration": "Vector — Configuration"
 }

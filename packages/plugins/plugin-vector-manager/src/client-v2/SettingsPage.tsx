@@ -9,8 +9,13 @@
 
 import React from 'react';
 import { useApp } from '@nocobase/client-v2';
-import { Dashboard } from '../shared/Dashboard';
+import { VectorConsoleView } from '../shared/VectorConsoleView';
 
 export default function SettingsPage() {
-  return <Dashboard api={useApp().apiClient} />;
+  const app = useApp();
+  const viewSetting = app.pluginSettingsManager?.get?.('infrastructure.vector-view');
+  const configSetting = app.pluginSettingsManager?.get?.('infrastructure.vector-configure');
+  const canView = viewSetting ? viewSetting.isAllow !== false : true;
+  const canConfigure = configSetting ? configSetting.isAllow !== false : true;
+  return <VectorConsoleView api={app.apiClient} canView={canView} canConfigure={canConfigure} />;
 }
