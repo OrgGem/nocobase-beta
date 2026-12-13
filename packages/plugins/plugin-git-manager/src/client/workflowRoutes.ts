@@ -34,5 +34,5 @@ export function gitManagerManageHref(app: App, repositoryId?: string | number) {
 
 export function clusterPackageInstallerHref(app: App) {
   const base = getRouteRuntimeVersion() === 'modern' ? getV2EffectiveBasePath(app) : legacyBase(app);
-  return join(base, '/admin/settings/plugin-cluster-manager');
+  return join(base, '/admin/settings/infrastructure/cluster?sub=packages');
 }

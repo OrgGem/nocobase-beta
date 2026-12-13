@@ -43,7 +43,7 @@ describe('Git review workflow route resolution', () => {
     expect(workflowHref(app, 'execution', 73)).toBe('/tenant/app/admin/settings/workflow/executions/73');
     expect(reviewApprovalHref(app)).toBe('/tenant/app/admin/workflow/tasks/git-review-approval/pending');
     expect(gitManagerManageHref(app, 9)).toBe('/tenant/app/admin/settings/ci-deployment/manage?repositoryId=9');
-    expect(clusterPackageInstallerHref(app)).toBe('/tenant/app/admin/settings/plugin-cluster-manager');
+    expect(clusterPackageInstallerHref(app)).toBe('/tenant/app/admin/settings/infrastructure/cluster?sub=packages');
   });
 
   it('uses the effective modern basename and custom modern prefix for v2 workflow links', () => {
