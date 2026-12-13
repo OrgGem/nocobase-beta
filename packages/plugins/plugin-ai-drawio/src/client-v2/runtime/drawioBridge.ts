@@ -29,6 +29,7 @@ export class DrawioBridge {
   private ready = false;
   private xml = '';
   private readonly origin: string;
+  private retryTimer?: number;
 
   constructor({ baseUrl }: { baseUrl: string }) {
     this.origin = new URL(buildDrawioEmbedUrl(baseUrl)).origin;
@@ -46,13 +47,20 @@ export class DrawioBridge {
     if (!payload || typeof payload !== 'object' || !('event' in payload)) return;
     if (payload.event === 'init') {
       this.ready = true;
-      this.load(this.xml);
+      this.sendLoad();
       this.callbacks.onInit?.();
     } else if ('xml' in payload && typeof payload.xml === 'string') {
-      this.xml = payload.xml;
-      if (payload.event === 'load') this.callbacks.onLoad?.(payload.xml);
-      if (payload.event === 'save') this.callbacks.onSave?.(payload.xml);
-      if (payload.event === 'autosave') this.callbacks.onAutosave?.(payload.xml);
+      if (payload.event === 'load') {
+        // A delayed acknowledgement must not replace a newer edit.
+        if (payload.xml !== this.xml) return;
+        this.cancelRetry();
+        this.callbacks.onLoad?.(payload.xml);
+      } else if (payload.event === 'save' || payload.event === 'autosave') {
+        this.cancelRetry();
+        this.xml = payload.xml;
+        if (payload.event === 'save') this.callbacks.onSave?.(payload.xml);
+        else this.callbacks.onAutosave?.(payload.xml);
+      }
     }
   };
 
@@ -65,12 +73,35 @@ export class DrawioBridge {
   }
 
   load(xml: string) {
+    if (xml === this.xml) return;
     this.xml = xml;
-    if (this.ready)
-      this.iframe?.contentWindow?.postMessage(JSON.stringify({ action: 'load', xml, autosave: 1 }), this.origin);
+    if (this.ready) this.sendLoad();
+  }
+
+  private sendLoad() {
+    this.cancelRetry();
+    const post = () => {
+      this.iframe?.contentWindow?.postMessage(
+        JSON.stringify({ action: 'load', xml: this.xml, autosave: 1 }),
+        this.origin,
+      );
+    };
+    post();
+    // Retry just once if the open editor did not acknowledge the latest XML.
+    this.retryTimer = window.setTimeout(() => {
+      this.retryTimer = undefined;
+      post();
+    }, 1500);
+  }
+
+  private cancelRetry() {
+    if (this.retryTimer === undefined) return;
+    window.clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
   }
 
   detach() {
+    this.cancelRetry();
     window.removeEventListener('message', this.onMessage);
     this.iframe = undefined;
     this.callbacks = {};
