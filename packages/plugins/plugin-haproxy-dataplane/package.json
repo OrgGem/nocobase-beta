@@ -6,7 +6,7 @@
   "description": "Zero-SSH multi-server HAProxy Data Plane API v3 management with Reverse Proxy (In -> Out), live runtime controls, transactions, config diff/rollback, and SSL sync.",
   "description.zh-CN": "零 SSH 多节点 HAProxy Data Plane API v3 管理插件，支持入站→出站反向代理矩阵、实时监控调节、事务提交、配置版本对比回滚与 SSL 证书同步。",
   "description.vi-VN": "Quản trị đa server HAProxy qua Data Plane API v3 không dùng SSH: Reverse Proxy (Vào → Ra), Live Stats & Runtime, Transaction, Diff/Rollback cấu hình và đồng bộ SSL.",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [
