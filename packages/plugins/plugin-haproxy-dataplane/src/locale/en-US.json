@@ -315,5 +315,8 @@
   "Infrastructure": "Infrastructure",
   "HAProxy": "HAProxy",
   "HAProxy — Read & Live Stats": "HAProxy — Read & Live Stats",
-  "HAProxy — Connections": "HAProxy — Connections"
+  "HAProxy — Connections": "HAProxy — Connections",
+  "This listener is shared or has changed. Refresh the routes before deleting.": "This listener is shared or has changed. Refresh the routes before deleting.",
+  "Delete this dedicated listener and its route?": "Delete this dedicated listener and its route?",
+  "The routing rule has changed. Refresh the routes and try again.": "The routing rule has changed. Refresh the routes and try again."
 }

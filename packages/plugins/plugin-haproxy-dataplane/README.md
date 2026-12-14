@@ -13,6 +13,19 @@ Full zero-SSH multi-server **HAProxy Data Plane API v3** (`haproxytech/dataplane
 - **Raw `haproxy.cfg` Editor & Multi-Server Sync**: View/edit raw `haproxy.cfg` (`text/plain` with automatic syntax validation by Data Plane API) and push configurations across multiple HAProxy servers in one batch.
 - **SSL Certificates, Maps & Storage**: Upload, replace, delete, and batch-sync `.pem` SSL bundles (`/v3/services/haproxy/storage/ssl_certificates`), managed `.map` files, and general files (`503.http`, Lua scripts) on remote HAProxy disks over HTTP(S).
 
+## Upgrading to 0.2.1
+
+Deploy the server and client together. Refresh open Reverse Proxy views.
+The default route on a listener with switching rules or HTTP request rules
+cannot be deleted from the matrix. A shared listener can also serve other
+routes and local endpoints such as `/haproxy-health`.
+
+When editing or deleting a switching rule through the API, send the original
+`configVersion`, `ruleIndex`, `ruleCond`, and `ruleCondTest` from the listed
+row along with its frontend and backend. On HTTP 409, refresh and select the
+row again. The Raw Config editor clears the draft and overwrite options when
+switching nodes. Single and batch writes stay disabled until the read succeeds.
+
 ## ACL Snippets
 
 - `pm.plugin-haproxy-dataplane.access`: Display HAProxy Data Plane in Plugin Settings.

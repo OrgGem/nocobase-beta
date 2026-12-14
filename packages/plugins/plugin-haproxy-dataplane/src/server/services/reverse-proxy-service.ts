@@ -126,6 +126,50 @@ function buildBackendRefCounts(
   return counts;
 }
 
+const ROUTE_CONFLICT = 'The routing rule has changed. Refresh the routes and try again.';
+
+function selectedVersion(input: UpsertReverseProxyInput | DeleteReverseProxyInput) {
+  const version = input.configVersion;
+  if (version == null && input.kind === 'dedicated_port') return undefined;
+  if (version == null || !Number.isSafeInteger(version) || version < 0) {
+    throw new DataplaneApiError(ROUTE_CONFLICT, 409);
+  }
+  return version;
+}
+
+function selectedRuleIndex(
+  input: UpsertReverseProxyInput | DeleteReverseProxyInput,
+  rules: HaproxyBackendSwitchingRule[],
+): number {
+  const index = input.ruleIndex;
+  if (index == null || !Number.isSafeInteger(index) || index < 0) {
+    throw new DataplaneApiError(ROUTE_CONFLICT, 409);
+  }
+  const rule = rules[index];
+  if (
+    !rule ||
+    rule.name !== input.backendName ||
+    (rule.cond ?? null) !== (input.ruleCond ?? null) ||
+    (rule.cond_test ?? null) !== (input.ruleCondTest ?? null)
+  ) {
+    throw new DataplaneApiError(ROUTE_CONFLICT, 409);
+  }
+  return index;
+}
+
+async function canDeleteListener(
+  client: DataplaneV3Client,
+  frontend: HaproxyFrontendConfig,
+  rules: HaproxyBackendSwitchingRule[],
+  transactionId?: string,
+): Promise<boolean> {
+  if (!frontend.default_backend || frontend.default_backend.includes('%[') || rules.length) return false;
+  // A listener may also serve its own endpoints, such as the Compose health check.
+  if (frontend.mode === 'tcp') return true;
+  const httpRules = await client.listFrontendHttpRequestRules(frontend.name, transactionId);
+  return httpRules.length === 0;
+}
+
 export class HaproxyReverseProxyService {
   constructor(private readonly connectionManager: HaproxyConnectionManager) {}
 
@@ -169,6 +213,8 @@ export class HaproxyReverseProxyService {
     client: DataplaneV3Client,
     nodeMeta: { connectionId: number; nodeName: string; nodeTitle: string | null; nodeAddress: string },
   ): Promise<HaproxyReverseProxyRoute[]> {
+    // Read the version first so a concurrent write cannot make an old row look current.
+    const configVersion = await client.getConfigVersion();
     const [apiInfo, stats, defaultsList, frontends, backends] = await Promise.all([
       client
         .getInfo()
@@ -202,9 +248,10 @@ export class HaproxyReverseProxyService {
         const [binds, acls, switchingRules] = await Promise.all([
           client.listBinds(fe.name).catch(() => [] as HaproxyBindConfig[]),
           client.listFrontendAcls(fe.name).catch(() => [] as HaproxyAclConfig[]),
-          client.listBackendSwitchingRules(fe.name).catch(() => [] as HaproxyBackendSwitchingRule[]),
+          client.listBackendSwitchingRules(fe.name),
         ]);
-        return { feName: fe.name, binds, acls, switchingRules };
+        const canDelete = await canDeleteListener(client, fe, switchingRules).catch(() => false);
+        return { feName: fe.name, binds, acls, switchingRules, canDelete };
       }),
       mapWithConcurrency(backends, 6, async (be) => {
         const servers = await client.listBackendServers(be.name).catch(() => [] as HaproxyServerConfig[]);
@@ -212,6 +259,7 @@ export class HaproxyReverseProxyService {
       }),
     ]);
 
+    const deletableListeners = new Set(feDetails.filter((item) => item.canDelete).map((item) => item.feName));
     const bindsByFe = new Map<string, ReverseProxyBindSummary[]>();
     const aclsByFe = new Map<string, HaproxyAclConfig[]>();
     const switchingByFe = new Map<string, HaproxyBackendSwitchingRule[]>();
@@ -281,6 +329,7 @@ export class HaproxyReverseProxyService {
         const pathAcl = matchedAcls.find((a) => a.criterion.toLowerCase() === 'path_beg');
 
         routes.push({
+          configVersion,
           routeKey: `${nodeMeta.connectionId}:rule:${fe.name}:${idx}:${beName}`,
           kind: 'routing_rule',
           connectionId: nodeMeta.connectionId,
@@ -302,6 +351,7 @@ export class HaproxyReverseProxyService {
           balanceAlgorithm: be?.balance?.algorithm ?? null,
           targets,
           enabled: routeEnabled,
+          canDelete: !isDynamicBackend,
           canToggle: !isDynamicBackend && Boolean(be) && (backendRefCounts.get(beName) ?? 0) <= 1,
           healthState,
           upTargets,
@@ -323,6 +373,7 @@ export class HaproxyReverseProxyService {
         const timeouts = resolveTimeouts(be, defaultsMap, fallbackDefaults);
 
         routes.push({
+          configVersion,
           routeKey: `${nodeMeta.connectionId}:default:${fe.name}:${beName || 'none'}`,
           kind: 'dedicated_port',
           connectionId: nodeMeta.connectionId,
@@ -344,6 +395,7 @@ export class HaproxyReverseProxyService {
           balanceAlgorithm: be?.balance?.algorithm ?? null,
           targets,
           enabled: routeEnabled,
+          canDelete: deletableListeners.has(fe.name),
           canToggle: switchingRules.length === 0 || (Boolean(be) && (backendRefCounts.get(beName) ?? 0) <= 1),
           healthState,
           upTargets,
@@ -411,7 +463,7 @@ export class HaproxyReverseProxyService {
           ? assertValidEntityName(input.backendName, 'backend')
           : assertValidEntityName(`be_${slug}`, 'backend');
 
-      const tx = await client.startTransaction();
+      const tx = await client.startTransaction(input.isEdit ? selectedVersion(input) : undefined);
       try {
         await this.stageBackendAndServers(client, tx.id, {
           isEdit: Boolean(input.isEdit && input.backendName),
@@ -438,7 +490,8 @@ export class HaproxyReverseProxyService {
         if (input.isEdit && input.frontendName) {
           const existingFes = await client.listFrontends(tx.id);
           const prevFe = existingFes.find((f) => f.name === feName);
-          const { enabled: _e, disabled: _d, ...restFe } = prevFe ?? {};
+          if (!prevFe || prevFe.default_backend !== beName) throw new DataplaneApiError(ROUTE_CONFLICT, 409);
+          const { enabled: _e, disabled: _d, ...restFe } = prevFe;
           await client.updateFrontend(feName, { ...restFe, ...fePayload }, { transactionId: tx.id });
 
           const existingBinds = await client.listBinds(feName, tx.id);
@@ -492,8 +545,14 @@ export class HaproxyReverseProxyService {
         ? assertValidEntityName(input.backendName, 'backend')
         : assertValidEntityName(`be_${autoSlug}`, 'backend');
 
-    const tx = await client.startTransaction();
+    const tx = await client.startTransaction(input.isEdit ? selectedVersion(input) : undefined);
     try {
+      const [existingAcls, existingRules] = await Promise.all([
+        client.listFrontendAcls(sharedFeName, tx.id),
+        client.listBackendSwitchingRules(sharedFeName, tx.id),
+      ]);
+
+      const editIndex = input.isEdit ? selectedRuleIndex(input, existingRules) : null;
       await this.stageBackendAndServers(client, tx.id, {
         isEdit: Boolean(input.isEdit && input.backendName),
         beName,
@@ -507,11 +566,6 @@ export class HaproxyReverseProxyService {
         targets: validTargets,
         enabled: isEnabled,
       });
-
-      const [existingAcls, existingRules] = await Promise.all([
-        client.listFrontendAcls(sharedFeName, tx.id),
-        client.listBackendSwitchingRules(sharedFeName, tx.id),
-      ]);
 
       const aclBase = sanitizeSlug(beName.replace(/^be_/, '')) || 'route';
       const hostAclName = `acl_${aclBase}_host`;
@@ -537,8 +591,8 @@ export class HaproxyReverseProxyService {
       };
 
       const nextRules = [...existingRules];
-      if (input.isEdit && input.ruleIndex != null && input.ruleIndex >= 0 && input.ruleIndex < nextRules.length) {
-        nextRules[input.ruleIndex] = newRule;
+      if (editIndex !== null) {
+        nextRules[editIndex] = newRule;
       } else {
         nextRules.unshift(newRule);
       }
@@ -686,15 +740,26 @@ export class HaproxyReverseProxyService {
     const feName = assertValidEntityName(input.frontendName, 'frontend');
     const beName = input.backendName && !input.backendName.includes('%[') ? input.backendName.trim() : '';
 
-    const tx = await client.startTransaction();
+    const tx = await client.startTransaction(selectedVersion(input));
     try {
       const frontends = await client.listFrontends(tx.id);
       const switchingByFe = new Map<string, HaproxyBackendSwitchingRule[]>();
       for (const fe of frontends) {
-        switchingByFe.set(fe.name, await client.listBackendSwitchingRules(fe.name, tx.id).catch(() => []));
+        switchingByFe.set(fe.name, await client.listBackendSwitchingRules(fe.name, tx.id));
       }
 
       if (input.kind === 'dedicated_port') {
+        const frontend = frontends.find((item) => item.name === feName);
+        if (
+          !beName ||
+          frontend?.default_backend !== beName ||
+          !(await canDeleteListener(client, frontend, switchingByFe.get(feName) ?? [], tx.id))
+        ) {
+          throw new DataplaneApiError(
+            'This listener is shared or has changed. Refresh the routes before deleting.',
+            409,
+          );
+        }
         await client.deleteFrontend(feName, { transactionId: tx.id });
         const remainingFrontends = frontends.filter((f) => f.name !== feName);
         const remainingCounts = buildBackendRefCounts(remainingFrontends, switchingByFe);
@@ -703,13 +768,7 @@ export class HaproxyReverseProxyService {
         }
       } else {
         const currentRules = [...(switchingByFe.get(feName) ?? [])];
-        const idx =
-          input.ruleIndex != null && input.ruleIndex >= 0 && input.ruleIndex < currentRules.length
-            ? Number(input.ruleIndex)
-            : currentRules.findIndex((r) => r.name === input.backendName);
-        if (idx < 0) {
-          throw new DataplaneApiError(`Routing rule for "${input.backendName}" was not found on "${feName}"`, 404);
-        }
+        const idx = selectedRuleIndex(input, currentRules);
         const [removedRule] = currentRules.splice(idx, 1);
         switchingByFe.set(feName, currentRules);
         await client.replaceBackendSwitchingRules(feName, currentRules, { transactionId: tx.id });

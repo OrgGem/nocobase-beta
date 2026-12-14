@@ -315,5 +315,8 @@
   "Infrastructure": "基础设施",
   "HAProxy": "HAProxy",
   "HAProxy — Read & Live Stats": "HAProxy — 只读与实时监控",
-  "HAProxy — Connections": "HAProxy — 连接管理"
+  "HAProxy — Connections": "HAProxy — 连接管理",
+  "This listener is shared or has changed. Refresh the routes before deleting.": "此监听器已被共享或已更改。请刷新路由列表后再删除。",
+  "Delete this dedicated listener and its route?": "删除此独立监听器及其路由？",
+  "The routing rule has changed. Refresh the routes and try again.": "路由规则已变更。请刷新路由列表后重试。"
 }

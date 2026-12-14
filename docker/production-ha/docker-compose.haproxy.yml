@@ -23,6 +23,10 @@
 #   docker compose --project-directory C:\Users\Gem\nocobase-portal -p nocobase-portal \
 #     -f docker/production-ha/docker-compose.haproxy.yml up -d --no-deps --wait haproxy
 #
+# Both app nodes require plugin-cluster-manager. Install it in shared storage
+# before bootstrap and enable it before bringing the nodes into service.
+# An existing haproxy_data volume retains haproxy.cfg. See README for upgrades.
+#
 # Plugin connection (plugin-haproxy-dataplane):
 #   Base URL : http://haproxy:5555
 #   Auth     : Basic (username: ${HAPROXY_DATAPLANE_USER:-dpadmin})
@@ -78,6 +82,7 @@ x-app: &app
     TZ: ${TZ:-Asia/Ho_Chi_Minh}
     CDN_BASE_URL: ${CDN_BASE_URL:-/dist/2.2.52/}
     NOCOBASE_EXTRACT_CLIENT_ASSETS: ${NOCOBASE_EXTRACT_CLIENT_ASSETS:-false}
+    APPEND_PRESET_BUILT_IN_PLUGINS: ${APPEND_PRESET_BUILT_IN_PLUGINS:-}
     WORKER_MODE: ${WORKER_MODE:-}
     REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
     CACHE_DEFAULT_STORE: redis
@@ -99,7 +104,7 @@ x-app: &app
         "CMD",
         "node",
         "-e",
-        "const h=require('http');const get=(p,cb)=>h.get('http://127.0.0.1:13000'+p,r=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>cb(r.statusCode,b));}).on('error',()=>process.exit(1));get('/api/clusterManagerHealth:readiness',(s,b)=>{if(s===200){try{const j=JSON.parse(b);const st=(j.data&&j.data.status)||j.status;process.exit(st==='ready'?0:1);}catch{process.exit(1);}}if(s===404){get('/api/app:getInfo',s2=>process.exit(s2===200?0:1));return;}process.exit(1);});"
+        "require('http').get('http://127.0.0.1:13000/api/clusterManagerHealth:readiness',r=>{if(r.statusCode!==200)process.exit(1);let body='';r.on('data',c=>body+=c);r.on('end',()=>{try{const j=JSON.parse(body);process.exit((j.data?.status??j.status)==='ready'?0:1);}catch{process.exit(1);}});}).on('error',()=>process.exit(1));"
       ]
     interval: 5s
     timeout: 5s
@@ -426,6 +431,7 @@ services:
           option httpchk
           http-check send meth GET uri /api/clusterManagerHealth:readiness hdr Host localhost
           http-check expect status 200
+          http-check expect rstring '"status"[[:space:]]*:[[:space:]]*"ready"'
           use-server app1 if { req.hdr(X-KB-Test-Node) -i app1 }
           use-server app2 if { req.hdr(X-KB-Test-Node) -i app2 }
           http-response set-header X-KB-Validation-Upstream %s
@@ -446,7 +452,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "wget -q -O /dev/null http://127.0.0.1/haproxy-health && nc -z 127.0.0.1 5555"
+          "wget -Y off -q -O /dev/null http://127.0.0.1/haproxy-health && nc -z 127.0.0.1 5555"
         ]
       interval: 10s
       timeout: 3s

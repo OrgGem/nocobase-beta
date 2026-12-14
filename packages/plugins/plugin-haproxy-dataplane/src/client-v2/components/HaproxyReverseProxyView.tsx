@@ -350,7 +350,10 @@ export const HaproxyReverseProxyView: React.FC<{ fixedConnectionId?: number }> =
         proxySlug: values.proxySlug?.trim() || undefined,
         frontendName: values.kind === 'routing_rule' ? values.sharedFrontendName : editingRoute?.frontendName,
         backendName: editingRoute?.backendName,
+        configVersion: editingRoute?.configVersion,
         ruleIndex: editingRoute?.ruleIndex ?? null,
+        ruleCond: editingRoute?.ruleCond,
+        ruleCondTest: editingRoute?.ruleCondTest,
         mode: values.kind === 'routing_rule' ? 'http' : values.mode,
         listenAddress: values.listenAddress,
         inboundPort: values.inboundPort,
@@ -410,7 +413,10 @@ export const HaproxyReverseProxyView: React.FC<{ fixedConnectionId?: number }> =
           kind: row.kind,
           frontendName: row.frontendName,
           backendName: row.backendName,
+          configVersion: row.configVersion,
           ruleIndex: row.ruleIndex,
+          ruleCond: row.ruleCond,
+          ruleCondTest: row.ruleCondTest,
         });
         message.success(t('Reverse proxy deleted'));
         await loadRoutes();
@@ -757,7 +763,12 @@ export const HaproxyReverseProxyView: React.FC<{ fixedConnectionId?: number }> =
                               {toggleLabel}
                             </Button>
                             <Popconfirm
-                              title={t('Delete this reverse proxy route?')}
+                              disabled={!row.canDelete}
+                              title={
+                                row.kind === 'dedicated_port'
+                                  ? t('Delete this dedicated listener and its route?')
+                                  : t('Delete this reverse proxy route?')
+                              }
                               onConfirm={() => handleDelete(row)}
                             >
                               <Button
@@ -765,7 +776,7 @@ export const HaproxyReverseProxyView: React.FC<{ fixedConnectionId?: number }> =
                                 size="small"
                                 danger
                                 icon={<DeleteOutlined aria-hidden="true" />}
-                                disabled={row.isDynamicBackend}
+                                disabled={!row.canDelete}
                                 aria-label={`${t('Delete')} ${routeLabel}`}
                               >
                                 {t('Delete')}

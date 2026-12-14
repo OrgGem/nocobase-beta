@@ -315,5 +315,8 @@
   "Infrastructure": "Hạ tầng",
   "HAProxy": "HAProxy",
   "HAProxy — Read & Live Stats": "HAProxy — Đọc & Live Stats",
-  "HAProxy — Connections": "HAProxy — Kết nối"
+  "HAProxy — Connections": "HAProxy — Kết nối",
+  "This listener is shared or has changed. Refresh the routes before deleting.": "Listener đang dùng chung hoặc đã thay đổi. Hãy tải lại danh sách tuyến trước khi xóa.",
+  "Delete this dedicated listener and its route?": "Xóa listener riêng này và tuyến của nó?",
+  "The routing rule has changed. Refresh the routes and try again.": "Quy tắc định tuyến đã thay đổi. Hãy tải lại danh sách tuyến và thử lại."
 }

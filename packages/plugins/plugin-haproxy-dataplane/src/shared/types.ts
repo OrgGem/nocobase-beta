@@ -471,6 +471,7 @@ export interface ReverseProxyTargetSummary {
 
 export interface HaproxyReverseProxyRoute {
   routeKey: string;
+  configVersion: number;
   kind: ReverseProxyRouteKind;
   connectionId: number;
   nodeName: string;
@@ -492,6 +493,7 @@ export interface HaproxyReverseProxyRoute {
   targets: ReverseProxyTargetSummary[];
   enabled: boolean;
   canToggle: boolean;
+  canDelete: boolean;
   healthState: ReverseProxyHealthState;
   upTargets: number;
   totalTargets: number;
@@ -525,14 +527,20 @@ export interface UpsertReverseProxyTargetInput {
   backup?: boolean;
 }
 
-export interface UpsertReverseProxyInput {
+interface ReverseProxySelection {
+  configVersion?: number;
+  ruleIndex?: number | null;
+  ruleCond?: string | null;
+  ruleCondTest?: string | null;
+}
+
+export interface UpsertReverseProxyInput extends ReverseProxySelection {
   connectionId: number;
   isEdit?: boolean;
   kind: ReverseProxyRouteKind;
   proxySlug?: string;
   frontendName?: string;
   backendName?: string;
-  ruleIndex?: number | null;
   mode: HaproxyProxyMode;
   listenAddress?: string;
   inboundPort?: number;
@@ -558,10 +566,9 @@ export interface ToggleReverseProxyInput {
   enabled: boolean;
 }
 
-export interface DeleteReverseProxyInput {
+export interface DeleteReverseProxyInput extends ReverseProxySelection {
   connectionId: number;
   kind: ReverseProxyRouteKind;
   frontendName: string;
   backendName: string;
-  ruleIndex?: number | null;
 }
