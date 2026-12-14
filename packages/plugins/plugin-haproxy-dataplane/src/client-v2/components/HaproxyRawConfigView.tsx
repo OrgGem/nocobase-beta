@@ -18,8 +18,8 @@ import {
   Tag,
   Typography,
 } from 'antd';
-import React, { useCallback, useEffect, useState } from 'react';
-import type { BatchSyncItemResult } from '../../shared/types';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { BatchSyncItemResult, HaproxyRawConfigResponse } from '../../shared/types';
 import { useHaproxyApi } from '../api';
 import { useHaproxySession } from '../hooks/useHaproxySession';
 import { useT } from '../locale';
@@ -27,17 +27,28 @@ import { getErrorMessage } from '../utils/format';
 import { NodeToolbar } from './NodeToolbar';
 
 export const HaproxyRawConfigView: React.FC<{ fixedConnectionId?: number }> = ({ fixedConnectionId }) => {
+  const session = useHaproxySession(fixedConnectionId);
+  // Keep the draft, pending requests, batch modal and overwrite options scoped to a single node.
+  return <RawConfigEditor key={session.selectedConnectionId} session={session} fixedConnectionId={fixedConnectionId} />;
+};
+
+function RawConfigEditor({
+  session,
+  fixedConnectionId,
+}: {
+  session: ReturnType<typeof useHaproxySession>;
+  fixedConnectionId?: number;
+}) {
   const t = useT();
   const api = useHaproxyApi();
-  const { permissions, connections, selectedConnectionId, setSelectedConnectionId, bootstrapping } =
-    useHaproxySession(fixedConnectionId);
+  const { permissions, connections, selectedConnectionId, setSelectedConnectionId, bootstrapping } = session;
 
   const canPush = Boolean(permissions?.canRawConfig);
   const [loading, setLoading] = useState(false);
   const [pushing, setPushing] = useState(false);
-  const [content, setContent] = useState('');
-  const [version, setVersion] = useState<number | null>(null);
-  const [checksum, setChecksum] = useState<string | null>(null);
+  const [draft, setDraft] = useState<HaproxyRawConfigResponse | null>(null);
+  const { content = '', version, checksum } = draft ?? {};
+  const loadId = useRef<symbol>();
   const [forceReload, setForceReload] = useState(false);
   const [skipVersion, setSkipVersion] = useState(false);
 
@@ -46,27 +57,33 @@ export const HaproxyRawConfigView: React.FC<{ fixedConnectionId?: number }> = ({
   const [batchResults, setBatchResults] = useState<BatchSyncItemResult[] | null>(null);
   const [batchForm] = Form.useForm<{ targetConnectionIds: number[]; forceReload: boolean; skipVersion: boolean }>();
 
+  const canSubmit = canPush && Boolean(draft) && !loading && !pushing && !batchPushing;
   const loadRaw = useCallback(async () => {
     if (!selectedConnectionId) return;
+    const id = Symbol();
+    loadId.current = id;
     setLoading(true);
     try {
       const res = await api.getRawConfig(selectedConnectionId);
-      setContent(res.content);
-      setVersion(res.version);
-      setChecksum(res.checksum);
+      if (id === loadId.current) setDraft(res);
     } catch (err) {
+      if (id !== loadId.current) return;
+      setDraft(null);
       message.error(getErrorMessage(err));
     } finally {
-      setLoading(false);
+      if (id === loadId.current) setLoading(false);
     }
   }, [api, selectedConnectionId]);
 
   useEffect(() => {
     loadRaw();
+    return () => {
+      loadId.current = undefined;
+    };
   }, [loadRaw]);
 
   const handlePushCurrent = useCallback(async () => {
-    if (!selectedConnectionId) return;
+    if (!canSubmit || !selectedConnectionId) return;
     setPushing(true);
     try {
       await api.pushRawConfig(selectedConnectionId, content, {
@@ -81,9 +98,10 @@ export const HaproxyRawConfigView: React.FC<{ fixedConnectionId?: number }> = ({
     } finally {
       setPushing(false);
     }
-  }, [api, content, forceReload, loadRaw, selectedConnectionId, skipVersion, t, version]);
+  }, [api, canSubmit, content, forceReload, loadRaw, selectedConnectionId, skipVersion, t, version]);
 
   const handlePushBatch = useCallback(async () => {
+    if (!canSubmit) return;
     try {
       const values = await batchForm.validateFields();
       setBatchPushing(true);
@@ -100,7 +118,7 @@ export const HaproxyRawConfigView: React.FC<{ fixedConnectionId?: number }> = ({
     } finally {
       setBatchPushing(false);
     }
-  }, [api, batchForm, content, loadRaw]);
+  }, [api, batchForm, canSubmit, content, loadRaw]);
 
   if (!bootstrapping && connections.length === 0) {
     return (
@@ -188,6 +206,7 @@ export const HaproxyRawConfigView: React.FC<{ fixedConnectionId?: number }> = ({
                 htmlType="button"
                 type="primary"
                 icon={<CloudUploadOutlined aria-hidden="true" />}
+                disabled={!canSubmit}
                 loading={pushing}
                 onClick={handlePushCurrent}
               >
@@ -196,6 +215,7 @@ export const HaproxyRawConfigView: React.FC<{ fixedConnectionId?: number }> = ({
               {connections.length > 1 && (
                 <Button
                   htmlType="button"
+                  disabled={!canSubmit}
                   icon={<SyncOutlined aria-hidden="true" />}
                   onClick={() => {
                     batchForm.resetFields();
@@ -222,14 +242,14 @@ export const HaproxyRawConfigView: React.FC<{ fixedConnectionId?: number }> = ({
         />
         <Input.TextArea
           rows={22}
-          readOnly={!canPush}
+          readOnly={!canSubmit}
           aria-label={t('Raw haproxy.cfg Editor')}
           autoCorrect="off"
           autoCapitalize="none"
           spellCheck={false}
           style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 13 }}
           value={content}
-          onChange={(e) => setContent(e.target.value)}
+          onChange={(e) => draft && setDraft({ ...draft, content: e.target.value })}
         />
       </Card>
 
@@ -238,6 +258,7 @@ export const HaproxyRawConfigView: React.FC<{ fixedConnectionId?: number }> = ({
         title={t('Push / Sync to Multiple Nodes')}
         okText={t('Apply')}
         cancelText={t('Cancel')}
+        okButtonProps={{ disabled: !canSubmit }}
         confirmLoading={batchPushing}
         onOk={handlePushBatch}
         onCancel={() => setBatchModalOpen(false)}
@@ -267,6 +288,6 @@ export const HaproxyRawConfigView: React.FC<{ fixedConnectionId?: number }> = ({
       </Modal>
     </Space>
   );
-};
+}
 
 export default HaproxyRawConfigView;

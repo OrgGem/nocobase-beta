@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Context, Next } from '@nocobase/actions';
-import { COLLECTIONS, SECRET_MASK } from '../../shared/constants';
+import type { Model } from '@nocobase/database';
+import { COLLECTIONS, PLUGIN_NAME, SECRET_MASK } from '../../shared/constants';
 import type {
   BatchSyncItemResult,
   DeleteReverseProxyInput,
@@ -46,7 +47,8 @@ function extractValues(ctx: Context): Record<string, unknown> {
 
 function handleActionError(ctx: Context, error: unknown): never {
   if (error instanceof DataplaneApiError) {
-    ctx.throw(error.status, error.message);
+    const message = error.status === 409 && ctx.t ? ctx.t(error.message, { ns: PLUGIN_NAME }) : error.message;
+    ctx.throw(error.status, message);
   }
   const status =
     error &&
@@ -158,7 +160,7 @@ export function createHaproxyDataplaneActions(plugin: PluginHaproxyDataplaneServ
       try {
         const repo = plugin.app.db.getRepository(COLLECTIONS.connections);
         const rows = await repo.find({ filter: { enabled: true }, sort: ['id'] });
-        const statuses = await mapWithConcurrency(rows, 6, async (row): Promise<HaproxyFleetNodeStatus> => {
+        const statuses = await mapWithConcurrency(rows, 6, async (row: Model): Promise<HaproxyFleetNodeStatus> => {
           const connectionId = Number(row.get('id'));
           const name = String(row.get('name') ?? '');
           const title = (row.get('title') as string | null) ?? null;
@@ -324,7 +326,10 @@ export function createHaproxyDataplaneActions(plugin: PluginHaproxyDataplaneServ
           kind: values.kind === 'routing_rule' ? 'routing_rule' : 'dedicated_port',
           frontendName: String(values.frontendName ?? ''),
           backendName: String(values.backendName ?? ''),
-          ruleIndex: values.ruleIndex != null ? Number(values.ruleIndex) : null,
+          configVersion: values.configVersion,
+          ruleIndex: values.ruleIndex,
+          ruleCond: values.ruleCond,
+          ruleCondTest: values.ruleCondTest,
         });
         await revisionAudit.recordAudit(ctx, {
           connectionId,

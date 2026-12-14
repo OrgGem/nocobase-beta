@@ -6,6 +6,85 @@
 > `docker-compose.yml` below remains the single-host all-in-one development and
 > operations stack.
 
+## HAProxy 3.0 and Data Plane API v3
+
+Use [docker-compose.haproxy.yml](./docker-compose.haproxy.yml) for a single
+host with two app nodes behind HAProxy. Keep the same Compose project name,
+environment file and storage volumes throughout an upgrade.
+
+### First installation
+
+1. Prepare the environment values required by the Compose file. Place the
+   built `plugin-cluster-manager` package under
+   `/app/nocobase/storage/plugins/plugin-cluster-manager` on the shared
+   `app_storage` volume. Install `plugin-haproxy-dataplane` alongside it if
+   managing HAProxy through NocoBase.
+2. For an empty database, include the available packages in
+   `APPEND_PRESET_BUILT_IN_PLUGINS` in the project environment. The tested
+   value with both packages installed was
+   `plugin-cluster-manager,plugin-haproxy-dataplane`. This enables Cluster
+   Manager during installation so the Redis lock adapter is registered.
+   For an existing installation, verify Cluster Manager is enabled before
+   switching health checks.
+3. Run the following from the directory containing the Compose file. Allow
+   the first app to complete installation before starting the second.
+
+```sh
+docker compose -f docker-compose.haproxy.yml config --quiet
+docker compose -f docker-compose.haproxy.yml up -d --wait db redis
+docker compose -f docker-compose.haproxy.yml run --rm --no-deps assets
+docker compose -f docker-compose.haproxy.yml up -d --no-deps --wait app1
+docker compose -f docker-compose.haproxy.yml up -d --no-deps --wait app2
+docker compose -f docker-compose.haproxy.yml up -d --no-deps --wait haproxy
+```
+
+### Upgrades and readiness
+
+The initial seed only writes `haproxy.cfg` when it is absent. For an existing
+`haproxy_data` volume, back up the live configuration and use a validated
+Data Plane API change to add the second expectation below in
+`backend be_nocobase`. Preserve custom rules and verify both servers after
+the reload. Recreating the container alone keeps the stored configuration.
+
+```haproxy
+http-check expect status 200
+http-check expect rstring '"status"[[:space:]]*:[[:space:]]*"ready"'
+```
+
+Both app health checks require HTTP 200 and `ready` from
+`/api/clusterManagerHealth:readiness`. A 404 fails the check even if
+`/api/app:getInfo` works. The proxy's own check covers its local HTTP
+handler and Data Plane API port. Verify the public readiness route through
+the proxy and check that both `be_nocobase` rows show `UP` at
+`http://127.0.0.1:18404/stats` (default port).
+
+### Rolling restart
+
+From this directory, run the script with the active project name and file.
+The default mode recreates each app. Use `-Mode restart` to keep the
+existing containers and their environment.
+
+```powershell
+./scripts/rolling-restart.ps1 -ProjectName nocobase-portal -ComposeFile ./docker-compose.haproxy.yml
+```
+
+The script checks the other node before drain and again before calling
+Docker. Missing or invalid session counts, a busy node at timeout, or loss
+of the healthy peer stops the rollout. Before Docker starts, the script
+tries to reverse its own drain. After a Docker failure, check the drained
+node and restore it to service only after confirming readiness.
+`-AllowSingleNode` waives the peer requirement only. For long-lived sessions,
+schedule a suitable window and increase `-DrainTimeoutSeconds` as needed.
+
+Run the regression checks from this directory. The readiness test renders
+the Compose configuration and runs its probe against a temporary loopback
+server. The PowerShell test simulates the HAProxy and Docker commands.
+
+```sh
+node --test scripts/__tests__/readiness.test.cjs
+pwsh -NoProfile -File scripts/__tests__/rolling-restart.test.ps1
+```
+
 ## Two application servers behind AWS ALB
 
 The new compose file is intentionally application-only. PostgreSQL, Redis and
