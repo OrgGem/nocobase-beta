@@ -4,7 +4,7 @@
   "displayName.vi-VN": "Sổ chi tiêu RPA",
   "displayName.zh-CN": "RPA 共享账本",
   "description": "Session, membership and expense API for the RPA Money frontend.",
-  "version": "0.10.1",
+  "version": "0.11.1",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [

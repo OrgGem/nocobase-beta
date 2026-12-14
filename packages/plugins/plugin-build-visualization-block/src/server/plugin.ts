@@ -67,6 +67,15 @@ interface AIToolsManagerLike {
 export class PluginBuildVisualizationBlockServer extends Plugin {
   workflowService!: WorkflowService;
   private readonly schemaCollections = [COLLECTION_NAME, SETTINGS_COLLECTION_NAME, RUNS_COLLECTION];
+  private readonly handleAfterStart = () => this.workflowService?.start();
+  private readonly handleStop = () => this.workflowService?.stop();
+  private readonly handleCleanup = async () => {
+    this.app.off?.('afterStart', this.handleAfterStart);
+    this.app.off?.('beforeStop', this.handleStop);
+    this.app.off?.('beforeReload', this.handleCleanup);
+    this.app.off?.('beforeDestroy', this.handleCleanup);
+    await this.workflowService?.stop();
+  };
 
   afterAdd() {}
 
@@ -112,9 +121,10 @@ export class PluginBuildVisualizationBlockServer extends Plugin {
 
     this.workflowService = new WorkflowService(this.app);
     this.workflowService.load();
-    this.app.on('afterStart', () => this.workflowService.start());
-    this.app.on('beforeStop', () => this.workflowService.stop());
-    this.app.on('beforeDestroy', () => this.workflowService.stop());
+    this.app.on?.('afterStart', this.handleAfterStart);
+    this.app.on?.('beforeStop', this.handleStop);
+    this.app.on?.('beforeReload', this.handleCleanup);
+    this.app.on?.('beforeDestroy', this.handleCleanup);
 
     this.registerAITools();
   }
@@ -227,19 +237,19 @@ export class PluginBuildVisualizationBlockServer extends Plugin {
   async afterEnable() {}
 
   async beforeDisable() {
-    await this.workflowService?.stop();
+    await this.handleCleanup();
   }
 
   async afterDisable() {
-    await this.workflowService?.stop();
+    await this.handleCleanup();
   }
 
   async beforeUnload() {
-    await this.workflowService?.stop();
+    await this.handleCleanup();
   }
 
   async remove() {
-    await this.workflowService?.stop();
+    await this.handleCleanup();
   }
 }
 

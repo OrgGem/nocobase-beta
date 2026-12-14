@@ -43,6 +43,7 @@ describe.skipIf(!databaseUrl)('session API across two nodes using a disposable P
   const book = randomUUID();
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const accountId = BigInt('0x' + book.replace(/-/g, '').slice(0, 15)).toString();
+  let hasRpaMoneyRole = false;
   let passwordChangedAt = 0;
   const paths = new Map<string, URL>();
   const service = (db: Pool) => {
@@ -59,7 +60,8 @@ describe.skipIf(!databaseUrl)('session API across two nodes using a disposable P
           expenses: new ExpenseService(db),
           store,
           oidc: oidcClient(settings, store),
-          account: async (id) => (id === accountId ? { name: 'Test member', passwordChangedAt } : undefined),
+          account: async (id) =>
+            id === accountId && hasRpaMoneyRole ? { name: 'Test member', passwordChangedAt } : undefined,
         }),
         (key) => key,
       ),
@@ -125,18 +127,29 @@ describe.skipIf(!databaseUrl)('session API across two nodes using a disposable P
     const node2 = service(secondPool);
     const tls = { 'X-Forwarded-Proto': 'https' };
     await node1.get('/api/v1/health/live').expect(404);
-    const start = await node1.get('/api/rpa-money/v1/auth/oidc/start?returnTo=/expenses').set(tls).expect(303);
-    const authorize = new URL(start.headers.location);
-    paths.set('fake-code', authorize);
     const cookies = (response: { headers: Record<string, unknown> }, name: string) => {
       const value = (response.headers['set-cookie'] as string[]).find((item) => item.startsWith(name + '='));
       if (!value) throw new Error('Missing expected cookie: ' + name);
       return value.split(';')[0];
     };
-    expect(start.headers['set-cookie'][0]).toMatch(/; Secure/i);
-    expect(start.headers['set-cookie'][0]).toMatch(/; HttpOnly/i);
-    const flow = cookies(start, '__Host-rpa_flow');
-    const url = '/api/rpa-money/v1/auth/oidc/callback?code=fake-code&state=' + authorize.searchParams.get('state');
+    const beginLogin = async (code: string) => {
+      const start = await node1.get('/api/rpa-money/v1/auth/oidc/start?returnTo=/expenses').set(tls).expect(303);
+      const authorize = new URL(start.headers.location);
+      paths.set(code, authorize);
+      expect(start.headers['set-cookie'][0]).toMatch(/; Secure/i);
+      expect(start.headers['set-cookie'][0]).toMatch(/; HttpOnly/i);
+      return {
+        flow: cookies(start, '__Host-rpa_flow'),
+        url:
+          '/api/rpa-money/v1/auth/oidc/callback?' +
+          new URLSearchParams({ code, state: authorize.searchParams.get('state') }),
+      };
+    };
+    const denied = await beginLogin('without-role');
+    const rejected = await node2.get(denied.url).set(tls).set('Cookie', denied.flow).expect(401);
+    expect(rejected.headers['set-cookie']).toEqual([expect.stringMatching(/^__Host-rpa_flow=/)]);
+    hasRpaMoneyRole = true;
+    const { url, flow } = await beginLogin('with-role');
     await node2.get(url).set(tls).expect(401);
     const callback = await node2.get(url).set(tls).set('Cookie', flow).expect(303);
     expect(callback.headers.location).toBe(origin + '/expenses');
@@ -174,6 +187,16 @@ describe.skipIf(!databaseUrl)('session API across two nodes using a disposable P
     await node1.get('/api/rpa-money/v1/me').set(tls).set('Cookie', token).expect(401);
 
     const store = new MoneyStore(pool);
+    const removed = await store.login(accountId, 'Test member', issuer);
+    hasRpaMoneyRole = false;
+    await node2
+      .get('/api/rpa-money/v1/me')
+      .set(tls)
+      .set('Cookie', '__Host-rpa_session=' + removed)
+      .expect(401);
+    expect(await store.session(removed, issuer)).toBeUndefined();
+    hasRpaMoneyRole = true;
+
     const next = await store.login(accountId, 'Test member', issuer);
     passwordChangedAt = Date.now() + 1000;
     await node2

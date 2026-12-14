@@ -44,6 +44,35 @@ it('serves the generated SFTP URL when File Manager defines attachments before t
     expect(response.status).toBe(200);
     expect(response.text).toBe('SFTP file contents');
     expect(response.headers['content-disposition']).toContain('attachment');
+    expect(response.headers['x-content-type-options']).toBe('nosniff');
+
+    // Active content (HTML/SVG) requested inline must be downgraded to attachment with CSP sandbox.
+    const htmlFile = await app.db.getRepository('attachments').create({
+      values: { storageId: storage.id, filename: 'xss.html', mimetype: 'text/html', extname: '.html' },
+    });
+    stream.mockResolvedValueOnce({
+      stream: Readable.from(['<script>alert(1)</script>']),
+      contentType: 'text/html',
+    });
+    const htmlRes = await agent.get(`/api/attachments:sftpStream?filterByTk=${htmlFile.id}&mode=inline`);
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers['content-disposition']).toMatch(/^attachment;/);
+    expect(htmlRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(htmlRes.headers['content-security-policy']).toBe('sandbox');
+
+    // Safe image requested inline keeps inline disposition while setting nosniff.
+    const pngFile = await app.db.getRepository('attachments').create({
+      values: { storageId: storage.id, filename: 'photo.png', mimetype: 'image/png', extname: '.png' },
+    });
+    stream.mockResolvedValueOnce({
+      stream: Readable.from(['PNGDATA']),
+      contentType: 'image/png',
+    });
+    const pngRes = await agent.get(`/api/attachments:sftpStream?filterByTk=${pngFile.id}&mode=inline`);
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers['content-disposition']).toMatch(/^inline;/);
+    expect(pngRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(pngRes.headers['content-security-policy']).toBeUndefined();
   } finally {
     stream.mockRestore();
     await app.destroy();

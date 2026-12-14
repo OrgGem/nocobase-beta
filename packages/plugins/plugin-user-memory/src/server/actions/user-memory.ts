@@ -1,4 +1,13 @@
 /**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
  * User Memory API actions — Resource handlers for the userMemory resource.
  *
  * Phase 5 change: All mutating actions now invalidate the MemoryInjector cache
@@ -156,7 +165,7 @@ export async function clearMemory(ctx: Context, next: Next) {
   }
 
   const service = new MemoryProfileService(ctx.db);
-  await service.updateMemory(userId, '', null);
+  await service.updateMemory(userId, '', null, undefined, null);
 
   // Phase 5: Invalidate cache so next chat reflects cleared memory immediately
   getPlugin(ctx)?.invalidateMemoryCache(userId);

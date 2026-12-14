@@ -22,6 +22,38 @@ export function buildDrawioEmbedUrl(baseUrl: string, options: { ui?: string } = 
   return url.href;
 }
 
+function canonicalizeNode(node: Element): string {
+  const attrs = Array.from(node.attributes)
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((attr) => `${attr.name}=${JSON.stringify(attr.value)}`)
+    .join(' ');
+  const children = Array.from(node.childNodes)
+    .map((child) => {
+      if (child.nodeType === 1) return canonicalizeNode(child as Element);
+      if (child.nodeType === 3) return (child.textContent || '').trim();
+      return '';
+    })
+    .filter(Boolean)
+    .join('');
+  return `<${node.tagName}${attrs ? ` ${attrs}` : ''}>${children}</${node.tagName}>`;
+}
+
+// Compare draw.io diagram cells while ignoring volatile wrapper attributes (<mxfile host modified version>, <diagram id name>, <mxGraphModel dx dy>).
+function diagramContentSignature(xml: string): string | null {
+  if (typeof DOMParser === 'undefined') return null;
+  const trimmed = xml.trim();
+  if (!trimmed) return '<root><mxCell id="0"></mxCell><mxCell id="1" parent="0"></mxCell></root>';
+  try {
+    const doc = new DOMParser().parseFromString(trimmed, 'application/xml');
+    if (doc.querySelector('parsererror')) return null;
+    const root = doc.querySelector('mxGraphModel > root') || doc.querySelector('root');
+    if (!root) return null;
+    return canonicalizeNode(root);
+  } catch {
+    return null;
+  }
+}
+
 /** https://www.drawio.com/docs/reference/embed-mode/ */
 export class DrawioBridge {
   private iframe?: HTMLIFrameElement;
@@ -51,8 +83,8 @@ export class DrawioBridge {
       this.callbacks.onInit?.();
     } else if ('xml' in payload && typeof payload.xml === 'string') {
       if (payload.event === 'load') {
-        // A delayed acknowledgement must not replace a newer edit.
-        if (payload.xml !== this.xml) return;
+        // A delayed acknowledgement must not replace a newer edit, while real draw.io may normalize wrapper attributes.
+        if (!this.matchesExpectedXml(payload.xml)) return;
         this.cancelRetry();
         this.callbacks.onLoad?.(payload.xml);
       } else if (payload.event === 'save' || payload.event === 'autosave') {
@@ -92,6 +124,13 @@ export class DrawioBridge {
       this.retryTimer = undefined;
       post();
     }, 1500);
+  }
+
+  private matchesExpectedXml(incoming: string): boolean {
+    if (incoming === this.xml) return true;
+    const expectedSig = diagramContentSignature(this.xml);
+    const incomingSig = diagramContentSignature(incoming);
+    return expectedSig !== null && incomingSig !== null && expectedSig === incomingSig;
   }
 
   private cancelRetry() {

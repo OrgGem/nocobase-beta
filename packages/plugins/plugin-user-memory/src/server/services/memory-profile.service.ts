@@ -93,7 +93,8 @@ export class MemoryProfileService {
     memoryContent: string,
     lastSessionId: string | null,
     relatedSessions?: RelatedSession[],
-    conversationCursor?: ConversationCursor,
+    conversationCursor?: ConversationCursor | null,
+    options?: { preserveLastSyncedAt?: boolean },
   ): Promise<MemoryProfile> {
     const profile = await this.getOrCreate(userId);
     const repo = this.db.getRepository('userMemoryProfiles');
@@ -103,22 +104,26 @@ export class MemoryProfileService {
       relatedSessions || [],
     );
 
+    const values: Record<string, unknown> = {
+      memoryContent,
+      memoryVersion: (profile.memoryVersion || 0) + 1,
+      lastConversationSessionId: lastSessionId,
+      status: 'idle',
+      metadata: {
+        ...profile.metadata,
+        conversationCursor: conversationCursor ?? null,
+        relatedSessions: mergedSessions,
+        lastContentLength: memoryContent.length,
+        estimatedTokens: Math.ceil(memoryContent.length / 4), // rough estimate
+      },
+    };
+    if (!options?.preserveLastSyncedAt) {
+      values.lastSyncedAt = new Date();
+    }
+
     await repo.update({
       filter: { userId },
-      values: {
-        memoryContent,
-        memoryVersion: (profile.memoryVersion || 0) + 1,
-        lastSyncedAt: new Date(),
-        lastConversationSessionId: lastSessionId,
-        status: 'idle',
-        metadata: {
-          ...profile.metadata,
-          conversationCursor: conversationCursor ?? null,
-          relatedSessions: mergedSessions,
-          lastContentLength: memoryContent.length,
-          estimatedTokens: Math.ceil(memoryContent.length / 4), // rough estimate
-        },
-      },
+      values,
     });
 
     return this.getOrCreate(userId);
@@ -137,17 +142,17 @@ export class MemoryProfileService {
     const profile = await repo.findOne({ filter: { userId } });
     if (!profile) return;
 
-    const values: Record<string, any> = { status };
+    const values: Record<string, unknown> = { status };
     if (cursor) values.metadata = { ...profile.metadata, conversationCursor: cursor };
     if (status === 'processing') {
       values.metadata = {
-        ...profile.metadata,
+        ...((values.metadata as Record<string, unknown> | undefined) || profile.metadata),
         lastProcessingStartedAt: new Date().toISOString(),
       };
     }
     if (error) {
       values.metadata = {
-        ...(values.metadata || profile.metadata),
+        ...((values.metadata as Record<string, unknown> | undefined) || profile.metadata),
         lastError: error,
         lastErrorAt: new Date().toISOString(),
       };

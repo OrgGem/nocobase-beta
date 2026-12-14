@@ -16,11 +16,13 @@ describe('Reverse proxy mutations against Data Plane API v3', () => {
   let requests: string[];
   let rules: { name: string; cond: string; cond_test: string }[];
   let httpRules: { type: string }[];
+  let frontends: { name: string; mode: string; default_backend?: string }[];
 
   beforeEach(async () => {
     requests = [];
     rules = [];
     httpRules = [];
+    frontends = [{ name: 'web', mode: 'http', default_backend: 'main' }];
     server = http.createServer((req, res) => {
       const url = new URL(req.url || '/', 'http://localhost');
       const path = url.pathname.replace('/v3/services/haproxy/', '');
@@ -33,7 +35,7 @@ describe('Reverse proxy mutations against Data Plane API v3', () => {
       const data: Record<string, unknown> = {
         'configuration/version': 7,
         transactions: { id: 'tx' },
-        'configuration/frontends': [{ name: 'web', mode: 'http', default_backend: 'main' }],
+        'configuration/frontends': frontends,
         'configuration/frontends/web/backend_switching_rules': rules,
         'configuration/frontends/web/http_request_rules': httpRules,
       };
@@ -109,5 +111,42 @@ describe('Reverse proxy mutations against Data Plane API v3', () => {
     });
     await service.deleteReverseProxy(client, original);
     expect(requests.filter((r) => r === 'PUT transactions/tx')).toHaveLength(1);
+  });
+
+  it('allows attaching a backend when editing an empty dedicated_port frontend and still guards conflicts', async () => {
+    frontends = [{ name: 'empty_fe', mode: 'http' }];
+    await service.upsertReverseProxy(client, {
+      connectionId: 1,
+      isEdit: true,
+      kind: 'dedicated_port',
+      frontendName: 'empty_fe',
+      backendName: '',
+      proxySlug: 'empty_fe',
+      mode: 'http',
+      inboundPort: 8081,
+      configVersion: 7,
+      targets: [{ address: 'app1', port: 13000 }],
+    });
+    expect(requests).toContain('POST configuration/backends');
+    expect(requests).toContain('PUT configuration/frontends/empty_fe');
+    expect(requests).toContain('PUT transactions/tx');
+
+    // If another operator concurrently attached a backend while input.backendName was empty, reject with 409.
+    requests = [];
+    frontends = [{ name: 'empty_fe', mode: 'http', default_backend: 'be_other' }];
+    await expect(
+      service.upsertReverseProxy(client, {
+        connectionId: 1,
+        isEdit: true,
+        kind: 'dedicated_port',
+        frontendName: 'empty_fe',
+        backendName: '',
+        proxySlug: 'empty_fe',
+        mode: 'http',
+        inboundPort: 8081,
+        configVersion: 7,
+        targets: [{ address: 'app1', port: 13000 }],
+      }),
+    ).rejects.toMatchObject({ status: 409 });
   });
 });

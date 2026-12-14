@@ -1,4 +1,12 @@
-# RPA Money backend 0.9.0
+# RPA Money backend 0.11.1
+
+## Quyền truy cập RPA Money
+
+Trước khi cập nhật lên 0.11.0, tạo role NocoBase `r_rpa_money` với tên hiển thị **RPA Money**, rồi gán role này cho các tài khoản đang sử dụng RPA Money, kể cả quản trị viên sổ. Bỏ các quyền dữ liệu toàn cục, quyền cấu hình và quyền menu khỏi role này. Khi tạo tài khoản dành riêng cho luồng RPA Money, chỉ chọn role **RPA Money**.
+
+API kiểm tra role khi hoàn tất đăng nhập OIDC và ở mỗi yêu cầu có phiên. Nếu gỡ role, yêu cầu có phiên tiếp theo trả `401` và thu hồi phiên. Role cho phép đăng nhập vào RPA Money. Quyền xem và sửa dữ liệu vẫn theo membership của từng sổ. Nếu cấu hình `RPA_MONEY_JOIN_LEDGER_ID`, lần đăng nhập đầu tạo membership `pending` để quản trị viên sổ duyệt. Thành viên đã duyệt có thể xem sổ, tạo khoản chi và sửa khoản mình tạo theo các quy tắc hiện có. Quản trị viên sổ giữ quyền tương ứng trong sổ.
+
+Frontend tích hợp qua HTTPS trên origin `RPA_MONEY_ORIGIN`. Phục vụ frontend và chuyển tiếp `/api/v1/*` từ cùng origin đến `/api/rpa-money/v1/*` của NocoBase. Điều hướng tới `/api/v1/auth/oidc/start?returnTo=/duong-dan-frontend`, rồi dùng `GET /api/v1/me` để lấy các sổ của người dùng. Trình duyệt tự gửi cookie phiên. Các yêu cầu ghi gửi thêm `X-CSRF-Token` lấy từ `GET /api/v1/auth/csrf` cùng các header phiên bản và idempotency theo OpenAPI.
 
 Bản 0.9.0 bổ sung danh mục Bia và Sinh nhật. Sau SQL 001–009, áp dụng `docker/production-ha/rpa-money/010-expense-categories.sql` lên database nghiệp vụ trước khi bật plugin mới. Frontend staging được đóng gói riêng bằng `docker/production-ha/rpa-money/frontend/build.mjs`.
 

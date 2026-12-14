@@ -132,4 +132,39 @@ describe('build exit verification', () => {
     await result;
     expect(client.startStack).not.toHaveBeenCalled();
   });
+
+  it('fails fast when a builder container enters dead state with zeroed finishedAt', async () => {
+    client.inspectContainer.mockResolvedValue({
+      id: 'builder',
+      state: 'dead',
+      exitCode: 137,
+      finishedAt: '0001-01-01T00:00:00Z',
+    });
+    const result = expect(wait()).rejects.toMatchObject({ code: 'BUILD_CONTAINER_FAILED' });
+    await vi.advanceTimersByTimeAsync(50);
+    await result;
+  });
+
+  it('accepts remote Docker timestamps within explicit clockSkewToleranceMs', async () => {
+    const skewed = {
+      id: 'builder',
+      state: 'exited',
+      exitCode: 0,
+      startedAt: new Date(start - 1500).toISOString(),
+      finishedAt: new Date(start - 500).toISOString(),
+    };
+    client.inspectContainer.mockResolvedValue(skewed);
+    const result = waitForBuildStackExitZero({
+      app: {} as Application,
+      endpointId: 1,
+      stackId: 2,
+      stackName: 'build',
+      redeployStartedAtMs: start,
+      timeoutMs: 1000,
+      pollIntervalMs: 50,
+      clockSkewToleranceMs: 2000,
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await result).toEqual([skewed]);
+  });
 });

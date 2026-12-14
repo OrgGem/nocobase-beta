@@ -143,4 +143,53 @@ describe('cross-join boundaries', () => {
     await crossJoinQuery(ctx, vi.fn());
     expect(ctx.body).toMatchObject({ count: 10001, rows: [{ 'join0.label': '10000' }] });
   });
+
+  it('does not sort on _id for Elasticsearch collections and avoids forcing id on composite-PK or keyless views', async () => {
+    const { ctx, joinRepo } = fixture();
+    Object.assign(joinRepo, { collection: { filterTargetKey: '_id' } });
+    joinRepo.find.mockResolvedValue([{ _id: 'doc-1', id: 1, label: 'es-row' }]);
+    await crossJoinQuery(ctx, vi.fn());
+    const esCall = joinRepo.find.mock.calls[0][0] as Record<string, unknown>;
+    expect(esCall.sort).toBeUndefined();
+
+    const compositeFixture = fixture();
+    Object.assign(compositeFixture.joinRepo, {
+      collection: { filterTargetKey: null, model: { primaryKeyAttributes: ['id', 'label'] } },
+    });
+    await crossJoinQuery(compositeFixture.ctx, vi.fn());
+    expect(compositeFixture.joinRepo.find).toHaveBeenCalledWith(expect.objectContaining({ sort: ['id', 'label'] }));
+
+    const keylessFixture = fixture();
+    Object.assign(keylessFixture.joinRepo, {
+      collection: { filterTargetKey: null, model: { primaryKeyAttributes: [] }, getField: () => undefined },
+    });
+    await crossJoinQuery(keylessFixture.ctx, vi.fn());
+    const keylessCall = keylessFixture.joinRepo.find.mock.calls[0][0] as Record<string, unknown>;
+    expect(keylessCall.sort).toBeUndefined();
+  });
+
+  it('clamps invalid page and pageSize values and enforces scan row caps', async () => {
+    const { ctx, repo } = fixture();
+    ctx.action.params.page = -3;
+    ctx.action.params.pageSize = 999999;
+    await crossJoinQuery(ctx, vi.fn());
+    expect(repo.find).toHaveBeenCalledWith(expect.objectContaining({ limit: 500, offset: 0 }));
+    expect(ctx.body).toMatchObject({ page: 1, pageSize: 500 });
+
+    const prevLimit = process.env.CROSS_JOIN_MAX_SCAN_ROWS;
+    process.env.CROSS_JOIN_MAX_SCAN_ROWS = '1500';
+    try {
+      const capped = fixture();
+      capped.ctx.action.params.config.joins[0].joinType = 'inner';
+      const data = Array.from({ length: 2001 }, (_, i) => ({ id: i + 1, ownerId: 7 }));
+      capped.repo.find.mockImplementation(async (...args: unknown[]) => {
+        const { offset, limit } = args[0] as { offset: number; limit: number };
+        return data.slice(offset, offset + limit);
+      });
+      await expect(crossJoinQuery(capped.ctx, vi.fn())).rejects.toThrow('maximum scan row limit');
+    } finally {
+      if (prevLimit === undefined) delete process.env.CROSS_JOIN_MAX_SCAN_ROWS;
+      else process.env.CROSS_JOIN_MAX_SCAN_ROWS = prevLimit;
+    }
+  });
 });

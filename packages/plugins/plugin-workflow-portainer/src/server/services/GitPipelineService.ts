@@ -211,12 +211,23 @@ export async function waitForBuildStackExitZero(params: {
   redeployStartedAtMs: number;
   timeoutMs: number;
   pollIntervalMs?: number;
+  clockSkewToleranceMs?: number;
   signal?: AbortSignal;
   appendLog?: PortainerLogFn;
   onSuccessLogs?: (logTail: string) => void;
 }): Promise<PortainerContainerInspectSummary[]> {
   const instance = await resolvePortainerInstance(params.app, params.instanceId ?? null);
   const pollInterval = Math.max(50, params.pollIntervalMs ?? 1500);
+  const envSkewMs = Number(process.env.PORTAINER_BUILD_CLOCK_SKEW_MS);
+  const skewMs = Math.max(
+    0,
+    Number.isFinite(params.clockSkewToleranceMs)
+      ? Number(params.clockSkewToleranceMs)
+      : Number.isFinite(envSkewMs)
+        ? envSkewMs
+        : 0,
+  );
+  const freshnessCutoffMs = params.redeployStartedAtMs - skewMs;
   const deadline = params.redeployStartedAtMs + clampTimeoutMs(params.timeoutMs, DEFAULT_BUILD_TIMEOUT_MS);
   const emptyGraceDeadline = Math.min(deadline, Date.now() + 10_000);
   let restartedStaleExited = false;
@@ -256,10 +267,7 @@ export async function waitForBuildStackExitZero(params: {
     // Stack settlement does not guarantee that Docker has published the new exit state yet.
     const allFresh = inspected.every((c) => {
       const finished = Date.parse(c.finishedAt ?? '');
-      return (
-        finished >= params.redeployStartedAtMs &&
-        (!c.startedAt || Date.parse(c.startedAt) >= params.redeployStartedAtMs)
-      );
+      return finished >= freshnessCutoffMs && (!c.startedAt || Date.parse(c.startedAt) >= freshnessCutoffMs);
     });
     const allStale =
       !anyActive &&
@@ -268,9 +276,22 @@ export async function waitForBuildStackExitZero(params: {
           c.state === 'exited' &&
           c.finishedAt &&
           !c.finishedAt.startsWith('0001-') &&
-          Date.parse(c.finishedAt) < params.redeployStartedAtMs &&
-          (!c.startedAt || Date.parse(c.startedAt) < params.redeployStartedAtMs),
+          Date.parse(c.finishedAt) < freshnessCutoffMs &&
+          (!c.startedAt || Date.parse(c.startedAt) < freshnessCutoffMs),
       );
+    const deadContainer = !anyActive ? inspected.find((c) => c.state === 'dead') : undefined;
+    if (deadContainer) {
+      const logTail = await instance.client
+        .getContainerLogs(params.endpointId, deadContainer.id, 80, params.signal)
+        .catch(() => '');
+      const cleanTail = redactLogText(logTail.trim()).slice(-2000);
+      throw new PortainerApiError(
+        `Build container "${deadContainer.name || deadContainer.id}" failed (state=dead, exitCode=${
+          deadContainer.exitCode ?? 'unknown'
+        })${cleanTail ? `:\n${cleanTail}` : ''}`,
+        { code: 'BUILD_CONTAINER_FAILED', status: 502 },
+      );
+    }
 
     // Confirm the same exited builders on a second poll before issuing any start.
     const sameBuilders =

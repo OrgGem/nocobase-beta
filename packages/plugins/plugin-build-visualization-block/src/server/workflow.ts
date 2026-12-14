@@ -191,8 +191,12 @@ export class WorkflowService {
   async start() {
     this.stopping = false;
     if (!this.workflow) return;
-    const flow = await this.provision();
-    if (flow?.enabled) await recoverLegacy(this);
+    try {
+      const flow = await this.provision();
+      if (flow?.enabled) await recoverLegacy(this);
+    } catch (error: unknown) {
+      this.app.logger.error(NAMESPACE + ': startup recovery failed', { error });
+    }
     this.timer ??= setInterval(() => {
       if (this.tick || this.stopping || !this.workflow?.serving()) return;
       this.tick = this.reconcile()
@@ -454,7 +458,11 @@ export class WorkflowService {
               .findOne({ filterByTk: run.get('workflowId') })) as WorkflowModel;
             if (flow?.enabled)
               dispatches.push(() =>
-                this.workflow.execute(flow, { data: run.id }, { force: true, eventKey: WORKFLOW_KEY + ':' + run.id }),
+                this.workflow.execute(
+                  flow,
+                  { data: { id: run.id } },
+                  { force: true, eventKey: WORKFLOW_KEY + ':' + run.id },
+                ),
               );
             continue;
           }

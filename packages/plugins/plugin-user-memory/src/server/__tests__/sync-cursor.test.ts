@@ -80,3 +80,31 @@ it('keeps conversations outside the prompt budget for the next sync', async () =
   expect(await sync()).toBe('processed');
   expect(profile.metadata.conversationCursor?.sessionId).toBe('001');
 });
+
+it('preserves conversationCursor and lastSyncedAt on ad-hoc memory updates unless explicitly cleared', async () => {
+  const originalSyncAt = new Date('2025-01-01T00:00:00.000Z');
+  const cursor: ConversationCursor = { updatedAt: '2025-01-01T00:00:00.000Z', sessionId: '049' };
+  const profile: Record<string, unknown> = {
+    userId: 1,
+    enabled: true,
+    memoryContent: 'initial',
+    memoryVersion: 1,
+    lastSyncedAt: originalSyncAt,
+    lastConversationSessionId: '049',
+    status: 'idle',
+    metadata: { conversationCursor: cursor, relatedSessions: [] },
+  };
+  const db = {
+    getRepository: () => ({
+      findOne: async () => profile,
+      update: async ({ values }: { values: Record<string, unknown> }) => Object.assign(profile, values),
+    }),
+  };
+  const service = new MemoryProfileService(db as never);
+  await service.updateMemory(1, 'initial\n- fact', '049', undefined, cursor, { preserveLastSyncedAt: true });
+  expect((profile.metadata as { conversationCursor?: ConversationCursor | null }).conversationCursor).toEqual(cursor);
+  expect(profile.lastSyncedAt).toBe(originalSyncAt);
+
+  await service.updateMemory(1, '', null);
+  expect((profile.metadata as { conversationCursor?: ConversationCursor | null }).conversationCursor).toBeNull();
+});

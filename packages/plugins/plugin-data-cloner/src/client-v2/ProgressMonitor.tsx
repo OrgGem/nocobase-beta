@@ -60,11 +60,11 @@ export const ProgressMonitor: React.FC<ProgressMonitorProps> = ({ taskId, onBack
         }),
         api.request({ url: 'clone_tasks:get', params: { filterByTk: taskId } }),
       ]);
-      const rows = details.data.data as CloneTaskTableItem[];
-      const status = task.data.data.status;
+      const rows = (details.data?.data ?? []) as CloneTaskTableItem[];
+      const status = task.data?.data?.status;
       return {
         rows,
-        total: Number(details.data.meta?.count ?? rows.length),
+        total: Number(details.data?.meta?.count ?? rows.length),
         active: status === 'queued' || status === 'running',
       };
     },

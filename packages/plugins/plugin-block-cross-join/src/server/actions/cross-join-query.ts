@@ -110,31 +110,76 @@ function applyColumnMapping(rows: Record<string, unknown>[], columns: ColumnConf
 }
 
 type Row = Record<string, unknown>;
+interface BatchCollection {
+  filterTargetKey?: string | string[] | null;
+  model?: { primaryKeyAttributes?: string[] };
+  fields?: { has?(name: string): boolean };
+  getField?(name: string): unknown;
+}
 interface BatchRepository {
-  collection?: { filterTargetKey?: string | string[] };
+  collection?: BatchCollection;
   find(options: Record<string, unknown>): Promise<Row[]>;
 }
 
-// Keep the original order and append the collection's unique key to break ties between pages.
-async function* batches(repo: BatchRepository, options: Record<string, unknown>) {
+const MAX_PAGE_SIZE = 500;
+const DEFAULT_MAX_SCAN_ROWS = 100_000;
+const DEFAULT_MAX_JOIN_ROWS = 100_000;
+
+function readPositiveLimit(envName: string, fallback: number): number {
+  const parsed = Number(process.env[envName]);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+}
+
+function resolveKeyFields(collection: BatchCollection | undefined): string[] {
+  if (!collection) return ['id'];
+  if (collection.filterTargetKey) {
+    return Array.isArray(collection.filterTargetKey) ? [...collection.filterTargetKey] : [collection.filterTargetKey];
+  }
+  const primaryKeys = collection.model?.primaryKeyAttributes;
+  if (Array.isArray(primaryKeys) && primaryKeys.length > 0) {
+    return [...primaryKeys];
+  }
+  if (collection.getField?.('id') || collection.fields?.has?.('id')) {
+    return ['id'];
+  }
+  return [];
+}
+
+function isFieldAllowed(field: string, options: Record<string, unknown>): boolean {
+  const fields = Array.isArray(options.fields) ? (options.fields as string[]) : undefined;
+  const except = Array.isArray(options.except) ? (options.except as string[]) : [];
+  if (fields && !fields.includes(field)) return false;
+  return !except.includes(field);
+}
+
+// Keep the original order and append a sortable unique key to break ties between pages without failing on ES `_id` or keyless views.
+async function* batches(repo: BatchRepository, options: Record<string, unknown>, maxRows: number) {
   const order = options.sort;
   const sort: string[] = Array.isArray(order) ? [...order] : typeof order === 'string' ? [order] : [];
-  const key = repo.collection?.filterTargetKey || 'id';
-  const fields = Array.isArray(key) ? key : [key];
-  for (const field of fields) {
+  const keyFields = resolveKeyFields(repo.collection);
+  for (const field of keyFields) {
+    // Elasticsearch rejects sorting on `_id` (fielddata disallowed), and ACL-excluded fields must not be forced into sort.
+    if (field === '_id' || !isFieldAllowed(field, options)) continue;
     if (!sort.some((item) => item.replace(/^[+-]/, '') === field)) sort.push(field);
   }
   const limit = 1000;
   const pageStarts = new Set<string>();
+  let scanned = 0;
   for (let offset = 0; ; offset += limit) {
-    const rows = (await repo.find({ ...options, sort, limit, offset })).map(toPlainObject);
+    const findOptions = sort.length ? { ...options, sort, limit, offset } : { ...options, limit, offset };
+    const rows = (await repo.find(findOptions)).map(toPlainObject);
     if (!rows.length) break;
     // A custom datasource may ignore offset. Abort if a page repeats instead of looping forever.
-    const first = fields.map((field) => rows[0][field]);
-    if (first.length && first.every((value) => value != null)) {
-      const signature = JSON.stringify(first.map(String));
-      if (pageStarts.has(signature)) throw new Error('Cross Join datasource returned a repeated page');
-      pageStarts.add(signature);
+    const firstKey = keyFields.map((field) => rows[0][field]);
+    const signature =
+      firstKey.length && firstKey.every((value) => value != null)
+        ? JSON.stringify(firstKey.map(String))
+        : JSON.stringify(rows[0]);
+    if (pageStarts.has(signature)) throw new Error('Cross Join datasource returned a repeated page');
+    pageStarts.add(signature);
+    scanned += rows.length;
+    if (scanned > maxRows) {
+      throw Object.assign(new Error(`Cross Join query exceeded maximum scan row limit (${maxRows})`), { status: 400 });
     }
     yield rows;
     if (rows.length < limit) break;
@@ -209,9 +254,18 @@ export async function crossJoinQuery(ctx: Context, next: () => Promise<void>) {
     }),
   );
 
+  const rawPage = Number(page);
+  const rawPageSize = Number(pageSize);
+  const safePage = Number.isFinite(rawPage) ? Math.max(1, Math.floor(rawPage)) : 1;
+  const safePageSize = Number.isFinite(rawPageSize)
+    ? Math.min(MAX_PAGE_SIZE, Math.max(1, Math.floor(rawPageSize)))
+    : 20;
+  const maxScanRows = readPositiveLimit('CROSS_JOIN_MAX_SCAN_ROWS', DEFAULT_MAX_SCAN_ROWS);
+  const maxJoinRows = readPositiveLimit('CROSS_JOIN_MAX_JOIN_ROWS', DEFAULT_MAX_JOIN_ROWS);
+
   const hasInnerJoin = joins.some((j) => j.joinType === 'inner');
-  const start = (Number(page) - 1) * Number(pageSize);
-  const end = start + Number(pageSize);
+  const start = (safePage - 1) * safePageSize;
+  const end = start + safePageSize;
   const paginatedRows: Row[] = [];
   let totalCount = 0;
 
@@ -229,17 +283,20 @@ export async function crossJoinQuery(ctx: Context, next: () => Promise<void>) {
       const permission = permissions[index + 1];
       const filter = { $and: [permission.filter || {}, { [join.rightField]: { $in: keys.map(String) } }] };
       const right: Row[] = [];
-      for await (const rows of batches(repo, { ...permission, context: ctx, filter })) {
+      for await (const rows of batches(repo, { ...permission, context: ctx, filter }, maxJoinRows)) {
         for (const row of rows) right.push(row);
       }
       joined = applyJoin(joined, right, join, index);
+      if (joined.length > maxJoinRows) {
+        ctx.throw(400, `Cross Join query exceeded maximum joined row limit (${maxJoinRows})`);
+      }
     }
     return joined;
   }
 
   if (hasInnerJoin) {
     // Count all matches, but retain only the requested window across primary batches.
-    for await (const primary of batches(primaryRepo, { ...permissions[0], context: ctx })) {
+    for await (const primary of batches(primaryRepo, { ...permissions[0], context: ctx }, maxScanRows)) {
       const joined = await joinBatch(primary);
       const from = Math.max(0, start - totalCount);
       const to = Math.min(joined.length, end - totalCount);
@@ -248,7 +305,7 @@ export async function crossJoinQuery(ctx: Context, next: () => Promise<void>) {
     }
   } else {
     const [rows, count] = await Promise.all([
-      primaryRepo.find({ ...permissions[0], context: ctx, limit: Number(pageSize), offset: start }),
+      primaryRepo.find({ ...permissions[0], context: ctx, limit: safePageSize, offset: start }),
       primaryRepo.count({ filter: permissions[0].filter, context: ctx }),
     ]);
     for (const row of await joinBatch(rows.map(toPlainObject))) paginatedRows.push(row);
@@ -260,8 +317,8 @@ export async function crossJoinQuery(ctx: Context, next: () => Promise<void>) {
 
   ctx.body = {
     rows: finalRows,
-    page: Number(page),
-    pageSize: Number(pageSize),
+    page: safePage,
+    pageSize: safePageSize,
     count: totalCount,
   };
 

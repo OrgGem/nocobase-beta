@@ -340,7 +340,7 @@ export class CloneEngineService {
   }
 
   private readCheckpoint(value: unknown, keys: string[], table: string): unknown[] {
-    if (value == null) return [];
+    if (value == null || value === '') return [];
     if (keys.length === 1) return [value];
     // A legacy scalar cannot tell us which rows with the same leading key were copied.
     if (typeof value !== 'string') throw this.checkpointError(table);
@@ -518,7 +518,8 @@ export class CloneEngineService {
         cursor = this.readCheckpoint(recovered, keys, table_name);
       } else {
         // MAX on each column independently can produce a tuple that never existed.
-        const descending = targetColumns.map((column) => `${column} DESC`).join(', ');
+        const descSuffix = targetDialect === 'postgres' ? 'DESC NULLS LAST' : 'DESC';
+        const descending = targetColumns.map((column) => `${column} ${descSuffix}`).join(', ');
         const query = this.limitedSelect(
           targetDialect,
           1,
@@ -526,7 +527,12 @@ export class CloneEngineService {
         );
         const [rows] = await targetDb.sequelize.query(query);
         const last = rows[0] as Record<string, unknown> | undefined;
-        if (last) cursor = keys.map((key) => last[key]);
+        if (last) {
+          const recoveredTuple = keys.map((key) => last[key]);
+          if (recoveredTuple.every((part) => part != null)) {
+            cursor = recoveredTuple;
+          }
+        }
       }
     }
 
@@ -569,7 +575,8 @@ export class CloneEngineService {
       }
 
       cloned_records += rows.length;
-      await cache.set(cacheKey, checkpoint);
+      const cacheCheckpoint = typeof checkpoint === 'bigint' ? String(checkpoint) : checkpoint;
+      await cache.set(cacheKey, cacheCheckpoint);
       await tableRepo.update({
         filterByTk: tableInfo.id,
         values: {

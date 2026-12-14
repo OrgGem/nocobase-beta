@@ -86,4 +86,29 @@ describe('AI edits while the draw.io popup stays open', () => {
     vi.advanceTimersByTime(10000);
     expect(sent()).toEqual([xml('B')]);
   });
+
+  it('accepts load acknowledgements when draw.io normalizes wrapper attributes without triggering a duplicate reload', () => {
+    const { edit, sent } = openEditor();
+    const iframe = screen.getByTitle<HTMLIFrameElement>('drawio-editor');
+    const source = iframe.contentWindow;
+    if (!source) throw new Error('Missing draw.io window');
+    edit('B');
+    const normalizedReply =
+      '<mxfile host="embed.diagrams.net" modified="2026-12-14T00:00:00.000Z" version="24.0.0">' +
+      '<diagram id="page-1" name="Page-1">' +
+      '<mxGraphModel dx="1024" dy="768" grid="1">' +
+      '<root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="node" value="B" vertex="1" parent="1"/></root>' +
+      '</mxGraphModel></diagram></mxfile>';
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source,
+          origin,
+          data: JSON.stringify({ event: 'load', xml: normalizedReply }),
+        }),
+      );
+    });
+    vi.advanceTimersByTime(10000);
+    expect(sent()).toEqual([xml('B')]);
+  });
 });

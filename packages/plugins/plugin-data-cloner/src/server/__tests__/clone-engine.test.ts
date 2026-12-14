@@ -304,4 +304,24 @@ describe('clone chunk and task completion', () => {
     await engine.startTask(1);
     expect(sourceQuery).not.toHaveBeenCalled();
   });
+
+  it('uses DESC NULLS LAST for Postgres composite crash recovery, treats empty string as fresh, and stringifies BigInt cache checkpoints', async () => {
+    const { engine, describeSourceTable, targetQuery, sourceQuery, table } = fixture('postgres', '');
+    describeSourceTable.mockResolvedValue(pairKey);
+    table.status = 'error';
+    targetQuery.mockResolvedValueOnce([[{ id: null, seq: 1 }]]);
+    sourceQuery.mockReset().mockResolvedValue([[]]);
+    await engine.startTask(1);
+    expect(targetQuery.mock.calls[0][0]).toContain('ORDER BY "id" DESC NULLS LAST, "seq" DESC NULLS LAST');
+    // Null component in recovered row must not overwrite cursor with [null, 1]
+    expect(sourceQuery.mock.calls[0][1].bind).toEqual([]);
+
+    const bigRun = fixture('postgres', '');
+    bigRun.sourceQuery
+      .mockReset()
+      .mockResolvedValueOnce([[{ id: BigInt('9007199254740993') }]])
+      .mockResolvedValue([[]]);
+    await bigRun.engine.startTask(1, { chunkSize: 10 });
+    expect(bigRun.cache.get('CloneTaskTable:10:last_sync_value')).toBe('9007199254740993');
+  });
 });

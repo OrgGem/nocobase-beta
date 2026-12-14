@@ -14,7 +14,34 @@ import { loadSettings, oidcClient } from './oidc';
 import { MoneyStore } from './store';
 import { ExpenseService } from './expenses';
 
+const rpaMoneyRole = 'r_rpa_money';
+
+interface AccountDbLike {
+  getRepository(name: string): {
+    findOne(options: Record<string, unknown>): Promise<{ get(key: string): unknown } | null>;
+  };
+}
+
+export async function resolveRpaMoneyAccount(db: AccountDbLike, id: string) {
+  const assignment = await db.getRepository('rolesUsers').findOne({
+    filter: { userId: id, roleName: rpaMoneyRole },
+    fields: ['userId'],
+  });
+  if (!assignment) return;
+
+  const user = await db
+    .getRepository('users')
+    .findOne({ filterByTk: id, fields: ['id', 'nickname', 'username', 'passwordChangeTz'] });
+  if (!user) return;
+  return {
+    name: String(user.get('nickname') || user.get('username') || id).trim() || id,
+    passwordChangedAt: Number(user.get('passwordChangeTz') || 0),
+  };
+}
+
 export default class PluginRpaMoney extends Plugin {
+  private cleanupPool?: () => Promise<void>;
+
   async load() {
     let pool: Pool | undefined;
     const createServices = () => {
@@ -29,16 +56,7 @@ export default class PluginRpaMoney extends Plugin {
         expenses: new ExpenseService(pool),
         store,
         oidc: oidcClient(settings, store),
-        account: async (id: string) => {
-          const user = await this.db
-            .getRepository('users')
-            .findOne({ filterByTk: id, fields: ['id', 'nickname', 'username', 'passwordChangeTz'] });
-          if (!user) return;
-          return {
-            name: String(user.get('nickname') || user.get('username') || id).trim() || id,
-            passwordChangedAt: Number(user.get('passwordChangeTz') || 0),
-          };
-        },
+        account: (id: string) => resolveRpaMoneyAccount(this.db, id),
       };
     };
     let services: ReturnType<typeof createServices> | undefined;
@@ -53,10 +71,18 @@ export default class PluginRpaMoney extends Plugin {
         after: 'bodyParser',
       },
     );
-    this.app.on('beforeStop', async () => {
+    const closePool = async () => {
       services = undefined;
-      await pool?.end();
+      const current = pool;
       pool = undefined;
-    });
+      await current?.end();
+    };
+    this.cleanupPool = closePool;
+    this.app.on('beforeStop', closePool);
+    this.app.on('beforeReload', closePool);
+  }
+
+  async afterDisable() {
+    await this.cleanupPool?.();
   }
 }

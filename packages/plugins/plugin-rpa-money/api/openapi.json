@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "RPA Money API",
-    "version": "0.9.0",
-    "description": "Cloudflare same-origin session API. Login methods are configured at the NocoBase identity provider."
+    "version": "0.11.1",
+    "description": "Same-origin session API. Users sign in through the NocoBase identity provider and need the r_rpa_money role. Ledger membership controls access to each ledger. Removing the role invalidates the session on its next authenticated request."
   },
   "servers": [
     {

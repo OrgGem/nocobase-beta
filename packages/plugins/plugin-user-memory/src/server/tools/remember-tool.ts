@@ -1,4 +1,13 @@
 /**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+/**
  * Remember AI Tool
  *
  * Lets an AI employee persist a concise, durable fact about the CURRENT user
@@ -146,7 +155,16 @@ The fact is appended to the user's memory profile and auto-compacted if the prof
             }
           }
 
-          await service.updateMemory(Number(userId), newContent, profile.lastConversationSessionId);
+          await service.updateMemory(
+            Number(userId),
+            newContent,
+            profile.lastConversationSessionId,
+            undefined,
+            profile.metadata?.conversationCursor ?? null,
+            {
+              preserveLastSyncedAt: true,
+            },
+          );
           plugin.invalidateMemoryCache(Number(userId));
 
           return {

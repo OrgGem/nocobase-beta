@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import Koa from 'koa';
 import bodyParser from 'koa-bodyparser';
 import { Pool } from 'pg';
@@ -900,7 +901,7 @@ describe.skipIf(!url)('expense HTTP API with backend PostgreSQL permissions', ()
   });
   const itWithCollector = it.skipIf(!existsSync(collectorPath) || !existsSync(fixturePath));
   itWithCollector('imports meals atomically and preserves edits and soft deletion on retries', async () => {
-    const { classifyMeal, collectMeals } = await import(collectorPath);
+    const { classifyMeal, collectMeals } = await import(pathToFileURL(collectorPath).href);
     const mealFixture = JSON.parse(await readFile(fixturePath, 'utf8'));
     const credential = randomBytes(32).toString('base64url');
     await admin.query('INSERT INTO money.import_credentials(token_hash,ledger_id) VALUES($1,$2)', [

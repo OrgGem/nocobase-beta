@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Database } from '@nocobase/database';
 import type { QueryInterface } from 'sequelize';
 
@@ -119,10 +128,19 @@ export function isDuplicateUserMemoryProfilesUserIdIndexError(error: unknown): b
   const records = getNestedRecords(error);
   const codes = records.map((record) => asString(record.code) || asString(record.errno)).filter(Boolean);
   const messages = records
-    .flatMap((record) => [asString(record.message), asString(record.sql), asString(record.constraint)])
+    .flatMap((record) => [
+      asString(record.message),
+      asString(record.detail),
+      asString(record.sql),
+      asString(record.constraint),
+    ])
     .filter((message): message is string => Boolean(message));
 
+  const pgClassCatalogRace =
+    codes.includes('23505') && records.some((record) => asString(record.constraint) === 'pg_class_relname_nsp_index');
+
   const duplicateIndexError =
+    pgClassCatalogRace ||
     codes.some((code) => code === '42P07' || code === '42710' || code === '1061') ||
     messages.some((message) => /already exists|Duplicate key name|index .* exists/i.test(message));
 

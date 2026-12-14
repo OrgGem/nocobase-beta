@@ -490,7 +490,9 @@ export class HaproxyReverseProxyService {
         if (input.isEdit && input.frontendName) {
           const existingFes = await client.listFrontends(tx.id);
           const prevFe = existingFes.find((f) => f.name === feName);
-          if (!prevFe || prevFe.default_backend !== beName) throw new DataplaneApiError(ROUTE_CONFLICT, 409);
+          if (!prevFe || (prevFe.default_backend ?? '') !== (input.backendName ?? '')) {
+            throw new DataplaneApiError(ROUTE_CONFLICT, 409);
+          }
           const { enabled: _e, disabled: _d, ...restFe } = prevFe;
           await client.updateFrontend(feName, { ...restFe, ...fePayload }, { transactionId: tx.id });
 

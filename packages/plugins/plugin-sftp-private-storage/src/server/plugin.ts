@@ -6,6 +6,11 @@ import { STORAGE_TYPE_SFTP_PRIVATE } from '../constants';
 import { SftpConnectionManager, SftpConfig } from './sftp-connection-manager';
 import SftpPrivateStorage from './storages/sftp-private';
 import { decryptSecretIfNeeded, encryptSecretIfPlain, getSecretKeyInfo } from './secret-box';
+import {
+  buildContentDisposition,
+  isActiveContentStream,
+  resolveSafeStreamDispositionMode,
+} from './content-disposition';
 
 const SECRET_FIELDS = ['password', 'passphrase', 'privateKey'];
 
@@ -78,9 +83,13 @@ export class PluginSftpPrivateStorageServer extends Plugin {
 
     this.app.on('afterLoad', () => {
       // File Manager may have defined attachments before the resource manager registered our handler.
-      const attachments = this.app.resourceManager.getResource('attachments');
-      if (!attachments.actions.has('attachments:sftpStream')) {
-        attachments.addAction('attachments:sftpStream', streamAction);
+      try {
+        const attachments = this.app.resourceManager.getResource('attachments');
+        if (attachments && !attachments.actions.has('attachments:sftpStream')) {
+          attachments.addAction('attachments:sftpStream', streamAction);
+        }
+      } catch {
+        // attachments resource may not be defined yet; the global action handler covers late registration
       }
 
       // Register Browser Adapter into External Storage Manager Hub if available
@@ -334,6 +343,11 @@ export class PluginSftpPrivateStorageServer extends Plugin {
       return;
     }
 
+    if (!ctx.state.currentUser) {
+      ctx.throw(401, 'Unauthenticated');
+      return;
+    }
+
     const currentRoles: string[] = ctx.state.currentRoles || [];
     const isRoot = currentRoles.includes('root');
 
@@ -372,7 +386,7 @@ export class PluginSftpPrivateStorageServer extends Plugin {
     }
 
     if (!isRoot) {
-      const fileCollectionName = record.constructor?.collection?.name || 'attachments';
+      const fileCollectionName = recordCollection?.name || record.constructor?.collection?.name || 'attachments';
       const currentUserId = ctx.state.currentUser?.id;
       const createdById = record.get('createdById');
       const isCreator = currentUserId && createdById && String(currentUserId) === String(createdById);
@@ -407,14 +421,16 @@ export class PluginSftpPrivateStorageServer extends Plugin {
 
     try {
       const { stream, contentType } = await fileManagerPlugin.getFileStream(recordObj);
-      ctx.set('Content-Type', contentType || 'application/octet-stream');
+      const resolvedContentType = contentType || recordObj.mimetype || 'application/octet-stream';
+      ctx.set('Content-Type', resolvedContentType);
+      ctx.set('X-Content-Type-Options', 'nosniff');
 
-      const filename = encodeURIComponent(recordObj.filename || record.get('filename') || 'file');
-      if (mode === 'attachment') {
-        ctx.set('Content-Disposition', `attachment; filename="${filename}"`);
-      } else {
-        ctx.set('Content-Disposition', `inline; filename="${filename}"`);
+      const filename = recordObj.filename || record.get('filename') || 'file';
+      const safeMode = resolveSafeStreamDispositionMode(mode, filename, resolvedContentType);
+      if (isActiveContentStream(filename, resolvedContentType)) {
+        ctx.set('Content-Security-Policy', 'sandbox');
       }
+      ctx.set('Content-Disposition', buildContentDisposition(filename, safeMode));
 
       ctx.set('Cache-Control', 'private, max-age=3600');
       ctx.body = stream;
