@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Plugin } from '@nocobase/client';
-import PluginDataSourceManagerClient from '@nocobase/plugin-data-source-manager';
+import PluginDataSourceManagerClient from '@nocobase/plugin-data-source-manager/client';
 import { ElasticsearchConfigForm } from './components/ElasticsearchConfigForm';
 import { ElasticsearchDeleteCollection } from './components/ElasticsearchDeleteCollection';
 

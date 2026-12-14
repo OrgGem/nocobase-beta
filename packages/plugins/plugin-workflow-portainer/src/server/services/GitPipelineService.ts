@@ -220,10 +220,10 @@ export async function waitForBuildStackExitZero(params: {
   const deadline = params.redeployStartedAtMs + clampTimeoutMs(params.timeoutMs, DEFAULT_BUILD_TIMEOUT_MS);
   const emptyGraceDeadline = Math.min(deadline, Date.now() + 10_000);
   let restartedStaleExited = false;
+  let staleBuilderIds: Set<string> | undefined;
   let lastLoggedStates = '';
 
-  const settled = false;
-  while (!settled) {
+  for (;;) {
     if (params.signal?.aborted) {
       throw new PortainerApiError('Build container wait aborted', { code: 'ECONNABORTED' });
     }
@@ -253,14 +253,40 @@ export async function waitForBuildStackExitZero(params: {
       (c) => c.running || ['created', 'running', 'restarting', 'paused', 'removing'].includes(c.state),
     );
 
-    if (!anyActive && !restartedStaleExited) {
-      const allStale = inspected.every((c) => {
-        if (!c.finishedAt || c.finishedAt.startsWith('0001-')) return false;
-        const finishedMs = Date.parse(c.finishedAt);
-        return Number.isFinite(finishedMs) && finishedMs < params.redeployStartedAtMs - 2000;
-      });
-      if (allStale) {
+    // Stack settlement does not guarantee that Docker has published the new exit state yet.
+    const allFresh = inspected.every((c) => {
+      const finished = Date.parse(c.finishedAt ?? '');
+      return (
+        finished >= params.redeployStartedAtMs &&
+        (!c.startedAt || Date.parse(c.startedAt) >= params.redeployStartedAtMs)
+      );
+    });
+    const allStale =
+      !anyActive &&
+      inspected.every(
+        (c) =>
+          c.state === 'exited' &&
+          c.finishedAt &&
+          !c.finishedAt.startsWith('0001-') &&
+          Date.parse(c.finishedAt) < params.redeployStartedAtMs &&
+          (!c.startedAt || Date.parse(c.startedAt) < params.redeployStartedAtMs),
+      );
+
+    // Confirm the same exited builders on a second poll before issuing any start.
+    const sameBuilders =
+      staleBuilderIds?.size === inspected.length && inspected.every((c) => staleBuilderIds.has(c.id));
+    staleBuilderIds = allStale ? new Set(inspected.map((c) => c.id)) : undefined;
+    if (allStale && sameBuilders && !restartedStaleExited && Date.now() < deadline) {
+      const stack = await instance.client.getRawStack(params.stackId, params.signal);
+      const status = Number(stack.Status);
+      if (status === 1) {
+        // Portainer keeps one-shot stacks Active after their containers exit and rejects startStack with 409.
+        params.appendLog?.('BUILD_RESTART', `Starting exited builders in active stack "${params.stackName}"`);
+        await Promise.all(inspected.map((c) => instance.client.startContainer(params.endpointId, c.id, params.signal)));
         restartedStaleExited = true;
+        continue;
+      }
+      if (status === 2) {
         params.appendLog?.('BUILD_RESTART', `Restarting previously exited builder stack "${params.stackName}"`);
         const started = await instance.client.startStack(params.stackId, params.endpointId, params.signal);
         await instance.client.waitForStackSettlement(params.stackId, started, {
@@ -268,11 +294,18 @@ export async function waitForBuildStackExitZero(params: {
           pollIntervalMs: pollInterval,
           signal: params.signal,
         });
+        restartedStaleExited = true;
         continue;
+      }
+      if (status === 4) {
+        throw new PortainerApiError(`Portainer Stack #${params.stackId} entered error status`, {
+          code: 'DEPLOYMENT_FAILED',
+          status: 502,
+        });
       }
     }
 
-    if (!anyActive) {
+    if (!anyActive && allFresh) {
       const failed = inspected.find((c) => c.state !== 'exited' || c.exitCode !== 0 || c.oomKilled);
       if (failed) {
         const logTail = await instance.client

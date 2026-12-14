@@ -37,16 +37,20 @@ export class PluginAIBrowserServer extends Plugin {
   policyService: BrowserPolicyService | null = null;
 
   async load() {
+    if (this.sessionService) this.handleUnload();
     PluginAIBrowserServer.instance = this;
-    await (this as any).importCollections(resolve(__dirname, 'collections'));
+    await this.importCollections(resolve(__dirname, 'collections'));
 
     // Initialize driver
     this.driver = new PlaywrightDriver();
 
     // Initialize services
-    this.sessionService = new BrowserSessionService((this as any).app, this.driver);
-    this.profileService = new BrowserProfileService((this as any).app);
-    this.policyService = new BrowserPolicyService((this as any).app);
+    this.sessionService = new BrowserSessionService(this.app, this.driver);
+    this.profileService = new BrowserProfileService(this.app);
+    this.policyService = new BrowserPolicyService(this.app);
+    this.app.on('afterStart', this.handleStart);
+    this.app.on('beforeStop', this.handleStop);
+    this.app.on('beforeReload', this.handleUnload);
 
     // Register resource and actions
     (this as any).app.resourceManager.define({
@@ -150,7 +154,21 @@ export class PluginAIBrowserServer extends Plugin {
 
   async upgrade() {}
 
+  private readonly handleStart = () => this.sessionService?.startZombieSweeper();
+  private readonly handleStop = () => this.sessionService?.stopZombieSweeper();
+  private readonly handleUnload = () => {
+    this.handleStop();
+    this.app.off('afterStart', this.handleStart);
+    this.app.off('beforeStop', this.handleStop);
+    this.app.off('beforeReload', this.handleUnload);
+  };
+
+  async afterDisable() {
+    this.handleUnload();
+  }
+
   async beforeDestroy() {
+    this.handleUnload();
     if (this.driver) {
       await this.driver.dispose().catch(() => {});
     }

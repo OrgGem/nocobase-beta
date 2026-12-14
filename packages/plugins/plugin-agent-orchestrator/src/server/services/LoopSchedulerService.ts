@@ -124,11 +124,13 @@ export class LoopSchedulerService {
       const signature = JSON.stringify([pattern.cronExpression, pattern.timezone]);
       if (this.scheduled.get(patternId)?.signature === signature) return;
       this.remove(patternId);
-      const job = this.plugin.app.cronJobManager.addJob({
+      const options = {
+        haJobKey: `plugin-agent-orchestrator:loop:${patternId}`,
         cronTime: pattern.cronExpression as string,
         timeZone: pattern.timezone as string,
         onTick: () => this.onTick(patternId, pattern).catch((error) => this.logTickError(patternId, error)),
-      });
+      };
+      const job = this.plugin.app.cronJobManager.addJob(options);
       this.scheduled.set(patternId, { job, signature });
       if (this.plugin.app.cronJobManager.started) job.start();
       this.plugin.app.logger.info(`[AgentOrchestrator] Scheduled loop pattern ${pattern.key}.`, {

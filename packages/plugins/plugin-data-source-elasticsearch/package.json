@@ -3,7 +3,7 @@
   "displayName": "Data source: Elasticsearch",
   "displayName.vi-VN": "Nguồn dữ liệu: Elasticsearch",
   "displayName.zh-CN": "数据源：Elasticsearch",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Connect to Elasticsearch servers and browse indices as collections with full CRUD support.",
   "description.vi-VN": "Kết nối tới cụm Elasticsearch 8.x (hỗ trợ TLS CA Fingerprint, PEM, API Key, Bearer, Cloud ID, Data Streams) và duyệt indices dưới dạng Collection.",
   "description.zh-CN": "连接 Elasticsearch 服务器，将索引作为数据表浏览，支持完整的 CRUD 操作。",

@@ -1,4 +1,6 @@
 {
+  "Invalid clone checkpoint for {{table}}. Check the sort key and start a new task.": "Mốc đồng bộ của bảng {{table}} không hợp lệ. Hãy kiểm tra khóa sắp xếp và tạo tác vụ mới.",
+  "The sort key of {{table}} must be unique and non-null.": "Khóa sắp xếp của bảng {{table}} phải duy nhất và không chứa giá trị NULL.",
   "Data Cloner": "Đồng bộ dữ liệu (Data Cloner)",
   "Data Cloner Sync": "Luồng đồng bộ Data Cloner",
   "Execute Data Clone Task": "Thực thi tiến trình Data Cloner",

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import type { Application } from '@nocobase/server';
 import { LockAcquireError, LockAbortError } from '@nocobase/lock-manager';
 
@@ -72,9 +74,8 @@ export async function runWithDistributedLock(
   }
 }
 
-export function cronLockKey(expression: string | undefined, index: number): string {
-  const expr = typeof expression === 'string' && expression.trim() !== '' ? expression : `job-${index}`;
-  return `cron:${expr}:${index}`;
+export function cronLockKey(appName: string, jobKey: string): string {
+  return 'cron:' + JSON.stringify([appName, jobKey]);
 }
 
 export function scheduleDistributedInterval(

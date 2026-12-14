@@ -4,6 +4,7 @@ import { BlockModel } from '@nocobase/client-v2';
 import { tExpr } from '@nocobase/flow-engine';
 import React from 'react';
 import { Table, Empty, Spin } from 'antd';
+import { outputColumns } from '../shared/columns';
 import { CrossJoinConfigurator } from './CrossJoinConfigurator';
 
 interface JoinDef {
@@ -93,41 +94,14 @@ export class CrossJoinBlockModel extends BlockModel {
   private buildColumns() {
     const cfg = this.config;
     if (cfg?.columns?.length) {
-      const cols: {
-        title: string;
-        dataIndex: string;
-        key: string;
-        ellipsis: boolean;
-        render: (val: unknown) => string;
-      }[] = [];
-      for (const col of cfg.columns) {
-        if (col.jsonExpand?.length) {
-          for (const jsonKey of col.jsonExpand) {
-            const alias = col.alias ? `${col.alias}.${jsonKey}` : `${col.field}.${jsonKey}`;
-            cols.push({
-              title: alias,
-              dataIndex: alias,
-              key: alias,
-              ellipsis: true,
-              render: (val: unknown) => (val != null ? String(val) : '-'),
-            });
-          }
-        } else {
-          const key = col.alias || col.field;
-          cols.push({
-            title: key,
-            dataIndex: key,
-            key,
-            ellipsis: true,
-            render: (val: unknown) => {
-              if (val == null) return '-';
-              if (typeof val === 'object') return JSON.stringify(val);
-              return String(val);
-            },
-          });
-        }
-      }
-      return cols;
+      return outputColumns(cfg.columns).map(({ key }) => ({
+        title: key,
+        dataIndex: key,
+        key,
+        ellipsis: true,
+        render: (value: unknown) =>
+          value == null ? '-' : typeof value === 'object' ? JSON.stringify(value) : String(value),
+      }));
     }
 
     if (this._data.length > 0) {

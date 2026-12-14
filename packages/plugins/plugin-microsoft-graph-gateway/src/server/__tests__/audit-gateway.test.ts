@@ -1,4 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { Op } from '@nocobase/database';
 import type { Context } from '@nocobase/actions';
 import { describe, beforeEach, it, expect, vi } from 'vitest';
 import PluginMicrosoftGraphGatewayServer from '../plugin';
@@ -83,7 +87,7 @@ describe('Microsoft Graph Gateway Audit & Monitoring System', () => {
       on: vi.fn(),
     };
 
-    mockApp = {
+    mockApp = Object.assign(new EventEmitter(), {
       db: mockDb,
       log: {
         child: () => ({ error: vi.fn(), info: vi.fn(), warn: vi.fn() }),
@@ -91,8 +95,7 @@ describe('Microsoft Graph Gateway Audit & Monitoring System', () => {
       context: { reqId: 'test_req' },
       resourceManager: { define: vi.fn() },
       acl: { allow: vi.fn(), registerSnippet: vi.fn() },
-      on: vi.fn(),
-    };
+    });
 
     plugin = new PluginMicrosoftGraphGatewayServer(mockApp, { db: mockDb } as any);
   });
@@ -263,28 +266,109 @@ describe('Microsoft Graph Gateway Audit & Monitoring System', () => {
     expect(log.details?.result).toBeUndefined();
   });
 
-  it('audits background worker job execution transitions without storing response body', async () => {
-    const jobModel: any = {
-      get: (key: string) => {
-        const d: Record<string, any> = {
-          id: 1,
-          jobId: 'mg_job123',
-          operation: 'sendEmail',
-          payload: { user: 'user@example.com' },
-          idempotencyKey: 'idem_999',
-        };
-        return d[key];
+  it.each(['pending', 'retrying'])('only executes the worker that atomically claims a %s job', async (status) => {
+    const job = await mockQueueRepo.create({ values: { status, attempts: 2, operation: 'sendEmail' } });
+    const settings = { get: () => undefined };
+    const worker = plugin as unknown as {
+      tick(): Promise<void>;
+      settingsRecord(): Promise<typeof settings>;
+      processJob(): Promise<void>;
+    };
+    vi.spyOn(worker, 'settingsRecord').mockResolvedValue(settings);
+    const processJob = vi.spyOn(worker, 'processJob').mockResolvedValue(undefined);
+    mockQueueRepo.find.mockResolvedValue([job]);
+    mockQueueRepo.update.mockResolvedValue([]);
+    let claimed = false;
+    const update = vi.fn(async (values: { status: string }) => {
+      if (values.status !== 'processing' || claimed) return [0];
+      claimed = true;
+      return [1];
+    });
+    mockDb.getModel = vi.fn().mockReturnValue({ update });
+
+    await Promise.all([worker.tick(), worker.tick()]);
+
+    expect(processJob).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls.filter(([values]) => values.status === 'processing')).toHaveLength(2);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'processing', attempts: 3, lockedBy: expect.any(String) }),
+      {
+        where: {
+          id: job.id,
+          status,
+          attempts: 2,
+          ...(status === 'retrying' ? { nextAttemptAt: { [Op.lte]: expect.any(Date) } } : {}),
+        },
       },
-      update: vi.fn().mockResolvedValue(true),
+    );
+  });
+
+  it.each(['beforeStop', 'beforeReload'])('stops the queue timer on %s', async (event) => {
+    vi.useFakeTimers();
+    try {
+      const worker = plugin as unknown as { tick(): Promise<void> };
+      const tick = vi.spyOn(worker, 'tick').mockResolvedValue(undefined);
+      await plugin.load();
+      mockApp.emit('afterStart');
+      expect(tick).toHaveBeenCalledTimes(1);
+      mockApp.emit(event);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(tick).toHaveBeenCalledTimes(1);
+    } finally {
+      await plugin.afterDisable();
+      vi.useRealTimers();
+    }
+  });
+
+  function jobFixture() {
+    const values: Record<string, unknown> = {
+      id: 1,
+      jobId: 'mg_job123',
+      operation: 'sendEmail',
+      status: 'retrying',
+      payload: { user: 'user@example.com' },
+      idempotencyKey: 'idem_999',
     };
-
-    const settingsModel: any = {
-      get: (key: string) => (key === 'maxAttempts' ? 3 : 30),
+    const job = { get: (key: string) => values[key] };
+    const settings = { get: (key: string) => (key === 'maxAttempts' ? 3 : 30) };
+    const worker = plugin as unknown as {
+      execute(): Promise<null>;
+      processJob(jobModel: typeof job, settingsModel: typeof settings, attempt: number, start: number): Promise<void>;
     };
+    const execute = vi.spyOn(worker, 'execute').mockResolvedValue(null);
+    const update = vi.fn().mockResolvedValue([1]);
+    mockDb.getModel = vi.fn().mockReturnValue({ update });
+    return { execute, update, run: () => worker.processJob(job, settings, 1, Date.now() - 50) };
+  }
 
-    vi.spyOn(plugin as any, 'execute').mockResolvedValue(null);
+  it('releases a failed attempt for retry even when the job snapshot was already retrying', async () => {
+    const { execute, update, run } = jobFixture();
+    execute.mockRejectedValueOnce(new Error('temporary failure'));
+    await run();
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'retrying', nextAttemptAt: expect.any(Date), lockedBy: null }),
+      { where: { id: 1, status: 'processing', attempts: 1, lockedBy: expect.any(String) } },
+    );
+  });
 
-    await (plugin as any).processJob(jobModel, settingsModel, 1, Date.now() - 50);
+  it('does not report completion if the worker no longer owns the job', async () => {
+    const { update, run } = jobFixture();
+    update.mockResolvedValueOnce([0]);
+    await run();
+    expect(createdAuditLogs).toHaveLength(0);
+  });
+
+  it('keeps a delivered job successful when the audit write fails', async () => {
+    const { update, run } = jobFixture();
+    mockAuditLogsRepo.create.mockRejectedValueOnce(new Error('audit unavailable'));
+    await expect(run()).rejects.toThrow('audit unavailable');
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0][0].status).toBe('succeeded');
+  });
+
+  it('audits background worker job execution transitions without storing response body', async () => {
+    const { update, run } = jobFixture();
+    await run();
 
     expect(createdAuditLogs.length).toBe(1);
     const logSuccess = createdAuditLogs[0];
@@ -296,6 +380,9 @@ describe('Microsoft Graph Gateway Audit & Monitoring System', () => {
     expect(logSuccess.attempt).toBe(1);
     expect(logSuccess.durationMs).toBeGreaterThanOrEqual(0);
 
-    expect(jobModel.update).toHaveBeenCalledWith(expect.objectContaining({ status: 'succeeded', result: null }));
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'succeeded', result: null, lockedBy: null }),
+      { where: { id: 1, status: 'processing', attempts: 1, lockedBy: expect.any(String) } },
+    );
   });
 });

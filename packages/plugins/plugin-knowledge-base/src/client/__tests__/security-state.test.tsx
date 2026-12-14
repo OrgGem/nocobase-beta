@@ -4,12 +4,14 @@ import React from 'react';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import * as ClientV2 from '@nocobase/client-v2';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import viVN from '../../locale/vi-VN.json';
 import { Infrastructure } from '../components/Infrastructure';
 import { KnowledgeBases } from '../components/KnowledgeBases';
 
+const locale = vi.hoisted(() => ({ messages: {} as Record<string, string> }));
 vi.mock('react-i18next', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react-i18next')>();
-  return { ...actual, useTranslation: () => ({ t: (key: string) => key }) };
+  return { ...actual, useTranslation: () => ({ t: (key: string) => locale.messages[key] || key }) };
 });
 
 type RequestConfig = {
@@ -48,6 +50,7 @@ function getSidebarItem(name: string) {
 }
 
 afterEach(() => {
+  locale.messages = {};
   cleanup();
   vi.restoreAllMocks();
 });
@@ -376,6 +379,32 @@ describe('knowledge base UI security and state isolation', () => {
     expect(
       request.mock.calls.filter(([config]) => (config as RequestConfig).url === 'aiKnowledgeBaseDoc:list'),
     ).toHaveLength(2);
+  });
+
+  it('uses Vietnamese labels for the document status column and each processing state', async () => {
+    locale.messages = viVN;
+    createApi(async (url) => {
+      if (url === 'aiKnowledgeBase:list')
+        return [{ id: 'kb-a', name: 'Alpha', type: 'LOCAL', accessLevel: 'PUBLIC', enabled: true }];
+      if (url === 'aiKnowledgeBaseDoc:list')
+        return ['pending', 'processing', 'success', 'failed'].map((status) => ({
+          id: status,
+          filename: status + '.txt',
+          status,
+        }));
+      return [];
+    });
+    render(<KnowledgeBases />);
+    expect(await screen.findByText('Trạng thái')).toBeTruthy();
+    for (const [state, label] of Object.entries({
+      pending: 'Đang chờ',
+      processing: 'Đang xử lý',
+      success: 'Thành công',
+      failed: 'Thất bại',
+    })) {
+      const row = (await screen.findByText(state + '.txt')).closest('tr');
+      expect(within(row).getByText(label)).toBeTruthy();
+    }
   });
 
   it('resets document selection on KB switch and sends only visible B document IDs to bulk delete', async () => {

@@ -17,6 +17,7 @@ type ElasticsearchHit = {
 type ElasticsearchError = Error & {
   meta?: {
     statusCode?: number;
+    body?: { error?: unknown };
   };
 };
 
@@ -30,6 +31,11 @@ function getErrorMessage(error: unknown): string {
 
 function isElasticsearchError(error: unknown): error is ElasticsearchError {
   return error instanceof Error && isRecord(error) && isRecord(error.meta);
+}
+
+function assertComplete(result: { timed_out?: boolean; _shards?: { failed?: number } }) {
+  if (result.timed_out) throw new Error('Elasticsearch query timed out');
+  if (result._shards?.failed) throw new Error('Elasticsearch returned partial results due to shard failures');
 }
 
 function emptyModel(): IModel {
@@ -110,9 +116,12 @@ export class ElasticsearchRepository implements IRepository {
               must.push({ range: { [key]: { lte: opVal } } });
               break;
             case '$like':
-            case '$includes':
-              must.push({ wildcard: { [`${key}.keyword`]: `*${opVal}*` } });
+            case '$includes': {
+              const field = this.collection.getField?.(key)?.options;
+              const target = field?.hasKeyword ? `${key}.keyword` : key;
+              must.push({ wildcard: { [target]: `*${opVal}*` } });
               break;
+            }
             case '$in':
               must.push({ terms: { [key]: opVal } });
               break;
@@ -176,11 +185,12 @@ export class ElasticsearchRepository implements IRepository {
 
     try {
       const result = await this.client.search({ index: this.indexName, body });
+      assertComplete(result);
       const hits = Array.isArray(result.hits?.hits) ? result.hits.hits : [];
       return hits.map((hit) => this.hitToModel(hit as ElasticsearchHit));
     } catch (error) {
       console.error(`[Elasticsearch] Search error on index ${this.indexName}:`, getErrorMessage(error));
-      return [];
+      throw error;
     }
   }
 
@@ -200,12 +210,12 @@ export class ElasticsearchRepository implements IRepository {
 
         return this.hitToModel(result);
       } catch (error) {
-        if (isElasticsearchError(error) && error.meta?.statusCode === 404) {
+        if (isElasticsearchError(error) && error.meta?.statusCode === 404 && !error.meta.body?.error) {
           return emptyModel();
         }
 
         console.error(`[Elasticsearch] Get error on index ${this.indexName}:`, getErrorMessage(error));
-        return emptyModel();
+        throw error;
       }
     }
 
@@ -223,10 +233,11 @@ export class ElasticsearchRepository implements IRepository {
           query: this.buildQuery(filter as FilterRecord | undefined),
         },
       });
+      assertComplete(result);
       return result.count || 0;
     } catch (error) {
       console.error(`[Elasticsearch] Count error on index ${this.indexName}:`, getErrorMessage(error));
-      return 0;
+      throw error;
     }
   }
 
@@ -253,12 +264,13 @@ export class ElasticsearchRepository implements IRepository {
 
     try {
       const result = await this.client.search({ index: this.indexName, body });
+      assertComplete(result);
       const hits = Array.isArray(result.hits?.hits) ? result.hits.hits : [];
       const total = typeof result.hits?.total === 'number' ? result.hits.total : result.hits?.total?.value || 0;
       return [hits.map((hit) => this.hitToModel(hit as ElasticsearchHit)), total];
     } catch (error) {
       console.error(`[Elasticsearch] Search error on index ${this.indexName}:`, getErrorMessage(error));
-      return [[], 0];
+      throw error;
     }
   }
 

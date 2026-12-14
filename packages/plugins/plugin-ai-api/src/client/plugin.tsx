@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Plugin, lazy } from '@nocobase/client';
-import PluginACLClient from '@nocobase/plugin-acl';
+import PluginACLClient from '@nocobase/plugin-acl/client';
 import { AI_API_ACL_SNIPPET } from '../constants';
 import React from 'react';
 

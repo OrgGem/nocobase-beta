@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * ConversationExtractor — Reads and formats user chat history from aiConversations + aiMessages.
  *
@@ -7,6 +9,8 @@
  */
 
 import type { Database } from '@nocobase/database';
+
+const PROMPT_LIMIT = 30000;
 
 export interface ExtractedConversation {
   sessionId: string;
@@ -21,7 +25,13 @@ export interface ExtractedMessage {
   content: string;
 }
 
+export interface ConversationCursor {
+  updatedAt: string;
+  sessionId: string;
+}
+
 export interface ExtractionResult {
+  cursor?: ConversationCursor;
   conversations: ExtractedConversation[];
   totalMessages: number;
   lastSessionId: string | null;
@@ -40,18 +50,24 @@ export class ConversationExtractor {
    * Extract conversations for a user since a given timestamp.
    * Returns formatted conversations with their messages.
    */
-  async extract(userId: number, sinceDate?: Date, maxConversations = 50): Promise<ExtractionResult> {
-    const filter: Record<string, any> = { userId };
-
-    if (sinceDate) {
-      // Include conversations that were CREATED or UPDATED since last sync
-      // This ensures we don't miss ongoing conversations that received new messages
-      filter.$or = [{ createdAt: { $gt: sinceDate } }, { updatedAt: { $gt: sinceDate } }];
+  async extract(
+    userId: number,
+    sinceDate?: Date,
+    maxConversations = 50,
+    cursor?: ConversationCursor,
+  ): Promise<ExtractionResult> {
+    const filter: Record<string, unknown> = { userId };
+    if (cursor) {
+      const updatedAt = new Date(cursor.updatedAt);
+      filter.$or = [{ updatedAt: { $gt: updatedAt } }, { updatedAt, sessionId: { $gt: cursor.sessionId } }];
+    } else if (sinceDate) {
+      // Profiles from before cursor support and explicit memory clears use the last sync as their lower bound.
+      filter.updatedAt = { $gt: sinceDate };
     }
 
     const conversations = await this.db.getRepository('aiConversations').find({
       filter,
-      sort: ['createdAt'],
+      sort: ['updatedAt', 'sessionId'],
       limit: maxConversations,
       appends: ['aiEmployee'],
     });
@@ -64,7 +80,14 @@ export class ConversationExtractor {
     let totalMessages = 0;
     let lastSessionId: string | null = null;
 
+    let nextCursor: ConversationCursor | undefined;
+    let remainingChars = PROMPT_LIMIT;
+
     for (const conv of conversations) {
+      const current = {
+        updatedAt: new Date(conv.updatedAt ?? conv.createdAt).toISOString(),
+        sessionId: conv.sessionId,
+      };
       const messages = await this.db.getRepository('aiConversations.messages', conv.sessionId).find({
         sort: ['messageId'],
         limit: 100, // Cap messages per conversation to prevent memory issues
@@ -72,8 +95,6 @@ export class ConversationExtractor {
           role: { $notIn: ['tool', 'system'] }, // Only human and AI messages, skip tool and system calls
         },
       });
-
-      if (!messages.length) continue;
 
       const extractedMessages: ExtractedMessage[] = messages
         .map((msg: any) => {
@@ -100,50 +121,44 @@ export class ConversationExtractor {
         })
         .filter((m): m is ExtractedMessage => m !== null && m.content.length > 0);
 
-      if (!extractedMessages.length) continue;
+      if (!extractedMessages.length) {
+        nextCursor = current;
+        continue;
+      }
 
-      extracted.push({
+      const conversation: ExtractedConversation = {
         sessionId: conv.sessionId,
         aiEmployeeName: conv.aiEmployee?.nickname || conv.aiEmployeeUsername || 'AI',
         title: conv.title || 'Untitled',
         createdAt: conv.createdAt,
         messages: extractedMessages,
-      });
+      };
+      // Leave conversations outside the prompt budget for the next sync.
+      const length = this.conversationText(conversation).length;
+      if (extracted.length && length > remainingChars) break;
+      remainingChars -= length;
+      extracted.push(conversation);
+      nextCursor = current;
 
       totalMessages += extractedMessages.length;
       lastSessionId = conv.sessionId;
     }
 
-    return { conversations: extracted, totalMessages, lastSessionId };
+    return { conversations: extracted, totalMessages, lastSessionId, cursor: nextCursor };
   }
 
-  /**
-   * Format extracted conversations into a compact text for LLM summarization.
-   * Limits total text to maxChars to stay within token budget.
-   */
-  formatForSummarization(result: ExtractionResult, maxChars = 30000): string {
-    if (!result.conversations.length) return '';
+  private conversationText(conv: ExtractedConversation): string {
+    const header = `\n--- Conversation: "${conv.title}" (with ${conv.aiEmployeeName}, ${
+      conv.createdAt.toISOString().split('T')[0]
+    }) ---\n`;
+    return header + conv.messages.map((msg) => `${msg.role === 'user' ? 'User' : 'AI'}: ${msg.content}\n`).join('');
+  }
 
-    const parts: string[] = [];
-    let currentLength = 0;
-
-    for (const conv of result.conversations) {
-      const header = `\n--- Conversation: "${conv.title}" (with ${conv.aiEmployeeName}, ${
-        conv.createdAt.toISOString().split('T')[0]
-      }) ---\n`;
-      if (currentLength + header.length > maxChars) break;
-      parts.push(header);
-      currentLength += header.length;
-
-      for (const msg of conv.messages) {
-        const line = `${msg.role === 'user' ? 'User' : 'AI'}: ${msg.content}\n`;
-        if (currentLength + line.length > maxChars) break;
-        parts.push(line);
-        currentLength += line.length;
-      }
-    }
-
-    return parts.join('');
+  formatForSummarization(result: ExtractionResult, maxChars = PROMPT_LIMIT): string {
+    return result.conversations
+      .map((conv) => this.conversationText(conv))
+      .join('')
+      .slice(0, maxChars);
   }
 
   /**

@@ -4,7 +4,7 @@
   "displayName.zh-CN": "表格渲染优化",
   "displayName.vi-VN": "Tối ưu render bảng",
   "description": "Virtual rendering for existing FlowEngine v2 table blocks, preserving native fields, actions and resources.",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": ["NocoBase", "table", "virtual scrolling", "performance"],

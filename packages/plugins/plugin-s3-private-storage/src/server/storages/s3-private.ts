@@ -7,6 +7,7 @@ import {
   S3Client as AwsS3Client,
   DeleteObjectCommand,
   DeleteObjectsCommand,
+  type DeletedObject,
   GetObjectCommand,
 } from '@aws-sdk/client-s3';
 import { Upload } from '../s3-stream-upload';
@@ -63,7 +64,7 @@ export default class S3PrivateStorage extends StorageType {
     delete storageOptions.endpoint;
     delete storageOptions.bucket;
     delete storageOptions.acl;
-    const clientConfig: ConstructorParameters<typeof S3ClientClass>[0] = {
+    const clientConfig: ConstructorParameters<typeof AwsS3Client>[0] = {
       region,
       ...storageOptions,
       requestChecksumCalculation: 'WHEN_REQUIRED',
@@ -155,22 +156,16 @@ export default class S3PrivateStorage extends StorageType {
             leavePartsOnError: false,
           });
 
-          upload
-            .done()
-            .then((result) => {
-              done(null, {
-                size: counter.size,
-                bucket,
-                key,
-                acl,
-                contentType,
-                etag: result.ETag,
-                versionId: result.VersionId,
-              });
-            })
-            .catch((error) => {
-              done(error);
-            });
+          const result = await upload.done();
+          done(null, {
+            size: counter.size,
+            bucket,
+            key,
+            acl,
+            contentType,
+            etag: result.ETag,
+            versionId: result.VersionId,
+          });
         } catch (error) {
           done(error);
         }
@@ -211,7 +206,7 @@ export default class S3PrivateStorage extends StorageType {
     });
 
     // DeleteObjectsCommand accepts up to 1000 keys per request.
-    const deleted: Array<{ Key: string }> = [];
+    const deleted: DeletedObject[] = [];
     for (let i = 0; i < keys.length; i += 1000) {
       const batch = keys.slice(i, i + 1000).map((Key) => ({ Key }));
       const command = new DeleteObjectsCommand({

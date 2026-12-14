@@ -2,7 +2,7 @@
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Context, Next } from '@nocobase/actions';
-import type { Model } from '@nocobase/database';
+import { Op, type Model } from '@nocobase/database';
 import { Plugin } from '@nocobase/server';
 import type { Client, GraphRequest } from '@microsoft/microsoft-graph-client';
 import { createGraphClient, GraphSettings } from './graph-client';
@@ -225,17 +225,22 @@ export class PluginMicrosoftGraphGatewayServer extends Plugin {
     this.app.acl.allow('msGraphGateway', external, 'public');
     this.app.acl.registerSnippet({ name: 'pm.microsoft-graph-gateway', actions: ['msGraphGateway:*'] });
 
-    this.app.on('afterStart', async () => this.startWorker());
+    this.app.on('afterStart', this.handleStart);
+    this.app.on('beforeStop', this.handleStop);
+    this.app.on('beforeReload', this.handleUnload);
   }
 
+  private readonly handleStart = () => this.startWorker();
+  private readonly handleStop = () => this.stopWorker();
+  private readonly handleUnload = () => {
+    this.stopWorker();
+    this.app.off('afterStart', this.handleStart);
+    this.app.off('beforeStop', this.handleStop);
+    this.app.off('beforeReload', this.handleUnload);
+  };
+
   async afterDisable() {
-    this.stopWorker();
-  }
-  async beforeStop() {
-    this.stopWorker();
-  }
-  async beforeUnload() {
-    this.stopWorker();
+    this.handleUnload();
   }
 
   private startWorker() {
@@ -430,10 +435,12 @@ export class PluginMicrosoftGraphGatewayServer extends Plugin {
     const concurrency = Math.max(1, Number(settings.get('concurrency') ?? 2));
     if (this.activeWorkers >= concurrency) return;
     const timeoutMinutes = Math.max(1, Number(settings.get('processingTimeoutMinutes') ?? 15));
-    await this.db.getRepository('msGraphGatewayQueue').update({
-      filter: { status: 'processing', startedAt: { $lt: new Date(Date.now() - timeoutMinutes * 60000) } },
-      values: { status: 'retrying', nextAttemptAt: new Date(), lockedBy: null },
-    });
+    const queue = this.db.getModel('msGraphGatewayQueue');
+    await queue.update(
+      { status: 'retrying', nextAttemptAt: new Date(), lockedBy: null },
+      { where: { status: 'processing', startedAt: { [Op.lt]: new Date(Date.now() - timeoutMinutes * 60000) } } },
+    );
+    if (this.stopping) return;
     const limit = Math.min(Number(settings.get('batchSize') ?? 10), concurrency - this.activeWorkers);
     const jobs = await this.db.getRepository('msGraphGatewayQueue').find({
       filter: { $or: [{ status: 'pending' }, { status: 'retrying', nextAttemptAt: { $lte: new Date() } }] },
@@ -442,24 +449,25 @@ export class PluginMicrosoftGraphGatewayServer extends Plugin {
     });
     await Promise.all(
       jobs.map(async (job) => {
+        if (this.stopping) return;
         const status = String(job.get('status'));
-        const attempt = Number(job.get('attempts') ?? 0) + 1;
+        if (status !== 'pending' && status !== 'retrying') return;
+        const attempts = job.get('attempts') ?? null;
+        const attempt = Number(attempts) + 1;
         const startedAt = new Date();
-        const claimFilter =
-          status === 'retrying'
-            ? { id: job.get('id'), status, nextAttemptAt: { $lte: startedAt } }
-            : { id: job.get('id'), status: 'pending' };
-        const [affected] = await this.db.getRepository('msGraphGatewayQueue').update({
-          filter: claimFilter,
-          values: {
-            status: 'processing',
-            attempts: attempt,
-            startedAt,
-            lockedBy: this.workerId,
-            lastError: null,
+        // Repository.update reads instances first. Keep the claim and its preconditions in one SQL UPDATE.
+        const [affected] = await queue.update(
+          { status: 'processing', attempts: attempt, startedAt, lockedBy: this.workerId, lastError: null },
+          {
+            where: {
+              id: job.get('id'),
+              status,
+              attempts,
+              ...(status === 'retrying' ? { nextAttemptAt: { [Op.lte]: startedAt } } : {}),
+            },
           },
-        });
-        if (affected <= 0) return;
+        );
+        if (affected !== 1) return;
         this.activeWorkers += 1;
         try {
           await this.processJob(job, settings, attempt, startedAt.getTime());
@@ -474,35 +482,29 @@ export class PluginMicrosoftGraphGatewayServer extends Plugin {
 
   private async processJob(job: Model, settings: Model, attempt: number, started: number) {
     const operation = String(job.get('operation')) as JobOperation;
+    const queue = this.db.getModel('msGraphGatewayQueue');
+    // The instance was read before the claim. Only this attempt may release the lock or change its status.
+    const where = { id: job.get('id'), status: 'processing', attempts: attempt, lockedBy: this.workerId };
     try {
       await this.execute(operation, (job.get('payload') ?? {}) as Values);
-      await job.update({ status: 'succeeded', result: null, finishedAt: new Date(), lockedBy: null });
-      await this.audit({
-        jobId: String(job.get('jobId')),
-        idempotencyKey: String(job.get('idempotencyKey') ?? '') || null,
-        operation,
-        status: 'succeeded',
-        httpStatus: 200,
-        graphHttpStatus: 200,
-        attempt,
-        durationMs: Date.now() - started,
-        startedAt: new Date(started),
-        finishedAt: new Date(),
-      });
     } catch (error) {
       const maxAttempts = Math.max(1, Number(settings.get('maxAttempts') ?? 5));
       const failed = attempt >= maxAttempts;
       const delay = Math.max(1, Number(settings.get('retryBaseSeconds') ?? 30)) * 2 ** Math.max(0, attempt - 1);
       const requestId = graphRequestId(error);
       const meta = errorMetadata(error);
-      await job.update({
-        status: failed ? 'failed' : 'retrying',
-        lastError: safeError(error),
-        graphRequestId: requestId,
-        nextAttemptAt: failed ? null : new Date(Date.now() + delay * 1000),
-        finishedAt: failed ? new Date() : null,
-        lockedBy: null,
-      });
+      const [updated] = await queue.update(
+        {
+          status: failed ? 'failed' : 'retrying',
+          lastError: safeError(error),
+          graphRequestId: requestId,
+          nextAttemptAt: failed ? null : new Date(Date.now() + delay * 1000),
+          finishedAt: failed ? new Date() : null,
+          lockedBy: null,
+        },
+        { where },
+      );
+      if (updated !== 1) return;
       await this.audit({
         jobId: String(job.get('jobId')),
         idempotencyKey: String(job.get('idempotencyKey') ?? '') || null,
@@ -519,7 +521,27 @@ export class PluginMicrosoftGraphGatewayServer extends Plugin {
         startedAt: new Date(started),
         finishedAt: new Date(),
       });
+      return;
     }
+
+    // An audit failure after delivery must not enqueue another delivery.
+    const [updated] = await queue.update(
+      { status: 'succeeded', result: null, finishedAt: new Date(), lockedBy: null },
+      { where },
+    );
+    if (updated !== 1) return;
+    await this.audit({
+      jobId: String(job.get('jobId')),
+      idempotencyKey: String(job.get('idempotencyKey') ?? '') || null,
+      operation,
+      status: 'succeeded',
+      httpStatus: 200,
+      graphHttpStatus: 200,
+      attempt,
+      durationMs: Date.now() - started,
+      startedAt: new Date(started),
+      finishedAt: new Date(),
+    });
   }
 
   private async execute(operation: JobOperation, values: Values): Promise<GraphResult> {

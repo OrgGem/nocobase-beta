@@ -1,11 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { EventEmitter } from 'events';
 import { describe, expect, it } from 'vitest';
 import { MetricsStore } from '../../metrics/metrics-store';
 import { createHttpObservabilityMiddleware } from '../http-observability';
 
 describe('HTTP observability middleware', () => {
-  it('records successful resource actions and active users without request content', async () => {
-    const store = new MetricsStore({ appName: 'main', nodeId: 'node-1' });
+  it.each([1800000000000, 1800000000042])('records aggregate metrics without request content at %i', async (now) => {
+    const store = new MetricsStore({ appName: 'main', nodeId: 'node-1', now: () => now });
     const response = new EventEmitter() as EventEmitter & { writableEnded: boolean };
     response.writableEnded = true;
     const middleware = createHttpObservabilityMiddleware(store);
@@ -21,8 +23,15 @@ describe('HTTP observability middleware', () => {
     );
     const snapshot = store.getSnapshot();
     expect(snapshot.activeUsers).toBe(1);
-    expect(Object.values(snapshot.services)[0]).toMatchObject({ operation: 'users:list', successCount: 1 });
-    expect(JSON.stringify(snapshot)).not.toContain('42');
+    expect(snapshot.timestamp).toBe(now);
+    expect(Object.keys(snapshot.services)).toEqual(['http|users:list|0|{}']);
+    const [service] = Object.values(snapshot.services);
+    expect(service).toMatchObject({ operation: 'users:list', successCount: 1, attributes: {} });
+    for (const record of [snapshot, service]) {
+      expect(record).not.toHaveProperty('userId');
+      expect(record).not.toHaveProperty('currentUser');
+      expect(record).not.toHaveProperty('request');
+    }
   });
 
   // This middleware is installed before `resourcer`, so ctx.action is only assigned

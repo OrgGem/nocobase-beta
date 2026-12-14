@@ -893,7 +893,7 @@ export const KnowledgeBases: React.FC = () => {
         ),
       },
       {
-        title: 'Status',
+        title: t('Status'),
         dataIndex: 'status',
         key: 'status',
         width: 150,
@@ -902,7 +902,7 @@ export const KnowledgeBases: React.FC = () => {
           return (
             <Space direction="vertical" size={2}>
               <Tag color={cfg.color} style={{ margin: 0 }}>
-                {cfg.label}
+                {t(cfg.label)}
               </Tag>
               <VectorizationProgress documentId={String(doc.id)} />
               {doc.error && status === 'failed' && (
@@ -1051,7 +1051,7 @@ export const KnowledgeBases: React.FC = () => {
                 size="middle"
                 value={docStatusFilter}
                 onChange={setDocStatusFilter}
-                options={statusFilters}
+                options={statusFilters.map(({ label, value }) => ({ label: t(label), value }))}
                 style={{ width: 140 }}
               />
               <Button icon={<ReloadOutlined />} onClick={() => selectedKB && fetchDocuments(selectedKB.id)}>

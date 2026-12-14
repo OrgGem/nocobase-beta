@@ -39,7 +39,10 @@ beforeAll(async () => {
   reader = await app.agent().login(user, 'join-reader');
   app.acl.define({
     role: 'join-reader',
-    actions: { 'joinDocuments:list': { fields: ['id', 'title'], filter: { ownerId: user.id } } },
+    actions: {
+      'joinBatchRows:list': { fields: ['id', 'ref'] },
+      'joinDocuments:list': { fields: ['id', 'title'], filter: { ownerId: user.id } },
+    },
   });
 }, 120000);
 afterAll(async () => {
@@ -72,3 +75,32 @@ it('denies ungranted collections and restricted columns over HTTP', async () => 
   });
   expect(secret.status).toBe(403);
 });
+
+it('finds a single match after 10000 rows and preserves both IDs over HTTP', async () => {
+  const collection = app.db.collection({ name: 'joinBatchRows', fields: [{ name: 'ref', type: 'integer' }] });
+  await collection.sync();
+  for (let start = 1; start <= 10001; start += 1000) {
+    await collection.model.bulkCreate(
+      Array.from({ length: Math.min(1000, 10002 - start) }, (_, i) => ({
+        id: start + i,
+        ref: start + i === 1 ? 10001 : null,
+      })),
+    );
+  }
+  const source = { dataSource: 'main', collection: 'joinBatchRows' };
+  const res = await reader.resource('crossJoin').query({
+    values: {
+      config: {
+        primarySource: source,
+        joins: [{ ...source, joinType: 'inner', leftField: 'id', rightField: 'ref' }],
+        columns: [
+          { source: 0, field: 'id' },
+          { source: 1, field: 'id' },
+        ],
+      },
+    },
+  });
+  expect(res.status).toBe(200);
+  expect(res.body.meta.count).toBe(1);
+  expect(res.body.data).toEqual([{ id: 10001, 'join0.id': 1 }]);
+}, 60000);

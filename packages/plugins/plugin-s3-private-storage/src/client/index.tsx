@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Plugin } from '@nocobase/client';
-// @ts-ignore
-import { PluginFileManagerClient } from '@nocobase/plugin-file-manager';
+import { PluginFileManagerClient } from '@nocobase/plugin-file-manager/client';
 import { NAMESPACE } from '../constants';
 
 const STORAGE_NS = 'file-manager';
@@ -133,7 +132,7 @@ const s3PrivateStorageType = {
 export class PluginS3PrivateStorageClient extends Plugin {
   async load() {
     // @ts-ignore
-    const fileManagerPlugin = this.app.pm.get(PluginFileManagerClient) as any;
+    const fileManagerPlugin = this.app.pm.get(PluginFileManagerClient);
     if (fileManagerPlugin) {
       fileManagerPlugin.registerStorageType('s3-private', s3PrivateStorageType);
     }

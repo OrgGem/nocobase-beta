@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * MemorySyncJob — Scheduled cron job that processes all active users
  * and synthesizes their memory profiles from recent chat history.
@@ -110,10 +112,11 @@ export class MemorySyncJob {
         userId,
         profile.lastSyncedAt || undefined,
         maxConversations || settings?.maxConversationsPerSync || 50,
+        profile.metadata?.conversationCursor,
       );
 
       if (!extractionResult.conversations.length) {
-        await this.profileService.setStatus(userId, 'idle');
+        await this.profileService.setStatus(userId, 'idle', undefined, extractionResult.cursor);
         await this.profileService.logSync({
           userId,
           syncType,
@@ -161,6 +164,7 @@ export class MemorySyncJob {
         synthesisResult.content,
         extractionResult.lastSessionId,
         this.extractor.toRelatedSessions(extractionResult),
+        extractionResult.cursor,
       );
 
       // Log success

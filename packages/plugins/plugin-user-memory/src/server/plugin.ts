@@ -288,6 +288,7 @@ export class PluginUserMemoryServer extends Plugin {
     }
 
     const scheduledJob = this.app.cronJobManager.addJob({
+      haJobKey: 'plugin-user-memory:sync',
       cronTime,
       onTick: async () => {
         if (!this._cronJobInstance || this.app.db?.closed?.()) {

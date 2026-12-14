@@ -4,7 +4,7 @@
   "displayName.zh-CN": "时间线区块",
   "description": "Render the bound block's records as a configurable timeline with field mapping, status colors, pagination and empty/loading states.",
   "description.zh-CN": "将数据区块的记录渲染为可配置的时间线，支持字段映射、状态配色、分页与空/加载状态。",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "Apache-2.0",
   "publishConfig": {
     "access": "public"

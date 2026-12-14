@@ -11,7 +11,7 @@ import { createThinkStreamSplitter } from '../services/ai-analyzer.service';
 import { compressLogContext, heuristicNLToFilter, sanitizeLogText } from '../services/ai-sanitizer';
 import { AlertService, isPrivateOrReservedHost } from '../services/alert.service';
 import { escapeCsvCell } from '../services/audit-export.service';
-import { LogReaderService } from '../services/log-reader.service';
+import { isSafeRegexPattern, LogReaderService } from '../services/log-reader.service';
 import { isCleanableLogFile, isProtectedSystemFile } from '../services/log-retention.service';
 import { listConnectedDataSources, resolveDataSource } from '../utils/datasource';
 import { limitRows } from '../utils/sql-safety';
@@ -221,6 +221,11 @@ describe('external datasource utilities & logs unit safeguards', () => {
     expect(resolveAuditStatusCode(404, Object.assign(new Error('bad'), { status: 400 }))).toBe(400);
     expect(resolveAuditStatusCode(404, Object.assign(new Error('x'), { statusCode: 503 }))).toBe(503);
     expect(resolveAuditStatusCode(404, Object.assign(new Error('x'), { status: 200 }))).toBe(500);
+  });
+
+  it('shares the log reader pattern limits with external previews', () => {
+    expect(isSafeRegexPattern('request-[0-9]+')).toBe(true);
+    expect(isSafeRegexPattern('x'.repeat(201))).toBe(false);
   });
 
   it('tails appended log lines without dropping or splitting any line', async () => {

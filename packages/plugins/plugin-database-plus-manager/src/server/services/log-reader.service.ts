@@ -43,6 +43,10 @@ const DANGEROUS_REGEX_PATTERN = /\((?:[^()\\]|\\.)*[+*][^()]*\)[+*{]|\((?:[^()\\
 
 const MAX_SCAN_MS = 10_000;
 
+export function isSafeRegexPattern(pattern: string): boolean {
+  return pattern.length <= 200 && !DANGEROUS_REGEX_PATTERN.test(pattern);
+}
+
 export function cleanAnsi(str: string): string {
   return str ? str.replace(ANSI_REGEX, '') : '';
 }
@@ -221,7 +225,7 @@ export class LogReaderService {
     if (keyword) {
       const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       try {
-        if (options.isRegex && !DANGEROUS_REGEX_PATTERN.test(keyword)) {
+        if (options.isRegex && isSafeRegexPattern(keyword)) {
           regex = new RegExp(keyword, 'i');
         } else {
           regex = new RegExp(escaped, 'i');

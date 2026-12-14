@@ -3,7 +3,7 @@
   "displayName": "Cluster Manager",
   "displayName.zh-CN": "Cluster Manager",
   "description": "Cluster node tracking, plugin hot-reload, diagnostics, Redis/cache/lock monitoring, background jobs, and package distribution",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "keywords": [
@@ -31,7 +31,13 @@
     "@nocobase/server": "2.x",
     "@nocobase/database": "2.x",
     "@nocobase/client-v2": "2.x",
-    "@nocobase/flow-engine": "2.x"
+    "@nocobase/flow-engine": "2.x",
+    "@nocobase/plugin-workflow": "2.x"
+  },
+  "peerDependenciesMeta": {
+    "@nocobase/plugin-workflow": {
+      "optional": true
+    }
   },
   "dependencies": {
     "@nocobase/lock-manager": "2.x",

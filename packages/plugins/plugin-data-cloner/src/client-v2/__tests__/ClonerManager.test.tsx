@@ -10,12 +10,14 @@ const mocks = vi.hoisted(() => {
   return {
     request,
     apiClient: { request },
+    getHref: vi.fn(),
   };
 });
 
 vi.mock('@nocobase/client-v2', () => ({
   useApp: () => ({
     apiClient: mocks.apiClient,
+    getHref: mocks.getHref,
   }),
 }));
 
@@ -28,6 +30,7 @@ vi.mock('react-i18next', () => ({
 
 describe('ClonerManager & ProgressMonitor UI', () => {
   beforeEach(() => {
+    mocks.getHref.mockImplementation((path: string) => '/' + path);
     mocks.request.mockReset();
     mocks.request.mockImplementation(async (config: { url: string }) => {
       if (config.url === 'clone_tasks:list') {
@@ -116,4 +119,40 @@ describe('ClonerManager & ProgressMonitor UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     expect(await screen.findByText('Data Cloner Management')).toBeTruthy();
   });
+
+  it.each(['/', '/v/', '/v/apps/ops/'])('resolves the execution link for %s', async (base) => {
+    mocks.getHref.mockImplementation((path: string) => base + path);
+    render(<ClonerManager />);
+    const link = await screen.findByRole('link', { name: 'Workflow Execution #55' });
+    expect(link.getAttribute('href')).toBe(base + 'admin/settings/workflow/executions/55');
+  });
+
+  it('opens task 21, navigates to table 201 and requests the status of the entire task', async () => {
+    mocks.request.mockImplementation(async ({ url, params }) => {
+      if (url === 'clone_tasks:get') return { data: { data: { status: 'running' } } };
+      if (url === 'dataSources:list') return { data: { data: [] } };
+      const taskList = url === 'clone_tasks:list';
+      const count = taskList ? 21 : 201;
+      const offset = (params.page - 1) * params.pageSize;
+      const rows = Array.from({ length: Math.min(params.pageSize, count - offset) }, (_, index) => {
+        const id = offset + index + 1;
+        return taskList
+          ? { id, status: 'running', source_datasource_key: 'src-' + id }
+          : { id, status: 'completed', table_name: 'table-' + id };
+      });
+      return { data: { data: rows, meta: { count } } };
+    });
+    render(<ClonerManager />);
+    expect(await screen.findByText('src-1')).toBeTruthy();
+    fireEvent.click(screen.getByTitle('2'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Monitor #21' }));
+    expect(await screen.findByText('table-1')).toBeTruthy();
+    expect(mocks.request).toHaveBeenCalledWith({ url: 'clone_tasks:get', params: { filterByTk: 21 } });
+    fireEvent.click(screen.getByTitle('11'));
+    expect(await screen.findByText('table-201')).toBeTruthy();
+    expect(mocks.request).toHaveBeenCalledWith({
+      url: 'clone_task_tables:list',
+      params: { filter: { task_id: 21 }, sort: ['id'], page: 11, pageSize: 20 },
+    });
+  }, 15000);
 });

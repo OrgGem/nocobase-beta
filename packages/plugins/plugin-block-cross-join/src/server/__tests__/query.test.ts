@@ -83,3 +83,64 @@ describe('cross join data permissions and response', () => {
     expect(repo.find).not.toHaveBeenCalled();
   });
 });
+
+describe('cross-join boundaries', () => {
+  it('retains duplicate fields, aliases and JSON keys using the same stable keys on every row', async () => {
+    const { ctx, joinRepo } = fixture();
+    const cfg = ctx.action.params.config;
+    cfg.joins[0].leftField = 'ownerId';
+    joinRepo.find.mockResolvedValue([
+      { id: 7, label: '{"name":"joined"}' },
+      { id: 7, label: '{}' },
+    ]);
+    cfg.columns = [
+      { source: 0, field: 'id' },
+      { source: 1, field: 'id' },
+      { source: 0, field: 'ownerId', alias: 'join0.id' },
+      { source: 0, field: 'id', alias: 'info.name' },
+      { source: 1, field: 'label', alias: 'info', jsonExpand: ['name'] },
+    ];
+    await crossJoinQuery(ctx, vi.fn());
+    expect(ctx.body.rows).toEqual(
+      ['joined', null].map((value) => ({
+        id: 1,
+        'join0.id_2': 7,
+        'join0.id': 7,
+        'info.name': 1,
+        'join0.info.name': value,
+      })),
+    );
+  });
+  it.each([9999, 10000, 10001])('visits a primary match at position %i', async (size) => {
+    const { ctx, repo, joinRepo } = fixture();
+    ctx.action.params.config.joins[0].joinType = 'inner';
+    const data = Array.from({ length: size }, (_, i) => ({ id: i + 1, ownerId: 7 }));
+    repo.find.mockImplementation(async (...args: unknown[]) => {
+      const { offset, limit } = args[0] as { offset: number; limit: number };
+      return data.slice(offset, offset + limit);
+    });
+    joinRepo.find.mockResolvedValue([{ id: size, label: 'last' }]);
+    await crossJoinQuery(ctx, vi.fn());
+    expect(ctx.body).toMatchObject({ count: 1, rows: [{ 'primary.id': size, 'join0.label': 'last' }] });
+  });
+  it('fails explicitly when a repository ignores pagination', async () => {
+    const { ctx, repo } = fixture();
+    ctx.action.params.config.joins[0].joinType = 'inner';
+    repo.find.mockResolvedValue(Array.from({ length: 1000 }, (_, i) => ({ id: i + 1, ownerId: 7 })));
+    await expect(crossJoinQuery(ctx, vi.fn())).rejects.toThrow('repeated page');
+    expect(repo.find).toHaveBeenCalledTimes(2);
+  });
+  it('paginates secondary matches beyond 10000 too', async () => {
+    const { ctx, joinRepo } = fixture();
+    ctx.action.params.config.joins[0].joinType = 'inner';
+    ctx.action.params.page = 501;
+    Object.assign(joinRepo, { collection: { filterTargetKey: 'label' } });
+    const data = Array.from({ length: 10001 }, (_, i) => ({ id: 1, label: String(i) }));
+    joinRepo.find.mockImplementation(async (...args: unknown[]) => {
+      const { offset, limit } = args[0] as { offset: number; limit: number };
+      return data.slice(offset, offset + limit);
+    });
+    await crossJoinQuery(ctx, vi.fn());
+    expect(ctx.body).toMatchObject({ count: 10001, rows: [{ 'join0.label': '10000' }] });
+  });
+});

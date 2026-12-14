@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { describe, expect, it } from 'vitest';
 import { S3Adapter } from '../adapters/s3-adapter';
 
 class Command {
@@ -60,5 +61,36 @@ describe('S3Adapter recursive search', () => {
 
     expect(Array.isArray(result)).toBe(true);
     expect((result as any[]).map((entry) => entry.name)).toEqual(['a.txt']);
+  });
+});
+
+describe('S3Adapter visible offsets', () => {
+  it.each([1, 2, 3])('does not count the folder marker with page size %i', async (limit) => {
+    const keys = ['docs/', 'docs/a', 'docs/b', 'docs/c', 'docs/d'];
+    const client = {
+      async send({ input }: { input: { MaxKeys: number; ContinuationToken?: string } }) {
+        const from = Number(input.ContinuationToken || 0);
+        const to = from + input.MaxKeys;
+        return {
+          Contents: keys.slice(from, to).map((Key) => ({ Key })),
+          IsTruncated: to < keys.length,
+          NextContinuationToken: to < keys.length ? String(to) : undefined,
+        };
+      },
+    };
+    const adapter = new S3Adapter({ client: client as never, bucket: 'bucket', sdk: SDK as never });
+    const read = async (offset: number, continuationToken?: string) => {
+      const page = await adapter.list('/docs/', { limit, offset, continuationToken });
+      if (Array.isArray(page)) throw new Error('expected a page');
+      return page;
+    };
+    const files: string[] = [];
+    for (let offset = 0; offset <= 5; offset += limit) {
+      const page = await read(offset);
+      files.push(...page.entries.map((e) => e.name));
+    }
+    expect(files).toEqual(['a', 'b', 'c', 'd']);
+    const first = await read(0);
+    expect(await read(limit, first.nextContinuationToken)).toEqual(await read(limit));
   });
 });

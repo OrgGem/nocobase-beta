@@ -6,7 +6,12 @@ import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import Plugin from '../plugin';
 
 // Generic collection reads do not need a live browser or background session sweeper.
-vi.mock('../services/BrowserSessionService', () => ({ BrowserSessionService: class {} }));
+vi.mock('../services/BrowserSessionService', () => ({
+  BrowserSessionService: class {
+    startZombieSweeper = vi.fn();
+    stopZombieSweeper = vi.fn();
+  },
+}));
 
 let app: MockServer;
 let reader: ReturnType<MockServer['agent']>;

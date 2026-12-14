@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * MemoryProfileService — CRUD operations for user memory profiles.
  *
@@ -6,7 +8,7 @@
  */
 
 import type { Database } from '@nocobase/database';
-import type { RelatedSession } from './conversation-extractor';
+import type { ConversationCursor, RelatedSession } from './conversation-extractor';
 
 /** Max related sessions to retain in profile metadata. */
 export const MAX_RELATED_SESSIONS = 10;
@@ -91,6 +93,7 @@ export class MemoryProfileService {
     memoryContent: string,
     lastSessionId: string | null,
     relatedSessions?: RelatedSession[],
+    conversationCursor?: ConversationCursor,
   ): Promise<MemoryProfile> {
     const profile = await this.getOrCreate(userId);
     const repo = this.db.getRepository('userMemoryProfiles');
@@ -110,6 +113,7 @@ export class MemoryProfileService {
         status: 'idle',
         metadata: {
           ...profile.metadata,
+          conversationCursor: conversationCursor ?? null,
           relatedSessions: mergedSessions,
           lastContentLength: memoryContent.length,
           estimatedTokens: Math.ceil(memoryContent.length / 4), // rough estimate
@@ -123,12 +127,18 @@ export class MemoryProfileService {
   /**
    * Set profile status (used during sync to mark processing/error states).
    */
-  async setStatus(userId: number, status: 'idle' | 'processing' | 'error', error?: string): Promise<void> {
+  async setStatus(
+    userId: number,
+    status: 'idle' | 'processing' | 'error',
+    error?: string,
+    cursor?: ConversationCursor,
+  ): Promise<void> {
     const repo = this.db.getRepository('userMemoryProfiles');
     const profile = await repo.findOne({ filter: { userId } });
     if (!profile) return;
 
     const values: Record<string, any> = { status };
+    if (cursor) values.metadata = { ...profile.metadata, conversationCursor: cursor };
     if (status === 'processing') {
       values.metadata = {
         ...profile.metadata,

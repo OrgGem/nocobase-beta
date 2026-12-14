@@ -255,4 +255,43 @@ describe('plugin-data-cloner NocoBase Workflow & HTTP integration', () => {
     expect(mismatchRes.body.data.isValid).toBe(false);
     expect(mismatchRes.body.data.errors).toContain('Table invoices does not exist in target.');
   });
+
+  it('paginates tasks and their tables independently of the current task status', async () => {
+    const taskModel = app.db.getCollection('clone_tasks').model;
+    const tableModel = app.db.getCollection('clone_task_tables').model;
+    const source = 'pagination-source';
+    await taskModel.bulkCreate(
+      Array.from({ length: 21 }, (_, i) => ({
+        source_datasource_key: source,
+        target_datasource_key: 'target-' + i,
+        status: 'running',
+      })),
+    );
+    const tasks = await operatorAgent.resource('clone_tasks').list({
+      filter: { source_datasource_key: source },
+      sort: ['-id'],
+      page: 2,
+      pageSize: 20,
+    });
+    expect(tasks.status).toBe(200);
+    expect(tasks.body.meta.count).toBe(21);
+    expect(tasks.body.data).toHaveLength(1);
+    const taskId = tasks.body.data[0].id;
+    await tableModel.bulkCreate(
+      Array.from({ length: 201 }, (_, i) => ({
+        task_id: taskId,
+        table_name: 'table-' + (i + 1),
+        sort_column: 'id',
+        status: i < 200 ? 'completed' : 'running',
+      })),
+    );
+    const tables = await operatorAgent
+      .resource('clone_task_tables')
+      .list({ filter: { task_id: taskId }, sort: ['id'], page: 11, pageSize: 20 });
+    expect(tables.status).toBe(200);
+    expect(tables.body.meta.count).toBe(201);
+    expect(tables.body.data).toMatchObject([{ table_name: 'table-201', status: 'running' }]);
+    const task = await operatorAgent.resource('clone_tasks').get({ filterByTk: taskId });
+    expect(task.body.data.status).toBe('running');
+  });
 });

@@ -1,5 +1,7 @@
 # plugin-ai-browser
 
+> **Deprecated.** This plugin is temporarily excluded from active maintenance and the priority fix queue. Existing installations and tests are retained.
+
 AI Browser Automation plugin for NocoBase.
 
 ## Overview

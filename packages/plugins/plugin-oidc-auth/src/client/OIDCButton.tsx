@@ -8,7 +8,7 @@
  */
 
 import { css, Icon, useAPIClient } from '@nocobase/client';
-import { Authenticator, AuthenticatorsContext } from '@nocobase/plugin-auth';
+import { type Authenticator, AuthenticatorsContext } from '@nocobase/plugin-auth/client';
 import { Button, Space, message } from 'antd';
 import Cookies from 'js-cookie';
 import React, { useCallback, useContext, useEffect, useMemo, useRef } from 'react';

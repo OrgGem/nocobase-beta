@@ -60,7 +60,8 @@ export class PluginSftpPrivateStorageServer extends Plugin {
       this.app.pm.get('@nocobase/plugin-file-manager')) as any;
     fileManagerPlugin.registerStorageType(STORAGE_TYPE_SFTP_PRIVATE, SftpPrivateStorage);
 
-    this.app.resourceManager.registerActionHandler('attachments:sftpStream', this.streamAction.bind(this));
+    const streamAction = this.streamAction.bind(this);
+    this.app.resourceManager.registerActionHandler('attachments:sftpStream', streamAction);
     this.app.acl.allow('attachments', 'sftpStream', 'loggedIn');
 
     // Register ACL snippet for admin management of SFTP configs
@@ -75,8 +76,14 @@ export class PluginSftpPrivateStorageServer extends Plugin {
       this.testConnectionAction.bind(this),
     );
 
-    // Register Browser Adapter into External Storage Manager Hub if available
     this.app.on('afterLoad', () => {
+      // File Manager may have defined attachments before the resource manager registered our handler.
+      const attachments = this.app.resourceManager.getResource('attachments');
+      if (!attachments.actions.has('attachments:sftpStream')) {
+        attachments.addAction('attachments:sftpStream', streamAction);
+      }
+
+      // Register Browser Adapter into External Storage Manager Hub if available
       try {
         const extStoragePlugin = this.app.pm.get('plugin-external-storage-manager') as any;
         if (extStoragePlugin && extStoragePlugin.registerBrowserAdapter) {

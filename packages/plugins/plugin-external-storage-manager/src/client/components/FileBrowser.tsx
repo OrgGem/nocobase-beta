@@ -18,6 +18,7 @@ import {
   message,
   Typography,
   Upload,
+  type UploadFile,
   Descriptions,
   Pagination,
   Image,
@@ -53,12 +54,12 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import { useAPIClient } from '@nocobase/client';
 import { useTranslation } from 'react-i18next';
-// @ts-ignore
-import { filePreviewTypes as legacyFilePreviewTypes } from '@nocobase/plugin-file-manager';
+import { filePreviewTypes as legacyFilePreviewTypes } from '@nocobase/plugin-file-manager/client';
 import {
   filePreviewTypes as modernFilePreviewTypes,
   type FilePreviewerProps,
 } from '@nocobase/plugin-file-manager/client-v2';
+import { uploadAndGetRemaining } from '../../shared/upload';
 import { useFileBrowser, FileItem } from '../hooks/useFileBrowser';
 
 const { Sider, Content } = Layout;
@@ -131,7 +132,7 @@ export const FileBrowser: React.FC = () => {
   const [folderModalOpen, setFolderModalOpen] = useState(false);
   const [folderName, setFolderName] = useState('');
   const [uploading, setUploading] = useState(false);
-  const [uploadFileList, setUploadFileList] = useState<any[]>([]);
+  const [uploadFileList, setUploadFileList] = useState<UploadFile[]>([]);
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewIndex, setPreviewIndex] = useState(0);
@@ -349,20 +350,27 @@ export const FileBrowser: React.FC = () => {
   ];
 
   const handleUpload = async () => {
-    const safeFileList = Array.isArray(uploadFileList) ? uploadFileList : [];
-    const selectedFiles = safeFileList.map((file) => file.originFileObj).filter(Boolean) as File[];
-    if (!selectedFiles.length) {
-      message.warning('Select at least one file');
+    if (!uploadFileList.length) {
+      message.warning(t('Select at least one file'));
       return;
     }
     try {
       setUploading(true);
-      await uploadFiles(selectedFiles);
-      message.success('Upload successful');
+      const remaining = await uploadAndGetRemaining(uploadFileList, uploadFiles);
+      setUploadFileList(remaining);
+      if (remaining.length) {
+        message.error(
+          t('Upload not confirmed for {{failed}} of {{total}} files. Retry the remaining files.', {
+            failed: remaining.length,
+            total: uploadFileList.length,
+          }),
+        );
+        return;
+      }
+      message.success(t('Upload successful'));
       setUploadModalOpen(false);
-      setUploadFileList([]);
-    } catch (e: any) {
-      message.error(e?.message || 'Upload failed');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : t('Upload failed'));
     } finally {
       setUploading(false);
     }
@@ -497,7 +505,7 @@ export const FileBrowser: React.FC = () => {
             )}
             {canUpload && (
               <Button icon={<UploadOutlined />} onClick={() => setUploadModalOpen(true)}>
-                Upload
+                {t('Upload')}
               </Button>
             )}
             {canMkdir && (
@@ -653,14 +661,14 @@ export const FileBrowser: React.FC = () => {
         </div>
       </Content>
       <Modal
-        title="Upload Files"
+        title={t('Upload files')}
         open={uploadModalOpen}
         onCancel={() => {
           setUploadModalOpen(false);
           setUploadFileList([]);
         }}
         onOk={handleUpload}
-        okText="Upload"
+        okText={t('Upload')}
         confirmLoading={uploading}
         width={500}
       >

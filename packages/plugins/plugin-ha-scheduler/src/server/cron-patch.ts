@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { createHash } from 'node:crypto';
 import type { Application } from '@nocobase/server';
 import type { CronJobParameters } from 'cron';
 import { cronLockKey, runWithDistributedLock } from './distributed-lock';
@@ -5,11 +8,17 @@ import { cronLockKey, runWithDistributedLock } from './distributed-lock';
 const PATCH_STATE = Symbol.for('plugin-ha-scheduler.cron-patch');
 type CronManager = Application['cronJobManager'];
 type AddJob = CronManager['addJob'];
-type CronOptions = CronJobParameters & { onTick?: unknown; cronTime?: unknown };
+type CronOptions = CronJobParameters & { haJobKey?: string };
 type WrappedAddJob = AddJob & { [PATCH_STATE]?: { original: AddJob; owner: symbol } };
 
-function getExpression(options: CronOptions): string | undefined {
-  return typeof options.cronTime === 'string' ? options.cronTime : undefined;
+function jobIdentity(options: CronOptions): string {
+  const explicit = options.haJobKey?.trim();
+  if (explicit) return explicit;
+  // Legacy jobs lack an ID. Use the callback and schedule, never a per-process registration counter.
+  const tick = options.onTick;
+  const source = typeof tick === 'function' ? Function.prototype.toString.call(tick) : String(tick);
+  const fingerprint = JSON.stringify([options.cronTime, options.timeZone, source]);
+  return 'legacy:' + createHash('sha256').update(fingerprint).digest('hex');
 }
 
 function withWrappedTick(app: Application, options: CronOptions, key: string): CronOptions {
@@ -36,14 +45,12 @@ export function installCronPatch(app: Application): () => void {
   if (state) return () => undefined;
 
   const owner = Symbol('plugin-ha-scheduler');
-  const original = existing.bind(manager) as AddJob;
-  let jobIndex = 0;
+  const original = existing;
 
   const patched = function patchedAddJob(this: CronManager, options: CronJobParameters) {
     const typed = options as CronOptions;
-    const key = cronLockKey(getExpression(typed), jobIndex);
-    jobIndex += 1;
-    return original.call(this, withWrappedTick(app, typed, key) as CronJobParameters);
+    const key = cronLockKey(app.name || 'main', jobIdentity(typed));
+    return original.call(manager, withWrappedTick(app, typed, key) as CronJobParameters);
   } as WrappedAddJob;
 
   patched[PATCH_STATE] = { original, owner };

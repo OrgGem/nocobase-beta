@@ -3,7 +3,7 @@
   "displayName": "Startup Guardian",
   "displayName.zh-CN": "启动守护",
   "description": "Observe plugin startup failures and apply narrowly approved recovery policies, with opt-in app-only HA coordination",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "Apache-2.0",
   "main": "dist/server/index.js",
   "bin": {

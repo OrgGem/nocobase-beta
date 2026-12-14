@@ -135,15 +135,9 @@ export class PluginCarboneTemplateManagerServer extends Plugin {
     });
 
     // 2.6 Hourly maintenance — prune expired logs + idle rate-limit windows.
-    this.maintenanceTimer = runWithDistributedLock(
-      this.app,
-      'carbone:maintenance',
-      () => this.runMaintenance(),
-      3_600_000,
-    );
-    this.app.on('beforeStop', () => {
-      if (this.maintenanceTimer) clearInterval(this.maintenanceTimer);
-    });
+    this.app.on('afterStart', this.startMaintenance);
+    this.app.on('beforeStop', this.stopMaintenance);
+    this.app.on('beforeReload', this.unloadMaintenance);
 
     // 2.6a Log a startup warning about the in-memory rate limiter so
     //      operators of multi-instance deployments are aware of the gap.
@@ -267,17 +261,33 @@ export class PluginCarboneTemplateManagerServer extends Plugin {
     this.app.logger?.info(`[carbone] cleaned up ${carboneTemp.length} stale temp files`);
   }
 
-  async beforeStop() {
-    this.stopMaintenance();
-  }
+  private readonly startMaintenance = () => {
+    if (this.maintenanceTimer) return;
+    const timer = runWithDistributedLock(
+      this.app,
+      'carbone:maintenance',
+      async () => {
+        if (this.maintenanceTimer === timer) await this.runMaintenance();
+      },
+      3_600_000,
+    );
+    this.maintenanceTimer = timer;
+  };
 
-  async afterDisable() {
-    this.stopMaintenance();
-  }
-
-  private stopMaintenance() {
+  private readonly stopMaintenance = () => {
     if (this.maintenanceTimer) clearInterval(this.maintenanceTimer);
     this.maintenanceTimer = undefined;
+  };
+
+  private readonly unloadMaintenance = () => {
+    this.stopMaintenance();
+    this.app.off('afterStart', this.startMaintenance);
+    this.app.off('beforeStop', this.stopMaintenance);
+    this.app.off('beforeReload', this.unloadMaintenance);
+  };
+
+  async afterDisable() {
+    this.unloadMaintenance();
   }
 
   private async runMaintenance() {

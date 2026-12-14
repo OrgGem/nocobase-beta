@@ -3,6 +3,12 @@
 `plugin-ha-scheduler` coordinates NocoBase cron jobs across multiple full-featured app nodes.
 It is intended for an active-passive or active-active deployment that shares PostgreSQL and Redis.
 
+## Cron identity
+
+Pass a stable `haJobKey` alongside `cronTime` and `onTick` when registering a job. Use the plugin name and operation, plus a record ID for per-record schedules. The lock is scoped to the NocoBase app and stays the same when the job is rescheduled. Nodes must run compatible versions of the scheduler and callers.
+
+Jobs without a key use a fingerprint of the schedule, time zone and callback source. This fallback cannot distinguish closures that differ only in captured data. Use explicit keys for those jobs. The lock prevents overlapping execution while held. It does not provide exactly-once delivery.
+
 ## Scope
 
 - Wraps callbacks registered through `app.cronJobManager.addJob()`.

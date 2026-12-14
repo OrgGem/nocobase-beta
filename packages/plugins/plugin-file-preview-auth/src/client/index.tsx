@@ -3,9 +3,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DownloadOutlined, LeftOutlined, RightOutlined, CopyOutlined } from '@ant-design/icons';
 import { Modal, Button, Spin, Alert, Space, message } from 'antd';
-import { Plugin, useAPIClient, attachmentFileTypes, matchMimetype, useComponent } from '@nocobase/client';
-// @ts-ignore
-import { filePreviewTypes } from '@nocobase/plugin-file-manager';
+import { Plugin, useAPIClient, attachmentFileTypes, useComponent } from '@nocobase/client';
+import { filePreviewTypes } from '@nocobase/plugin-file-manager/client';
 import { filePreviewTypes as filePreviewTypesV2 } from '@nocobase/plugin-file-manager/client-v2';
 import { useT } from './locale';
 import { AIFilePreviewAction, registerFilePreviewAIWorkContext } from './AIFilePreviewAction';
@@ -41,15 +40,6 @@ export type { DocumentPreviewHandle, DocumentPreviewSource };
 // ─── Supported MIME types ────────────────────────────────────────────
 
 const PDF_MIME_TYPES = ['application/pdf'];
-const IMAGE_MIME_TYPES = [
-  'image/png',
-  'image/jpeg',
-  'image/gif',
-  'image/webp',
-  'image/svg+xml',
-  'image/bmp',
-  'image/avif',
-];
 const TEXT_MIME_TYPES = [
   'text/plain',
   'text/csv',
@@ -273,13 +263,8 @@ const isPdfFile = (file: any): boolean => {
   return !!ext && PDF_EXTS.includes(ext);
 };
 
-const isImageFile = (file: any): boolean => {
-  const record = getPreviewFileRecord(file);
-  const mime = getNormalizedMimeType(file);
-  if (mime && IMAGE_MIME_TYPES.includes(mime)) return true;
-  if (mime && isObjectRecord(record) && matchMimetype({ ...record, mimetype: mime }, 'image/*')) return true;
-  const ext = getFileExt(file);
-  return !!ext && IMAGE_EXTS.includes(ext);
+const isImageFile = (file: unknown): boolean => {
+  return getNormalizedMimeType(file).startsWith('image/') || IMAGE_EXTS.includes(getFileExt(file));
 };
 
 const isTextFile = (file: any): boolean => {
@@ -1553,7 +1538,7 @@ export class PluginFilePreviewAuthClient extends Plugin {
 
     // ────────────────────────────────────────────────────────────────
     // 2) filePreviewTypes: Handlers for File Manager & cross-plugin previews.
-    //    In client v1, @nocobase/plugin-file-manager and @nocobase/plugin-file-manager/client-v2
+    //    In client v1, @nocobase/plugin-file-manager/client and @nocobase/plugin-file-manager/client-v2
     //    load as separate AMD bundles with distinct filePreviewTypes registries; register into both
     //    so blocks (DisplayPreviewFieldModel/UploadFieldModel), Carbone, and External Storage share them.
     // ────────────────────────────────────────────────────────────────

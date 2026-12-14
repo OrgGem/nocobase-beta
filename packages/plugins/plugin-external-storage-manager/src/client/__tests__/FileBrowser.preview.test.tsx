@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 import React from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { message } from 'antd';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { FilePreviewerProps } from '@nocobase/plugin-file-manager/client-v2';
 
 const mocks = vi.hoisted(() => ({
   lookup: vi.fn(),
   legacyLookup: vi.fn(),
   download: vi.fn(),
+  upload: vi.fn(),
 }));
-vi.mock('@nocobase/plugin-file-manager', () => ({
+vi.mock('@nocobase/plugin-file-manager/client', () => ({
   filePreviewTypes: { getTypeByFile: mocks.legacyLookup },
 }));
 vi.mock('@nocobase/plugin-file-manager/client-v2', () => ({
@@ -22,7 +24,7 @@ vi.mock('@nocobase/client-v2', () => ({
   useApp: () => ({ apiClient: { auth: { token: 'test-token' }, axios: { defaults: { baseURL: '/api' } } } }),
 }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-const directory = { id: 17, name: 'Documents', allowedActions: ['view', 'download'] };
+const directory = { id: 17, name: 'Documents', allowedActions: ['view', 'download', 'upload'] };
 function useBrowserMock() {
   return {
     directories: [directory],
@@ -40,6 +42,7 @@ function useBrowserMock() {
       }),
     ),
     downloadFile: mocks.download,
+    uploadFiles: mocks.upload,
     currentPage: 1,
     pageSize: 20,
     totalItems: 7,
@@ -59,7 +62,57 @@ afterEach(() => {
 describe.each([
   ['v1', LegacyBrowser],
   ['v2', ModernBrowser],
-] as const)('%s external file preview', (runtime, Browser) => {
+] as const)('%s external file browser', (runtime, Browser) => {
+  it.each(['array', 'wrapped'])(
+    'retries only failed or unconfirmed uploads with %s results',
+    async (format) => {
+      const close = Object.assign(vi.fn(), { then: vi.fn() });
+      const success = vi.spyOn(message, 'success').mockReturnValue(close);
+      const error = vi.spyOn(message, 'error').mockReturnValue(close);
+      onTestFinished(() => {
+        success.mockRestore();
+        error.mockRestore();
+      });
+      const first = new File(['first'], 'first.txt');
+      const second = new File(['second'], 'second.txt');
+      const response = (data: { success: boolean }[]) => (format === 'wrapped' ? { data } : data);
+      mocks.upload
+        .mockReset()
+        .mockResolvedValueOnce(response([{ success: false }, { success: false }]))
+        .mockResolvedValueOnce(response([{ success: true }, { success: false }]))
+        .mockResolvedValueOnce(response([]))
+        .mockResolvedValueOnce(response([{ success: true }]));
+
+      render(<Browser />);
+      fireEvent.click(screen.getByText('Upload'));
+      const dialog = await screen.findByRole('dialog');
+      const submit = within(dialog).getByRole('button', { name: 'Upload' });
+      const input = dialog.querySelector('input[type=file]');
+      if (!input) throw new Error('Upload input missing from dialog');
+      fireEvent.change(input, { target: { files: [first, second] } });
+      await within(dialog).findByText('second.txt');
+
+      for (const attempt of [1, 2, 3]) {
+        fireEvent.click(submit);
+        await waitFor(() => {
+          expect(error).toHaveBeenCalledTimes(attempt);
+          expect(submit.classList.contains('ant-btn-loading')).toBe(false);
+        });
+        expect(success).not.toHaveBeenCalled();
+        expect(within(dialog).getByText('second.txt')).toBeTruthy();
+      }
+      fireEvent.click(submit);
+      await waitFor(() => expect(success).toHaveBeenCalledTimes(1));
+      expect(mocks.upload.mock.calls.map(([files]) => files.map((file: File) => file.name))).toEqual([
+        ['first.txt', 'second.txt'],
+        ['first.txt', 'second.txt'],
+        ['second.txt'],
+        ['second.txt'],
+      ]);
+    },
+    15000,
+  );
+
   it.each(['report.docx', 'sheet.xlsx', 'slides.pptx', 'report.pdf', 'notes.txt', 'legacy.xls', 'banner.avif'])(
     'routes %s through the registered previewer with authenticated source and close controls',
     (name) => {
@@ -178,7 +231,8 @@ describe('downloadExtStorageFile', () => {
         writable: true,
         value: originalRevokeObjectURL,
       });
-      vi.restoreAllMocks();
+      openSpy.mockRestore();
+      clickSpy.mockRestore();
       vi.unstubAllGlobals();
     }
   });

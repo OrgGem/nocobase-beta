@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Context } from '@nocobase/actions';
+import { outputColumns } from '../../shared/columns';
 import { NoPermissionError } from '@nocobase/acl';
 
 interface JoinConfig {
@@ -83,36 +84,61 @@ function applyJoin(
 }
 
 function applyColumnMapping(rows: Record<string, unknown>[], columns: ColumnConfig[]): Record<string, unknown>[] {
+  const outputs = outputColumns(columns);
   return rows.map((row) => {
-    const mapped: Record<string, unknown> = {};
-
-    for (const col of columns) {
-      const prefix = col.source === 0 ? 'primary' : `join${col.source - 1}`;
-      const fullKey = `${prefix}.${col.field}`;
-      const value = row[fullKey];
-
-      // JSON expansion
-      if (col.jsonExpand?.length && value != null) {
-        try {
-          const parsed = typeof value === 'string' ? JSON.parse(value) : value;
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            for (const jsonKey of col.jsonExpand) {
-              const alias = col.alias ? `${col.alias}.${jsonKey}` : `${col.field}.${jsonKey}`;
-              mapped[alias] = parsed[jsonKey] ?? null;
-            }
-            continue;
+    const parsed = new Map<string, unknown>();
+    return Object.fromEntries(
+      outputs.map(({ key, input, jsonKey }) => {
+        const value = row[input];
+        if (jsonKey === undefined) return [key, value ?? null];
+        if (!parsed.has(input)) {
+          try {
+            parsed.set(input, typeof value === 'string' ? JSON.parse(value) : value);
+          } catch {
+            parsed.set(input, null);
           }
-        } catch {
-          // not valid JSON, fall through to display raw value
         }
-      }
-
-      const outputKey = col.alias || col.field;
-      mapped[outputKey] = value ?? null;
-    }
-
-    return mapped;
+        const obj = parsed.get(input);
+        const expanded =
+          obj && typeof obj === 'object' && !Array.isArray(obj) && Object.prototype.hasOwnProperty.call(obj, jsonKey)
+            ? (obj as Record<string, unknown>)[jsonKey]
+            : null;
+        return [key, expanded ?? null];
+      }),
+    );
   });
+}
+
+type Row = Record<string, unknown>;
+interface BatchRepository {
+  collection?: { filterTargetKey?: string | string[] };
+  find(options: Record<string, unknown>): Promise<Row[]>;
+}
+
+// Keep the original order and append the collection's unique key to break ties between pages.
+async function* batches(repo: BatchRepository, options: Record<string, unknown>) {
+  const order = options.sort;
+  const sort: string[] = Array.isArray(order) ? [...order] : typeof order === 'string' ? [order] : [];
+  const key = repo.collection?.filterTargetKey || 'id';
+  const fields = Array.isArray(key) ? key : [key];
+  for (const field of fields) {
+    if (!sort.some((item) => item.replace(/^[+-]/, '') === field)) sort.push(field);
+  }
+  const limit = 1000;
+  const pageStarts = new Set<string>();
+  for (let offset = 0; ; offset += limit) {
+    const rows = (await repo.find({ ...options, sort, limit, offset })).map(toPlainObject);
+    if (!rows.length) break;
+    // A custom datasource may ignore offset. Abort if a page repeats instead of looping forever.
+    const first = fields.map((field) => rows[0][field]);
+    if (first.length && first.every((value) => value != null)) {
+      const signature = JSON.stringify(first.map(String));
+      if (pageStarts.has(signature)) throw new Error('Cross Join datasource returned a repeated page');
+      pageStarts.add(signature);
+    }
+    yield rows;
+    if (rows.length < limit) break;
+  }
 }
 
 export async function crossJoinQuery(ctx: Context, next: () => Promise<void>) {
@@ -183,94 +209,50 @@ export async function crossJoinQuery(ctx: Context, next: () => Promise<void>) {
     }),
   );
 
-  // 2. Determine if we need full-fetch (INNER join) or can paginate primary
   const hasInnerJoin = joins.some((j) => j.joinType === 'inner');
+  const start = (Number(page) - 1) * Number(pageSize);
+  const end = start + Number(pageSize);
+  const paginatedRows: Row[] = [];
+  let totalCount = 0;
 
-  let primaryRows: Record<string, unknown>[];
-  let totalPrimaryCount: number;
+  async function joinBatch(primaryRows: Row[]) {
+    let joined = primaryRows.map((row) => prefixRow(row, 'primary'));
+    for (const [index, join] of joins.entries()) {
+      const ds = dsManager.get(join.dataSource);
+      const repo = ds?.collectionManager.getRepository(join.collection);
+      if (!repo) ctx.throw(400, `Collection "${join.collection}" not found in datasource "${join.dataSource}"`);
+      const keys = [...new Set(joined.map((row) => row[`primary.${join.leftField}`]).filter((v) => v != null))];
+      if (!keys.length) {
+        if (join.joinType === 'inner') return [];
+        continue;
+      }
+      const permission = permissions[index + 1];
+      const filter = { $and: [permission.filter || {}, { [join.rightField]: { $in: keys.map(String) } }] };
+      const right: Row[] = [];
+      for await (const rows of batches(repo, { ...permission, context: ctx, filter })) {
+        for (const row of rows) right.push(row);
+      }
+      joined = applyJoin(joined, right, join, index);
+    }
+    return joined;
+  }
 
   if (hasInnerJoin) {
-    // Full fetch with cap for INNER joins
-    const MAX_ROWS = 10000;
-    const rawRows = await primaryRepo.find({
-      ...permissions[0],
-      context: ctx,
-      limit: MAX_ROWS,
-    });
-    primaryRows = rawRows.map(toPlainObject);
-    totalPrimaryCount = primaryRows.length;
+    // Count all matches, but retain only the requested window across primary batches.
+    for await (const primary of batches(primaryRepo, { ...permissions[0], context: ctx })) {
+      const joined = await joinBatch(primary);
+      const from = Math.max(0, start - totalCount);
+      const to = Math.min(joined.length, end - totalCount);
+      for (let i = from; i < to; i++) paginatedRows.push(joined[i]);
+      totalCount += joined.length;
+    }
   } else {
-    // Paginate at primary level for LEFT-only joins
-    const [rawRows, count] = await Promise.all([
-      primaryRepo.find({
-        ...permissions[0],
-        context: ctx,
-        limit: Number(pageSize),
-        offset: (Number(page) - 1) * Number(pageSize),
-      }),
-      primaryRepo.count({
-        filter: permissions[0].filter,
-        context: ctx,
-      }),
+    const [rows, count] = await Promise.all([
+      primaryRepo.find({ ...permissions[0], context: ctx, limit: Number(pageSize), offset: start }),
+      primaryRepo.count({ filter: permissions[0].filter, context: ctx }),
     ]);
-    primaryRows = rawRows.map(toPlainObject);
-    totalPrimaryCount = Number(count);
-  }
-
-  // 3. Prefix primary rows
-  let joinedRows: Record<string, unknown>[] = primaryRows.map((row) => prefixRow(row, 'primary'));
-
-  // 4. Process each join
-  for (let i = 0; i < joins.length; i++) {
-    const joinDef = joins[i];
-
-    const joinDS = dsManager.get(joinDef.dataSource);
-    if (!joinDS) {
-      ctx.throw(400, `Datasource "${joinDef.dataSource}" not found`);
-    }
-
-    const joinRepo = joinDS.collectionManager.getRepository(joinDef.collection);
-    if (!joinRepo) {
-      ctx.throw(400, `Collection "${joinDef.collection}" not found in datasource "${joinDef.dataSource}"`);
-    }
-
-    // Collect distinct join keys from current result
-    // leftField always refers to the primary source column (prefixed with "primary.")
-    const leftKeyPath = `primary.${joinDef.leftField}`;
-    const distinctKeys = [...new Set(joinedRows.map((r) => r[leftKeyPath]).filter((v) => v != null))];
-
-    if (distinctKeys.length === 0) {
-      // No keys to join on
-      joinedRows = joinDef.joinType === 'left' ? joinedRows : [];
-      continue;
-    }
-
-    // Batch fetch from join table
-    const joinRawRows = await joinRepo.find({
-      ...permissions[i + 1],
-      context: ctx,
-      filter: {
-        $and: [permissions[i + 1].filter || {}, { [joinDef.rightField]: { $in: distinctKeys.map(String) } }],
-      },
-      limit: 10000,
-    });
-    const joinRows = joinRawRows.map(toPlainObject);
-
-    // Apply join
-    joinedRows = applyJoin(joinedRows, joinRows, joinDef, i);
-  }
-
-  // 5. Paginate if we did full-fetch (INNER join case)
-  let totalCount: number;
-  let paginatedRows: Record<string, unknown>[];
-
-  if (hasInnerJoin) {
-    totalCount = joinedRows.length;
-    const start = (Number(page) - 1) * Number(pageSize);
-    paginatedRows = joinedRows.slice(start, start + Number(pageSize));
-  } else {
-    totalCount = totalPrimaryCount;
-    paginatedRows = joinedRows;
+    for (const row of await joinBatch(rows.map(toPlainObject))) paginatedRows.push(row);
+    totalCount = Number(count);
   }
 
   // 6. Apply column mapping

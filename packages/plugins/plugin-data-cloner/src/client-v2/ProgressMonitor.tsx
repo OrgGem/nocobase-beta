@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useCallback, useId, useRef } from 'react';
 import { Button, Card, Progress, Space, Table, Tag, Typography } from 'antd';
 import type { TableColumnsType } from 'antd';
 import { useApp } from '@nocobase/client-v2';
+import { usePagedPolling } from './usePagedPolling';
 import { extractApiErrorMessage, useDataClonerTranslation } from './locale';
 
 export interface CloneTaskTableItem {
@@ -23,7 +24,6 @@ export interface ProgressMonitorProps {
   onBack: () => void;
 }
 
-const POLL_INTERVAL_MS = 3000;
 const STATUS_TAG_COLORS: Record<string, string> = {
   pending: 'default',
   running: 'processing',
@@ -50,64 +50,30 @@ export const ProgressMonitor: React.FC<ProgressMonitorProps> = ({ taskId, onBack
   const tRef = useRef(t);
   tRef.current = t;
   const headingId = useId();
-  const [tables, setTables] = useState<CloneTaskTableItem[]>([]);
-  const [loading, setLoading] = useState(false);
-  const mountedRef = useRef(true);
-
-  const fetchTaskDetails = useCallback(async (): Promise<CloneTaskTableItem[]> => {
-    setLoading(true);
-    try {
-      const res = await api.request({
-        url: 'clone_task_tables:list',
-        params: {
-          filter: { task_id: taskId },
-          sort: ['id'],
-          pageSize: 200,
-        },
-      });
-      const rows = (res?.data?.data ?? []) as CloneTaskTableItem[];
-      if (mountedRef.current) {
-        setTables(rows);
-      }
-      return rows;
-    } catch (error: unknown) {
-      console.error(extractApiErrorMessage(error, tRef.current('Failed to load task details')));
-      return [];
-    } finally {
-      if (mountedRef.current) {
-        setLoading(false);
-      }
-    }
-  }, [api, taskId]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    const poll = async () => {
-      const rows = await fetchTaskDetails();
-      if (!mountedRef.current) {
-        return;
-      }
-      const stillActive = rows.some((row) => row.status === 'pending' || row.status === 'running');
-      if (stillActive) {
-        timer = setTimeout(poll, POLL_INTERVAL_MS);
-      }
-    };
-
-    poll();
-
-    return () => {
-      mountedRef.current = false;
-      if (timer) {
-        clearTimeout(timer);
-      }
-    };
-  }, [fetchTaskDetails]);
-
-  const handleManualRefresh = async () => {
-    await fetchTaskDetails();
-  };
+  const loadDetails = useCallback(
+    async (page: number, pageSize: number) => {
+      // A task may still be running even when every table on this page has finished.
+      const [details, task] = await Promise.all([
+        api.request({
+          url: 'clone_task_tables:list',
+          params: { filter: { task_id: taskId }, sort: ['id'], page, pageSize },
+        }),
+        api.request({ url: 'clone_tasks:get', params: { filterByTk: taskId } }),
+      ]);
+      const rows = details.data.data as CloneTaskTableItem[];
+      const status = task.data.data.status;
+      return {
+        rows,
+        total: Number(details.data.meta?.count ?? rows.length),
+        active: status === 'queued' || status === 'running',
+      };
+    },
+    [api, taskId],
+  );
+  const onLoadError = useCallback((error: unknown) => {
+    console.error(extractApiErrorMessage(error, tRef.current('Failed to load task details')));
+  }, []);
+  const { rows: tables, loading, refresh, pagination } = usePagedPolling(loadDetails, onLoadError);
 
   const columns: TableColumnsType<CloneTaskTableItem> = [
     {
@@ -167,7 +133,7 @@ export const ProgressMonitor: React.FC<ProgressMonitorProps> = ({ taskId, onBack
       title={<span id={headingId}>{t('Task #{{id}} Progress Details', { id: taskId })}</span>}
       extra={
         <Space>
-          <Button onClick={handleManualRefresh} loading={loading}>
+          <Button onClick={refresh} loading={loading}>
             {t('Refresh')}
           </Button>
           <Button onClick={onBack}>{t('Back')}</Button>
@@ -179,7 +145,7 @@ export const ProgressMonitor: React.FC<ProgressMonitorProps> = ({ taskId, onBack
           dataSource={tables}
           columns={columns}
           rowKey="id"
-          pagination={false}
+          pagination={pagination}
           scroll={{ x: 'max-content' }}
           loading={loading && tables.length === 0}
         />

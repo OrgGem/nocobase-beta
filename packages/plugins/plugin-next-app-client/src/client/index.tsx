@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { PagePopups, Plugin, createRouterManager, RouterManager, lazy } from '@nocobase/client';
-import PluginACLClient from '@nocobase/plugin-acl';
+import PluginACLClient from '@nocobase/plugin-acl/client';
 import React from 'react';
 import { Outlet } from 'react-router-dom';
 import { MenuPermissions, NextAppAllRoutesProvider } from './MenuPermissions';

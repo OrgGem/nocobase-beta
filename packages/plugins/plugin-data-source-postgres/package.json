@@ -4,7 +4,7 @@
   "displayName.zh-CN": "数据源：外部PostgreSQL",
   "description": "Connect to external PostgreSQL databases as data sources",
   "description.zh-CN": "连接外部PostgreSQL数据库作为数据源",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "license": "AGPL-3.0",
   "main": "dist/server/index.js",
   "nocobase": {

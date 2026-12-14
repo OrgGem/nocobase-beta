@@ -15,8 +15,9 @@ function fixture(dialect = 'mssql', checkpoint?: number | string, targetDialect 
     .mockResolvedValueOnce([[{ id: 1 }]])
     .mockResolvedValueOnce([[{ id: 2 }]])
     .mockResolvedValue([[]]);
+  const describeSourceTable = vi.fn().mockResolvedValue({ id: { primaryKey: true } });
   const bulkInsert = vi.fn();
-  const targetQuery = vi.fn(async () => [[{ max_sync_value: null }]]);
+  const targetQuery = vi.fn().mockResolvedValue([[{ max_sync_value: null }]]);
   const targetTransaction = vi.fn(async (fn: (tx: object) => Promise<unknown>) => {
     const fakeTx = { id: 'tx-1' };
     return fn(fakeTx);
@@ -50,7 +51,7 @@ function fixture(dialect = 'mssql', checkpoint?: number | string, targetDialect 
     sequelize: {
       query: sourceQuery,
       getDialect: () => dialect,
-      getQueryInterface: () => ({ quoteIdentifier: (name: string) => `"${name}"` }),
+      getQueryInterface: () => ({ describeTable: describeSourceTable, quoteIdentifier: (name: string) => `"${name}"` }),
     },
   };
   const target = {
@@ -66,6 +67,7 @@ function fixture(dialect = 'mssql', checkpoint?: number | string, targetDialect 
     },
   };
   const app = {
+    i18n: { t: (key: string) => key },
     cache: {
       get: async (key: string) => cache.get(key),
       set: async (key: string, value: unknown) => {
@@ -85,6 +87,7 @@ function fixture(dialect = 'mssql', checkpoint?: number | string, targetDialect 
     targetQuery,
     targetTransaction,
     describeTargetTable,
+    describeSourceTable,
     bulkInsert,
     tableRepo,
     taskRepo,
@@ -94,13 +97,15 @@ function fixture(dialect = 'mssql', checkpoint?: number | string, targetDialect 
 }
 
 describe('clone chunk and task completion', () => {
-  it.each([
+  const dialects = [
     ['mssql', MssqlQuery],
     ['postgres', PostgresQuery],
     ['mysql', MysqlQuery],
     ['sqlite', SqliteQuery],
-  ])('binds every chunk and resume checkpoint using the %s formatter', async (dialect, Query) => {
-    const { engine, sourceQuery, bulkInsert, cache } = fixture(dialect as string, 0);
+  ] as const;
+
+  it.each(dialects)('binds every chunk and resume checkpoint using the %s formatter', async (dialect, Query) => {
+    const { engine, sourceQuery, bulkInsert, cache } = fixture(dialect, 0);
     await engine.startTask(1, { chunkSize: 1 });
     expect(bulkInsert).toHaveBeenCalledTimes(2);
     expect(sourceQuery.mock.calls.map(([, options]) => options.bind)).toEqual([[0], [1], [2]]);
@@ -111,6 +116,96 @@ describe('clone chunk and task completion', () => {
       expect(Object.values(binds)).toEqual(options.bind);
     }
     expect(cache.get('CloneTask:1:status')).toBe('completed');
+  });
+
+  const pairKey = { id: { primaryKey: true }, seq: { primaryKey: true } };
+
+  it.each(dialects)('pages by the full composite key on %s', async (dialect, Query) => {
+    const { engine, describeSourceTable, sourceQuery, bulkInsert, cache, tableRepo } = fixture(dialect);
+    describeSourceTable.mockResolvedValue(pairKey);
+    const rows = [
+      { id: 1, seq: 1 },
+      { id: 1, seq: 2 },
+      { id: 2, seq: 1 },
+    ];
+    sourceQuery.mockReset().mockImplementation(async (sql: string, options: { bind: number[] }) => {
+      const [id, seq] = options.bind;
+      const row = rows.find((r) => id === undefined || r.id > id || (r.id === id && r.seq > seq));
+      return [row ? [row] : []];
+    });
+
+    await engine.startTask(1, { chunkSize: 1 });
+
+    expect(bulkInsert.mock.calls.flatMap(([, chunk]) => chunk)).toEqual(rows);
+    const [sql, options] = sourceQuery.mock.calls[2];
+    expect(sql).toContain('ORDER BY "id" ASC, "seq" ASC');
+    expect(sql).toContain('"id" > $1 OR ("id" = $1 AND "seq" > $2)');
+    const [, binds] = Query.formatBindParameters(sql, options.bind, dialect);
+    expect(Object.values(binds)).toEqual(dialect === 'mysql' ? [1, 1, 2] : [1, 2]);
+    expect(cache.get('CloneTask:1:status')).toBe('completed');
+
+    const resume = fixture(dialect);
+    resume.describeSourceTable.mockResolvedValue(pairKey);
+    resume.table.status = 'paused';
+    resume.table.last_sync_value = tableRepo.update.mock.calls.find(
+      ([options]) => options.values.cloned_records === 1,
+    )[0].values.last_sync_value;
+    resume.sourceQuery.mockReset().mockResolvedValue([[]]);
+    await resume.engine.startTask(1);
+    expect(resume.sourceQuery.mock.calls[0][1].bind).toEqual([1, 1]);
+  });
+
+  it('recovers a single ordered target row, not independent column maxima, on composite retry', async () => {
+    const { engine, describeSourceTable, sourceQuery, targetQuery, table } = fixture('postgres', undefined, 'mssql');
+    describeSourceTable.mockResolvedValue(pairKey);
+    table.status = 'error';
+    targetQuery.mockResolvedValueOnce([[{ id: 2, seq: 1 }]]);
+    sourceQuery.mockReset().mockResolvedValue([[]]);
+    await engine.startTask(1);
+    expect(targetQuery.mock.calls[0][0]).toContain(
+      'SELECT TOP 1 "id", "seq" FROM "orders" ORDER BY "id" DESC, "seq" DESC',
+    );
+    expect(sourceQuery.mock.calls[0][1].bind).toEqual([2, 1]);
+  });
+
+  it('rejects ambiguous scalar checkpoints from a legacy composite clone', async () => {
+    const { engine, describeSourceTable, sourceQuery, cache } = fixture('postgres', '1');
+    describeSourceTable.mockResolvedValue(pairKey);
+    await engine.startTask(1);
+    expect(sourceQuery).not.toHaveBeenCalled();
+    expect(cache.get('CloneTask:1:status')).toBe('error');
+  });
+
+  it('rejects duplicate sort values without a primary key before writing', async () => {
+    const { engine, describeSourceTable, bulkInsert, cache } = fixture('postgres');
+    describeSourceTable.mockResolvedValue({ id: { primaryKey: false } });
+    await engine.startTask(1);
+    expect(bulkInsert).not.toHaveBeenCalled();
+    expect(cache.get('CloneTask:1:status')).toBe('error');
+  });
+
+  it('uses the primary key to break ties in a custom sort column', async () => {
+    const { engine, describeSourceTable, sourceQuery, table } = fixture('postgres');
+    table.sort_column = 'region';
+    describeSourceTable.mockResolvedValue({ region: { allowNull: false }, id: { primaryKey: true } });
+    sourceQuery
+      .mockReset()
+      .mockResolvedValueOnce([[{ region: 'east', id: 42 }]])
+      .mockResolvedValue([[]]);
+    await engine.startTask(1, { chunkSize: 1 });
+    expect(sourceQuery.mock.calls[1][1].bind).toEqual(['east', 42]);
+  });
+
+  it('stops before committing a chunk with an oversized composite checkpoint', async () => {
+    const { engine, describeSourceTable, sourceQuery, bulkInsert, cache } = fixture('postgres');
+    describeSourceTable.mockResolvedValue(pairKey);
+    sourceQuery
+      .mockReset()
+      .mockResolvedValueOnce([[{ id: 'x'.repeat(255), seq: 1 }]])
+      .mockResolvedValue([[]]);
+    await engine.startTask(1);
+    expect(bulkInsert).not.toHaveBeenCalled();
+    expect(cache.get('CloneTask:1:status')).toBe('error');
   });
 
   it('pins MSSQL SET IDENTITY_INSERT ON/OFF and bulkInsert to the same transaction and skips non-identity tables', async () => {

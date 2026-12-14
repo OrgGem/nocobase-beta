@@ -1,4 +1,6 @@
 {
+  "Invalid clone checkpoint for {{table}}. Check the sort key and start a new task.": "Invalid clone checkpoint for {{table}}. Check the sort key and start a new task.",
+  "The sort key of {{table}} must be unique and non-null.": "The sort key of {{table}} must be unique and non-null.",
   "Data Cloner": "Data Cloner",
   "Data Cloner Sync": "Data Cloner Sync",
   "Execute Data Clone Task": "Execute Data Clone Task",

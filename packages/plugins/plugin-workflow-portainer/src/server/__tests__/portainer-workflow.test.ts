@@ -507,6 +507,7 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
       app: Record<string, unknown>;
     };
     fakePlugin.app = {
+      on: vi.fn(),
       pm: {
         get: () => ({
           registerInstruction: (name: string, inst: unknown) => registeredInstructions.set(name, inst),
@@ -1120,7 +1121,8 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
     }
   });
 
-  it('starts gitPipelineService immediately on load when app is already started and tags beforeStop listener as reinitializable', async () => {
+  it('starts the scheduler on afterStart and keeps the beforeStop listener reinitializable', async () => {
+    const listeners = new Map<string, () => Promise<void>>();
     const prependedListeners: Array<{ event: string; fn: { _reinitializable?: boolean } }> = [];
     const fakeApp = {
       started: new Date(),
@@ -1139,8 +1141,8 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
         registerSnippet: vi.fn(),
         allow: vi.fn(),
       },
-      on: vi.fn(),
-      off: vi.fn(),
+      on: (event: string, listener: () => Promise<void>) => listeners.set(event, listener),
+      off: (event: string) => listeners.delete(event),
       prependListener: vi.fn((event: string, fn: { _reinitializable?: boolean }) => {
         prependedListeners.push({ event, fn });
       }),
@@ -1159,7 +1161,10 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
       expect(prependedListeners).toHaveLength(1);
       expect(prependedListeners[0].event).toBe('beforeStop');
       expect(prependedListeners[0].fn._reinitializable).toBe(true);
-      expect(fakeApp.logger.info).toHaveBeenCalledWith(expect.stringContaining('Git pipeline scheduler started'));
+      const started = expect.stringContaining('Git pipeline scheduler started');
+      expect(fakeApp.logger.info).not.toHaveBeenCalledWith(started);
+      await listeners.get('afterStart')();
+      expect(fakeApp.logger.info).toHaveBeenCalledWith(started);
     } finally {
       await plugin.beforeUnload();
     }

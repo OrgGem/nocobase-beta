@@ -23,8 +23,27 @@ export class PluginHaSchedulerServer extends Plugin {
       this.log.info('[ha-scheduler] disabled by HA_SCHEDULER_ENABLED=false');
       return;
     }
-    this.uninstallCronPatch = installCronPatch(this.app);
+    this.installPatch();
+    this.app.on('beforeStart', this.installPatch);
+    this.app.on('beforeStop', this.removePatch);
+    this.app.on('beforeReload', this.detach);
   }
+
+  private installPatch = () => {
+    this.uninstallCronPatch ??= installCronPatch(this.app);
+  };
+
+  private removePatch = () => {
+    this.uninstallCronPatch?.();
+    this.uninstallCronPatch = undefined;
+  };
+
+  private detach = () => {
+    this.removePatch();
+    this.app.off('beforeStart', this.installPatch);
+    this.app.off('beforeStop', this.removePatch);
+    this.app.off('beforeReload', this.detach);
+  };
 
   public scheduleDistributedInterval(
     key: string,
@@ -36,17 +55,11 @@ export class PluginHaSchedulerServer extends Plugin {
   }
 
   async afterDisable() {
-    this.uninstallCronPatch?.();
-    this.uninstallCronPatch = undefined;
-  }
-
-  async beforeStop() {
-    this.uninstallCronPatch?.();
-    this.uninstallCronPatch = undefined;
+    this.detach();
   }
 
   async beforeHotReload() {
-    await this.beforeStop();
+    this.detach();
   }
 }
 

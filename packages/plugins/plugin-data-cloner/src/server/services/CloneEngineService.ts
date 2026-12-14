@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Transaction } from 'sequelize';
-import { Database } from '@nocobase/database';
-import { Application } from '@nocobase/server';
+import type { Database, Model } from '@nocobase/database';
+import type { Application } from '@nocobase/server';
 import { resolveSequelizeDatabase, SchemaValidatorService } from './SchemaValidatorService';
 
 export interface CloneTaskRecord {
@@ -111,9 +111,7 @@ export class CloneEngineService {
       return true;
     }
 
-    const taskRepo = this.app.db.getRepository('clone_tasks') as {
-      findById: (id: number) => Promise<CloneTaskRecord | null>;
-    };
+    const taskRepo = this.app.db.getRepository('clone_tasks');
     const persistedTask = await taskRepo.findById(taskId);
     if (persistedTask?.status === 'paused') {
       await cache.set(`CloneTask:${taskId}:status`, 'paused');
@@ -126,10 +124,7 @@ export class CloneEngineService {
    * Ensure legacy or directly-created tasks have child rows in clone_task_tables before syncing.
    */
   private async ensureTaskTablesInitialized(task: CloneTaskRecord, taskId: number): Promise<void> {
-    const taskTablesRepo = this.app.db.getRepository('clone_task_tables') as {
-      find: (opts: Record<string, unknown>) => Promise<CloneTaskTableRecord[]>;
-      create?: (opts: { values: Record<string, unknown> }) => Promise<unknown>;
-    };
+    const taskTablesRepo = this.app.db.getRepository('clone_task_tables');
     if (typeof taskTablesRepo.create !== 'function') {
       return;
     }
@@ -215,17 +210,10 @@ export class CloneEngineService {
     taskId: number,
     options: { chunkSize?: number; signal?: AbortSignal; executionId?: number; workflowId?: number } = {},
   ): Promise<CloneExecutionSummary> {
-    const taskRepo = this.app.db.getRepository('clone_tasks') as {
-      findById: (id: number) => Promise<CloneTaskRecord | null>;
-      update: (opts: Record<string, unknown>) => Promise<unknown>;
-    };
-    const taskTablesRepo = this.app.db.getRepository('clone_task_tables') as {
-      find: (opts: Record<string, unknown>) => Promise<CloneTaskTableRecord[]>;
-      update: (opts: Record<string, unknown>) => Promise<unknown>;
-      count?: (opts: Record<string, unknown>) => Promise<number>;
-    };
+    const taskRepo = this.app.db.getRepository('clone_tasks');
+    const taskTablesRepo = this.app.db.getRepository('clone_task_tables');
 
-    const task = await taskRepo.findById(taskId);
+    const task = (await taskRepo.findById(taskId)) as (Model & CloneTaskRecord) | null;
     if (!task) {
       throw new Error(`Task ${taskId} not found`);
     }
@@ -239,7 +227,7 @@ export class CloneEngineService {
     try {
       await this.ensureTaskTablesInitialized(task, taskId);
 
-      const pendingTables = await taskTablesRepo.find({
+      const pendingTables: CloneTaskTableRecord[] = await taskTablesRepo.find({
         filter: {
           task_id: taskId,
           status: { $in: ['pending', 'running', 'paused', 'error'] },
@@ -336,19 +324,40 @@ export class CloneEngineService {
     await this.updateTaskStatus(Number(taskId), 'paused', { active_run_id: null });
   }
 
-  private buildSelectQuery(
-    dialect: string,
-    quotedTable: string,
-    quotedColumn: string,
-    chunkSize: number,
-    hasFilter: boolean,
-  ): string {
-    const filterSql = hasFilter ? `WHERE ${quotedColumn} > $1` : '';
+  private limitedSelect(dialect: string, limit: number, query: string): string {
+    return dialect === 'mssql' ? `SELECT TOP ${limit} ${query}` : `SELECT ${query} LIMIT ${limit}`;
+  }
 
-    if (dialect === 'mssql') {
-      return `SELECT TOP ${chunkSize} * FROM ${quotedTable} ${filterSql} ORDER BY ${quotedColumn} ASC`;
+  private checkpointError(table: string) {
+    return new Error(
+      String(
+        this.app.i18n.t('Invalid clone checkpoint for {{table}}. Check the sort key and start a new task.', {
+          ns: 'plugin-data-cloner',
+          table,
+        }),
+      ),
+    );
+  }
+
+  private readCheckpoint(value: unknown, keys: string[], table: string): unknown[] {
+    if (value == null) return [];
+    if (keys.length === 1) return [value];
+    // A legacy scalar cannot tell us which rows with the same leading key were copied.
+    if (typeof value !== 'string') throw this.checkpointError(table);
+    let tuple: unknown;
+    try {
+      tuple = JSON.parse(value);
+    } catch {
+      throw this.checkpointError(table);
     }
-    return `SELECT * FROM ${quotedTable} ${filterSql} ORDER BY ${quotedColumn} ASC LIMIT ${chunkSize}`;
+    if (
+      !Array.isArray(tuple) ||
+      tuple.length !== keys.length ||
+      tuple.some((part) => !['string', 'number', 'boolean'].includes(typeof part))
+    ) {
+      throw this.checkpointError(table);
+    }
+    return tuple;
   }
 
   private async detectTargetIdentityColumn(targetDb: Database, tableName: string): Promise<boolean> {
@@ -429,6 +438,52 @@ export class CloneEngineService {
     }
   }
 
+  private async prepareCursor(sourceDb: Database, tableName: string, sortColumn: string) {
+    const qi = sourceDb.sequelize.getQueryInterface();
+    const quotedTable = qi.quoteIdentifier(tableName);
+    const sourceDialect = sourceDb.sequelize.getDialect();
+    const description = (await qi.describeTable(tableName)) as Record<
+      string,
+      { primaryKey?: boolean; allowNull?: boolean }
+    >;
+    const primaryKeys = Object.keys(description).filter((name) => description[name].primaryKey);
+    // Preserve the configured sort order, then break ties using the entire primary key.
+    const keys = [sortColumn, ...primaryKeys.filter((name) => name !== sortColumn)];
+    const columns = keys.map((key) => qi.quoteIdentifier(key));
+    const order = columns.map((column) => `${column} ASC`).join(', ');
+    const after = columns
+      .map((column, index) => {
+        const greater = `${column} > $${index + 1}`;
+        if (!index) return greater;
+        const equal = columns.slice(0, index).map((key, i) => `${key} = $${i + 1}`);
+        return `(${equal.join(' AND ')} AND ${greater})`;
+      })
+      .join(' OR ');
+
+    // A keyless table can only be paged by a unique, non-null column. NULL also breaks keyset comparisons.
+    if (!primaryKeys.length || (!primaryKeys.includes(sortColumn) && description[sortColumn]?.allowNull !== false)) {
+      const column = columns[0];
+      const check = primaryKeys.length
+        ? `WHERE ${column} IS NULL`
+        : `GROUP BY ${column} HAVING COUNT(*) > 1 OR ${column} IS NULL`;
+      const [invalid] = await sourceDb.sequelize.query(
+        this.limitedSelect(sourceDialect, 1, `${column} FROM ${quotedTable} ${check}`),
+      );
+      if (invalid.length) {
+        throw new Error(
+          String(
+            this.app.i18n.t('The sort key of {{table}} must be unique and non-null.', {
+              ns: 'plugin-data-cloner',
+              table: tableName,
+            }),
+          ),
+        );
+      }
+    }
+
+    return { sourceDialect, quotedTable, keys, order, after };
+  }
+
   private async syncTable(
     task: CloneTaskRecord,
     tableInfo: CloneTaskTableRecord,
@@ -443,25 +498,36 @@ export class CloneEngineService {
     const tableRepo = this.app.db.getRepository('clone_task_tables');
 
     const { sort_column, table_name } = tableInfo;
-    const qi = sourceDb.sequelize.getQueryInterface();
-    const quotedTable = qi.quoteIdentifier(table_name);
-    const quotedColumn = qi.quoteIdentifier(sort_column);
-    const sourceDialect = sourceDb.sequelize.getDialect();
+    const { sourceDialect, quotedTable, keys, order, after } = await this.prepareCursor(
+      sourceDb,
+      table_name,
+      sort_column,
+    );
 
     const targetQi = targetDb.sequelize.getQueryInterface();
     const targetQuotedTable = targetQi.quoteIdentifier(table_name);
-    const targetQuotedColumn = targetQi.quoteIdentifier(sort_column);
+    const targetColumns = keys.map((key) => targetQi.quoteIdentifier(key));
     const targetDialect =
       typeof targetDb.sequelize.getDialect === 'function' ? targetDb.sequelize.getDialect() : sourceDialect;
 
-    let last_sync_value: unknown = (await cache.get(cacheKey)) ?? tableInfo.last_sync_value;
+    const saved = (await cache.get(cacheKey)) ?? tableInfo.last_sync_value;
+    let cursor = this.readCheckpoint(saved, keys, table_name);
     if (tableInfo.status === 'running' || tableInfo.status === 'error') {
-      last_sync_value = await this.recoverTargetCheckpoint(
-        targetDb,
-        targetQuotedTable,
-        targetQuotedColumn,
-        last_sync_value,
-      );
+      if (keys.length === 1) {
+        const recovered = await this.recoverTargetCheckpoint(targetDb, targetQuotedTable, targetColumns[0], saved);
+        cursor = this.readCheckpoint(recovered, keys, table_name);
+      } else {
+        // MAX on each column independently can produce a tuple that never existed.
+        const descending = targetColumns.map((column) => `${column} DESC`).join(', ');
+        const query = this.limitedSelect(
+          targetDialect,
+          1,
+          `${targetColumns.join(', ')} FROM ${targetQuotedTable} ORDER BY ${descending}`,
+        );
+        const [rows] = await targetDb.sequelize.query(query);
+        const last = rows[0] as Record<string, unknown> | undefined;
+        if (last) cursor = keys.map((key) => last[key]);
+      }
     }
 
     await tableRepo.update({
@@ -476,16 +542,24 @@ export class CloneEngineService {
     for (;;) {
       if (await this.isTaskPaused(taskId, signal)) break;
 
-      const hasCheckpoint = last_sync_value !== undefined && last_sync_value !== null && last_sync_value !== '';
-      const lastSyncParams = hasCheckpoint ? [last_sync_value] : [];
-      const query = this.buildSelectQuery(sourceDialect, quotedTable, quotedColumn, chunkSize, hasCheckpoint);
-
-      const [rows] = (await sourceDb.sequelize.query(query, { bind: lastSyncParams })) as [
-        Record<string, unknown>[],
-        unknown,
-      ];
+      const where = cursor.length ? ` WHERE ${after}` : '';
+      const query = this.limitedSelect(sourceDialect, chunkSize, `* FROM ${quotedTable}${where} ORDER BY ${order}`);
+      const [rows] = (await sourceDb.sequelize.query(query, { bind: cursor })) as [Record<string, unknown>[], unknown];
 
       if (!rows || rows.length === 0) break;
+
+      const last = rows[rows.length - 1];
+      cursor = keys.map((key) => last[key]);
+      if (cursor.some((value) => value == null || (typeof value === 'object' && !(value instanceof Date)))) {
+        throw this.checkpointError(table_name);
+      }
+      const checkpoint =
+        keys.length === 1
+          ? cursor[0]
+          : JSON.stringify(cursor, (_, value) => (typeof value === 'bigint' ? String(value) : value));
+      const serializedCheckpoint = serializeCheckpoint(checkpoint);
+      // The existing last_sync_value field is VARCHAR(255). Never commit an unresumable chunk.
+      if (serializedCheckpoint.length > 255) throw this.checkpointError(table_name);
 
       try {
         await this.insertChunk(targetDb, targetDialect, table_name, targetQuotedTable, hasIdentityColumn, rows);
@@ -494,11 +568,8 @@ export class CloneEngineService {
         throw err;
       }
 
-      last_sync_value = rows[rows.length - 1][sort_column];
       cloned_records += rows.length;
-      const serializedCheckpoint = serializeCheckpoint(last_sync_value);
-
-      await cache.set(cacheKey, last_sync_value);
+      await cache.set(cacheKey, checkpoint);
       await tableRepo.update({
         filterByTk: tableInfo.id,
         values: {

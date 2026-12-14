@@ -18,7 +18,7 @@ const FileBrowserPage = () => {
   );
 };
 
-import PluginACLClient from '@nocobase/plugin-acl';
+import PluginACLClient from '@nocobase/plugin-acl/client';
 import { ExternalStoragePermissions } from './components/ExternalStoragePermissions';
 
 export class PluginExternalStorageManagerClient extends Plugin {

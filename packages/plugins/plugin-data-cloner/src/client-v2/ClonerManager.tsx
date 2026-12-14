@@ -5,6 +5,7 @@ import { Button, Card, Form, InputNumber, message, Modal, Popconfirm, Select, Sp
 import type { TableColumnsType } from 'antd';
 import { useApp } from '@nocobase/client-v2';
 import { extractApiErrorMessage, useDataClonerTranslation } from './locale';
+import { usePagedPolling } from './usePagedPolling';
 import { ProgressMonitor } from './ProgressMonitor';
 
 export interface CloneTaskItem {
@@ -37,7 +38,6 @@ interface CreateCloneFormValues {
   chunkSize?: number;
 }
 
-const POLL_INTERVAL_MS = 3000;
 const TASK_STATUS_COLORS: Record<string, string> = {
   ready: 'default',
   queued: 'cyan',
@@ -52,15 +52,14 @@ function isActiveStatus(status: string | undefined): boolean {
 }
 
 export const ClonerManager: React.FC = () => {
-  const api = useApp().apiClient;
+  const app = useApp();
+  const api = app.apiClient;
   const t = useDataClonerTranslation();
   const tRef = useRef(t);
   tRef.current = t;
   const headingId = useId();
   const mountedRef = useRef(true);
 
-  const [tasks, setTasks] = useState<CloneTaskItem[]>([]);
-  const [loading, setLoading] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [validatingSchema, setValidatingSchema] = useState(false);
@@ -69,31 +68,27 @@ export const ClonerManager: React.FC = () => {
   const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
   const [form] = Form.useForm<CreateCloneFormValues>();
 
-  const fetchTasks = useCallback(
-    async (silent = false): Promise<CloneTaskItem[]> => {
-      if (!silent) {
-        setLoading(true);
-      }
-      try {
-        const res = await api.request({ url: 'clone_tasks:list', params: { sort: ['-id'] } });
-        const rows = (res?.data?.data ?? []) as CloneTaskItem[];
-        if (mountedRef.current) {
-          setTasks(rows);
-        }
-        return rows;
-      } catch (error: unknown) {
-        if (!silent) {
-          message.error(extractApiErrorMessage(error, tRef.current('Failed to load clone tasks')));
-        }
-        return [];
-      } finally {
-        if (!silent && mountedRef.current) {
-          setLoading(false);
-        }
-      }
+  const loadTasks = useCallback(
+    async (page: number, pageSize: number) => {
+      const res = await api.request({ url: 'clone_tasks:list', params: { sort: ['-id'], page, pageSize } });
+      const rows = res.data.data as CloneTaskItem[];
+      return {
+        rows,
+        total: Number(res.data.meta?.count ?? rows.length),
+        active: rows.some((item) => isActiveStatus(item.status)),
+      };
     },
     [api],
   );
+  const onLoadError = useCallback((error: unknown) => {
+    message.error(extractApiErrorMessage(error, tRef.current('Failed to load clone tasks')));
+  }, []);
+  const {
+    rows: tasks,
+    loading,
+    refresh: fetchTasks,
+    pagination,
+  } = usePagedPolling(loadTasks, onLoadError, selectedTaskId === null);
 
   const fetchDataSources = useCallback(async () => {
     try {
@@ -108,33 +103,11 @@ export const ClonerManager: React.FC = () => {
 
   useEffect(() => {
     mountedRef.current = true;
-    fetchTasks();
     fetchDataSources();
     return () => {
       mountedRef.current = false;
     };
-  }, [fetchTasks, fetchDataSources]);
-
-  const hasActiveTasks = tasks.some((item) => isActiveStatus(item.status));
-
-  useEffect(() => {
-    if (!hasActiveTasks || selectedTaskId !== null) {
-      return undefined;
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      const rows = await fetchTasks(true);
-      if (mountedRef.current && rows.some((item) => isActiveStatus(item.status))) {
-        timer = setTimeout(poll, POLL_INTERVAL_MS);
-      }
-    };
-    timer = setTimeout(poll, POLL_INTERVAL_MS);
-    return () => {
-      if (timer) {
-        clearTimeout(timer);
-      }
-    };
-  }, [hasActiveTasks, selectedTaskId, fetchTasks]);
+  }, [fetchDataSources]);
 
   const handleCloseModal = () => {
     setIsModalOpen(false);
@@ -218,7 +191,7 @@ export const ClonerManager: React.FC = () => {
       });
       message.success({ content: t('Clone task created successfully'), key: 'validate' });
       handleCloseModal();
-      await fetchTasks();
+      fetchTasks();
     } catch (error: unknown) {
       message.error({
         content: extractApiErrorMessage(error, t('Failed to create clone task')),
@@ -238,7 +211,7 @@ export const ClonerManager: React.FC = () => {
       });
       const mode = (res?.data?.data ?? res?.data)?.mode;
       message.success(mode === 'workflow' ? t('Clone task queued in Workflow') : t('Clone task started in background'));
-      await fetchTasks();
+      fetchTasks();
     } catch (error: unknown) {
       message.error(extractApiErrorMessage(error, t('Failed to load clone tasks')));
     }
@@ -252,7 +225,7 @@ export const ClonerManager: React.FC = () => {
         data: { taskId: record.id },
       });
       message.success(t('Pause signal sent'));
-      await fetchTasks();
+      fetchTasks();
     } catch (error: unknown) {
       message.error(extractApiErrorMessage(error, t('Failed to load clone tasks')));
     }
@@ -266,7 +239,7 @@ export const ClonerManager: React.FC = () => {
         params: { filterByTk: record.id },
       });
       message.success(t('Task deleted'));
-      await fetchTasks();
+      fetchTasks();
     } catch (error: unknown) {
       message.error(extractApiErrorMessage(error, t('Failed to load clone tasks')));
     }
@@ -298,26 +271,13 @@ export const ClonerManager: React.FC = () => {
       key: 'execution_id',
       render: (executionId: number | null | undefined, record: CloneTaskItem) => {
         if (executionId) {
-          const openExecution = () => {
-            window.location.assign(`/admin/settings/workflow/executions/${executionId}`);
-          };
           return (
-            <Tag
-              color="purple"
-              role="link"
-              tabIndex={0}
+            <a
+              href={app.getHref(`admin/settings/workflow/executions/${executionId}`)}
               aria-label={`${t('Workflow Execution')} #${executionId}`}
-              style={{ cursor: 'pointer' }}
-              onClick={openExecution}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  openExecution();
-                }
-              }}
             >
-              #{executionId}
-            </Tag>
+              <Tag color="purple">#{executionId}</Tag>
+            </a>
           );
         }
         if (record.status === 'queued') {
@@ -382,7 +342,6 @@ export const ClonerManager: React.FC = () => {
   if (selectedTaskId !== null) {
     const handleBackFromMonitor = () => {
       setSelectedTaskId(null);
-      fetchTasks();
     };
     return <ProgressMonitor taskId={selectedTaskId} onBack={handleBackFromMonitor} />;
   }
@@ -404,6 +363,7 @@ export const ClonerManager: React.FC = () => {
       <div role="region" aria-labelledby={headingId} tabIndex={0}>
         <Table<CloneTaskItem>
           dataSource={tasks}
+          pagination={pagination}
           columns={columns}
           rowKey="id"
           scroll={{ x: 'max-content' }}

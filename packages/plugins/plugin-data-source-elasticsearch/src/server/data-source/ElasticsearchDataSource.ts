@@ -344,7 +344,7 @@ async function readIndexNames(client: Client, options: ElasticsearchDataSourceOp
   return Array.from(names).sort((a, b) => a.localeCompare(b));
 }
 
-async function introspectIndex(client: Client, indexName: string): Promise<CollectionOptions> {
+export async function introspectIndex(client: Client, indexName: string): Promise<CollectionOptions> {
   const mappingResult = await client.indices.getMapping({ index: indexName });
   const mappingRoot = isRecord(mappingResult) ? mappingResult[indexName] : undefined;
   const mappings = isRecord(mappingRoot) ? mappingRoot.mappings : undefined;
@@ -373,11 +373,14 @@ async function introspectIndex(client: Client, indexName: string): Promise<Colle
     const meta: ElasticsearchFieldMapping = isRecord(fieldMeta) ? fieldMeta : {};
     const esType = meta.type || 'object';
     const mapped = mapEsType(esType);
+    const keyword = isRecord(meta.fields) && meta.fields.keyword;
+    const hasKeyword = esType === 'text' && isRecord(keyword) && keyword.type === 'keyword' && keyword.index !== false;
 
     fields.push({
       name: fieldName,
       field: fieldName,
       rawType: esType,
+      hasKeyword,
       type: mapped.type,
       interface: mapped.interface,
       allowNull: true,
@@ -412,6 +415,7 @@ function mergeFieldOptions(introspected: FieldOptions, local?: Partial<FieldOpti
     name: introspected.name,
     field: local.field || introspected.field,
     rawType: introspected.rawType,
+    hasKeyword: introspected.hasKeyword,
     type: local.type || introspected.type,
     interface: local.interface || introspected.interface,
     uiSchema: {

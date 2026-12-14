@@ -20,6 +20,8 @@ export class BrowserSessionService {
   private lastActivityMap = new Map<string, number>();
   /** Idle timeout in ms — sessions with no activity for this long are expired */
   private idleTimeoutMs: number;
+  private initialSweep?: NodeJS.Timeout;
+  private sweepInterval?: NodeJS.Timeout;
 
   constructor(app: Application, driver: IBrowserDriver) {
     this.app = app;
@@ -36,15 +38,24 @@ export class BrowserSessionService {
     this.lastActivityMap.set(sessionId, Date.now());
   }
 
-  private startZombieSweeper() {
+  stopZombieSweeper() {
+    clearTimeout(this.initialSweep);
+    clearInterval(this.sweepInterval);
+    this.initialSweep = undefined;
+    this.sweepInterval = undefined;
+  }
+
+  startZombieSweeper() {
+    if (this.sweepInterval) return;
     const sweep = async () => {
       try {
-        const repo = (this as any).app.db.getRepository('aiBrowserSessions');
+        const repo = this.app.db.getRepository('aiBrowserSessions');
         // Make sure DB is ready
         if (!repo) return;
         const runningSessions = await repo.find({ filter: { status: 'running' } });
         const now = Date.now();
         for (const session of runningSessions) {
+          if (this.sweepInterval !== interval) return;
           const sessionId = session.get('id');
           const externalId = session.get('externalSessionId');
 
@@ -52,6 +63,7 @@ export class BrowserSessionService {
           const metadata = session.get('metadata') || {};
           const activeStatus = await ((this.driver as any).ensureSession?.(externalId, metadata.driver || {}) ||
             this.driver.getSessionStatus(externalId));
+          if (this.sweepInterval !== interval) return;
           if (!activeStatus || activeStatus.status !== 'running') {
             // In clustered deployments another app process may own the in-memory
             // Playwright handle. Do not aggressively expire recoverable sessions.
@@ -86,9 +98,10 @@ export class BrowserSessionService {
       }
     };
 
-    // Run immediately, but wait a few seconds for DB to initialize
-    setTimeout(sweep, 5000);
-    setInterval(sweep, 15000); // Check every 15 seconds (fast enough to enforce 2-min idle)
+    // The first sweep gives the database time to initialize.
+    const interval = setInterval(sweep, 15000);
+    this.sweepInterval = interval;
+    this.initialSweep = setTimeout(sweep, 5000);
   }
 
   /**

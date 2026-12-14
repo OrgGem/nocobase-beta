@@ -98,6 +98,8 @@ export interface FieldTopValuesResult {
   }>;
 }
 
+export type FieldTopValueBucket = FieldTopValuesResult['buckets'][number];
+
 export interface ReportChartConfig {
   bucketType?: BucketAggType;
   bucketField?: string;

@@ -18,7 +18,7 @@ import {
   type RepoLockManager,
 } from './git-actions';
 import { getEffectiveActionParams } from '../repository-access';
-import { getRepoAccount, type RepoAccountCredentials } from '../utils/get-repo-account';
+import { getRepoAccount, type GitAccountCredentials } from '../utils/get-repo-account';
 import { redactError, redactPat } from '../utils/redact';
 import type { GitSubtreeWorkflowService } from '../services/subtree-workflow-service';
 
@@ -455,7 +455,7 @@ export async function prepareSubtreeGitStage(params: {
   app?: { lockManager?: RepoLockManager } & Parameters<typeof assertLocalGitReady>[1];
   config: SubtreeConfig;
   repo: RecordLike;
-  account: RepoAccountCredentials;
+  account: GitAccountCredentials;
   runId: number | string;
   policy: SubtreePolicy;
   expectedTargetSha?: string;
@@ -490,7 +490,7 @@ export async function publishSubtreeGitStage(params: {
   app?: { lockManager?: RepoLockManager } & Parameters<typeof assertLocalGitReady>[1];
   config: SubtreeConfig;
   repo: RecordLike;
-  account: RepoAccountCredentials;
+  account: GitAccountCredentials;
   runId: number | string;
   policy: SubtreePolicy;
   push: boolean;

@@ -196,12 +196,9 @@ export class PluginWorkflowPortainerServer extends Plugin {
     }
     this.app.on?.('beforeDestroy', this.handleDestroy);
 
-    const alreadyStarted =
-      Boolean((this.app as unknown as { started?: unknown }).started) ||
-      (typeof this.app.isStarted === 'function' && Boolean(await this.app.isStarted()));
-    if (alreadyStarted) {
-      await this.handleAfterStart();
-    }
+    // During hot enable the app is already running, but the new tables are synced only after load().
+    // PluginManager then restarts the app and emits afterStart.
+    this.app.on('beforeReload', this.handleDestroy);
   }
 
   private handleAfterStart = async () => {
@@ -216,6 +213,7 @@ export class PluginWorkflowPortainerServer extends Plugin {
     this.app.off?.('afterStart', this.handleAfterStart);
     this.app.off?.('beforeStop', this.handleStop);
     this.app.off?.('beforeDestroy', this.handleDestroy);
+    this.app.off('beforeReload', this.handleDestroy);
     await this.gitPipelineService?.stop();
   };
 

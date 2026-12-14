@@ -8,7 +8,8 @@
  */
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import Koa from 'koa';
@@ -21,8 +22,9 @@ import { moneyHttp } from '../http';
 import { oidcClient } from '../oidc';
 import { parseExpense, splitExpense } from '../split';
 import { MoneyStore } from '../store';
-import { classifyMeal, collectMeals } from '../../../../../../docker/production-ha/rpa-money/collector.mjs';
-import mealFixture from '../../../../../../docker/production-ha/rpa-money/fixtures/vpbank.json';
+const collectorDir = join(__dirname, '../../../../../../docker/production-ha/rpa-money');
+const collectorPath = join(collectorDir, 'collector.mjs');
+const fixturePath = join(collectorDir, 'fixtures/vpbank.json');
 
 const base = '/api/rpa-money/v1';
 const settings = { origin: 'https://test.example', issuer: 'https://issuer.example', clientId: 'test', secret: 'test' };
@@ -896,7 +898,10 @@ describe.skipIf(!url)('expense HTTP API with backend PostgreSQL permissions', ()
       ]);
     }
   });
-  it('imports one verified meal atomically and preserves edits and soft deletion across collector retries', async () => {
+  const itWithCollector = it.skipIf(!existsSync(collectorPath) || !existsSync(fixturePath));
+  itWithCollector('imports meals atomically and preserves edits and soft deletion on retries', async () => {
+    const { classifyMeal, collectMeals } = await import(collectorPath);
+    const mealFixture = JSON.parse(await readFile(fixturePath, 'utf8'));
     const credential = randomBytes(32).toString('base64url');
     await admin.query('INSERT INTO money.import_credentials(token_hash,ledger_id) VALUES($1,$2)', [
       createHash('sha256').update(credential).digest(),

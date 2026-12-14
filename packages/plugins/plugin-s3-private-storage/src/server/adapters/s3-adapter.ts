@@ -212,14 +212,9 @@ export class S3Adapter implements IStorageAdapter {
     }
 
     const limit = options?.limit || 100;
-    let remainingOffset = options?.offset || 0;
     let continuationToken = options?.continuationToken;
-
-    // S3 accepts cursors rather than offsets. Consume pages until the number
-    // of entries the S3 cursor has walked past reaches the requested offset.
-    // We count raw Contents + CommonPrefixes (not just visible entries) so
-    // directory placeholder objects (Key === prefix, which toFileEntries
-    // filters out) cannot cause the cursor to drift past extra entries.
+    let remainingOffset = continuationToken ? 0 : options?.offset || 0;
+    // Offsets are relative to visible entries. A directory marker can occupy an entire S3 page.
     while (remainingOffset > 0) {
       const response = await this.client.send(
         new ListObjectsV2Command({
@@ -230,19 +225,11 @@ export class S3Adapter implements IStorageAdapter {
           ContinuationToken: continuationToken,
         }),
       );
-      const rawCount = (response.Contents?.length || 0) + (response.CommonPrefixes?.length || 0);
-      remainingOffset -= rawCount;
-      continuationToken = response.NextContinuationToken;
-
-      if (!continuationToken) {
+      remainingOffset -= this.toFileEntries(response, prefix).length;
+      if (!response.NextContinuationToken || response.NextContinuationToken === continuationToken) {
         return { entries: [], hasMore: false };
       }
-
-      // Safety guard: if S3 keeps returning empty pages, stop to avoid an
-      // infinite loop instead of burning requests forever.
-      if (rawCount === 0) {
-        break;
-      }
+      continuationToken = response.NextContinuationToken;
     }
 
     let hasMore = false;
@@ -252,13 +239,14 @@ export class S3Adapter implements IStorageAdapter {
           Bucket: this.bucket,
           Prefix: prefix,
           Delimiter: '/',
-          MaxKeys: limit - entries.length,
+          MaxKeys: Math.min(1000, limit - entries.length),
           ContinuationToken: continuationToken,
         }),
       );
       entries.push(...this.toFileEntries(response, prefix));
-      continuationToken = response.NextContinuationToken;
-      hasMore = response.IsTruncated || false;
+      continuationToken =
+        response.NextContinuationToken === continuationToken ? undefined : response.NextContinuationToken;
+      hasMore = Boolean(continuationToken);
     } while (entries.length < limit && continuationToken);
 
     entries.sort((a, b) => {

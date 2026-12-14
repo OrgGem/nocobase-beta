@@ -1,4 +1,6 @@
 {
+  "Invalid clone checkpoint for {{table}}. Check the sort key and start a new task.": "表 {{table}} 的同步断点无效。请检查排序键并新建任务。",
+  "The sort key of {{table}} must be unique and non-null.": "表 {{table}} 的排序键必须唯一且非空。",
   "Data Cloner": "数据克隆",
   "Data Cloner Sync": "数据克隆同步工作流",
   "Execute Data Clone Task": "执行数据克隆任务",

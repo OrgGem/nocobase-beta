@@ -4,7 +4,7 @@ import { css } from '@emotion/css';
 import { createForm, Form, onFormValuesChange } from '@formily/core';
 import { uid } from '@formily/shared';
 import { SchemaComponent, useAPIClient, useCompile, useRequest, UseRequestResult } from '@nocobase/client';
-import { RolesManagerContext } from '@nocobase/plugin-acl';
+import { RolesManagerContext } from '@nocobase/plugin-acl/client';
 import { useMemoizedFn } from 'ahooks';
 import { Checkbox, message, Spin, Table, TableProps } from 'antd';
 import _, { uniq } from 'lodash';
