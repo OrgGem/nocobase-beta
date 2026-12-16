@@ -46,7 +46,6 @@ import { WorkflowBadge, useWorkflowByKey } from './common';
 import { CatalogSection } from './settings/CatalogSection';
 import { TenantDetailDrawer } from './settings/TenantDetailDrawer';
 import { TenantFormDrawer } from './settings/TenantFormDrawer';
-import { TestDiffInspectorView } from './TestDiffInspectorView';
 import { TestPipelineMonitorView } from './TestPipelineMonitorView';
 import {
   EMPTY_INTEGRATIONS,
@@ -72,7 +71,9 @@ export const TestManagerSettingsView: React.FC<TestManagerSettingsViewProps> = (
   const [search, setSearch] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  const [catalogTenantId, setCatalogTenantId] = useState<number | null>(null);
+  const [catalogTenantId, setCatalogTenantId] = useState<number | null>(() =>
+    typeof window === 'undefined' ? null : Number(new URLSearchParams(window.location.search).get('tenantId')) || null,
+  );
   const [formState, setFormState] = useState<{ open: boolean; tenant: TestTenantRecord | null }>({
     open: false,
     tenant: null,
@@ -123,8 +124,8 @@ export const TestManagerSettingsView: React.FC<TestManagerSettingsViewProps> = (
   }, [api]);
 
   useEffect(() => {
-    loadTenantsAndMeta().catch(() => undefined);
-  }, [loadTenantsAndMeta]);
+    if (section !== 'workbench') loadTenantsAndMeta().catch(() => undefined);
+  }, [loadTenantsAndMeta, section]);
 
   const tenantById = useMemo(() => new Map(tenants.map((item) => [item.id, item])), [tenants]);
   const detailTenant = detail ? tenantById.get(detail.tenantId) ?? null : null;
@@ -411,12 +412,7 @@ export const TestManagerSettingsView: React.FC<TestManagerSettingsViewProps> = (
     </Card>
   );
 
-  const renderWorkbenchSection = () => (
-    <Space direction="vertical" size="large" style={{ width: '100%' }}>
-      <TestPipelineMonitorView autoRefreshSec={15} />
-      <TestDiffInspectorView />
-    </Space>
-  );
+  const renderWorkbenchSection = () => <TestPipelineMonitorView workbench autoRefreshSec={15} />;
 
   return (
     <div>

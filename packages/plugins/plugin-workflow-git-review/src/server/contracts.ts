@@ -10,6 +10,7 @@ export type ReviewContext = {
   repositoryId: ID;
   userId: ID;
   targetType: string;
+  mrIid?: number | null;
   headSha: string;
   baseSha?: string;
   branch?: string;
@@ -67,8 +68,9 @@ function scopeMatchesRepository(filter: unknown, repositoryId: unknown): boolean
   if (!keys.length) return true;
   const operator = keys.find((key) => key === '$and' || key === '$or');
   if (operator) {
-    if (keys.length !== 1 || !Array.isArray(filter[operator])) return undefined;
-    const branches = filter[operator].map((branch: unknown) => scopeMatchesRepository(branch, repositoryId));
+    const operands = filter[operator];
+    if (keys.length !== 1 || !Array.isArray(operands)) return undefined;
+    const branches = operands.map((branch: unknown) => scopeMatchesRepository(branch, repositoryId));
     if (branches.some((branch: boolean | undefined) => branch === undefined)) return undefined;
     return operator === '$and' ? branches.every(Boolean) : branches.some(Boolean);
   }

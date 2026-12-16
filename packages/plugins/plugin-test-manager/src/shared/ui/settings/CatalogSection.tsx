@@ -27,6 +27,7 @@ import {
   Flex,
   Form,
   Input,
+  InputNumber,
   Popconfirm,
   Select,
   Space,
@@ -48,6 +49,7 @@ import {
 } from '../../constants';
 import { useTestManagerRuntime } from '../../runtime-context';
 import type { TestCaseRecord, TestDatasetRecord, TestSuiteRecord, TestTenantRecord } from '../../types';
+import { RunPreviewModal, type RunScope } from '../RunPreviewModal';
 import { JsonTextArea, WorkflowBadge, jsonRule, useWorkflowByKey } from '../common';
 import {
   IDENTIFIER_PATTERN,
@@ -55,6 +57,7 @@ import {
   formatDateTime,
   formatJson,
   parseJsonText,
+  testSettingsHref,
   unwrapBody,
   type IntegrationsMetaPayload,
 } from '../utils';
@@ -90,7 +93,7 @@ interface EditorState<T> {
 }
 
 export const CatalogSection: React.FC<CatalogSectionProps> = ({ tenant, integrations, onChanged }) => {
-  const { api, t } = useTestManagerRuntime();
+  const { api, t, app } = useTestManagerRuntime();
   const tenantId = tenant.id;
   const workflowByKey = useWorkflowByKey(integrations.runnerWorkflows);
 
@@ -101,6 +104,8 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({ tenant, integrat
   const [activeTab, setActiveTab] = useState('cases');
   const [search, setSearch] = useState('');
   const [suiteFilter, setSuiteFilter] = useState<number | undefined>(undefined);
+  const [scope, setScope] = useState<RunScope | null>(null);
+  const [queuedRunId, setQueuedRunId] = useState<number | null>(null);
   const [selectedCaseIds, setSelectedCaseIds] = useState<number[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -175,23 +180,6 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({ tenant, integrat
       await load();
     } catch (error) {
       message.error(errorText(error));
-    }
-  };
-
-  const triggerRun = async (busyKey: string, data: { suiteId?: number | null; onlyCaseIds?: number[] }) => {
-    setBusy(busyKey);
-    try {
-      const resp = await api.request<{ data?: { id?: number } }>({
-        url: `${TEST_MANAGER_RESOURCE}:triggerRun`,
-        method: 'post',
-        data: { tenantId, ...data },
-      });
-      const run = unwrapBody<{ id?: number }>(resp);
-      message.success(run?.id ? t('Run #{{id}} queued', { id: run.id }) : t('Test run queued via workflow'));
-    } catch (error) {
-      message.error(errorText(error));
-    } finally {
-      setBusy(null);
     }
   };
 
@@ -345,9 +333,8 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({ tenant, integrat
               type="text"
               aria-label={t('Run this case')}
               icon={<PlayCircleOutlined />}
-              disabled={!c.enabled}
-              loading={busy === `case-${c.id}`}
-              onClick={() => triggerRun(`case-${c.id}`, { suiteId: c.suiteId, onlyCaseIds: [c.id] })}
+              disabled={!c.enabled || !suiteById.get(c.suiteId)?.enabled}
+              onClick={() => setScope({ suiteId: c.suiteId, onlyCaseIds: [c.id] })}
             />
           </Tooltip>
           <Tooltip title={t('Edit')}>
@@ -496,8 +483,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({ tenant, integrat
               aria-label={t('Run suite')}
               icon={<PlayCircleOutlined />}
               disabled={!s.enabled || !caseCountBySuite.get(s.id)}
-              loading={busy === `suite-${s.id}`}
-              onClick={() => triggerRun(`suite-${s.id}`, { suiteId: s.id })}
+              onClick={() => setScope({ suiteId: s.id })}
             />
           </Tooltip>
           <Tooltip title={t('Init Runner Workflow')}>
@@ -658,22 +644,16 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({ tenant, integrat
             placeholder={t('All suites')}
             style={{ minWidth: 200 }}
             value={suiteFilter}
-            onChange={(v) => setSuiteFilter(v)}
+            onChange={(v) => {
+              setSelectedCaseIds([]);
+              setSuiteFilter(v);
+            }}
             options={suites.map((s) => ({ label: s.name, value: s.id }))}
           />
         </Space>
         <Space wrap>
           {selectedCaseIds.length > 0 ? (
-            <Button
-              icon={<PlayCircleOutlined />}
-              loading={busy === 'selected'}
-              onClick={() =>
-                triggerRun('selected', {
-                  suiteId: suiteFilter ?? null,
-                  onlyCaseIds: selectedCaseIds,
-                }).then(() => setSelectedCaseIds([]))
-              }
-            >
+            <Button icon={<PlayCircleOutlined />} onClick={() => setScope({ onlyCaseIds: selectedCaseIds })}>
               {t('Run {{count}} selected', { count: selectedCaseIds.length })}
             </Button>
           ) : null}
@@ -697,7 +677,10 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({ tenant, integrat
         rowSelection={{
           selectedRowKeys: selectedCaseIds,
           onChange: (keys) => setSelectedCaseIds(keys.map(Number)),
-          getCheckboxProps: (c) => ({ disabled: !c.enabled }),
+          getCheckboxProps: (c) => ({
+            disabled: !c.enabled || !suiteById.get(c.suiteId)?.enabled,
+            'aria-label': c.code,
+          }),
         }}
         expandable={{ expandedRowRender: renderCaseDetail }}
         locale={{
@@ -762,6 +745,31 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({ tenant, integrat
 
   return (
     <>
+      {scope && (
+        <RunPreviewModal
+          tenant={tenant}
+          scope={scope}
+          onClose={() => setScope(null)}
+          onQueued={(id) => {
+            if (scope.onlyCaseIds === selectedCaseIds) setSelectedCaseIds([]);
+            setQueuedRunId(id);
+            setScope(null);
+          }}
+        />
+      )}
+      {queuedRunId && (
+        <Alert
+          showIcon
+          type="success"
+          role="status"
+          message={t('Run #{{id}} queued', { id: queuedRunId })}
+          action={
+            <Typography.Link href={testSettingsHref('workbench', { tenantId, testRunId: queuedRunId }, app)}>
+              {t('Open run')}
+            </Typography.Link>
+          }
+        />
+      )}
       <Tabs
         activeKey={activeTab}
         onChange={setActiveTab}
@@ -1236,6 +1244,7 @@ const DatasetEditorDrawer: React.FC<{
     if (!state.open) return;
     form.resetFields();
     const r = state.record;
+    const { expectedHttpStatus, ...rules } = r?.diffRules ?? { ...DIFF_RULES_DEFAULT, expectedHttpStatus: undefined };
     form.setFieldsValue({
       name: r ? (state.duplicate ? `${r.name} (copy)` : r.name) : '',
       description: r?.description ?? '',
@@ -1244,7 +1253,8 @@ const DatasetEditorDrawer: React.FC<{
       inputPayloadJson: formatJson(r?.inputPayload),
       expectedOutputJson: formatJson(r?.expectedOutput),
       expectedDbStateJson: formatJson(r?.expectedDbState),
-      diffRulesJson: formatJson(r?.diffRules ?? DIFF_RULES_DEFAULT),
+      expectedHttpStatus,
+      diffRulesJson: formatJson(rules),
     });
   }, [form, state]);
 
@@ -1258,6 +1268,7 @@ const DatasetEditorDrawer: React.FC<{
       return;
     }
     await submit(editing?.id ?? null, {
+      ...(editing ? { baselineVersion: editing.baselineVersion ?? 1 } : {}),
       name: vals.name,
       description: vals.description || null,
       seedTables: parseJsonText(vals.seedTablesJson, []),
@@ -1265,7 +1276,10 @@ const DatasetEditorDrawer: React.FC<{
       inputPayload: parseJsonText(vals.inputPayloadJson, {}),
       expectedOutput: parseJsonText(vals.expectedOutputJson, null),
       expectedDbState: parseJsonText(vals.expectedDbStateJson, []),
-      diffRules: parseJsonText(vals.diffRulesJson, DIFF_RULES_DEFAULT),
+      diffRules: {
+        ...parseJsonText(vals.diffRulesJson, DIFF_RULES_DEFAULT),
+        ...(vals.expectedHttpStatus != null ? { expectedHttpStatus: vals.expectedHttpStatus } : {}),
+      },
     });
   };
 
@@ -1350,6 +1364,15 @@ const DatasetEditorDrawer: React.FC<{
               forceRender: true,
               children: (
                 <>
+                  <Form.Item
+                    name="expectedHttpStatus"
+                    label={t('Expected HTTP status')}
+                    extra={t(
+                      'Leave empty to require a 2xx response. For a negative test, enter an exact status such as 404.',
+                    )}
+                  >
+                    <InputNumber min={100} max={599} precision={0} placeholder="2xx" />
+                  </Form.Item>
                   <Form.Item name="expectedOutputJson" label={t('Expected Output')} rules={[jsonRule(t)]}>
                     <JsonTextArea t={t} rows={6} example={OUTPUT_EXAMPLE} aria-label={t('Expected Output')} />
                   </Form.Item>

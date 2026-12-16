@@ -240,7 +240,7 @@ describe('plugin-test-manager client-v2 registration & UI blocks', () => {
       expect(screen.getAllByText('DIFF MISMATCH').length).toBeGreaterThan(0);
     });
     expect(screen.getByText('Checkout E2E Suite')).toBeTruthy();
-    expect(screen.getByText('$db.orders[0].total')).toBeTruthy();
+    expect(await screen.findByText('$db.orders[0].total')).toBeTruthy();
     expect(screen.getByText('Accept as New Baseline')).toBeTruthy();
   });
 });

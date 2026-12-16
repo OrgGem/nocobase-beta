@@ -41,8 +41,8 @@ import {
   message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { TEST_MANAGER_RESOURCE, TEST_SUITES_COLLECTION } from '../constants';
+import React, { useCallback, useEffect, useMemo, useState, useRef } from 'react';
+import { TEST_MANAGER_RESOURCE, TEST_RUNS_COLLECTION, TEST_SUITES_COLLECTION } from '../constants';
 import { useTestManagerRuntime } from '../runtime-context';
 import type {
   PipelineMonitorPayload,
@@ -52,8 +52,17 @@ import type {
   TestSuiteRecord,
   TestTenantRecord,
 } from '../types';
+import { RunHistory } from './RunHistory';
+import { RunPreviewModal, type RunScope } from './RunPreviewModal';
 import { RunDetailDrawer } from './RunDetailDrawer';
-import { errorText, formatDateTime, formatDuration, resolveWorkflowExecutionHref, unwrapBody } from './utils';
+import {
+  errorText,
+  formatDateTime,
+  formatDuration,
+  resolveWorkflowExecutionHref,
+  testSettingsHref,
+  unwrapBody,
+} from './utils';
 import { canRerunFailedRun, isRunActive, renderVerdictTag } from './verdict';
 
 export { renderVerdictTag } from './verdict';
@@ -66,7 +75,14 @@ interface CustomRunValues {
   mrIid?: number;
 }
 
-export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
+interface MonitorProps extends TestBlockCommonProps {
+  workbench?: boolean;
+  initialRunId?: number;
+}
+
+export const TestPipelineMonitorView: React.FC<MonitorProps> = ({
+  workbench,
+  initialRunId,
   tenantKey: lockedTenantKey,
   branchFilter,
   autoRefreshSec = 15,
@@ -77,7 +93,17 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
   const [monitor, setMonitor] = useState<PipelineMonitorPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
-  const [detailRunId, setDetailRunId] = useState<number | null>(null);
+  const [entry] = useState(() => {
+    const params = new URLSearchParams(
+      workbench && !lockedTenantKey && typeof window !== 'undefined' ? window.location.search : '',
+    );
+    return { tenantId: Number(params.get('tenantId')), runId: initialRunId || Number(params.get('testRunId')) || null };
+  });
+  const [detailRunId, setDetailRunId] = useState<number | null>(entry.runId);
+  const [scope, setScope] = useState<RunScope | null>(null);
+  const [historyKey, setHistoryKey] = useState(0);
+  const [tenantError, setTenantError] = useState('');
+  const latestRequest = useRef(0);
   const [customOpen, setCustomOpen] = useState(false);
   const [suites, setSuites] = useState<TestSuiteRecord[]>([]);
   const [customForm] = Form.useForm<CustomRunValues>();
@@ -92,15 +118,29 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
       });
       const list = unwrapBody<TestTenantRecord[]>(resp) || [];
       setTenants(list);
-      if (!lockedTenantKey && !selectedTenantKey && list.length > 0) {
-        setSelectedTenantKey(list[0].key);
+      if (!lockedTenantKey && list.length > 0) {
+        let tenantId = entry.tenantId;
+        if (entry.runId && !tenantId) {
+          const linked = await api.request<{ data?: TestRunRecord }>({
+            url: `${TEST_RUNS_COLLECTION}:get`,
+            method: 'get',
+            params: { filterByTk: entry.runId },
+          });
+          tenantId = unwrapBody<TestRunRecord>(linked)?.tenantId;
+          if (!tenantId) throw new Error(t('Run unavailable for this tenant.'));
+        }
+        const initial = tenantId ? list.find((item) => item.id === tenantId) : list[0];
+        if (!initial) throw new Error(t('Run unavailable for this tenant.'));
+        setSelectedTenantKey(initial.key);
       }
-    } catch {
-      // Non-blocking on initial mount
+    } catch (reason) {
+      setTenantError(errorText(reason));
     }
-  }, [api, lockedTenantKey, selectedTenantKey]);
+  }, [api, entry, lockedTenantKey, t]);
 
   const loadMonitor = useCallback(async () => {
+    if (!effectiveTenantKey) return;
+    const requestId = ++latestRequest.current;
     setLoading(true);
     try {
       const resp = await api.request<{ data?: PipelineMonitorPayload }>({
@@ -111,11 +151,11 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
           ...(branchFilter ? { branchFilter } : {}),
         },
       });
-      setMonitor(unwrapBody<PipelineMonitorPayload>(resp));
+      if (requestId === latestRequest.current) setMonitor(unwrapBody<PipelineMonitorPayload>(resp));
     } catch (error) {
-      message.error(errorText(error));
+      if (requestId === latestRequest.current) message.error(errorText(error));
     } finally {
-      setLoading(false);
+      if (requestId === latestRequest.current) setLoading(false);
     }
   }, [api, branchFilter, effectiveTenantKey]);
 
@@ -135,14 +175,35 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
     return () => clearInterval(interval);
   }, [autoRefreshSec, loadMonitor]);
 
-  const tenant = monitor?.tenant;
+  const tenant = monitor?.tenant?.key === effectiveTenantKey ? monitor.tenant : null;
+  const selectRun = (id: number | null, tenantId = tenant?.id) => {
+    setDetailRunId(id);
+    if (workbench && !lockedTenantKey && /\/test-manager\/workbench\/?$/.test(window.location.pathname)) {
+      const url = new URL(window.location.href);
+      if (id) url.searchParams.set('testRunId', String(id));
+      else url.searchParams.delete('testRunId');
+      if (tenantId) url.searchParams.set('tenantId', String(tenantId));
+      window.history.replaceState(window.history.state, '', url);
+    }
+  };
   const pRun = monitor?.latestPortainerRun;
   const tRun = monitor?.latestTestRun;
 
   const runAction = async (busyKey: string, action: string, data: Record<string, unknown>, successText: string) => {
     setActionBusy(busyKey);
     try {
-      await api.request({ url: `${TEST_MANAGER_RESOURCE}:${action}`, method: 'post', data });
+      const response = await api.request<{ data?: { id: number } }>({
+        url: `${TEST_MANAGER_RESOURCE}:${action}`,
+        method: 'post',
+        data,
+      });
+      if (action === 'rerunFailed') {
+        const id = unwrapBody<{ id: number }>(response)?.id;
+        if (id) {
+          selectRun(id);
+          setHistoryKey(id);
+        }
+      }
       message.success(successText);
       await loadMonitor();
       return true;
@@ -158,17 +219,7 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
 
   const handleTriggerRun = (smokeOnly: boolean) => {
     if (!tenant) return;
-    runAction(
-      smokeOnly ? 'smoke' : 'all',
-      'triggerRun',
-      {
-        tenantId: tenant.id,
-        smokeOnly,
-        gitBranch: defaultBranch(),
-        gitCommitSha: pRun?.commitSha || undefined,
-      },
-      t('Test run queued via workflow'),
-    );
+    setScope({ smokeOnly, gitBranch: defaultBranch(), gitCommitSha: pRun?.commitSha || undefined });
   };
 
   const openCustomRun = async () => {
@@ -191,20 +242,8 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
   const submitCustomRun = async () => {
     if (!tenant) return;
     const values = await customForm.validateFields();
-    const ok = await runAction(
-      'custom',
-      'triggerRun',
-      {
-        tenantId: tenant.id,
-        suiteId: values.suiteId || undefined,
-        gitBranch: values.gitBranch || undefined,
-        gitCommitSha: values.gitCommitSha || undefined,
-        gitCommitMessage: values.gitCommitMessage || undefined,
-        mrIid: values.mrIid || undefined,
-      },
-      t('Test run queued via workflow'),
-    );
-    if (ok) setCustomOpen(false);
+    setScope({ ...values, smokeOnly: false });
+    setCustomOpen(false);
   };
 
   const cancelRun = (run: TestRunRecord) =>
@@ -377,13 +416,14 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
 
   return (
     <Card
-      aria-label={t('Test Pipeline Monitor')}
+      size={workbench ? 'small' : 'default'}
+      aria-label={workbench ? t('Runs & Diff Workbench') : t('Test Pipeline Monitor')}
       title={
         <Flex align="center" justify="space-between" wrap="wrap" gap={8}>
           <Space>
             <CloudServerOutlined />
-            <span>{t('Latest Commit & Deploy Gate')}</span>
-            {tenant ? <Tag color="blue">{tenant.name}</Tag> : null}
+            <span>{workbench ? t('Testing and releases') : t('Latest Commit & Deploy Gate')}</span>
+            {tenant && (!workbench || lockedTenantKey) ? <Tag color="blue">{tenant.name}</Tag> : null}
           </Space>
           <Space wrap>
             {!lockedTenantKey && tenants.length > 0 ? (
@@ -396,13 +436,18 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
                   label: `${item.name} (${item.postgresSchema})`,
                   value: item.key,
                 }))}
-                onChange={(val) => setSelectedTenantKey(val)}
+                onChange={(val) => {
+                  setTenantError('');
+                  setSelectedTenantKey(val);
+                  selectRun(null, tenants.find((item) => item.key === val)?.id);
+                  setMonitor(null);
+                  setScope(null);
+                }}
               />
             ) : null}
             <Dropdown.Button
               type="primary"
-              disabled={!tenant}
-              loading={actionBusy === 'smoke' || actionBusy === 'all'}
+              disabled={!tenant?.enabled || Boolean(actionBusy)}
               icon={<DownOutlined />}
               onClick={() => handleTriggerRun(true)}
               menu={{
@@ -418,9 +463,9 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
                 },
               }}
             >
-              <PlayCircleOutlined /> {t('Dispatch Smoke Suites')}
+              <PlayCircleOutlined /> {t('New test run')}
             </Dropdown.Button>
-            {tRun && canRerunFailedRun(tRun.verdict) ? (
+            {!workbench && tRun && canRerunFailedRun(tRun.verdict) ? (
               <Button
                 danger
                 icon={<RetweetOutlined />}
@@ -430,6 +475,11 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
                 {t('Re-run Failed Cases')}
               </Button>
             ) : null}
+            {workbench && tenant && !lockedTenantKey && (
+              <Button href={testSettingsHref('suites', { tenantId: tenant.id }, app)}>
+                {t('Suites, Cases & Datasets')}
+              </Button>
+            )}
             <Popconfirm
               title={t('Reset & Seed Tenant DB')}
               description={t('All data in the tenant test schema is replaced with the dataset seeds.')}
@@ -464,8 +514,35 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
         </Flex>
       }
     >
-      {!tenant ? (
+      {scope && tenant && (
+        <RunPreviewModal
+          tenant={tenant}
+          scope={scope}
+          onClose={() => setScope(null)}
+          onQueued={(id) => {
+            setScope(null);
+            selectRun(id);
+            setHistoryKey(id);
+            message.success(t('Run #{{id}} queued', { id }));
+            loadMonitor().catch(() => undefined);
+          }}
+        />
+      )}
+      {tenantError ? (
+        <Alert type="error" showIcon message={tenantError} />
+      ) : !tenant ? (
         <Empty description={t('Select or configure a Test Tenant to display live pipeline telemetry.')} />
+      ) : workbench && monitor ? (
+        <RunHistory
+          key={`${tenant.id}-${historyKey}`}
+          tenant={tenant}
+          monitor={monitor}
+          selectedId={detailRunId}
+          onSelect={selectRun}
+          busy={actionBusy}
+          onCancelRun={cancelRun}
+          onRerunFailed={rerunFailed}
+        />
       ) : (
         <Space direction="vertical" size="middle" style={{ width: '100%' }}>
           {!tenant.schemaInitialized ? (
@@ -590,7 +667,7 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
                 submitCustomRun().catch(() => undefined);
               }}
             >
-              {t('Dispatch')}
+              {t('Review scope')}
             </Button>
           </Space>
         }
@@ -624,18 +701,20 @@ export const TestPipelineMonitorView: React.FC<TestBlockCommonProps> = ({
         </Form>
       </Drawer>
 
-      <RunDetailDrawer
-        run={detailRun}
-        tenantKey={tenant?.key}
-        busy={actionBusy}
-        onClose={() => setDetailRunId(null)}
-        onCancelRun={(run) => {
-          cancelRun(run).catch(() => undefined);
-        }}
-        onRerunFailed={(run) => {
-          rerunFailed(run).catch(() => undefined);
-        }}
-      />
+      {!workbench && (
+        <RunDetailDrawer
+          run={detailRun}
+          tenantKey={tenant?.key}
+          busy={actionBusy}
+          onClose={() => setDetailRunId(null)}
+          onCancelRun={(run) => {
+            cancelRun(run).catch(() => undefined);
+          }}
+          onRerunFailed={(run) => {
+            rerunFailed(run).catch(() => undefined);
+          }}
+        />
+      )}
     </Card>
   );
 };

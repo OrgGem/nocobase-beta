@@ -102,6 +102,7 @@ interface RunnerBackendLauncherLike {
 }
 
 interface TestManagerWorkflowServiceLike {
+  baselineDigest(dataset: Record<string, unknown>): string;
   registerRunnerLauncher?(backend: string, launcher: RunnerBackendLauncherLike): void;
   cancelRun?(runId: number, reason: string): Promise<unknown>;
   enqueueRun(params: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -207,6 +208,13 @@ function releaseConfigHash(pipeline: CiPipelineRecord): string {
       }),
     )
     .digest('hex');
+}
+
+function gateReviewUrl(gate: CiGateRunRecord): string {
+  const base = (process.env.APP_PUBLIC_URL || 'http://localhost:13000').replace(/\/+$/, '');
+  const query = new URLSearchParams({ gateRunId: String(gate.id), pipelineId: String(gate.pipelineId) });
+  if (gate.testRunId) query.set('testRunId', String(gate.testRunId));
+  return `${base}/v/admin/settings/test-manager/ci-runs?${query}`;
 }
 
 export function isPureBaselineDiffMismatch(testRun: Record<string, unknown> | null): boolean {
@@ -433,6 +441,14 @@ export class CiGateWorkflowService {
   }
 
   async assertValidPipelineConfiguration(values: Partial<CiPipelineRecord>): Promise<void> {
+    if (values.runnerBackend === 'cluster_ephemeral' && values.enabled !== false) {
+      if (!this.containerService.clusterRunnerAvailable) {
+        throw Object.assign(new Error('Cluster Manager must provide an isolated one-shot runner'), { status: 400 });
+      }
+      if (values.deployGateMode && values.deployGateMode !== 'none') {
+        throw Object.assign(new Error('Cluster runners can only be used for testing'), { status: 400 });
+      }
+    }
     const gateMode = values.deployGateMode ?? 'none';
     const portainerPipelineId = values.portainerPipelineId ? Number(values.portainerPipelineId) : 0;
     if (gateMode !== 'none' && portainerPipelineId > 0 && this.hasCollection(PORTAINER_PIPELINES_COLLECTION)) {
@@ -736,7 +752,7 @@ export class CiGateWorkflowService {
       testRun?.stage !== 'completed' ||
       !Number(metrics.flaky) ||
       Number(metrics.failed) > 0 ||
-      Number(metrics.diffMismatch) > 0
+      (Number(metrics.diffMismatch) > 0 && testRun.verdictReasonCode !== 'FLAKY_RECOVERED')
     ) {
       throw Object.assign(new Error('Only a blocked release with recovered flaky cases can be rerun'), { status: 409 });
     }
@@ -1031,15 +1047,30 @@ export class CiGateWorkflowService {
     pipeline: CiPipelineRecord,
     gateRun: CiGateRunRecord,
   ): Promise<BuildProvenanceInput | null> {
-    if (!this.hasCollection(PORTAINER_PIPELINE_RUNS_COLLECTION)) return null;
+    const services = pipeline.qaAppServices ?? [];
+    if (
+      !pipeline.gitRepositoryId ||
+      !pipeline.portainerPipelineId ||
+      !pipeline.qaStackId ||
+      !pipeline.qaEndpointId ||
+      !services.length ||
+      !gateRun.commitSha?.trim() ||
+      Number(gateRun.gitRepositoryId ?? pipeline.gitRepositoryId) !== Number(pipeline.gitRepositoryId) ||
+      !this.hasCollection(PORTAINER_PIPELINE_RUNS_COLLECTION)
+    ) {
+      return null;
+    }
     const runsRepo = this.app.db.getRepository(PORTAINER_PIPELINE_RUNS_COLLECTION);
     let buildModel: Model | null = null;
     if (gateRun.buildRunId) {
       buildModel = (await runsRepo.findOne({ filterByTk: gateRun.buildRunId })) as Model | null;
-    } else if (pipeline.portainerPipelineId) {
+    } else {
       buildModel = (await runsRepo.findOne({
         filter: {
           pipelineId: pipeline.portainerPipelineId,
+          gitRepositoryId: pipeline.gitRepositoryId,
+          branch: gateRun.branch,
+          deployEnabled: false,
           commitSha: gateRun.commitSha,
           state: 'succeeded',
         },
@@ -1071,7 +1102,7 @@ export class CiGateWorkflowService {
       return null;
 
     const rawArtifacts = Array.isArray(buildRes.serviceArtifacts) ? buildRes.serviceArtifacts : [];
-    return {
+    const build: BuildProvenanceInput = {
       buildRunId: Number(buildModel.get('id')),
       dbBackwardCompatible: buildRes.dbBackwardCompatible === true,
       commitSha,
@@ -1093,7 +1124,101 @@ export class CiGateWorkflowService {
         }))
         .filter((a) => Boolean(a.imageRef)),
     };
+    const artifacts = build.serviceArtifacts ?? [];
+    if (
+      artifacts.length !== services.length ||
+      !services.every((service) => artifacts.filter((item) => item.serviceName === service).length === 1) ||
+      artifacts.some(
+        (item) =>
+          !item.repository ||
+          (item.repoDigest
+            ? !item.repoDigest.startsWith(`${item.repository}@sha256:`) ||
+              !/@sha256:[0-9a-f]{64}$/.test(item.repoDigest)
+            : !build.dockerDaemonId ||
+              !item.imageConfigId ||
+              !/^sha256:[0-9a-f]{64}$/.test(item.imageConfigId) ||
+              item.imageRef !== `${item.repository}:${item.tag}`),
+      )
+    ) {
+      return null;
+    }
+    return build;
   }
+
+  private matchesTestedBuild(
+    pipeline: CiPipelineRecord,
+    gate: CiGateRunRecord,
+    build: BuildProvenanceInput,
+    testRun: Record<string, unknown>,
+  ): boolean {
+    const manifest = isPlainRecord(testRun.frozenManifest) ? testRun.frozenManifest : {};
+    const snapshot = isPlainRecord(testRun.environmentSnapshot) ? testRun.environmentSnapshot : {};
+    const qa = isPlainRecord(snapshot.qaVerification) ? snapshot.qaVerification : {};
+    const containers = Array.isArray(qa.verifiedContainers) ? qa.verifiedContainers.filter(isPlainRecord) : [];
+    const expected = Array.isArray(manifest.expectedServiceImages)
+      ? manifest.expectedServiceImages.filter(isPlainRecord)
+      : [];
+    const artifacts = build.serviceArtifacts ?? [];
+    return (
+      testRun.stage === 'completed' &&
+      Number(manifest.pipelineId) === Number(pipeline.id) &&
+      Number(manifest.tenantId) === Number(pipeline.tenantId) &&
+      Number(manifest.gitRepositoryId) === Number(pipeline.gitRepositoryId) &&
+      Number(manifest.buildRunId) === build.buildRunId &&
+      Number(gate.buildRunId) === build.buildRunId &&
+      manifest.gitCommitSha === gate.commitSha &&
+      Number(qa.stackId) === Number(pipeline.qaStackId) &&
+      Number(qa.endpointId) === Number(pipeline.qaEndpointId) &&
+      expected.length === artifacts.length &&
+      artifacts.length > 0 &&
+      artifacts.every((image) => {
+        const replicas = containers.filter((item) => item.serviceName === image.serviceName);
+        return (
+          expected.some(
+            (item) =>
+              item.serviceName === image.serviceName &&
+              item.imageRef === image.imageRef &&
+              item.repoDigest === image.repoDigest &&
+              item.imageConfigId === image.imageConfigId,
+          ) &&
+          replicas.length > 0 &&
+          replicas.every(
+            (item) =>
+              item.healthy === true &&
+              (image.repoDigest
+                ? item.repoDigest === image.repoDigest
+                : item.imageConfigId === image.imageConfigId && qa.dockerDaemonId === build.dockerDaemonId),
+          )
+        );
+      })
+    );
+  }
+
+  private canPublishSuccess = async (
+    pipeline: CiPipelineRecord,
+    gate: CiGateRunRecord,
+    testRun: Record<string, unknown> | null,
+  ): Promise<boolean> => {
+    if (!testRun || testRun.stage !== 'completed') return false;
+    const manifest = isPlainRecord(testRun.frozenManifest) ? testRun.frozenManifest : {};
+    // An external report without an application stack makes no claim about a Portainer image.
+    if (
+      gate.eventType !== 'pre_deploy_gate' &&
+      !gate.buildRunId &&
+      !pipeline.portainerPipelineId &&
+      !pipeline.qaStackId &&
+      !manifest.qaStackBinding &&
+      !manifest.externalLauncherBackend &&
+      pipeline.runnerBackend !== 'portainer_ephemeral' &&
+      pipeline.runnerBackend !== 'cluster_ephemeral'
+    ) {
+      return true;
+    }
+    // Never associate a build with a completed test after the fact.
+    if (!gate.buildRunId) return false;
+    const build = await this.resolveBuildProvenance(pipeline, gate);
+    return Boolean(build && this.matchesTestedBuild(pipeline, gate, build, testRun));
+  };
 
   private async verifyReleaseCandidate(
     pipeline: CiPipelineRecord,
@@ -1156,70 +1281,24 @@ export class CiGateWorkflowService {
     });
     if (newer) throw new Error('A newer successful build superseded this release');
     const build = await this.resolveBuildProvenance(pipeline, gate);
-    const artifacts = build?.serviceArtifacts ?? [];
-    if (
-      !build ||
-      artifacts.length !== services.length ||
-      !services.every((service) => artifacts.filter((item) => item.serviceName === service).length === 1) ||
-      artifacts.some(
-        (item) =>
-          !item.repository ||
-          (item.repoDigest
-            ? !item.repoDigest.startsWith(`${item.repository}@sha256:`) ||
-              !/@sha256:[0-9a-f]{64}$/.test(item.repoDigest)
-            : !build.dockerDaemonId ||
-              !item.imageConfigId ||
-              !/^sha256:[0-9a-f]{64}$/.test(item.imageConfigId) ||
-              item.imageRef !== `${item.repository}:${item.tag}`),
-      )
-    ) {
+    if (!build) {
       throw new Error('Missing or ambiguous application image receipt for the release build');
     }
     if (testRun !== undefined) {
       const manifest = isPlainRecord(testRun?.frozenManifest) ? testRun.frozenManifest : {};
       const snapshot = isPlainRecord(testRun?.environmentSnapshot) ? testRun.environmentSnapshot : {};
-      const qa = isPlainRecord(snapshot.qaVerification) ? snapshot.qaVerification : {};
-      const containers = Array.isArray(qa.verifiedContainers) ? qa.verifiedContainers.filter(isPlainRecord) : [];
-      const expected = Array.isArray(manifest.expectedServiceImages)
-        ? manifest.expectedServiceImages.filter(isPlainRecord)
-        : [];
       const metrics = isPlainRecord(testRun?.summaryMetrics) ? testRun.summaryMetrics : {};
       if (
         !testRun ||
-        testRun.stage !== 'completed' ||
+        !this.matchesTestedBuild(pipeline, gate, build, testRun) ||
         testRun.parentRunId ||
         !testRun.ephemeralSchemaName ||
         !manifest.requireScopedToken ||
         !Array.isArray(manifest.requiredCaseIds) ||
         !manifest.requiredCaseIds.length ||
-        Number(manifest.pipelineId) !== Number(pipeline.id) ||
-        Number(manifest.tenantId) !== Number(pipeline.tenantId) ||
-        Number(manifest.gitRepositoryId) !== Number(pipeline.gitRepositoryId) ||
-        Number(manifest.buildRunId) !== Number(gate.buildRunId) ||
-        manifest.gitCommitSha !== gate.commitSha ||
-        Number(qa.stackId) !== Number(pipeline.qaStackId) ||
-        Number(qa.endpointId) !== Number(pipeline.qaEndpointId) ||
         Number(metrics.failed) !== 0 ||
         Number(metrics.flaky) !== 0 ||
-        snapshot.flakyRetryPending ||
-        !artifacts.every(
-          (image) =>
-            expected.some(
-              (item) =>
-                item.serviceName === image.serviceName &&
-                item.imageRef === image.imageRef &&
-                item.repoDigest === image.repoDigest &&
-                item.imageConfigId === image.imageConfigId,
-            ) &&
-            containers.some(
-              (item) =>
-                item.serviceName === image.serviceName &&
-                item.healthy === true &&
-                (image.repoDigest
-                  ? item.repoDigest === image.repoDigest
-                  : item.imageConfigId === image.imageConfigId && qa.dockerDaemonId === build.dockerDaemonId),
-            ),
-        )
+        snapshot.flakyRetryPending
       ) {
         throw new Error('Release evidence does not match the verified application build and QA environment');
       }
@@ -1234,7 +1313,12 @@ export class CiGateWorkflowService {
       ]) {
         if (isPlainRecord(source)) for (const [key, value] of Object.entries(source)) versions[key] = Number(value);
       }
-      const check = await this.verifyFrozenDatasetBaselinesUnchanged(pipeline.tenantId, versions);
+      const check = await this.verifyFrozenDatasetBaselinesUnchanged(pipeline.tenantId, versions, {
+        ...(isPlainRecord(manifest.datasetBaselineDigests) ? manifest.datasetBaselineDigests : {}),
+        ...(gate.approvalState === 'approved' && isPlainRecord(baseline.approvedBaselineDigests)
+          ? baseline.approvedBaselineDigests
+          : {}),
+      });
       if (!check.ok) throw new Error(check.detail);
     }
     return build;
@@ -1265,9 +1349,11 @@ export class CiGateWorkflowService {
     if (gateRun.state === 'canceled') {
       return { waitingTestRun: false, payload: { gateRunId, canceled: true } };
     }
+    if (pipeline.runnerBackend === 'cluster_ephemeral') {
+      await this.assertValidPipelineConfiguration(pipeline);
+    }
     const tmService = this.getTestManagerService();
-    const basePublicUrl = (process.env.APP_PUBLIC_URL || 'http://localhost:13000').replace(/\/+$/, '');
-    const workbenchUrl = `${basePublicUrl}/v/admin/settings/test-manager`;
+    const workbenchUrl = gateReviewUrl(gateRun);
 
     let logs = this.appendGateLog(
       gateRun.logs,
@@ -1305,7 +1391,11 @@ export class CiGateWorkflowService {
     }
 
     const buildProv =
-      gateRun.eventType === 'pre_deploy_gate' ? await this.verifyReleaseCandidate(pipeline, gateRun) : null;
+      gateRun.eventType === 'pre_deploy_gate'
+        ? await this.verifyReleaseCandidate(pipeline, gateRun)
+        : gateRun.eventType === 'push' || gateRun.eventType === 'merge_request'
+          ? await this.resolveBuildProvenance(pipeline, gateRun)
+          : null;
     if (buildProv && !gateRun.buildRunId) {
       await gateModel.update({ buildRunId: buildProv.buildRunId });
     }
@@ -1479,8 +1569,7 @@ export class CiGateWorkflowService {
       : gateRun.verdictReasonCode ?? null;
     const isApprovedDiff = verdict === 'diff_mismatch' && gateRun.approvalState === 'approved';
 
-    const basePublicUrl = (process.env.APP_PUBLIC_URL || 'http://localhost:13000').replace(/\/+$/, '');
-    const workbenchUrl = `${basePublicUrl}/v/admin/settings/test-manager`;
+    const workbenchUrl = gateReviewUrl(gateRun);
 
     let statusState: GitCommitStatusState = 'error';
     const metrics = isPlainRecord(testRun?.summaryMetrics) ? testRun.summaryMetrics : {};
@@ -1490,6 +1579,11 @@ export class CiGateWorkflowService {
     else if (verdict === 'failed' || verdict === 'diff_mismatch') statusState = 'failure';
 
     let logs = gateRun.logs || '';
+    const unverifiedImage = statusState === 'success' && !(await this.canPublishSuccess(pipeline, gateRun, testRun));
+    if (unverifiedImage) {
+      statusState = 'error';
+      logs = this.appendGateLog(logs, 'QA_IMAGE_UNVERIFIED', this.gitFeedbackService.unverifiedImageMessage());
+    }
     let prCommentId = gateRun.prCommentId ?? null;
     let syncState: CiGateRunRecord['gitFeedbackSyncState'] = 'not_applicable';
 
@@ -1511,7 +1605,7 @@ export class CiGateWorkflowService {
         branch: gateRun.branch,
         state: statusState,
         context: pipeline.statusContext || 'nocobase/ci-test-manager',
-        description: desc,
+        description: unverifiedImage ? this.gitFeedbackService.unverifiedImageMessage() : desc,
         targetUrl: workbenchUrl,
       });
       logs = this.appendGateLog(logs, 'GIT_STATUS', stRes.detail);
@@ -1521,7 +1615,7 @@ export class CiGateWorkflowService {
     if (pipeline.publishPrComment && gateRun.mrIid) {
       const commentRes = await this.gitFeedbackService.upsertStickyPrComment({
         pipeline,
-        gateRun: { ...gateRun, testVerdict: verdict, verdictReasonCode: reasonCode },
+        gateRun: { ...gateRun, testVerdict: verdict, verdictReasonCode: reasonCode, commitStatusState: statusState },
         testRun,
         triage: gateRun.triageResult ?? null,
         workbenchUrl,
@@ -1587,6 +1681,7 @@ export class CiGateWorkflowService {
   private async verifyFrozenDatasetBaselinesUnchanged(
     tenantId: number,
     expectedVersions: Record<string, number> | null | undefined,
+    expectedDigests: unknown,
   ): Promise<{ ok: boolean; detail?: string }> {
     if (!expectedVersions || Object.keys(expectedVersions).length === 0) {
       return { ok: true };
@@ -1609,21 +1704,25 @@ export class CiGateWorkflowService {
       );
 
       const dsModels = (await dsRepo.find({ filter: { tenantId, id: { $in: datasetIds } } })) as Model[];
-      const byId = new Map<number, number>();
-      for (const m of dsModels) {
-        byId.set(Number(m.get('id')), Number(m.get('baselineVersion') ?? 1));
-      }
+      const byId = new Map(dsModels.map((row) => [Number(row.get('id')), row]));
       for (const dsId of datasetIds) {
-        const currentVer = byId.get(dsId);
+        const row = byId.get(dsId);
         const expectedVer = Number(expectedVersions[String(dsId)]);
-        if (currentVer === undefined) {
+        if (!row) {
           return { ok: false, detail: `Dataset #${dsId} was deleted while run was waiting approval` };
         }
+        const currentVer = Number(row.get('baselineVersion') ?? 1);
         if (currentVer !== expectedVer) {
           return {
             ok: false,
             detail: `Dataset #${dsId} baselineVersion changed (${expectedVer} -> ${currentVer}) while waiting approval`,
           };
+        }
+        if (
+          !isPlainRecord(expectedDigests) ||
+          expectedDigests[String(dsId)] !== tmService.baselineDigest(row.toJSON())
+        ) {
+          return { ok: false, detail: `Dataset #${dsId} does not match the frozen baseline. Start a new run.` };
         }
       }
       return { ok: true };
@@ -1633,6 +1732,34 @@ export class CiGateWorkflowService {
         detail: `Failed verifying dataset baseline versions: ${error instanceof Error ? error.message : String(error)}`,
       };
     }
+  }
+
+  /** Read-only check for a review opened from the CI inbox. Approval rechecks under lock. */
+  async isReviewCurrent(gate: CiGateRunRecord): Promise<boolean> {
+    if (!gate.testRunId || !gate.approvalRecord?.originalDiffHash) return false;
+    const { gateRun, pipeline, testRun } = await this.loadGateContext(gate.id);
+    if (
+      gateRun.state !== 'waiting_approval' ||
+      gateRun.approvalState !== 'pending' ||
+      gateRun.testRunId !== gate.testRunId ||
+      gateRun.commitSha !== gate.commitSha ||
+      Number(pipeline.tenantId) !== Number(gate.tenantId) ||
+      !isPureBaselineDiffMismatch(testRun) ||
+      !pipeline.enabled ||
+      pipeline.deployGateMode !== 'manual_on_diff_mismatch' ||
+      (gate.eventType === 'pre_deploy_gate' &&
+        (pipeline.promotionHalted || gate.releaseConfigHash !== releaseConfigHash(pipeline)))
+    )
+      return false;
+    const versions = await this.verifyFrozenDatasetBaselinesUnchanged(
+      gate.tenantId,
+      gate.approvalRecord.approvedBaselineVersions,
+      isPlainRecord(testRun?.frozenManifest) ? testRun.frozenManifest.datasetBaselineDigests : null,
+    );
+    return (
+      versions.ok &&
+      gate.approvalRecord.originalDiffHash === (await this.computeDiffMismatchFingerprint(gate.testRunId))
+    );
   }
 
   async runWaitApprovalStage(
@@ -2044,16 +2171,13 @@ export class CiGateWorkflowService {
           throw err;
         }
 
-        if (gateRun.eventType === 'pre_deploy_gate') {
-          await this.verifyReleaseCandidate(pipeline, gateRun, testRun);
-        }
-
         const prevApprovalRec = isPlainRecord(gateRun.approvalRecord)
           ? (gateRun.approvalRecord as CiApprovalRecord)
           : {};
         const dsVersionCheck = await this.verifyFrozenDatasetBaselinesUnchanged(
           pipeline.tenantId,
           prevApprovalRec.approvedBaselineVersions,
+          isPlainRecord(testRun?.frozenManifest) ? testRun.frozenManifest.datasetBaselineDigests : null,
         );
         if (!dsVersionCheck.ok) {
           const freshModel = (await gateRepo.findOne({ filterByTk: gateRunId })) as Model | null;
@@ -2067,6 +2191,10 @@ export class CiGateWorkflowService {
           const err = new Error(`Approval invalidated: ${dsVersionCheck.detail}`) as Error & { status?: number };
           err.status = 409;
           throw err;
+        }
+
+        if (gateRun.eventType === 'pre_deploy_gate') {
+          await this.verifyReleaseCandidate(pipeline, gateRun, testRun);
         }
 
         if (prevApprovalRec.originalDiffHash) {
@@ -2133,10 +2261,20 @@ export class CiGateWorkflowService {
         } catch (error) {
           const persisted = await this.fetchTestRun(gateRun.testRunId).catch(() => null);
           if (persisted && !this.hasRecordedApproval(persisted, gateRunId)) {
-            await gateRepo.update({
-              filter: { id: gateRunId, approvalState: 'applying' },
-              values: { approvalState: 'pending', approvalRecord: prevApprovalRec },
-            });
+            if (
+              isPlainRecord(error) &&
+              ['BASELINE_VERSION_STALE', 'BASELINE_DATASET_MISSING'].includes(String(error.code))
+            ) {
+              const claimed = await gateRepo.findOne({ filter: { id: gateRunId, approvalState: 'applying' } });
+              if (claimed) {
+                await this.invalidateOrSupersedePriorGateRun(claimed, gateRun.commitSha, String(error.message));
+              }
+            } else {
+              await gateRepo.update({
+                filter: { id: gateRunId, approvalState: 'applying' },
+                values: { approvalState: 'pending', approvalRecord: prevApprovalRec },
+              });
+            }
           }
           throw error;
         }
@@ -2509,7 +2647,7 @@ export class CiGateWorkflowService {
           await this.workflow.recover();
         }
 
-        await this.gitFeedbackService.flushOutboxBatch(this.fetchTestRun, 15).catch(() => 0);
+        await this.gitFeedbackService.flushOutboxBatch(this.fetchTestRun, 15, this.canPublishSuccess).catch(() => 0);
 
         const flow = (await this.app.db.getRepository('workflows').findOne({
           filter: { key: CI_MANAGED_WORKFLOW_KEY, enabled: true },

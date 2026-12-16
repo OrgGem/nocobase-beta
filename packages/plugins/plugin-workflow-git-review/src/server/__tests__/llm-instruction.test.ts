@@ -7,7 +7,12 @@ import { ChatOpenAI } from '@langchain/openai';
 import { LLMProvider } from '@nocobase/plugin-ai';
 import type { Application } from '@nocobase/server';
 import { describe, expect, it } from 'vitest';
-import { appendVerifiedCiToMessages, lookupVerifiedCiSummary, mergeVerifiedCiInstructions } from '../ci-context';
+import {
+  appendVerifiedCiToMessages,
+  lookupVerifiedCiSummary,
+  mergeVerifiedCiInstructions,
+  resolveExecutionReviewTarget,
+} from '../ci-context';
 import {
   configureProviderStructuredOutput,
   extractStructuredResult,
@@ -101,7 +106,10 @@ describe('Git review LLM instruction helpers', () => {
       );
       configureProviderStructuredOutput(provider, 'openai-completions');
       return provider.invoke({
-        messages: [new SystemMessage('sys'), new HumanMessage('diff')],
+        messages: [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: 'diff' },
+        ],
         structuredOutput: { name: 'code_review', schema: REVIEW_SCHEMA, strict: true },
       });
     });
@@ -138,7 +146,10 @@ describe('Git review LLM instruction helpers', () => {
       );
       configureProviderStructuredOutput(provider, 'openai');
       return provider.invoke({
-        messages: [new SystemMessage('sys'), new HumanMessage('diff')],
+        messages: [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: 'diff' },
+        ],
         structuredOutput: { name: 'code_review', schema: REVIEW_SCHEMA, strict: true },
       });
     });
@@ -162,7 +173,10 @@ describe('Git review LLM instruction helpers', () => {
       );
       configureProviderStructuredOutput(provider, 'anthropic');
       return provider.invoke({
-        messages: [new SystemMessage('sys'), new HumanMessage('diff')],
+        messages: [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: 'diff' },
+        ],
         structuredOutput: { name: 'code_review', schema: REVIEW_SCHEMA, strict: true },
       });
     });
@@ -186,7 +200,10 @@ describe('Git review LLM instruction helpers', () => {
       );
       configureProviderStructuredOutput(provider, 'deepseek');
       return provider.invoke({
-        messages: [new SystemMessage('sys'), new HumanMessage('diff')],
+        messages: [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: 'diff' },
+        ],
         structuredOutput: { name: 'code_review', schema: REVIEW_SCHEMA, strict: true },
       });
     });
@@ -235,6 +252,46 @@ describe('Git review LLM instruction helpers', () => {
     expect(formatted).not.toContain('secret-token-123');
     expect(formatted).not.toContain('user:pass');
     expect(formatted).not.toContain('sk-1234567890');
+  });
+
+  it('keeps the latest attempt for each pipeline of the pinned MR, including pending and canceled results', async () => {
+    const sha = 'aaaa111122223333444455556666777788889999';
+    const row = (values: Record<string, unknown>) => ({ get: (key: string) => values[key] });
+    const mr = { gitRepositoryId: 7, commitSha: sha, eventType: 'merge_request', mrIid: 42 };
+    const rows = [
+      ...Array.from({ length: 6 }, (_, i) =>
+        row({ ...mr, id: 20 - i, pipelineId: 1, eventType: 'manual', testVerdict: 'passed' }),
+      ),
+      row({ ...mr, id: 14, pipelineId: 1, mrIid: 43, testVerdict: 'passed' }),
+      row({ ...mr, id: 13, pipelineId: 3, state: 'canceled' }),
+      row({ ...mr, id: 12, pipelineId: 2, state: 'running_ci' }),
+      row({ ...mr, id: 11, pipelineId: 2, state: 'succeeded', testVerdict: 'passed' }),
+      row({ ...mr, id: 10, pipelineId: 1, state: 'failed', testVerdict: 'failed' }),
+      row({ ...mr, id: 9, pipelineId: 1, state: 'succeeded', testVerdict: 'passed' }),
+    ];
+    const target = { repositoryId: 7, headSha: sha, targetType: 'mr', mrIid: 42 };
+    const db = {
+      getCollection: () => ({}) as never,
+      getRepository: () =>
+        ({
+          findOne: async () => row({ result: target }),
+          find: async ({ filter, limit }: { filter: Record<string, unknown>; limit?: number }) => {
+            expect(filter).toMatchObject({ gitRepositoryId: 7, commitSha: sha, eventType: { $in: ['merge_request'] } });
+            return rows.slice(0, limit);
+          },
+        }) as never,
+    };
+    const pinned = await resolveExecutionReviewTarget(db, 6, 8);
+    expect(pinned).toMatchObject(target);
+    const summary = await lookupVerifiedCiSummary(db, 7, sha, pinned ?? {});
+    expect(summary).toContain('gateRunId=10): testVerdict=failed');
+    expect(summary).toContain('pipelineId=1, eventType=merge_request, mrIid=42');
+    expect(summary).toContain('state=running_ci');
+    expect(summary).toContain('state=canceled');
+    expect(summary).not.toContain('testVerdict=passed');
+    expect(summary.split('\n')).toHaveLength(3);
+    expect(await lookupVerifiedCiSummary(db, 7, sha, { targetType: 'mr', mrIid: 44 })).toBe('');
+    expect(await lookupVerifiedCiSummary(db, 7, sha, { targetType: 'mr' })).toBe('');
   });
 
   it('injects verified CI summary only when repositoryId and headSha match and avoids duplicate injection', async () => {

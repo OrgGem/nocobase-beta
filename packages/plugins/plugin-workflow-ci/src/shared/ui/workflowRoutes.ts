@@ -111,3 +111,14 @@ export function resolveWorkflowExecutionHref(
 ): string {
   return resolveWorkflowHref('execution', executionId, app);
 }
+
+export function resolveTestRunHref(testRunId: number, tenantId: number, app?: WorkflowCiRouteAppLike | null): string {
+  const win = getRuntimeWindow();
+  const base =
+    app?.router?.getBasename?.() ||
+    app?.getPublicPath?.() ||
+    win?.__nocobase_public_path__ ||
+    (isModernWorkflowRuntime(app) ? `/${getInjectedModernPrefix() || 'v'}` : '/');
+  const query = new URLSearchParams({ testRunId: String(testRunId), tenantId: String(tenantId) });
+  return joinBaseAndPath(normalizePublicPath(base), `/admin/settings/test-manager/workbench?${query}`);
+}

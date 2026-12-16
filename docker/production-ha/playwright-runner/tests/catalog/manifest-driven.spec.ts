@@ -26,15 +26,23 @@ if (declarativeApiCases.length > 0) {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         };
 
-        const response = await nb.step(`${method} ${rawPath}`, 'api', async () =>
-          request.fetch(targetUrl, {
+        const response = await nb.step(`${method} ${rawPath}`, 'api', async () => {
+          const result = await request.fetch(targetUrl, {
             method,
             headers,
+            maxRedirects: 0,
             ...(item.inputPayload && method !== 'GET' && method !== 'HEAD' ? { data: item.inputPayload } : {}),
-          }),
-        );
-
-        expect(response.status()).toBeLessThan(500);
+          });
+          const expected = item.expectedHttpStatus;
+          const description = `${method} ${rawPath} returned HTTP ${result.status()}, expected ${expected ?? '2xx'}`;
+          nb.log(description);
+          if (expected == null) {
+            expect(result.ok(), description).toBe(true);
+          } else {
+            expect(result.status(), description).toBe(expected);
+          }
+          return result;
+        });
 
         const text = await response.text();
         let parsedOutput: unknown = text;

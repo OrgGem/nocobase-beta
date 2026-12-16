@@ -75,7 +75,7 @@ interface WorkflowNodeSummary {
   parameters?: Record<string, unknown>;
 }
 
-export interface WorkflowItem {
+export type WorkflowItem = {
   id: string;
   name: string;
   active: boolean;
@@ -97,7 +97,7 @@ export interface WorkflowItem {
     nodes?: WorkflowNodeSummary[];
     connections?: Record<string, unknown>;
   };
-}
+};
 
 interface ProvisionTestRunnerResult {
   workflowId: string;
@@ -1242,6 +1242,11 @@ export const WorkflowList: React.FC<{ active?: boolean }> = ({ active = true }) 
               <Typography.Text strong>{provisionedInfo.name}</Typography.Text>{' '}
               <Tag color="green">#{provisionedInfo.workflowId}</Tag>
             </div>
+            <Alert
+              showIcon
+              type="info"
+              message={t('This template checks GET /api/app:getInfo only. Other cases require a separate runner.')}
+            />
             {provisionedInfo.webhookUrl ? (
               <div>
                 <Typography.Text type="secondary">

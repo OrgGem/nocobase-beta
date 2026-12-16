@@ -227,6 +227,7 @@
   "Runtime Deploy Stack": "运行时部署 Stack",
   "Please select an existing Portainer Stack": "请选择已有的 Portainer Stack",
   "Please select a runtime deploy stack when auto-deploy is enabled": "启用自动部署时请选择运行时部署 Stack",
+  "An active CI gate controls this pipeline. Keep runtime auto-deploy disabled.": "此流水线由已启用的 CI 门禁控制。请保持运行时自动部署关闭。",
   "Refresh build stack list": "刷新构建 Stack 列表",
   "Refresh runtime deploy stack list": "刷新运行时部署 Stack 列表",
   "Build completion criteria": "步骤 1（构建）完成判定方式",

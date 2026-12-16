@@ -17,6 +17,7 @@ import { Sequelize } from 'sequelize';
 import PluginTestManagerServer, {
   TEST_CASE_RESULTS_COLLECTION,
   TEST_CASES_COLLECTION,
+  TEST_DATASET_REVISIONS_COLLECTION,
   TEST_DATASETS_COLLECTION,
   TEST_MANAGER_RESOURCE,
   TEST_RUNS_COLLECTION,
@@ -496,6 +497,7 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
       { name: 'deployEnabled', type: 'boolean' },
       { name: 'appliedEnv', type: 'json' },
       { name: 'buildResult', type: 'json' },
+      { name: 'deployResult', type: 'json' },
     ]);
     ensureCollection(AGENT_LOOP_PATTERNS_COLLECTION, [
       { name: 'id', type: 'bigInt', autoIncrement: true, primaryKey: true },
@@ -813,6 +815,9 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
       expect(adminApprove.body.data.deployOutcome).toBe('not_applicable');
       expect(promotedStacks).toHaveLength(0);
       expect(githubComments[105].body).toContain('DIFF MISMATCH (QA APPROVED)');
+      expect(githubComments[105].body).not.toContain('✅');
+      expect(adminApprove.body.data.commitStatusState).toBe('error');
+      expect(githubStatuses.at(-1)?.body.state).toBe('error');
 
       const ciPlugin = app.pm.get('plugin-workflow-ci') as PluginWorkflowCiServer;
       const prPipelineId = Number(adminApprove.body.data.pipelineId);
@@ -869,13 +874,100 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
           .getRepository(CI_GIT_FEEDBACK_OUTBOX_COLLECTION)
           .count({ filter: { gateRunId, status: 'delivered' } }),
       ).toBe(1);
+      expect(githubStatuses.at(-1)?.body.state).toBe('error');
+
+      // Test-only pushes still run. Only the commit whose image ran on QA can receive success.
+      const branch = 'feature/fee-15';
+      const gitRepositoryId = Number(gitRepo.get('id'));
+      const linked = await app.db.getRepository(PORTAINER_PIPELINES_COLLECTION).create({
+        values: { name: 'Feature builds', gitRepositoryId, branch, deployEnabled: false },
+      });
+      const portainerPipelineId = Number(linked.get('id'));
+      await prPipelineModel.update({
+        deployGateMode: 'none',
+        portainerPipelineId,
+        qaInstanceId: Number(portainerInst.get('id')),
+        qaEndpointId: 3,
+        qaStackId: 50,
+        qaAppServices: ['orders'],
+      });
+      const builtSha = 'a'.repeat(40);
+      const tag = 'pr-19';
+      imageIdByTag[tag] = 'sha256:' + 'e'.repeat(64);
+      const build = await app.db.getRepository(PORTAINER_PIPELINE_RUNS_COLLECTION).create({
+        values: {
+          pipelineId: portainerPipelineId,
+          gitRepositoryId,
+          branch,
+          commitSha: builtSha,
+          state: 'succeeded',
+          deployEnabled: false,
+          buildResult: {
+            resolvedImageTag: tag,
+            dockerDaemonId: 'ENGINE-SHARED-03',
+            serviceArtifacts: [
+              {
+                serviceName: 'orders',
+                imageRef: 'registry/orders:pr-19',
+                repository: 'registry/orders',
+                tag,
+                imageConfigId: imageIdByTag[tag],
+              },
+            ],
+          },
+        },
+      });
+      for (const commitSha of ['b'.repeat(40), builtSha]) {
+        const index = createdContainers.length;
+        const run = await ciPlugin.workflowService.enqueueGateRun({
+          pipelineId: prPipelineId,
+          eventType: 'push',
+          branch,
+          commitSha,
+        });
+        const gates = app.db.getRepository(CI_GATE_RUNS_COLLECTION);
+        await waitForCondition(async () =>
+          Boolean(createdContainers[index] && (await gates.findOne({ filterByTk: run.id }))?.get('testRunId')),
+        );
+        const gate = await gates.findOne({ filterByTk: run.id });
+        const token = readEnvValueFromContainerCreate(createdContainers[index].body, 'NOCOBASE_REPORT_TOKEN');
+        const report = await app
+          .agent()
+          .post(`/${TEST_MANAGER_RESOURCE}:ingestResults`)
+          .set('x-test-callback-token', token)
+          .send({
+            runId: Number(gate?.get('testRunId')),
+            reportId: 'push-' + commitSha,
+            sequence: 1,
+            groupFinished: true,
+            cases: [
+              {
+                caseCode: 'OrdersSuite :: creates order',
+                status: 'passed',
+                actualOutput: { status: 'created', fee: 15 },
+              },
+            ],
+          });
+        expect(report.status).toBe(200);
+        await waitForCondition(async () => (await gates.findOne({ filterByTk: run.id }))?.get('state') === 'succeeded');
+        const final = await gates.findOne({ filterByTk: run.id });
+        expect(final?.get('testVerdict')).toBe('passed');
+        expect(final?.get('deployOutcome')).toBe('not_applicable');
+        expect(final?.get('buildRunId')).toEqual(commitSha === builtSha ? build.get('id') : null);
+        expect(githubStatuses.at(-1)).toMatchObject({
+          sha: commitSha,
+          body: { state: commitSha === builtSha ? 'success' : 'error' },
+        });
+        expect(promotedStacks).toHaveLength(0);
+      }
     } finally {
       await extMetadataDb.close();
       await tenantSutSqlite.close();
     }
   });
 
-  it('enforces build-only Portainer provenance -> QA stack lease before runner launch -> gateApproverIds & superseding invalidation & CAS -> verified rollout & automatic rollback / circuit-breaker', async () => {
+  const release = it.each(['catalog edit', 'unversioned change', 'superseding commit, CAS and rollback']);
+  release('enforces build-only Portainer provenance and approval with %s', async (scenario) => {
     const tenantSutSqlite = new Sequelize('sqlite::memory:', { logging: false });
     const extMetadataDb = new Database({ dialect: 'sqlite', storage: ':memory:', logging: false });
 
@@ -932,6 +1024,8 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
         values: {
           key: 'orders_release_ci',
           name: 'Orders Release CI',
+          autoRunOnDeploy: true,
+          portainerPipelineId: Number(buildOnlyPipe.get('id')),
           enabled: true,
           isolationMode: 'postgres_schema',
           postgresSchema: 'test_orders_release_ci',
@@ -1054,8 +1148,10 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
           commitSha: shaA,
           state: 'succeeded',
           deployEnabled: false,
+          deployResult: { skipped: true },
           appliedEnv: { IMAGE_TAG: tagA, GIT_SHORT_SHA: 'aaaa111' },
           buildResult: {
+            waitMode: 'settlement',
             resolvedImageTag: tagA,
             imageTagEnvName: 'IMAGE_TAG',
             dockerDaemonId: 'ENGINE-SHARED-03',
@@ -1085,6 +1181,10 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
       const gateRunIdA = Number(gateA?.get('id'));
       const testRunIdA = Number(gateA?.get('testRunId'));
       const tokenA = readEnvValueFromContainerCreate(createdContainers[0].body, 'NOCOBASE_REPORT_TOKEN');
+
+      // A CI-managed settlement must not also enqueue the tenant's post-deploy smoke run.
+      const runsForBuild = await extMetadataDb.getRepository(TEST_RUNS_COLLECTION).find({ filter: { tenantId } });
+      expect(runsForBuild.map((row) => row.get('triggerSource'))).toEqual(['ci_gate']);
 
       // Runner A reports baseline diff_mismatch (version: '2.0')
       const ingestA = await app
@@ -1127,6 +1227,49 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
         .resource(TEST_MANAGER_RESOURCE)
         .approveRunBaselines({ values: { runId: testRunIdA } });
       expect(adminDirectTmAttempt.status).toBe(403);
+
+      if (scenario === 'catalog edit' || scenario === 'unversioned change') {
+        const datasetId = Number(ds.get('id'));
+        const values = { expectedOutput: { version: '3.0' } };
+        const versioned = scenario === 'catalog edit';
+        if (versioned) {
+          const response = await adminAgent.resource(TEST_DATASETS_COLLECTION).update({
+            filterByTk: datasetId,
+            filter: { tenantId },
+            values: { ...values, tenantId },
+          });
+          expect(response.status).toBe(200);
+        } else {
+          // Simulate a write from an older worker that did not increment the version.
+          await extMetadataDb.getModel(TEST_DATASETS_COLLECTION).update(values, {
+            where: { tenantId, id: datasetId },
+            hooks: false,
+          });
+        }
+        const review = await qaAgent.resource(CI_MANAGER_RESOURCE).listGateRuns({
+          gateRunId: gateRunIdA,
+          testRunId: testRunIdA,
+        });
+        expect(review.body.data[0]?.reviewCurrent).toBe(false);
+        // A catalog edit racing the gate's pre-check must also fail inside the locked write.
+        await expect(
+          tmPlugin.workflowService.approveAllRunBaselines(testRunIdA, 'qalead', { gateRunId: gateRunIdA }),
+        ).rejects.toMatchObject({ code: 'BASELINE_VERSION_STALE', status: 409 });
+        const staleApproval = await qaAgent
+          .resource(CI_MANAGER_RESOURCE)
+          .approveDiffAndPromote({ values: { gateRunId: gateRunIdA } });
+        expect(staleApproval.status).toBe(409);
+        const rejectedGate = await app.db.getRepository(CI_GATE_RUNS_COLLECTION).findOne({ filterByTk: gateRunIdA });
+        expect(rejectedGate?.get('approvalState')).toBe('invalidated');
+        expect(rejectedGate?.get('deployOutcome')).toBe('blocked');
+        expect(promotedStacks).toHaveLength(0);
+        const edited = await extMetadataDb.getRepository(TEST_DATASETS_COLLECTION).findOne({ filterByTk: datasetId });
+        expect(edited?.get('baselineVersion')).toBe(versioned ? 2 : 1);
+        expect(edited?.get('expectedOutput')).toEqual(values.expectedOutput);
+        const revisions = extMetadataDb.getRepository(TEST_DATASET_REVISIONS_COLLECTION);
+        expect(await revisions.count({ filter: { tenantId, datasetId } })).toBe(versioned ? 1 : 0);
+        return;
+      }
 
       // 5. Commit B arrives on main while Commit A is waiting_approval -> Commit A is immediately INVALIDATED!
       const shaB = 'bbbb222233334444555566667777888899990000';
@@ -1220,6 +1363,24 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
       const queuedApprovals = await qaAgent
         .resource(CI_MANAGER_RESOURCE)
         .listGateRuns({ pipelineId: releasePipelineId });
+      const review = await qaAgent.resource(CI_MANAGER_RESOURCE).listGateRuns({
+        pipelineId: releasePipelineId,
+        gateRunId: gateRunIdB,
+        testRunId: testRunIdB,
+      });
+      expect(review.body.data).toHaveLength(1);
+      expect(review.body.data[0]).toMatchObject({
+        canApprove: true,
+        reviewCurrent: true,
+        reviewTarget: { stackId: 99 },
+      });
+      const otherRun = await qaAgent.resource(CI_MANAGER_RESOURCE).listGateRuns({
+        gateRunId: gateRunIdA,
+        testRunId: testRunIdB,
+      });
+      expect(otherRun.body.data).toEqual([]);
+      const notAssigned = await adminAgent.resource(CI_MANAGER_RESOURCE).listGateRuns({ page: 1, mine: true });
+      expect(notAssigned.body.data).toMatchObject({ total: 0, pendingCount: 0, items: [] });
       const taskId = queuedApprovals.body.data.find((run: { id: number }) => Number(run.id) === gateRunIdB)
         ?.manualTaskId;
       expect(Number(taskId)).toBeGreaterThan(0);
@@ -1294,7 +1455,7 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
           reportId: 'flaky-rel-c',
           sequence: 1,
           groupFinished: true,
-          cases: [{ caseCode: 'ReleaseSuite :: health version', status: 'flaky', actualOutput: { version: '2.0' } }],
+          cases: [{ caseCode: 'ReleaseSuite :: health version', status: 'flaky', actualOutput: { version: '2.5' } }],
         });
       expect(flakyReport.status).toBe(200);
       await waitForCondition(
@@ -1304,6 +1465,18 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
           ) === 'blocked',
       );
       expect(promotedStacks).toHaveLength(1);
+      const blocked = await app.db.getRepository(CI_GATE_RUNS_COLLECTION).findOne({ filterByTk: flakyGateId });
+      expect(blocked?.get('testVerdict')).toBe('diff_mismatch');
+      expect(blocked?.get('verdictReasonCode')).toBe('FLAKY_RECOVERED');
+      expect(blocked?.get('approvalState')).toBe('not_required');
+      expect((await ci.workflowService.fetchTestRun(firstRunId))?.summaryMetrics).toMatchObject({
+        flaky: 1,
+        failed: 0,
+      });
+      const denied = await qaAgent
+        .resource(CI_MANAGER_RESOURCE)
+        .approveDiffAndPromote({ values: { gateRunId: flakyGateId } });
+      expect(denied.status).toBe(409);
       const replay = await adminAgent
         .resource(CI_MANAGER_RESOURCE)
         .rerunReleaseBuild({ values: { gateRunId: flakyGateId } });
@@ -1475,5 +1648,42 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
       await extMetadataDb.close();
       await tenantSutSqlite.close();
     }
+  });
+
+  it('checks cluster capabilities and paginates approvals for the current reviewer before limiting the page', async () => {
+    const ci = app.pm.get('plugin-workflow-ci') as PluginWorkflowCiServer;
+    const admin = await app.db
+      .getRepository('users')
+      .create({ values: { username: 'review-admin', roles: ['admin'] } });
+    const actor = app.agent();
+    await actor.login(admin);
+    const meta = await actor.resource(CI_MANAGER_RESOURCE).listMeta();
+    expect(meta.body.data.clusterRunnerAvailable).toBe(false);
+    const repo = app.db.getRepository(CI_PIPELINES_COLLECTION);
+    const values = { name: 'QA', key: 'qa-inbox', tenantId: 1, gateApproverIds: [Number(admin.get('id'))] };
+    await expect(repo.create({ values: { ...values, runnerBackend: 'cluster_ephemeral' } })).rejects.toThrow(
+      /one-shot runner/,
+    );
+    // An administrator can always disable a previously saved configuration.
+    await expect(
+      ci.workflowService.assertValidPipelineConfiguration({ runnerBackend: 'cluster_ephemeral', enabled: false }),
+    ).resolves.toBeUndefined();
+    const pipeline = await repo.create({ values });
+    const gates = app.db.getRepository(CI_GATE_RUNS_COLLECTION);
+    const common = { pipelineId: pipeline.get('id'), tenantId: 1, branch: 'main', commitSha: 'abcdef' };
+    const approval = await gates.create({ values: { ...common, state: 'waiting_approval', approvalState: 'pending' } });
+    await gates.create({ values: Array.from({ length: 30 }, () => ({ ...common, state: 'succeeded' })) });
+    const first = await actor.resource(CI_MANAGER_RESOURCE).listGateRuns({ page: 1, pageSize: 30 });
+    expect(first.body.data).toMatchObject({ total: 31, pendingCount: 1 });
+    expect(first.body.data.items).toHaveLength(30);
+    const mine = await actor.resource(CI_MANAGER_RESOURCE).listGateRuns({ page: 1, pageSize: 10, mine: true });
+    expect(mine.body.data).toMatchObject({
+      total: 1,
+      pendingCount: 1,
+      items: [{ id: approval.get('id'), canApprove: true }],
+    });
+    const last = await actor.resource(CI_MANAGER_RESOURCE).listGateRuns({ page: 2, pageSize: 30 });
+    expect(last.body.data.items).toHaveLength(1);
+    expect(last.body.data.items[0].id).toBe(approval.get('id'));
   });
 });

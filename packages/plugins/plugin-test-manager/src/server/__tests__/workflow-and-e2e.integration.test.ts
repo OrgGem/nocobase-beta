@@ -183,6 +183,8 @@ describe('plugin-test-manager governance & connector integration (v0.3.0)', () =
           { name: 'commitMessage', type: 'text' },
           { name: 'state', type: 'string' },
           { name: 'currentStage', type: 'string' },
+          { name: 'deployEnabled', type: 'boolean' },
+          { name: 'buildResult', type: 'json' },
           { name: 'deployResult', type: 'json' },
         ],
       });
@@ -202,6 +204,59 @@ describe('plugin-test-manager governance & connector integration (v0.3.0)', () =
   afterEach(async () => {
     await app?.destroy();
     await tenantSqliteDb?.close();
+  });
+
+  it('previews smoke suites, rejects an empty or outdated scope and dispatches exactly the previewed cases', async () => {
+    const service = (app.pm.get('plugin-test-manager') as PluginTestManagerServer).workflowService;
+    const rootUser = await app.db.getRepository('users').findOne();
+    const agent = app.agent();
+    if (rootUser) await agent.login(rootUser);
+    const tenant = await app.db.getRepository(TEST_TENANTS_COLLECTION).create({
+      values: { key: 'scope', name: 'Scope', enabled: true, postgresSchema: 'qa_scope', schemaInitialized: true },
+    });
+    const tenantId = Number(tenant.get('id'));
+    const manager = agent.resource(TEST_MANAGER_RESOURCE);
+    const values = { tenantId, smokeOnly: true };
+    const addSuite = async (key: string, smoke: boolean) => {
+      const suite = await app.db.getRepository(TEST_SUITES_COLLECTION).create({
+        values: {
+          tenantId,
+          key,
+          name: key,
+          tags: smoke ? ['smoke'] : [],
+          kind: 'api',
+          enabled: true,
+          runnerMode: 'webhook_ingest',
+        },
+      });
+      const tc = await app.db.getRepository(TEST_CASES_COLLECTION).create({
+        values: { tenantId, suiteId: suite.get('id'), code: key, title: key, enabled: true },
+      });
+      return Number(tc.get('id'));
+    };
+
+    await addSuite('unrelated', false);
+    expect((await manager.previewRun({ values })).body.data).toMatchObject({ suiteCount: 0, caseCount: 0, suites: [] });
+    expect((await manager.triggerRun({ values })).status).toBe(400);
+    const first = await addSuite('smoke_a', true);
+    const one = (await manager.previewRun({ values })).body.data;
+    expect(one).toMatchObject({ suiteCount: 1, caseCount: 1, suites: [{ key: 'smoke_a', caseCount: 1 }] });
+    const second = await addSuite('smoke_b', true);
+    expect((await manager.triggerRun({ values: { ...values, scopeDigest: one.scopeDigest } })).status).toBe(409);
+    expect(await app.db.getRepository(TEST_RUNS_COLLECTION).count({ filter: { tenantId } })).toBe(0);
+
+    const both = (await manager.previewRun({ values })).body.data;
+    expect(both).toMatchObject({ suiteCount: 2, caseCount: 2 });
+    expect(both.caseIds).toBeUndefined();
+    const run = await manager.triggerRun({ values: { ...values, scopeDigest: both.scopeDigest } });
+    expect(run.status).toBe(200);
+    const id = Number(run.body.data.id);
+    await waitForCondition(async () => (await service.getRunById(id))?.stage === 'waiting_callback');
+    const saved = await service.getRunById(id);
+    expect(saved?.onlyCaseIds?.map(Number).sort()).toEqual([first, second].sort());
+    const suiteKeys = saved?.frozenManifest?.runnerGroups.flatMap((group) => group.suiteKeys);
+    expect(suiteKeys?.sort()).toEqual(['smoke_a', 'smoke_b']);
+    await service.cancelRun(id);
   });
 
   it('initializes tenant schema, initializes NocoBase Runner Workflow, dispatches API suite via workflow, detects DB/output diff, and approves baseline', async () => {
@@ -380,6 +435,47 @@ describe('plugin-test-manager governance & connector integration (v0.3.0)', () =
     expect(overviewRes.status).toBe(200);
     expect(overviewRes.body.data.kpis.latestPassRate).toBe(100);
     expect(overviewRes.body.data.commitTrend.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('distinguishes a builder exit from a successful standalone in-place deployment', async () => {
+    const service = (app.pm.get('plugin-test-manager') as PluginTestManagerServer).workflowService;
+    const tenant = await app.db.getRepository(TEST_TENANTS_COLLECTION).create({
+      values: {
+        key: 'in_place',
+        name: 'Standalone',
+        enabled: true,
+        postgresSchema: 'qa_standalone',
+        autoRunOnDeploy: true,
+        portainerPipelineId: 502,
+      },
+    });
+    const event = app.db.getModel(PORTAINER_PIPELINE_RUNS_COLLECTION).build({
+      id: 99,
+      pipelineId: 502,
+      state: 'succeeded',
+      deployEnabled: false,
+      deployResult: { skipped: true },
+      buildResult: { waitMode: 'container_exit_zero' },
+    });
+    const queue = vi
+      .spyOn(service, 'enqueueRun')
+      .mockResolvedValue({ id: 1 } as Awaited<ReturnType<typeof service.enqueueRun>>);
+    try {
+      await service.handlePortainerPipelineRunAfterSave(event);
+      expect(queue).not.toHaveBeenCalled();
+      event.set('buildResult', { waitMode: 'settlement' });
+      await service.handlePortainerPipelineRunAfterSave(event);
+      expect(queue).toHaveBeenCalledTimes(1);
+      expect(queue).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: tenant.get('id'),
+          triggerSource: 'portainer_deploy',
+          portainerPipelineRunId: 99,
+        }),
+      );
+    } finally {
+      queue.mockRestore();
+    }
   });
 
   it('connects via outbound webhook & Portainer stack after Portainer deploy, serves getRunManifest, and settles via ingestResults', async () => {

@@ -210,6 +210,7 @@ export function mapPlaywrightJsonToIngestCases(
     manifest?: TestRunManifest | null;
     defaultSuiteKey?: string;
     defaultSuiteKind?: TestSuiteKind;
+    inlineEvidence?: boolean;
   },
 ): { cases: ExternalIngestCasePayload[]; runnerError?: string } {
   const manifestCases = options?.manifest?.cases ?? [];
@@ -265,7 +266,8 @@ export function mapPlaywrightJsonToIngestCases(
           for (const att of lastResult?.attachments ?? []) {
             const ct = String(att.contentType || '');
             if (ct === NOCOBASE_EVIDENCE_CONTENT_TYPE || att.name === 'nocobase-evidence') {
-              evidence = readEvidenceAttachment(att) ?? evidence;
+              evidence = readEvidenceAttachment(att);
+              if (!evidence) throw new Error('Invalid nocobase-evidence attachment');
               continue;
             }
             const attPath = typeof att.path === 'string' ? att.path.trim() : '';
@@ -343,7 +345,7 @@ export function mapPlaywrightJsonToIngestCases(
             hasArtifacts = true;
           }
 
-          cases.push({
+          const mapped: ExternalIngestCasePayload = {
             caseCode: resolvedCode,
             caseTitle: matchedManifest?.title || fullTitle,
             suiteKey:
@@ -366,7 +368,27 @@ export function mapPlaywrightJsonToIngestCases(
             ...(errorMessage ? { errorMessage } : {}),
             ...(stackTrace ? { stackTrace } : {}),
             ...(hasArtifacts ? { artifacts } : {}),
-          });
+          };
+          cases.push(mapped);
+
+          // A remote parser cannot use runner-local files or resolve the catalog grep without the manifest.
+          if (options?.inlineEvidence && lastResult && (evidence || matchedManifest)) {
+            const inline = {
+              ...evidence,
+              caseCode: mapped.caseCode,
+              caseTitle: mapped.caseTitle,
+              suiteKey: mapped.suiteKey,
+              suiteKind: mapped.suiteKind,
+            };
+            lastResult.attachments = (lastResult.attachments ?? []).filter(
+              (att) => att.contentType !== NOCOBASE_EVIDENCE_CONTENT_TYPE && att.name !== 'nocobase-evidence',
+            );
+            lastResult.attachments.push({
+              name: 'nocobase-evidence',
+              contentType: NOCOBASE_EVIDENCE_CONTENT_TYPE,
+              body: Buffer.from(JSON.stringify(inline), 'utf8').toString('base64'),
+            });
+          }
         }
       }
     }

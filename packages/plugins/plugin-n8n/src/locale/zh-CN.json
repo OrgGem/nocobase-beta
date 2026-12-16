@@ -156,6 +156,7 @@
   "Embedded n8n": "嵌入 n8n",
   "Embedded Execution (Readonly)": "嵌入执行视图（只读）",
   "Provision Test Runner": "初始化测试运行器",
+  "This template checks GET /api/app:getInfo only. Other cases require a separate runner.": "此模板仅检查 GET /api/app:getInfo。其他用例需要单独的运行器。",
   "Test Runner Workflow Ready": "测试运行器工作流已就绪",
   "Runner Webhook URL (for Test Manager Outbound Webhook)": "运行器 Webhook URL（用于测试管理器外部 Webhook）",
   "Triggers / Types": "触发器 / 类型",

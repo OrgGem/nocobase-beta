@@ -300,3 +300,71 @@ describe('n8n 2.x embedded readonly preview builders & iframe postMessage bridge
     unmount();
   });
 });
+
+describe('generated n8n smoke callback', () => {
+  const smokeCase = { caseCode: 'app.info', suiteKind: 'api', endpointPath: '/api/app:getInfo', httpMethod: 'GET' };
+
+  function evaluate(cases: (typeof smokeCase)[], probe: Record<string, unknown>) {
+    const template = buildN8nTestRunnerWorkflowTemplate();
+    const nodes = template.nodes as Array<{ name: string; parameters: { jsCode: string } }>;
+    const code = nodes.find((node) => node.name === 'Evaluate Test Cases')?.parameters.jsCode;
+    if (!code) throw new Error('Missing n8n evaluator');
+    const manifest = {
+      runId: 42,
+      groupId: 'webhook:smoke',
+      attempt: 2,
+      scopedCallbackToken: 'scoped-token',
+      callbackUrl: 'http://qa/api/testManager:ingestResults',
+      cases,
+    };
+    const run = new Function('$', '$input', '$workflow', '$execution', code);
+    const [result] = run(
+      () => ({ first: () => ({ json: { body: { manifest } } }) }),
+      { first: () => ({ json: probe }) },
+      { id: '31', name: 'Smoke' },
+      { id: '105' },
+    );
+    return result.json;
+  }
+
+  it('sends the v2 envelope and credits only the API it actually called', () => {
+    const report = evaluate(
+      [
+        smokeCase,
+        { ...smokeCase, caseCode: 'orders.list', endpointPath: '/api/orders' },
+        { ...smokeCase, caseCode: 'app.update', httpMethod: 'POST' },
+        { ...smokeCase, caseCode: 'app.ui', suiteKind: 'e2e_ui' },
+      ],
+      { statusCode: 200, body: { data: { version: '2.0.0' } } },
+    );
+    expect(report).toMatchObject({
+      callbackToken: 'scoped-token',
+      ingestUrl: 'http://qa/api/testManager:ingestResults',
+      payload: {
+        runId: 42,
+        groupId: 'webhook:smoke',
+        attempt: 2,
+        reportId: 'n8n-exec-105',
+        sequence: 1,
+        groupFinished: true,
+        format: 'native',
+        cases: [
+          { caseCode: 'app.info', status: 'passed', actualOutput: { status: 200, version: '2.0.0' } },
+          { caseCode: 'orders.list', status: 'failed' },
+          { caseCode: 'app.update', status: 'failed' },
+          { caseCode: 'app.ui', status: 'failed' },
+        ],
+      },
+    });
+    expect(report.payload.cases[1]).not.toHaveProperty('actualOutput');
+  });
+
+  it('does not invent successful cases or responses for missing input', () => {
+    const empty = evaluate([], { statusCode: 200 });
+    expect(empty.payload.cases).toHaveLength(0);
+    expect(empty.payload.runnerError).toBeTruthy();
+    expect(evaluate([smokeCase], {}).payload.cases[0].status).toBe('failed');
+    expect(evaluate([smokeCase], { statusCode: 200 }).payload.cases[0].status).toBe('failed');
+    expect(evaluate([smokeCase], { statusCode: 404 }).payload.cases[0].status).toBe('failed');
+  });
+});

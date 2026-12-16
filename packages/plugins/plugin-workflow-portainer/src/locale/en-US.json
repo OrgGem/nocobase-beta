@@ -227,6 +227,7 @@
   "Runtime Deploy Stack": "Runtime Deploy Stack",
   "Please select an existing Portainer Stack": "Please select an existing Portainer Stack",
   "Please select a runtime deploy stack when auto-deploy is enabled": "Please select a runtime deploy stack when auto-deploy is enabled",
+  "An active CI gate controls this pipeline. Keep runtime auto-deploy disabled.": "An active CI gate controls this pipeline. Keep runtime auto-deploy disabled.",
   "Refresh build stack list": "Refresh build stack list",
   "Refresh runtime deploy stack list": "Refresh runtime deploy stack list",
   "Build completion criteria": "Build completion criteria",

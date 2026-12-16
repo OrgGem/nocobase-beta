@@ -176,6 +176,7 @@
   "Embedded n8n": "Embedded n8n",
   "Embedded Execution (Readonly)": "Embedded Execution (Readonly)",
   "Provision Test Runner": "Provision Test Runner",
+  "This template checks GET /api/app:getInfo only. Other cases require a separate runner.": "This template checks GET /api/app:getInfo only. Other cases require a separate runner.",
   "Test Runner Workflow Ready": "Test Runner Workflow Ready",
   "Runner Webhook URL (for Test Manager Outbound Webhook)": "Runner Webhook URL (for Test Manager Outbound Webhook)",
   "Triggers / Types": "Triggers / Types",

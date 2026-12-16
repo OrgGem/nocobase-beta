@@ -192,3 +192,18 @@ export const EMPTY_INTEGRATIONS: IntegrationsMetaPayload = {
   portainerPipelines: [],
   runnerWorkflows: [],
 };
+
+export function testSettingsHref(
+  tab: 'workbench' | 'ci-runs' | 'suites',
+  params: { tenantId?: number; testRunId?: number; gateRunId?: number; pipelineId?: number },
+  app?: TestManagerRouteAppLike | null,
+): string {
+  const base =
+    app?.router?.getBasename?.() || app?.getPublicPath?.() || getRuntimeWindow()?.__nocobase_public_path__ || '/';
+  const url = joinBaseAndPath(normalizePublicPath(base), `/admin/settings/test-manager/${tab}`);
+  const query = new URLSearchParams();
+  for (const [name, id] of Object.entries(params)) {
+    if (id) query.set(name, String(id));
+  }
+  return query.size ? `${url}?${query}` : url;
+}

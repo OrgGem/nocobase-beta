@@ -26,7 +26,7 @@ import {
 import { useTestManagerRuntime } from '../../runtime-context';
 import type { TestRunRecord, TestTenantRecord } from '../../types';
 import { WorkflowBadge, useWorkflowByKey } from '../common';
-import { TestDiffInspectorView } from '../TestDiffInspectorView';
+import { RunPreviewModal, type RunScope } from '../RunPreviewModal';
 import { TestPipelineMonitorView, renderVerdictTag } from '../TestPipelineMonitorView';
 import { errorText, formatDateTime, hasRunnerConnector, unwrapBody, type IntegrationsMetaPayload } from '../utils';
 import { CatalogSection } from './CatalogSection';
@@ -68,12 +68,16 @@ export const TenantDetailDrawer: React.FC<TenantDetailDrawerProps> = ({
   const workflowByKey = useWorkflowByKey(integrations.runnerWorkflows);
   const [tab, setTab] = useState<string>(initialTab);
   const [readiness, setReadiness] = useState<ReadinessState>({ suites: 0, cases: 0, latestRun: null });
+  const [scope, setScope] = useState<RunScope | null>(null);
+  const [initialRunId, setInitialRunId] = useState<number>();
   const [busy, setBusy] = useState<string | null>(null);
   const [audit, setAudit] = useState<TenantStoreAuditReport | null>(null);
   const tenantId = tenant?.id;
 
   useEffect(() => {
     setTab(initialTab);
+    setScope(null);
+    setInitialRunId(undefined);
     setAudit(null);
   }, [initialTab, tenantId]);
 
@@ -250,12 +254,7 @@ export const TenantDetailDrawer: React.FC<TenantDetailDrawerProps> = ({
           type="primary"
           icon={<PlayCircleOutlined />}
           disabled={!tenant.schemaInitialized || !connectorReady || readiness.cases === 0}
-          loading={busy === 'run'}
-          onClick={() =>
-            callAction('run', 'triggerRun', { tenantId: tenant.id }, t('Test run queued via workflow')).then(() =>
-              setTab('runs'),
-            )
-          }
+          onClick={() => setScope({ smokeOnly: false })}
         >
           {t('Dispatch All Suites')}
         </Button>
@@ -401,6 +400,19 @@ export const TenantDetailDrawer: React.FC<TenantDetailDrawerProps> = ({
         </Button>
       }
     >
+      {scope && (
+        <RunPreviewModal
+          tenant={tenant}
+          scope={scope}
+          onClose={() => setScope(null)}
+          onQueued={(id) => {
+            setScope(null);
+            setInitialRunId(id);
+            setTab('runs');
+            loadReadiness().catch(() => undefined);
+          }}
+        />
+      )}
       <Tabs
         activeKey={tab}
         onChange={setTab}
@@ -424,10 +436,13 @@ export const TenantDetailDrawer: React.FC<TenantDetailDrawerProps> = ({
             key: 'runs',
             label: t('Runs & Diff Workbench'),
             children: (
-              <Space direction="vertical" size="large" style={{ width: '100%' }}>
-                <TestPipelineMonitorView tenantKey={tenant.key} autoRefreshSec={15} />
-                <TestDiffInspectorView tenantKey={tenant.key} />
-              </Space>
+              <TestPipelineMonitorView
+                key={tenant.id}
+                workbench
+                initialRunId={initialRunId}
+                tenantKey={tenant.key}
+                autoRefreshSec={15}
+              />
             ),
           },
         ]}

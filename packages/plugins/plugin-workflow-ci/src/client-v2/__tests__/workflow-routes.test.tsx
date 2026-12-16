@@ -9,10 +9,10 @@
 
 import { cleanup, render, screen } from '@testing-library/react';
 import React from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { WorkflowCiRuntimeProvider } from '../../shared/runtime-context';
 import { CiPipelinesSettingsView } from '../../shared/ui/CiPipelinesSettingsView';
-import { resolveWorkflowExecutionHref } from '../../shared/ui/workflowRoutes';
+import { resolveTestRunHref, resolveWorkflowExecutionHref } from '../../shared/ui/workflowRoutes';
 
 type RuntimeWindow = Window & {
   __nocobase_modern_client_prefix__?: string;
@@ -35,6 +35,9 @@ describe('plugin-workflow-ci workflow execution navigation', () => {
     win.__nocobase_public_path__ = '/v/';
     window.history.replaceState({}, '', '/v/admin/settings/test-manager/ci-runs');
 
+    expect(resolveTestRunHref(55, 2, { router: { getBasename: () => '/v' } })).toBe(
+      '/v/admin/settings/test-manager/workbench?testRunId=55&tenantId=2',
+    );
     expect(resolveWorkflowExecutionHref(321, { getPublicPath: () => '/v/', router: { getBasename: () => '/v' } })).toBe(
       '/v/admin/workflow/executions/321',
     );
@@ -42,6 +45,9 @@ describe('plugin-workflow-ci workflow execution navigation', () => {
     win.__nocobase_public_path__ = '/';
     window.history.replaceState({}, '', '/admin/settings/test-manager/ci-runs');
 
+    expect(resolveTestRunHref(55, 2, { getPublicPath: () => '/' })).toBe(
+      '/admin/settings/test-manager/workbench?testRunId=55&tenantId=2',
+    );
     expect(resolveWorkflowExecutionHref(321, { getPublicPath: () => '/' })).toBe(
       '/admin/settings/workflow/executions/321',
     );
@@ -53,7 +59,7 @@ describe('plugin-workflow-ci workflow execution navigation', () => {
     window.history.replaceState({}, '', '/v/admin/settings/test-manager/ci-runs');
 
     const api = {
-      request: vi.fn(async ({ url }: { url: string }) => {
+      async request<T>({ url }: { url: string }) {
         if (url === 'ciManager:listGateRuns') {
           return {
             data: {
@@ -69,11 +75,11 @@ describe('plugin-workflow-ci workflow execution navigation', () => {
                   executionId: 4567,
                 },
               ],
-            },
+            } as T,
           };
         }
-        return { data: { data: [] } };
-      }),
+        return { data: { data: [] } as T };
+      },
     };
 
     render(

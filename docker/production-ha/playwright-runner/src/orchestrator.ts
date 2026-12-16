@@ -232,6 +232,7 @@ export async function runPlaywrightOrchestrator(
           parsedJsonReport = JSON.parse(fs.readFileSync(jsonReportFile, 'utf8')) as PlaywrightJsonReport;
           const mapped = mapPlaywrightJsonToIngestCases(parsedJsonReport, {
             manifest,
+            inlineEvidence: config.reportFormat === 'playwright_json',
           });
           mappedCases = mapped.cases;
           if (mapped.runnerError) {

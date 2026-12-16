@@ -30,6 +30,7 @@ import {
 import { assertIsolatedTestSchemaName, assertValidPgIdentifier } from '../shared/diff';
 import { createTenantExternalResourceMiddleware, createTestManagerResourceActions } from './actions/test-manager';
 import { assertSafeTargetUrl, E2ERunnerService } from './services/E2ERunnerService';
+import { registerDatasetEdits, unregisterDatasetEdits } from './services/dataset-baseline';
 import { TenantSchemaService } from './services/TenantSchemaService';
 import {
   TestManagerStageInstruction,
@@ -92,6 +93,7 @@ export class PluginTestManagerServer extends Plugin {
   };
 
   private handleDestroy = async () => {
+    unregisterDatasetEdits(this.db);
     this.db.off(`${PORTAINER_PIPELINE_RUNS_COLLECTION}.afterSave`, this.handlePortainerRunSaved);
     this.app.off?.('afterStart', this.handleAfterStart);
     this.app.off?.('beforeStop', this.handleStop);
@@ -145,6 +147,7 @@ export class PluginTestManagerServer extends Plugin {
       }
     });
 
+    registerDatasetEdits(this.db);
     this.db.on(`${TEST_SUITES_COLLECTION}.beforeSave`, async (model: Model) => {
       if (
         model.changed('runnerWebhookUrl') &&
@@ -224,6 +227,7 @@ export class PluginTestManagerServer extends Plugin {
       'listAccessibleTenants',
       'listIntegrationsMeta',
       'resetAndSeedTenant',
+      'previewRun',
       'triggerRun',
       'rerunFailed',
       'cancelRun',

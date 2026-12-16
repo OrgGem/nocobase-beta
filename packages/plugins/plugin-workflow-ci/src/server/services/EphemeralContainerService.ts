@@ -149,6 +149,17 @@ export class EphemeralContainerService {
 
   constructor(private readonly app: Application) {}
 
+  private get clusterOrchestrator() {
+    const plugin = (this.app.pm.get('plugin-cluster-manager') || this.app.pm.get('cluster-manager')) as
+      | { orchestrator?: ClusterOrchestratorLike | null }
+      | undefined;
+    return plugin?.orchestrator;
+  }
+
+  get clusterRunnerAvailable(): boolean {
+    return typeof this.clusterOrchestrator?.launchOneShotRunner === 'function';
+  }
+
   setHttpFetch(fn: HttpFetchLike): void {
     this.fetchImpl = fn;
   }
@@ -264,10 +275,7 @@ export class EphemeralContainerService {
     const cmdString = String(params.pipeline.runnerCommand || '').trim();
 
     if (params.pipeline.runnerBackend === 'cluster_ephemeral') {
-      const clusterPlugin = (this.app.pm.get('plugin-cluster-manager') || this.app.pm.get('cluster-manager')) as
-        | { orchestrator?: ClusterOrchestratorLike | null }
-        | undefined;
-      const orchestrator = clusterPlugin?.orchestrator;
+      const orchestrator = this.clusterOrchestrator;
       if (!orchestrator) {
         throw new Error('Cluster Manager orchestrator adapter is not active for cluster_ephemeral runner');
       }

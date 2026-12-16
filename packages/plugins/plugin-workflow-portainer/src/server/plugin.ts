@@ -9,12 +9,13 @@
 
 import { resolve } from 'node:path';
 import type { Context } from '@nocobase/actions';
-import type { Model } from '@nocobase/database';
+import type { Model, Transaction } from '@nocobase/database';
 import type WorkflowPlugin from '@nocobase/plugin-workflow';
 import { Plugin } from '@nocobase/server';
 import {
   INSTRUCTION_TYPES,
   PORTAINER_ACL_SNIPPET,
+  PORTAINER_GIT_PIPELINES_COLLECTION,
   PORTAINER_INSTANCES_COLLECTION,
   PORTAINER_RESOURCE,
   SECRET_MASK,
@@ -23,7 +24,11 @@ import { createGitPipelineResourceActions } from './actions/git-pipelines';
 import { createPortainerResourceActions } from './actions/portainer';
 import { PortainerStackControlInstruction } from './instructions/PortainerStackControlInstruction';
 import { PortainerStackRedeployInstruction } from './instructions/PortainerStackRedeployInstruction';
-import { GitPipelineService, PortainerGitPipelineInstruction } from './services/GitPipelineService';
+import {
+  assertDirectDeployAllowed,
+  GitPipelineService,
+  PortainerGitPipelineInstruction,
+} from './services/GitPipelineService';
 import { assertValidPortainerUrl, clampTimeoutMs } from './services/PortainerClient';
 
 const ENCRYPTED_FIELDS = ['apiKey', 'gitAccessToken'] as const;
@@ -101,6 +106,15 @@ export class PluginWorkflowPortainerServer extends Plugin {
     await this.db.import({
       directory: resolve(__dirname, 'collections'),
     });
+
+    this.db.on(
+      `${PORTAINER_GIT_PIPELINES_COLLECTION}.beforeSave`,
+      async (model: Model, options?: { transaction?: Transaction }) => {
+        if (model.get('id') && model.changed('deployEnabled') && model.get('deployEnabled')) {
+          await assertDirectDeployAllowed(this.app, Number(model.get('id')), options?.transaction);
+        }
+      },
+    );
 
     this.db.on(`${PORTAINER_INSTANCES_COLLECTION}.beforeSave`, async (model: Model) => {
       if (model.changed('baseUrl') && model.get('baseUrl')) {
