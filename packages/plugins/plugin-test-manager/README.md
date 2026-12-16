@@ -1,6 +1,6 @@
 # `plugin-test-manager` — Trung tâm Quản trị Kiểm thử E2E, Đối chiếu Diff & Phối hợp CI/n8n
 
-`plugin-test-manager` (`0.8.1`) là plugin điều phối kiểm thử đa Tenant cho NocoBase 2.x, đóng vai trò hạt nhân thực thi và chấm điểm chất lượng giữa chuỗi build/deploy của Portainer, cổng kiểm soát CI Gate, cụm Playwright Runner đóng gói sẵn (`nocobase-playwright-runner`) và n8n 2.x.
+`plugin-test-manager` (`0.8.2`) là plugin điều phối kiểm thử đa Tenant cho NocoBase 2.x, đóng vai trò hạt nhân thực thi và chấm điểm chất lượng giữa chuỗi build/deploy của Portainer, cổng kiểm soát CI Gate, cụm Playwright Runner đóng gói sẵn (`nocobase-playwright-runner`) và n8n 2.x.
 
 ---
 
@@ -19,12 +19,12 @@ Sửa input, seed, dữ liệu chuẩn hoặc quy tắc so sánh sẽ tăng `bas
 | Thành phần / Custom Plugin | Phiên bản tham chiếu | Vai trò chính trong luồng Test & CI/CD |
 | :--- | :--- | :--- |
 | **`plugin-git-manager`** & **`plugin-workflow-git-review`** | Custom plugins | Quản lý kho mã nguồn (`gitRepositories`, `gitAccounts`), tiếp nhận Git Webhook (`Push` / `PR` / `MR`) và đồng bộ trạng thái review code. |
-| **`plugin-workflow-portainer`** | `0.7.6` | Build Docker image ứng dụng (`deployEnabled=false` khi qua Gate, xuất `buildResult.serviceArtifacts` kèm `repoDigest`, `imageConfigId`, `dockerDaemonId`), build image Playwright Runner (`compose.build.yml`), cập nhật stack QA và promote stack đích. |
-| **`plugin-workflow-ci`** | `0.3.1` | Cổng kiểm soát phát hành (`workflow-ci-gate-pipeline`, `ciPipelines`, `ciGateRuns`) gồm 5 instruction: `ci-dispatch-run`, `ci-ai-triage`, `ci-publish-git-feedback`, `ci-wait-approval`, `ci-promote-deploy`. |
-| **`plugin-test-manager`** | `0.8.1` | Quản lý Tenant & External PostgreSQL (`postgres-external`), schema tạm `tm_ci_*`, lease stack QA (`testQaStackLeases`), đóng băng `FrozenRunManifest`, điều phối runner, chấm Diff 3 tầng (`output`, `database`, `ui`), chống flaky (`flakyAutoRetryCount`), auto-discover case mới và duyệt baseline. |
+| **`plugin-workflow-portainer`** | `0.7.7` | Build Docker image ứng dụng (`deployEnabled=false` khi qua Gate, xuất `buildResult.serviceArtifacts` kèm `repoDigest`, `imageConfigId`, `dockerDaemonId`), build image Playwright Runner (`compose.build.yml`), cập nhật stack QA và promote stack đích. |
+| **`plugin-workflow-ci`** | `0.3.2` | Cổng kiểm soát phát hành (`workflow-ci-gate-pipeline`, `ciPipelines`, `ciGateRuns`) gồm 5 instruction: `ci-dispatch-run`, `ci-ai-triage`, `ci-publish-git-feedback`, `ci-wait-approval`, `ci-promote-deploy`. |
+| **`plugin-test-manager`** | `0.8.2` | Quản lý Tenant & External PostgreSQL (`postgres-external`), schema tạm `tm_ci_*`, lease stack QA (`testQaStackLeases`), đóng băng `FrozenRunManifest`, điều phối runner, chấm Diff 3 tầng (`output`, `database`, `ui`), chống flaky (`flakyAutoRetryCount`), auto-discover case mới và duyệt baseline. |
 | **`plugin-cluster-manager`** | Custom plugin | Phát sự kiện `cluster-manager:hot-reload-completed` để chạy smoke. Chế độ `cluster_ephemeral` chỉ khả dụng khi có adapter `orchestrator.launchOneShotRunner` cài riêng. |
 | **`nocobase-playwright-runner`** | Pre-baked Image (`0.1.0`) | Docker image (`docker/production-ha/playwright-runner`) chứa sẵn CLI `nb-playwright-runner`, fixture `nb` và bộ `tests/**/*.spec.ts`; tự đọc manifest, chạy Playwright headless và đẩy báo cáo về `testManager:ingestResults`. |
-| **`plugin-n8n`** (+ **`n8n` 2.x** & **`n8n-preview`**) | `1.3.4` | Provision workflow test runner (`n8nWorkflows:provisionTestRunner` -> `/webhook/nocobase-test-runner`), chạy flow kiểm thử API/đa hệ thống trả `n8nExecutionId`, giám sát Prometheus `/metrics` & `n8nAlertEvents`, và nhúng Readonly Execution / Visual Diff (`/workflows/demo`) qua `postMessage`. |
+| **`plugin-n8n`** (+ **`n8n` 2.x** & **`n8n-preview`**) | `1.3.5` | Provision workflow test runner (`n8nWorkflows:provisionTestRunner` -> `/webhook/nocobase-test-runner`), chạy flow kiểm thử API/đa hệ thống trả `n8nExecutionId`, giám sát Prometheus `/metrics` & `n8nAlertEvents`, và nhúng Readonly Execution / Visual Diff (`/workflows/demo`) qua `postMessage`. |
 
 ---
 

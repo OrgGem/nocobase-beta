@@ -1,6 +1,6 @@
 # CI cho NocoBase 2
 
-Bộ phiên bản phối hợp gồm `plugin-test-manager@0.8.1`, `plugin-workflow-portainer@0.7.6` và `plugin-workflow-ci@0.3.1`. Cài Test Manager và Portainer trước Workflow CI. Nâng cấp đồng bộ các worker. Để các lượt cũ kết thúc hoặc hủy chúng trước khi chuyển phiên bản. Lượt cũ thiếu bằng chứng phát hành cần chạy lại.
+Bộ phiên bản phối hợp gồm `plugin-test-manager@0.8.2`, `plugin-workflow-portainer@0.7.7` và `plugin-workflow-ci@0.3.2`. Cài Test Manager và Portainer trước Workflow CI. Nâng cấp đồng bộ các worker. Để các lượt cũ kết thúc hoặc hủy chúng trước khi chuyển phiên bản. Lượt cũ thiếu bằng chứng phát hành cần chạy lại.
 
 ## Bật theo từng pipeline
 
