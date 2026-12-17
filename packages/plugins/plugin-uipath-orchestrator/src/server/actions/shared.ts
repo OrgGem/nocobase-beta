@@ -1,9 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Shared action utilities
  */
 
 import type { Context } from '@nocobase/actions';
-import type { FolderContext } from '../services/types';
+import type { FolderContext, ODataQuery } from '../services/types';
 
 /**
  * Normalize and apply error status + body from a caught exception.
@@ -42,19 +44,16 @@ export function extractFolderContext(params: any): FolderContext | undefined {
 /**
  * Extract OData-compatible filter from action params.
  */
-export function extractODataFilter(params: any): Record<string, any> {
-  const query: Record<string, any> = {};
-
-  if (params.top) query.$top = Number(params.top);
+export function extractODataFilter(params: Record<string, unknown>): ODataQuery & { $top: number } {
+  const query: ODataQuery & { $top: number } = { $top: Number(params.top) || 50 };
+  // Direct callers may still pass a string filter. NocoBase collection filters are objects.
+  const filter = params.odataFilter ?? params.filter;
   if (params.skip) query.$skip = Number(params.skip);
-  if (params.filter) query.$filter = params.filter;
-  if (params.select) query.$select = params.select;
-  if (params.expand) query.$expand = params.expand;
-  if (params.orderby) query.$orderby = params.orderby;
+  if (typeof filter === 'string' && filter) query.$filter = filter;
+  if (typeof params.select === 'string' && params.select) query.$select = params.select;
+  if (typeof params.expand === 'string' && params.expand) query.$expand = params.expand;
+  if (typeof params.orderby === 'string' && params.orderby) query.$orderby = params.orderby;
   if (params.count !== undefined) query.$count = params.count === 'true' || params.count === true;
-
-  // Sensible defaults
-  if (!query.$top) query.$top = 50;
 
   return query;
 }

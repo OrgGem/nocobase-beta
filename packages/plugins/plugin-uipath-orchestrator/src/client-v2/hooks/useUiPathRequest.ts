@@ -111,17 +111,20 @@ export function useUiPathRequest(resource: string, action: string, extraParams: 
       setLoading(true);
       setError(null);
       try {
-        const res = await api.request({
-          url: `${resource}:${action}`,
-          params: {
-            instanceId,
-            folderId,
-            folderKey,
-            folderPath,
-            ...extraParamsRef.current,
-            ...overrideParams,
-          },
-        });
+        const params: RequestParams = {
+          instanceId,
+          folderId,
+          folderKey,
+          folderPath,
+          ...extraParamsRef.current,
+          ...overrideParams,
+        };
+        // NocoBase parses the reserved filter parameter as JSON before dispatching the action.
+        if (typeof params.filter === 'string') {
+          params.odataFilter = params.filter;
+          delete params.filter;
+        }
+        const res = await api.request({ url: `${resource}:${action}`, params });
         // Stale response guard: discard if a newer request has started.
         if (seq !== seqRef.current) return undefined;
 

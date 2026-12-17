@@ -356,7 +356,7 @@ export function createRobotLogActions(plugin: PluginUiPathOrchestratorServer) {
           return;
         }
         const esFolderId = folder ? folder.folderId : client.getConfig().defaultFolderId;
-        const esConfig = !ctx.action.params.filter ? await resolveEsConfig(plugin, client.getConfig().id) : null;
+        const esConfig = !query.$filter ? await resolveEsConfig(plugin, client.getConfig().id) : null;
         if (esConfig) {
           try {
             ctx.body = await searchEsLogs(plugin, esConfig, { ...ctx.action.params, folderId: esFolderId });
@@ -379,8 +379,8 @@ export function createRobotLogActions(plugin: PluginUiPathOrchestratorServer) {
           filterParts.push(`contains(Message, '${escapeODataString(String(message).trim())}')`);
         }
 
-        if (ctx.action.params.filter) filterParts.push(`(${ctx.action.params.filter})`);
-        query.$filter = filterParts.join(' and ') || query.$filter;
+        if (query.$filter) filterParts.push(`(${query.$filter})`);
+        query.$filter = filterParts.join(' and ') || undefined;
 
         const data = await client.get('/odata/RobotLogs', { query, folder });
         const rows = Array.isArray(data?.value) ? data.value : Array.isArray(data) ? data : [];
@@ -404,9 +404,8 @@ export function createRobotLogActions(plugin: PluginUiPathOrchestratorServer) {
         const folder = extractFolderContext(ctx.action.params);
 
         // Build filter for count — e.g., errors in last 24h
-        const { filter: odataFilter } = ctx.action.params;
-        const query: Record<string, any> = {};
-        if (odataFilter) query.$filter = odataFilter;
+        const { $filter } = extractODataFilter(ctx.action.params);
+        const query = $filter ? { $filter } : {};
 
         const data = await client.get('/odata/RobotLogs/$count', { query, folder });
         ctx.body = { count: typeof data === 'number' ? data : Number(data) || 0 };

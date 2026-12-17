@@ -47,6 +47,46 @@ describe('UiPath Orchestrator plugin', () => {
     await app?.destroy();
   });
 
+  it('forwards OData through the NocoBase query parser to UiPath', async () => {
+    app = await createMockServer({ plugins: ['nocobase', PluginUiPathOrchestratorServer] });
+    const plugin = app.pm.get(PluginUiPathOrchestratorServer) as PluginUiPathOrchestratorServer;
+    const get = vi.fn().mockResolvedValue({ value: [] });
+    const client = { get, getConfig: () => ({ id: 1 }) } as unknown as UiPathApiClient;
+    vi.spyOn(plugin, 'getApiClient').mockResolvedValue(client);
+    for (const [action, endpoint, odataFilter] of [
+      ['uipathJobs:list', 'Jobs', "contains(ReleaseName, 'A & B') and State eq 'Faulted'"],
+      ['uipathProcesses:list', 'Releases', "contains(Name, 'Invoice')"],
+      ['uipathQueues:definitions', 'QueueDefinitions', "contains(Name, 'Invoice')"],
+      ['uipathQueues:items', 'QueueItems', "Status eq 'Failed'"],
+      ['uipathAssets:list', 'Assets/UiPath.Server.Configuration.OData.GetFiltered', "ValueType eq 'Integer'"],
+      ['uipathRobots:list', 'Robots', "contains(Name, 'Bot')"],
+      ['uipathSessions:list', 'Sessions', "State eq 'Available'"],
+    ]) {
+      const response = await app.agent().get(`/${action}`).query({ odataFilter, top: 25 });
+      expect(response.status).toBe(200);
+      expect(get).toHaveBeenLastCalledWith(
+        `/odata/${endpoint}`,
+        expect.objectContaining({
+          query: expect.objectContaining({ $filter: odataFilter, $top: 25 }),
+        }),
+      );
+    }
+
+    const time = 'TimeStamp ge 2026-01-01T00:00:00.000Z';
+    const logs = await app.agent().get('/uipathRobotLogs:search').query({ odataFilter: time, message: 'timeout' });
+    expect(logs.status).toBe(200);
+    expect(get).toHaveBeenCalledWith(
+      '/odata/RobotLogs',
+      expect.objectContaining({
+        query: expect.objectContaining({ $filter: `contains(Message, 'timeout') and (${time})` }),
+      }),
+    );
+
+    const count = await app.agent().get('/uipathRobotLogs:count').query({ odataFilter: time });
+    expect(count.status).toBe(200);
+    expect(get).toHaveBeenCalledWith('/odata/RobotLogs/$count', expect.objectContaining({ query: { $filter: time } }));
+  });
+
   it('loads with mock server, protects masked secrets, validates webhooks, and evicts destroyed cache entries', async () => {
     app = await createMockServer({
       plugins: ['nocobase', PluginUiPathOrchestratorServer],
