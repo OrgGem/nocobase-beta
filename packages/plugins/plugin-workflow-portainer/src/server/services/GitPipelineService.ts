@@ -7,7 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import type { Model } from '@nocobase/database';
+import type { Model, Transaction } from '@nocobase/database';
 import type WorkflowPlugin from '@nocobase/plugin-workflow';
 import {
   EXECUTION_STATUS,
@@ -30,6 +30,7 @@ import {
   INSTRUCTION_TYPES,
   MAX_POLL_INTERVAL_SEC,
   MIN_POLL_INTERVAL_SEC,
+  PLUGIN_NAMESPACE,
   PORTAINER_GIT_PIPELINE_RUNS_COLLECTION,
   PORTAINER_GIT_PIPELINES_COLLECTION,
   SECRET_MASK,
@@ -104,6 +105,27 @@ function isLockContentionError(error: unknown): boolean {
   }
   const msg = typeof rec.message === 'string' ? rec.message : '';
   return /lock\s+(is\s+locked|acquire\s+timed\s+out)/i.test(msg);
+}
+
+export async function assertDirectDeployAllowed(app: Application, pipelineId: number, transaction?: Transaction) {
+  if (!app.db.getCollection('ciPipelines')) return;
+  const gate = await app.db.getRepository('ciPipelines').findOne({
+    filter: {
+      portainerPipelineId: pipelineId,
+      enabled: true,
+      deployGateMode: { $in: ['gate_deploy', 'manual_on_diff_mismatch'] },
+    },
+    fields: ['id'],
+    transaction,
+  });
+  if (gate) {
+    throw new PortainerApiError(
+      app.i18n.t('An active CI gate controls this pipeline. Keep runtime auto-deploy disabled.', {
+        ns: PLUGIN_NAMESPACE,
+      }),
+      { code: 'CI_GATE_REQUIRED', status: 409 },
+    );
+  }
 }
 
 export function clampPollIntervalSec(raw?: unknown): number {
@@ -1366,6 +1388,8 @@ export class GitPipelineService {
           }
         }
 
+        // A CI gate may have been linked while the build was running.
+        await assertDirectDeployAllowed(this.app, pipelineId);
         const deployStartMs = Date.now();
         emitLog(
           'PIPELINE_DEPLOY',

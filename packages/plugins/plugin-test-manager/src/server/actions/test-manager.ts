@@ -13,6 +13,7 @@ import type Application from '@nocobase/server';
 import {
   GIT_REPOSITORIES_COLLECTION,
   MANAGED_WORKFLOW_KEY,
+  NAMESPACE,
   PORTAINER_PIPELINE_RUNS_COLLECTION,
   PORTAINER_PIPELINES_COLLECTION,
   SECRET_MASK,
@@ -166,6 +167,39 @@ async function authorizeBaselineApprovalForRun(
   if (!isAdminOrManagerContext(app, ctx)) {
     ctx.throw(403, 'Only authorized QA managers/administrators can approve dataset baselines');
   }
+}
+
+interface RunSelection {
+  tenantId?: number;
+  tenantKey?: string;
+  suiteId?: number;
+  onlyCaseIds?: number[];
+  smokeOnly?: boolean | 'true' | 'false';
+  scopeDigest?: string;
+}
+
+async function resolveRunSelection(app: Application, ctx: Context, values: RunSelection) {
+  const tenant = await resolveAuthorizedTenant(app, ctx, {
+    tenantId: values.tenantId ? Number(values.tenantId) : undefined,
+    tenantKey: values.tenantKey,
+  });
+  if (!tenant) ctx.throw(404, ctx.t('Test tenant not found', { ns: NAMESPACE }));
+  const suiteId = values.suiteId != null ? Number(values.suiteId) : null;
+  if (suiteId != null && (!Number.isSafeInteger(suiteId) || suiteId <= 0)) {
+    ctx.throw(400, ctx.t('Invalid suite selection', { ns: NAMESPACE }));
+  }
+  const onlyCaseIds = Array.isArray(values.onlyCaseIds) ? values.onlyCaseIds.map(Number) : null;
+  if (
+    values.onlyCaseIds != null &&
+    (!onlyCaseIds?.length || onlyCaseIds.some((id) => !Number.isSafeInteger(id) || id <= 0))
+  ) {
+    ctx.throw(400, ctx.t('Invalid case selection', { ns: NAMESPACE }));
+  }
+  if (values.smokeOnly != null && ![true, false, 'true', 'false'].includes(values.smokeOnly)) {
+    ctx.throw(400, ctx.t('Invalid suite selection', { ns: NAMESPACE }));
+  }
+  const smokeOnly = values.smokeOnly === true || values.smokeOnly === 'true';
+  return { tenant, options: { suiteId, onlyCaseIds, smokeOnly } };
 }
 
 export function createTestManagerResourceActions(app: Application, getWorkflowService: () => TestWorkflowService) {
@@ -391,13 +425,16 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
       await next();
     },
 
+    async previewRun(ctx: Context, next: Next) {
+      const values = (ctx.action.params?.values || ctx.action.params || {}) as RunSelection;
+      const { tenant, options } = await resolveRunSelection(app, ctx, values);
+      const { caseIds, ...preview } = await getWorkflowService().previewRunScope(tenant, options);
+      ctx.body = preview;
+      await next();
+    },
+
     async triggerRun(ctx: Context, next: Next) {
-      const values = (ctx.action.params?.values || ctx.action.params || {}) as {
-        tenantId?: number;
-        tenantKey?: string;
-        suiteId?: number;
-        onlyCaseIds?: number[];
-        smokeOnly?: boolean;
+      const values = (ctx.action.params?.values || ctx.action.params || {}) as RunSelection & {
         gitBranch?: string;
         gitTargetBranch?: string;
         gitBaseSha?: string;
@@ -406,26 +443,24 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
         mrIid?: number;
         triggerSource?: TestRunTriggerSource;
       };
-      const tenant = await resolveAuthorizedTenant(app, ctx, {
-        tenantId: values.tenantId ? Number(values.tenantId) : undefined,
-        tenantKey: values.tenantKey,
-      });
-      if (!tenant) {
-        ctx.throw(404, 'Test tenant not found');
-      }
-
-      let suiteId = values.suiteId ? Number(values.suiteId) : null;
-      if (!suiteId && values.smokeOnly) {
-        const suiteRepo = await getWorkflowService().metadataStore.getRepo(tenant, TEST_SUITES_COLLECTION);
-        const suites = (
-          (await suiteRepo.find({
-            filter: { tenantId: tenant.id, enabled: true },
-          })) as Model[]
-        ).map((m) => m.toJSON() as TestSuiteRecord);
-        const smokeSuite = suites.find((s) => Array.isArray(s.tags) && s.tags.includes('smoke'));
-        if (smokeSuite) {
-          suiteId = smokeSuite.id;
+      const { tenant, options } = await resolveRunSelection(app, ctx, values);
+      let { suiteId, onlyCaseIds } = options;
+      if (options.smokeOnly || values.scopeDigest != null) {
+        const scope = await getWorkflowService().previewRunScope(tenant, options);
+        if (values.scopeDigest != null && values.scopeDigest !== scope.scopeDigest) {
+          ctx.throw(409, ctx.t('Test scope changed. Review the selection again before running.', { ns: NAMESPACE }));
         }
+        if (!scope.caseIds.length) {
+          ctx.throw(
+            400,
+            options.smokeOnly
+              ? ctx.t('No enabled smoke cases', { ns: NAMESPACE })
+              : ctx.t('No enabled cases for this selection', { ns: NAMESPACE }),
+          );
+        }
+        // Preserve the exact case selection for the asynchronous runner, including cross-suite smoke runs.
+        onlyCaseIds = scope.caseIds;
+        if (options.smokeOnly && scope.suites.length === 1) suiteId = scope.suites[0].id;
       }
 
       const username = String(
@@ -444,7 +479,7 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
       const run = await getWorkflowService().enqueueRun({
         tenantId: tenant.id,
         suiteId,
-        onlyCaseIds: Array.isArray(values.onlyCaseIds) ? values.onlyCaseIds.map(Number) : null,
+        onlyCaseIds,
         triggerSource: source,
         triggeredByUser: username,
         gitBranch: values.gitBranch ?? tenant.gitBranch ?? null,
@@ -809,7 +844,7 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
           tenant: null,
           kpis: {
             latestPassRate: null,
-            passRateDelta: 0,
+            passRateDelta: null,
             totalCasesExecuted: 0,
             diffMismatchCount: 0,
             flakyCount: 0,
@@ -845,8 +880,9 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
       const latest = completedRuns[0];
       const previous = completedRuns[1];
       const latestPassRate = latest?.summaryMetrics?.passRate ?? null;
-      const prevPassRate = previous?.summaryMetrics?.passRate ?? latestPassRate ?? 0;
-      const passRateDelta = latestPassRate != null ? Math.round((latestPassRate - prevPassRate) * 10) / 10 : 0;
+      const prevPassRate = previous?.summaryMetrics?.passRate;
+      const passRateDelta =
+        latestPassRate != null && prevPassRate != null ? Math.round((latestPassRate - prevPassRate) * 10) / 10 : null;
       const durations = completedRuns
         .map((r) => Number(r.durationMs ?? r.summaryMetrics?.durationMs ?? 0))
         .filter((d) => d > 0)
@@ -861,6 +897,7 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
         passed: r.summaryMetrics?.passed ?? 0,
         diffMismatch: r.summaryMetrics?.diffMismatch ?? 0,
         failed: r.summaryMetrics?.failed ?? 0,
+        flaky: r.summaryMetrics?.flaky ?? 0,
         skipped: r.summaryMetrics?.skipped ?? 0,
         durationMs: Number(r.durationMs ?? r.summaryMetrics?.durationMs ?? 0),
         createdAt: r.createdAt || '',
@@ -885,13 +922,17 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
 
       const suiteBreakdown = suites.map((suite) => {
         const sResults = latestResults.filter((res) => res.suiteId === suite.id);
-        const passedCases = sResults.filter((r) => r.status === 'passed' || r.status === 'flaky').length;
+        const passedCases = sResults.filter((r) => r.status === 'passed').length;
+        const flakyCases = sResults.filter((r) => r.status === 'flaky').length;
+        const skippedCases = sResults.filter((r) => r.status === 'skipped').length;
         const failedCases = sResults.filter((r) => r.status === 'failed').length;
         const diffMismatchCases = sResults.filter((r) => r.status === 'diff_mismatch').length;
         let lastStatus: ReportOverviewPayload['suiteBreakdown'][number]['lastStatus'] = 'never';
         if (sResults.length > 0) {
           if (failedCases > 0) lastStatus = 'failed';
           else if (diffMismatchCases > 0) lastStatus = 'diff_mismatch';
+          else if (flakyCases > 0) lastStatus = 'flaky';
+          else if (skippedCases === sResults.length) lastStatus = 'skipped';
           else lastStatus = 'passed';
         }
         return {
@@ -903,6 +944,8 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
           lastStatus,
           totalCases: sResults.length,
           passedCases,
+          flakyCases,
+          skippedCases,
           failedCases,
           diffMismatchCases,
         };
@@ -913,7 +956,10 @@ export function createTestManagerResourceActions(app: Application, getWorkflowSe
         kpis: {
           latestPassRate,
           passRateDelta,
-          totalCasesExecuted: latest?.summaryMetrics?.total ?? 0,
+          totalCasesExecuted: Math.max(
+            0,
+            (latest?.summaryMetrics?.total ?? 0) - (latest?.summaryMetrics?.skipped ?? 0),
+          ),
           diffMismatchCount: latest?.summaryMetrics?.diffMismatch ?? 0,
           flakyCount: latest?.summaryMetrics?.flaky ?? 0,
           p95DurationMs: durations[p95Idx] ?? 0,

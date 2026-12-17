@@ -19,6 +19,7 @@ NocoBase 2.x workflow integration (`client` v1, `client-v2`, and `server`) for o
   - Supports **Inspect Stack & Health** (container running/total counts and Docker health states), **Start Stack**, and **Stop Stack**.
 - **Scheduled Git Build & Deploy Pipelines (`portainerGitPipelines` / `portainerGitPipelineRuns`)**:
   - Polls Git branches via `plugin-git-manager`, runs Step 1 Build Stack (`settlement` or `container_exit_zero`) and optional Step 2 Runtime Compose Stack redeploy with dynamic `GIT_COMMIT_SHA`, `GIT_SHORT_SHA`, `GIT_BRANCH`, and `IMAGE_TAG` templating.
+  - When an enabled CI pipeline uses `gate_deploy` or `manual_on_diff_mismatch`, keep the linked Portainer pipeline in build-only mode (`deployEnabled=false`). Portainer rejects attempts to re-enable runtime auto-deploy and checks the link again before updating the runtime stack. Use CI Gate to review and promote the tested build.
   - **Live Build & Deploy Logs**: Streams redacted pipeline stage progress and live build/runtime container logs (`getPipelineRunLogs`) while runs are in progress, and persists build log snapshots on each run record.
 - **Docker Image Management & Volume Retention (`Docker Images` tab)**:
   - Lists Docker images via Portainer's Docker proxy API (`/api/endpoints/{id}/docker/images/...`), correlates images to the Git flow/run that built them, and detects container in-use status.

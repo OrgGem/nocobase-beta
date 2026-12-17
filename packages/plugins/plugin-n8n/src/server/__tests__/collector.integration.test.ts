@@ -131,27 +131,28 @@ describe('plugin-n8n collector and instance resolution', () => {
 
   it('settles an older running execution even when a newer finished one is already mirrored', async () => {
     const instanceId = await createInstance();
+    const start = Date.now() - 10 * 60_000;
     const longRun: Execution = {
       id: '1',
       workflowId: 'wf',
       status: 'running',
       finished: false,
-      startedAt: '2026-12-07T10:00:00.000Z',
+      startedAt: new Date(start).toISOString(),
     };
     const shortRun: Execution = {
       id: '2',
       workflowId: 'wf',
       status: 'success',
       finished: true,
-      startedAt: '2026-12-07T10:01:00.000Z',
-      stoppedAt: '2026-12-07T10:01:02.000Z',
+      startedAt: new Date(start + 60_000).toISOString(),
+      stoppedAt: new Date(start + 62_000).toISOString(),
     };
     executions = [shortRun, longRun];
     await collect(instanceId);
 
     longRun.status = 'success';
     longRun.finished = true;
-    longRun.stoppedAt = '2026-12-07T10:05:00.000Z';
+    longRun.stoppedAt = new Date(start + 300_000).toISOString();
     await collect(instanceId);
 
     const row = await app.db.getRepository('n8nExecutionHistory').findOne({ filter: { executionId: '1' } });
@@ -164,7 +165,13 @@ describe('plugin-n8n collector and instance resolution', () => {
   it('drops a pending execution that was deleted in n8n', async () => {
     const instanceId = await createInstance();
     executions = [
-      { id: '7', workflowId: 'wf', status: 'waiting', finished: false, startedAt: '2026-12-07T09:00:00.000Z' },
+      {
+        id: '7',
+        workflowId: 'wf',
+        status: 'waiting',
+        finished: false,
+        startedAt: new Date(Date.now() - 60_000).toISOString(),
+      },
     ];
     await collect(instanceId);
     executions = [];
@@ -178,14 +185,15 @@ describe('plugin-n8n collector and instance resolution', () => {
   it('keeps collecting health and executions when the metrics endpoint fails', async () => {
     const instanceId = await createInstance({ metricsEnabled: true });
     metricsStatus = 404;
+    const start = Date.now() - 60_000;
     executions = [
       {
         id: '3',
         workflowId: 'wf',
         status: 'success',
         finished: true,
-        startedAt: '2026-12-07T10:00:00.000Z',
-        stoppedAt: '2026-12-07T10:00:01.000Z',
+        startedAt: new Date(start).toISOString(),
+        stoppedAt: new Date(start + 1000).toISOString(),
       },
     ];
     await collect(instanceId);

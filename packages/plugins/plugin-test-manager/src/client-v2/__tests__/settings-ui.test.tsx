@@ -98,6 +98,12 @@ describe('plugin-test-manager settings UI', () => {
           enabled: true,
         },
       ],
+      'testManager:previewRun': {
+        suiteCount: 1,
+        caseCount: 1,
+        scopeDigest: 'orders-only',
+        suites: [{ id: 1, name: 'Orders API', key: 'orders_api', runnerMode: 'workflow_dispatch', caseCount: 1 }],
+      },
       'testManager:triggerRun': { id: 99 },
     });
     render(
@@ -112,10 +118,17 @@ describe('plugin-test-manager settings UI', () => {
     expect(screen.getByText('POST /api/orders:create')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Run this case' }));
+    const confirm = await screen.findByRole('button', { name: 'Run 1 case' });
+    expect(api.calls.some((c) => c.url === 'testManager:triggerRun')).toBe(false);
+    fireEvent.click(confirm);
     await waitFor(() => {
       const run = api.calls.find((c) => c.url === 'testManager:triggerRun');
-      expect(run?.data).toEqual({ tenantId: 7, suiteId: 1, onlyCaseIds: [11] });
+      expect(run?.data).toEqual({ tenantId: 7, suiteId: 1, onlyCaseIds: [11], scopeDigest: 'orders-only' });
     });
+    expect(await screen.findByRole('link', { name: 'Open run' })).toHaveAttribute(
+      'href',
+      '/admin/settings/test-manager/workbench?tenantId=7&testRunId=99',
+    );
 
     fireEvent.click(screen.getByRole('button', { name: /Add Case/i }));
     await waitFor(() => expect(screen.getByText('Case Code')).toBeTruthy());

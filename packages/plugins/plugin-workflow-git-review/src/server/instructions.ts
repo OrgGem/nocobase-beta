@@ -170,7 +170,7 @@ export class ReviewContextInstruction extends Instruction {
       }
       const resolvedApprovers =
         context.targetType === 'mr' && context.postMode === 'manual' && Array.isArray(approvers) ? approvers : [];
-      const ciSummary = await lookupVerifiedCiSummary(this.workflow.db, context.repositoryId, context.headSha);
+      const ciSummary = await lookupVerifiedCiSummary(this.workflow.db, context.repositoryId, context.headSha, context);
       const mergedInstructions = mergeVerifiedCiInstructions(context.instructions, ciSummary, context.headSha);
       const diffStats = summarizeDiff(context.diff);
       const finishedAt = new Date();

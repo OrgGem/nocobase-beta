@@ -227,6 +227,7 @@
   "Runtime Deploy Stack": "Stack Runtime Deploy",
   "Please select an existing Portainer Stack": "Vui lòng chọn một Portainer Stack có sẵn",
   "Please select a runtime deploy stack when auto-deploy is enabled": "Vui lòng chọn Stack Runtime Deploy khi bật tự động deploy",
+  "An active CI gate controls this pipeline. Keep runtime auto-deploy disabled.": "CI Gate đang kiểm soát pipeline này. Hãy giữ chế độ tự động triển khai ở trạng thái tắt.",
   "Refresh build stack list": "Làm mới danh sách Stack Build",
   "Refresh runtime deploy stack list": "Làm mới danh sách Stack Runtime Deploy",
   "Build completion criteria": "Điều kiện hoàn tất Bước 1 (Build)",

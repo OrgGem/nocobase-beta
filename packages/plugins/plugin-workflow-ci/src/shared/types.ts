@@ -169,6 +169,10 @@ export interface CiGateRunRecord {
   executionId?: number | null;
   pendingJobId?: number | null;
   manualTaskId?: number | null;
+  canApprove?: boolean;
+  canRerun?: boolean;
+  reviewCurrent?: boolean;
+  reviewTarget?: { instanceId?: number | null; endpointId?: number | null; stackId?: number | null };
   state: CiGateRunState;
   testVerdict?: string | null;
   verdictReasonCode?: string | null;
@@ -189,6 +193,12 @@ export interface CiGateRunRecord {
   durationMs?: number | null;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface CiGateRunPage {
+  items: CiGateRunRecord[];
+  total: number;
+  pendingCount: number;
 }
 
 export interface ParsedGitWebhookEvent {

@@ -50,6 +50,7 @@ export interface AITriageSummary {
 export type TenantIsolationMode = 'postgres_schema' | 'postgres_database';
 
 export interface DiffRulesConfig {
+  expectedHttpStatus?: number | null;
   ignoreFields?: string[];
   numericTolerance?: number;
   unorderedArrays?: boolean;
@@ -274,6 +275,7 @@ export interface FrozenRunManifest {
   runnerGroups: TestRunnerGroupSpec[];
   catalogDigest?: string;
   datasetBaselineVersions: Record<string, number>;
+  datasetBaselineDigests?: Record<string, string>;
   requireScopedToken?: boolean;
   externalLauncherBackend?: string | null;
   externalLauncherContext?: Record<string, unknown> | null;
@@ -301,6 +303,7 @@ export interface PreviousAttemptSummary {
 }
 
 export interface TestRunManifestCaseItem {
+  expectedHttpStatus?: number | null;
   caseId: number;
   caseCode: string;
   title: string;
@@ -449,11 +452,18 @@ export interface PipelineMonitorPayload {
   recentRuns: TestRunRecord[];
 }
 
+export interface RunScopePreview {
+  suiteCount: number;
+  caseCount: number;
+  suites: Array<Pick<TestSuiteRecord, 'id' | 'key' | 'name' | 'runnerMode'> & { caseCount: number }>;
+  scopeDigest: string;
+}
+
 export interface ReportOverviewPayload {
   tenant: TestTenantRecord | null;
   kpis: {
     latestPassRate: number | null;
-    passRateDelta: number;
+    passRateDelta: number | null;
     totalCasesExecuted: number;
     diffMismatchCount: number;
     flakyCount: number;
@@ -468,6 +478,7 @@ export interface ReportOverviewPayload {
     passed: number;
     diffMismatch: number;
     failed: number;
+    flaky: number;
     skipped: number;
     durationMs: number;
     createdAt: string;
@@ -478,9 +489,11 @@ export interface ReportOverviewPayload {
     suiteName: string;
     kind: TestSuiteKind;
     runnerMode: TestRunnerMode;
-    lastStatus: TestRunVerdict | 'never';
+    lastStatus: TestRunVerdict | 'never' | 'skipped' | 'flaky';
     totalCases: number;
     passedCases: number;
+    flakyCases: number;
+    skippedCases: number;
     failedCases: number;
     diffMismatchCases: number;
   }>;

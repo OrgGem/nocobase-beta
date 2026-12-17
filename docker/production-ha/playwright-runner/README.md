@@ -71,6 +71,8 @@ test('[TC-ORDER-01] @orders Tạo đơn hàng và đối chiếu dữ liệu đ�
 });
 ```
 
+Case API trong `tests/catalog/manifest-driven.spec.ts` mặc định yêu cầu HTTP 2xx và kiểm tra trực tiếp phản hồi đầu tiên, kể cả khi máy chủ chuyển hướng. Để kiểm thử mã cụ thể, khai báo `{"expectedHttpStatus": 404}` trong Diff Rules của dataset. Test Manager đưa `expectedHttpStatus` vào manifest của case. HTTP 404 chỉ đạt nếu case yêu cầu đúng mã đó. Đối chiếu nội dung phản hồi và yêu cầu bằng chứng UI vẫn áp dụng riêng.
+
 Kiểm tra nhanh tại local trước khi đóng gói Docker image:
 
 ```powershell

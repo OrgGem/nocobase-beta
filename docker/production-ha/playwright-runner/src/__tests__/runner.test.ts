@@ -9,6 +9,7 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { resolveRunnerConfig, rewriteDockerLoopbackUrl } from '../config';
@@ -24,6 +25,7 @@ import type {
   HttpFetchFn,
   NocoBaseEvidencePayload,
   PlaywrightJsonReport,
+  PlaywrightJsonResult,
   TestRunManifest,
 } from '../types';
 
@@ -91,6 +93,47 @@ describe('manifest filter & Playwright report mapping', () => {
     });
     assert.equal(selection.grep, undefined);
     assert.deepEqual(selection.specFiles, []);
+  });
+
+  it('inlines the resolved case for remote Playwright JSON ingestion when only grep matches', () => {
+    const result: PlaywrightJsonResult = {
+      status: 'passed',
+      attachments: [{ contentType: 'image/png', path: 'receipt.png' }],
+    };
+    const report = {
+      suites: [{ specs: [{ title: 'create order', tests: [{ results: [result] }] }] }],
+    };
+    const manifest: TestRunManifest = {
+      runId: 14,
+      tenantId: 1,
+      tenantKey: 'qa',
+      postgresSchema: 'tm_ci_14',
+      callbackUrl: 'http://qa/report',
+      manifestUrl: 'http://qa/manifest',
+      cases: [
+        {
+          caseId: 9,
+          caseCode: 'orders.create',
+          title: 'Catalog order',
+          suiteId: 3,
+          suiteKey: 'orders',
+          suiteKind: 'api',
+          runnerMode: 'webhook_ingest',
+          playwrightGrep: 'create order',
+        },
+      ],
+    };
+    const native = mapPlaywrightJsonToIngestCases(report, { manifest, inlineEvidence: true });
+    assert.equal(result.attachments?.[0]?.path, 'receipt.png');
+    assert.equal(result.attachments?.[1]?.contentType, NOCOBASE_EVIDENCE_CONTENT_TYPE);
+    const body = Buffer.from(result.attachments?.[1]?.body ?? '', 'base64').toString('utf8');
+    assert.deepEqual(JSON.parse(body), {
+      caseCode: native.cases[0]?.caseCode,
+      caseTitle: 'Catalog order',
+      suiteKey: 'orders',
+      suiteKind: 'api',
+    });
+    assert.equal(native.cases[0]?.caseCode, 'orders.create');
   });
 
   it('extracts multi-layer evidence, actualOutput, flaky status, and matches manifest caseCode', () => {
@@ -165,6 +208,59 @@ describe('manifest filter & Playwright report mapping', () => {
 });
 
 describe('orchestrator end-to-end callback contract', () => {
+  it('fails unexpected HTTP errors and redirects, and supports explicitly expected errors in API cases', async () => {
+    const target = createServer((req, res) => {
+      if (req.url === '/redirect') {
+        res.writeHead(302, { Location: '/orders' });
+      } else {
+        res.writeHead(req.url === '/orders' ? 201 : 404, { 'Content-Type': 'application/json' });
+      }
+      res.end(JSON.stringify({ path: req.url }));
+    });
+    await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = target.address();
+      assert.ok(address && typeof address !== 'string');
+      const cases = [
+        { caseCode: 'orders.new', endpointPath: '/orders' },
+        { caseCode: 'orders.missing', endpointPath: '/missing' },
+        { caseCode: 'orders.negative', endpointPath: '/missing', expectedHttpStatus: 404 },
+        { caseCode: 'orders.redirect', endpointPath: '/redirect' },
+      ].map((item) => ({ ...item, suiteKind: 'api', title: item.caseCode, httpMethod: 'POST' }));
+      const posts: ExternalIngestRunPayload[] = [];
+      const client = new NocoBaseRunnerClient({
+        fetchFn: async (_, init) => {
+          if (init?.method === 'POST') posts.push(JSON.parse(String(init.body)));
+          return { ok: true, status: 200, text: async () => JSON.stringify({ cases }) };
+        },
+      });
+      const cfg = resolveRunnerConfig(
+        [],
+        {
+          TEST_RUN_ID: '44',
+          TARGET_BASE_URL: `http://127.0.0.1:${address.port}`,
+          NOCOBASE_MANIFEST_URL: 'http://qa/manifest',
+          NOCOBASE_REPORT_URL: 'http://qa/report',
+          PLAYWRIGHT_WORKERS: '1',
+        },
+        PROJECT_ROOT,
+      );
+      const summary = await runPlaywrightOrchestrator(cfg, { client });
+      assert.equal(summary.failedCases, 2);
+      assert.equal(summary.passedCases, 2);
+      const byCode = new Map(posts[0].cases?.map((c) => [c.caseCode, c]));
+      assert.equal(byCode.get('orders.new')?.status, 'passed');
+      assert.equal(byCode.get('orders.missing')?.status, 'failed');
+      assert.equal(byCode.get('orders.missing')?.artifacts?.steps?.[0]?.passed, false);
+      assert.match(byCode.get('orders.missing')?.errorMessage ?? '', /HTTP 404/);
+      assert.equal(byCode.get('orders.negative')?.status, 'passed');
+      assert.deepEqual(byCode.get('orders.negative')?.actualOutput, { path: '/missing' });
+      assert.equal(byCode.get('orders.redirect')?.status, 'failed');
+    } finally {
+      target.close();
+    }
+  });
+
   it('fetches wrapped manifest, retries transient 503 with identical idempotent reportId, and exits 0 in callback mode on test failure', async () => {
     const submittedPayloads: ExternalIngestRunPayload[] = [];
     const seenTokens: string[] = [];

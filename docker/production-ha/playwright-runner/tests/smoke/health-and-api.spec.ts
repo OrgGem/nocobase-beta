@@ -8,7 +8,7 @@ test.describe('NocoBase Core API Smoke Suite', () => {
     });
 
     const response = await nb.step('Request GET /api/app:getInfo', 'api', async () =>
-      request.get(`${nb.baseUrl}/api/app:getInfo`),
+      request.get(`${nb.baseUrl}/api/app:getInfo`, { maxRedirects: 0 }),
     );
 
     expect(response.status()).toBe(200);
@@ -30,7 +30,7 @@ test.describe('NocoBase Core API Smoke Suite', () => {
     });
   });
 
-  test('[TC-SMOKE-LANG-ENDPOINT] @smoke Verify public localization bootstrap endpoint responds without 5xx', async ({
+  test('[TC-SMOKE-LANG-ENDPOINT] @smoke Verify public localization bootstrap endpoint returns 2xx', async ({
     request,
     nb,
   }) => {
@@ -40,12 +40,12 @@ test.describe('NocoBase Core API Smoke Suite', () => {
     });
 
     const response = await nb.step('Request GET /api/app:getLang', 'api', async () =>
-      request.get(`${nb.baseUrl}/api/app:getLang`),
+      request.get(`${nb.baseUrl}/api/app:getLang`, { maxRedirects: 0 }),
     );
 
-    expect(response.status()).toBeLessThan(500);
+    expect(response.ok()).toBe(true);
     nb.recordOutput({
-      ok: response.status() < 500,
+      ok: response.ok(),
       httpStatus: response.status(),
     });
   });

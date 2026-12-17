@@ -55,6 +55,7 @@ import type {
   IngestReceiptRecord,
   PreviousAttemptSummary,
   RunnerBackendLauncher,
+  RunScopePreview,
   TestCaseRecord,
   TestCaseResultRecord,
   TestCaseResultStatus,
@@ -75,6 +76,7 @@ import type {
   TestVerdictReasonCode,
 } from '../../shared/types';
 import { CallbackContractService, computePayloadSha256 } from './CallbackContractService';
+import { approvalWriteOptions, baselineDigest } from './dataset-baseline';
 import { E2ERunnerService, QaStackEnvironmentError } from './E2ERunnerService';
 import { normalizeExternalIngestPayload, ReportParseError } from './ReportParserService';
 import { TenantMetadataStoreService } from './TenantMetadataStoreService';
@@ -162,8 +164,23 @@ function resolveRunKindFromContext(context: unknown): TestRunKind | null {
   return null;
 }
 
+interface EvaluatedCase {
+  status: TestCaseResultStatus;
+  durationMs: number;
+  hasBaselineDiff?: boolean;
+}
+
+function hasUiEvidence(artifacts?: CaseArtifactBundle | null): boolean {
+  return Boolean(
+    artifacts?.uiAssertions?.some((assertion) => assertion.path.trim() && typeof assertion.passed === 'boolean') ||
+      artifacts?.steps?.some(
+        (step) => typeof step.passed === 'boolean' && ['navigate', 'click', 'fill', 'assert'].includes(step.action),
+      ),
+  );
+}
+
 export function summarizeCaseStatuses(
-  statuses: Array<{ status: TestCaseResultStatus; durationMs: number }>,
+  statuses: EvaluatedCase[],
   startedAtMs: number,
   options?: {
     requiredCaseIds?: number[];
@@ -179,17 +196,20 @@ export function summarizeCaseStatuses(
   let diffMismatch = 0;
   let failed = 0;
   let flaky = 0;
+  let flakyWithDiff = 0;
   let skipped = 0;
   for (const item of statuses) {
     if (item.status === 'passed') passed += 1;
     else if (item.status === 'diff_mismatch') diffMismatch += 1;
     else if (item.status === 'failed') failed += 1;
-    else if (item.status === 'flaky') flaky += 1;
-    else skipped += 1;
+    else if (item.status === 'flaky') {
+      flaky += 1;
+      if (item.hasBaselineDiff) flakyWithDiff += 1;
+    } else skipped += 1;
   }
   const total = statuses.length;
   const executed = Math.max(0, total - skipped);
-  const passRate = executed > 0 ? Math.round(((passed + flaky) / executed) * 1000) / 10 : null;
+  const passRate = executed > 0 ? Math.round(((passed + flaky - flakyWithDiff) / executed) * 1000) / 10 : null;
   const durationMs = Math.max(0, Date.now() - startedAtMs);
 
   let verdict: TestRunVerdict = 'passed';
@@ -215,9 +235,9 @@ export function summarizeCaseStatuses(
   } else if (failed > 0) {
     verdict = 'failed';
     reasonCode = 'ASSERTION_FAILED';
-  } else if (diffMismatch > 0) {
+  } else if (diffMismatch > 0 || flakyWithDiff > 0) {
     verdict = 'diff_mismatch';
-    reasonCode = 'DIFF_MISMATCH_ONLY';
+    reasonCode = flaky > 0 ? 'FLAKY_RECOVERED' : 'DIFF_MISMATCH_ONLY';
   } else if (flaky > 0) {
     verdict = 'passed';
     reasonCode = 'FLAKY_RECOVERED';
@@ -502,6 +522,7 @@ function itemDuration(val: unknown): number {
 }
 
 export class TestWorkflowService {
+  readonly baselineDigest = baselineDigest;
   private timer: NodeJS.Timeout | null = null;
   private reconciling: Promise<void> | null = null;
   private stopping = false;
@@ -1310,14 +1331,33 @@ export class TestWorkflowService {
   async handlePortainerPipelineRunAfterSave(model: Model): Promise<void> {
     const state = String(model.get('state') || '');
     if (state !== 'succeeded') return;
-    // Build-only Portainer pipelines (deployEnabled === false without deployResult) are gated by plugin-workflow-ci
-    if (model.get('deployEnabled') === false && !model.get('deployResult')) {
-      return;
-    }
-
     const pipelineId = Number(model.get('pipelineId'));
     const pipelineRunId = Number(model.get('id'));
     if (!Number.isFinite(pipelineId) || !Number.isFinite(pipelineRunId)) return;
+
+    const deployment = model.get('deployResult');
+    if (model.get('deployEnabled') === false || (isPlainRecord(deployment) && deployment.skipped === true)) {
+      // A single-stack settlement may itself be the deploy. An exited builder or a CI-managed pipeline is build-only.
+      const build = model.get('buildResult');
+      if (
+        !isPlainRecord(deployment) ||
+        deployment.skipped !== true ||
+        !isPlainRecord(build) ||
+        build.waitMode !== 'settlement'
+      )
+        return;
+      if (this.app.db.getCollection('ciPipelines')) {
+        const gate = await this.app.db.getRepository('ciPipelines').findOne({
+          filter: {
+            portainerPipelineId: pipelineId,
+            enabled: true,
+            deployGateMode: { $in: ['gate_deploy', 'manual_on_diff_mismatch'] },
+          },
+          fields: ['id'],
+        });
+        if (gate) return;
+      }
+    }
 
     const branch = String(model.get('branch') || '').trim();
     const commitSha = String(model.get('commitSha') || '').trim();
@@ -1502,7 +1542,34 @@ export class TestWorkflowService {
     return ctx.runModel.toJSON() as TestRunRecord;
   }
 
-  private async resolveActiveCatalogForRun(run: TestRunRecord, tenant: TestTenantRecord) {
+  async previewRunScope(
+    tenant: TestTenantRecord,
+    options: { suiteId?: number | null; onlyCaseIds?: number[] | null; smokeOnly?: boolean },
+  ): Promise<RunScopePreview & { caseIds: number[] }> {
+    const { cases, suiteMap, datasetMap } = await this.resolveActiveCatalogForRun(
+      { ...options, triggerSource: 'manual' },
+      tenant,
+    );
+    const counts = new Map<number, number>();
+    for (const item of cases) counts.set(item.suiteId, (counts.get(item.suiteId) ?? 0) + 1);
+    const suites = [...suiteMap.values()]
+      .filter((suite) => counts.has(suite.id))
+      .sort((a, b) => a.id - b.id)
+      .map(({ id, key, name, runnerMode }) => ({ id, key, name, runnerMode, caseCount: counts.get(id) ?? 0 }));
+    const caseIds = cases.map((item) => item.id);
+    const scopeDigest = computePayloadSha256({
+      tenantId: tenant.id,
+      suites,
+      caseIds,
+      catalog: this.catalogDigest(cases, datasetMap),
+    });
+    return { suiteCount: suites.length, caseCount: caseIds.length, suites, scopeDigest, caseIds };
+  }
+
+  private async resolveActiveCatalogForRun(
+    run: Pick<TestRunRecord, 'suiteId' | 'onlyCaseIds' | 'triggerSource' | 'frozenManifest'> & { smokeOnly?: boolean },
+    tenant: TestTenantRecord,
+  ) {
     const suiteRepo = await this.metadataStore.getRepo(tenant, TEST_SUITES_COLLECTION);
     const caseRepo = await this.metadataStore.getRepo(tenant, TEST_CASES_COLLECTION);
     const dsRepo = await this.metadataStore.getRepo(tenant, TEST_DATASETS_COLLECTION);
@@ -1523,9 +1590,13 @@ export class TestWorkflowService {
       const tagSet = new Set(tenant.autoRunSuiteTags);
       suites = suites.filter((s) => Array.isArray(s.tags) && s.tags.some((tag) => tagSet.has(tag)));
     }
-    if (run.triggerSource === 'cluster_hot_reload') {
-      suites = suites.filter((suite) => suite.tags?.some((tag) => tag.toLowerCase() === 'smoke'));
-      if (!suites.length) throw new Error('Hot reload requires an enabled suite tagged smoke');
+    if (run.smokeOnly || run.triggerSource === 'cluster_hot_reload') {
+      suites = suites.filter(
+        (suite) => Array.isArray(suite.tags) && suite.tags.some((tag) => tag.trim().toLowerCase() === 'smoke'),
+      );
+      if (run.triggerSource === 'cluster_hot_reload' && !suites.length) {
+        throw new Error('Hot reload requires an enabled suite tagged smoke');
+      }
     }
     const suiteMap = new Map<number, TestSuiteRecord>(suites.map((s) => [s.id, s]));
 
@@ -1535,7 +1606,7 @@ export class TestWorkflowService {
       enabled: true,
       ...(suiteIds.length > 0 ? { suiteId: { $in: suiteIds } } : { id: -1 }),
     };
-    if (Array.isArray(run.onlyCaseIds) && run.onlyCaseIds.length > 0) {
+    if (suiteIds.length && Array.isArray(run.onlyCaseIds) && run.onlyCaseIds.length > 0) {
       caseFilter.id = { $in: run.onlyCaseIds };
     }
     const caseModels = (await caseRepo.find({
@@ -1681,8 +1752,10 @@ export class TestWorkflowService {
 
     const requiredCases = params.cases.filter((c) => !c.autoDiscovered);
     const datasetBaselineVersions: Record<string, number> = {};
+    const datasetBaselineDigests: Record<string, string> = {};
     for (const [dsId, ds] of params.datasetMap.entries()) {
       datasetBaselineVersions[String(dsId)] = Number(ds.baselineVersion ?? 1);
+      datasetBaselineDigests[String(dsId)] = baselineDigest(ds);
     }
 
     const explicitQa = isPlainRecord(snap.qaStackBinding)
@@ -1719,6 +1792,7 @@ export class TestWorkflowService {
         externalLauncherBackend,
       }),
       datasetBaselineVersions,
+      datasetBaselineDigests,
       catalogDigest: this.catalogDigest(params.cases, params.datasetMap),
       requireScopedToken: Boolean(snap.requireScopedToken),
       externalLauncherBackend,
@@ -1764,6 +1838,7 @@ export class TestWorkflowService {
         gitFilePath: suite.gitFilePath ?? null,
         datasetId: ds?.id ?? null,
         inputPayload: ds?.inputPayload ?? null,
+        expectedHttpStatus: ds?.diffRules?.expectedHttpStatus ?? null,
       });
     }
 
@@ -2433,7 +2508,11 @@ export class TestWorkflowService {
     const passedCaseIds = new Set<number>();
     const passedCaseCodes = new Set<string>();
     for (const r of retryResults) {
-      if (r.status === 'passed' || r.status === 'flaky') {
+      if (
+        (r.status === 'passed' || r.status === 'flaky') &&
+        r.diffReport?.matched !== false &&
+        retryRun.verdict !== 'error'
+      ) {
         if (Number(r.caseId) > 0) passedCaseIds.add(Number(r.caseId));
         if (r.caseCode) passedCaseCodes.add(r.caseCode);
       }
@@ -2445,7 +2524,7 @@ export class TestWorkflowService {
         sort: ['id'],
       })) as Model[];
 
-      const updatedStatuses: Array<{ status: TestCaseResultStatus; durationMs: number }> = [];
+      const updatedStatuses: EvaluatedCase[] = [];
       const executedCaseIds = new Set<number>();
       for (const pm of parentResultModels) {
         const prec = pm.toJSON() as TestCaseResultRecord;
@@ -2472,7 +2551,11 @@ export class TestWorkflowService {
           });
           updatedStatuses.push({ status: 'flaky', durationMs: Number(prec.durationMs || 0) });
         } else {
-          updatedStatuses.push({ status: prec.status, durationMs: Number(prec.durationMs || 0) });
+          updatedStatuses.push({
+            status: prec.status,
+            durationMs: Number(prec.durationMs || 0),
+            hasBaselineDiff: prec.diffReport?.matched === false,
+          });
         }
       }
 
@@ -2538,7 +2621,7 @@ export class TestWorkflowService {
       sort: ['id'],
     })) as Model[];
 
-    const finalStatuses: Array<{ status: TestCaseResultStatus; durationMs: number }> = [];
+    const finalStatuses: EvaluatedCase[] = [];
     const failedCaseIds: number[] = [];
     const executedNonSkippedCaseIds = new Set<number>();
     let missingEvidenceCount = 0;
@@ -2596,26 +2679,20 @@ export class TestWorkflowService {
           requiredLayers.add('database');
         }
 
-        if (rec.status !== 'failed' && rec.status !== 'skipped') {
-          if (requiredLayers.has('output') && rec.actualOutput == null) missingEvidenceCount += 1;
-          if (requiredLayers.has('database') && !actualDbState) {
-            missingEvidenceCount += 1;
-          }
-          if (requiredLayers.has('ui')) {
-            const art = rec.artifacts;
-            const hasUiEvidence = Boolean(
-              art?.uiAssertions?.length || art?.steps?.some((step) => typeof step.passed === 'boolean'),
-            );
-            if (!hasUiEvidence) {
-              missingEvidenceCount += 1;
-            }
-          }
-        }
-
         if (rec.status === 'skipped') {
           finalStatuses.push({ status: 'skipped', durationMs: rec.durationMs || 0 });
           continue;
         }
+
+        const missingLayers =
+          rec.status === 'failed'
+            ? []
+            : [...requiredLayers].filter((layer) => {
+                if (layer === 'output') return rec.actualOutput == null;
+                if (layer === 'database') return !actualDbState;
+                return !hasUiEvidence(rec.artifacts);
+              });
+        if (missingLayers.length) missingEvidenceCount += 1;
 
         const diffReport = evaluateMultiLayerDiff({
           expectedOutput: dataset?.expectedOutput,
@@ -2626,17 +2703,19 @@ export class TestWorkflowService {
           diffRules: dataset?.diffRules,
         });
 
-        let finalStatus: TestCaseResultStatus = rec.status;
-        if (rec.errorMessage && existingUiMismatches.length === 0 && finalStatus === 'failed') {
+        // Preserve retry history independently of the baseline comparison. An approval must never mask a flaky run.
+        let finalStatus: TestCaseResultStatus;
+        if (rec.status === 'failed' || existingUiMismatches.length || missingLayers.length) {
           finalStatus = 'failed';
-        } else if (!diffReport.matched) {
-          finalStatus = existingUiMismatches.length > 0 || finalStatus === 'failed' ? 'failed' : 'diff_mismatch';
-        } else if (finalStatus !== 'failed' && finalStatus !== 'flaky') {
-          finalStatus = 'passed';
+        } else if (rec.status === 'flaky') {
+          finalStatus = 'flaky';
+        } else {
+          finalStatus = diffReport.matched ? 'passed' : 'diff_mismatch';
         }
 
         await rModel.update({
           status: finalStatus,
+          ...(missingLayers.length ? { errorMessage: 'MISSING_LAYER_EVIDENCE: ' + missingLayers.join(', ') } : {}),
           actualDbState,
           diffReport,
         });
@@ -2646,7 +2725,11 @@ export class TestWorkflowService {
         if (finalStatus === 'failed' && rec.caseId > 0) {
           failedCaseIds.push(rec.caseId);
         }
-        finalStatuses.push({ status: finalStatus, durationMs: rec.durationMs || 0 });
+        finalStatuses.push({
+          status: finalStatus,
+          durationMs: rec.durationMs || 0,
+          hasBaselineDiff: !diffReport.matched,
+        });
       }
     } finally {
       // Collect evidence logs first, then clean up runner + ephemeral schema, then release QA stack lease!
@@ -3017,6 +3100,19 @@ export class TestWorkflowService {
     return computePayloadSha256(mismatches);
   }
 
+  private assertBaselineCurrent(dataset: TestDatasetRecord, run: TestRunRecord): void {
+    const id = String(dataset.id);
+    if (
+      Number(dataset.baselineVersion ?? 1) !== Number(run.frozenManifest?.datasetBaselineVersions?.[id]) ||
+      baselineDigest(dataset) !== run.frozenManifest?.datasetBaselineDigests?.[id]
+    ) {
+      throw new BaselineApprovalError(
+        'BASELINE_VERSION_STALE',
+        `Baseline for dataset #${id} no longer matches run #${run.id}. Start a new run.`,
+      );
+    }
+  }
+
   async acceptSingleCaseBaseline(params: {
     tenant: TestTenantRecord;
     resultId: number;
@@ -3067,15 +3163,7 @@ export class TestWorkflowService {
       }
       const ds = dsModel.toJSON() as TestDatasetRecord;
 
-      const frozenBaselineVer = parentRun?.frozenManifest?.datasetBaselineVersions?.[String(ds.id)];
-      if (frozenBaselineVer !== undefined && Number(ds.baselineVersion ?? 1) !== Number(frozenBaselineVer)) {
-        throw new BaselineApprovalError(
-          'BASELINE_VERSION_STALE',
-          `Dataset #${ds.id} baselineVersion changed (${String(frozenBaselineVer)} -> ${String(
-            ds.baselineVersion,
-          )}) since run #${result.runId} started`,
-        );
-      }
+      this.assertBaselineCurrent(ds, parentRun);
 
       const updatedDbSpecs =
         Array.isArray(ds.expectedDbState) && isPlainRecord(result.actualDbState)
@@ -3122,7 +3210,7 @@ export class TestWorkflowService {
           lastApprovedBy: params.approvedBy,
           lastApprovedAt: nowIso,
         },
-        { transaction },
+        approvalWriteOptions(transaction),
       );
 
       return dsModel.toJSON() as TestDatasetRecord;
@@ -3216,21 +3304,21 @@ export class TestWorkflowService {
         changes.set(id, item);
       }
       // A stable row-lock order keeps concurrent approvals from deadlocking across shared datasets.
-      for (const id of [...changes.keys()].sort((left, right) => left - right)) {
+      const datasetIds = new Set([...changes.keys(), ...Object.keys(frozenVersions).map(Number)]);
+      for (const id of [...datasetIds].sort((left, right) => left - right)) {
         const dataset = await db.getModel(TEST_DATASETS_COLLECTION).findOne({
           where: { id, tenantId: tenant.id },
           transaction,
           lock: transaction.LOCK.UPDATE,
         });
         if (!dataset) throw new BaselineApprovalError('BASELINE_DATASET_MISSING', `Missing dataset #${id}`);
-        if (Number(dataset.get('baselineVersion') ?? 1) !== Number(frozenVersions[String(id)])) {
-          throw new BaselineApprovalError('BASELINE_VERSION_STALE', `Baseline for dataset #${id} changed`);
-        }
-        lockedDatasets.set(id, dataset);
+        this.assertBaselineCurrent(dataset.toJSON() as TestDatasetRecord, run);
+        if (changes.has(id)) lockedDatasets.set(id, dataset);
       }
 
       const originalDiffHash = this.computeRunDiffHash(allResults);
       const approvedBaselineVersions: Record<string, number> = {};
+      const approvedBaselineDigests: Record<string, string> = {};
       const nowIso = new Date().toISOString();
       let updatedDatasets = 0;
 
@@ -3279,9 +3367,10 @@ export class TestWorkflowService {
             lastApprovedBy: approvedBy,
             lastApprovedAt: nowIso,
           },
-          { transaction },
+          approvalWriteOptions(transaction),
         );
         approvedBaselineVersions[String(ds.id)] = nextVersion;
+        approvedBaselineDigests[String(ds.id)] = baselineDigest(dsModel.toJSON() as TestDatasetRecord);
         updatedDatasets += 1;
       }
 
@@ -3295,6 +3384,7 @@ export class TestWorkflowService {
         approvedAt: nowIso,
         updatedDatasets,
         approvedBaselineVersions,
+        approvedBaselineDigests,
         originalDiffHash,
       };
 

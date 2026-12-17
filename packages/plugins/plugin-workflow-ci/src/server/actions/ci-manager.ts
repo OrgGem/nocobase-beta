@@ -10,6 +10,7 @@
 import type { Context, Next } from '@nocobase/actions';
 import type { Model } from '@nocobase/database';
 import type Application from '@nocobase/server';
+import { JOB_STATUS } from '@nocobase/plugin-workflow';
 import {
   AGENT_LOOP_PATTERNS_COLLECTION,
   CI_GATE_RUNS_COLLECTION,
@@ -127,6 +128,7 @@ export function createCiManagerResourceActions(app: Application, getService: () 
         : [];
 
       ctx.body = {
+        clusterRunnerAvailable: getService().containerService.clusterRunnerAvailable,
         tenants,
         gitRepos,
         portainerInstances,
@@ -141,28 +143,94 @@ export function createCiManagerResourceActions(app: Application, getService: () 
       if (!ctx.state?.currentUser?.id) {
         ctx.throw(401, 'Authentication required');
       }
-      const params = (ctx.action.params || {}) as { pipelineId?: number | string; limit?: number | string };
+      const params = ctx.action.params || {};
       const filter: Record<string, unknown> = {};
-      if (params.pipelineId) {
-        filter.pipelineId = Number(params.pipelineId);
+      for (const name of ['pipelineId', 'gateRunId', 'testRunId', 'tenantId']) {
+        if (params[name] == null) continue;
+        const id = Number(params[name]);
+        if (!Number.isSafeInteger(id) || id <= 0) ctx.throw(400, `Invalid ${name}`);
+        filter[name === 'gateRunId' ? 'id' : name] = id;
       }
-      const limit = Math.min(100, Math.max(1, Number(params.limit || 25)));
-      const rows = (await app.db.getRepository(CI_GATE_RUNS_COLLECTION).find({
-        filter,
-        sort: ['-id'],
-        limit,
-      })) as Model[];
-      const runs = rows.map((r) => r.toJSON() as CiGateRunRecord);
-      const pending = runs.filter((r) => r.state === 'waiting_approval' && r.pendingJobId).map((r) => r.pendingJobId);
+      const userId = Number(ctx.state.currentUser.id);
+      const isAdmin = isCiAdminContext(app, ctx);
+      const pipelines = await app.db.getRepository(CI_PIPELINES_COLLECTION).find({
+        filter: filter.pipelineId ? { id: Number(filter.pipelineId) } : {},
+        fields: [
+          'id',
+          'gateApproverIds',
+          'deployStackId',
+          'deployEndpointId',
+          'deployInstanceId',
+          'portainerInstanceId',
+        ],
+      });
+      const byId = new Map<number, Model>();
+      for (const pipeline of pipelines) byId.set(Number(pipeline.get('id')), pipeline);
+      const eligible = new Set<number>();
+      for (const [id, pipeline] of byId) {
+        const ids = pipeline.get('gateApproverIds');
+        const approvers = Array.isArray(ids) ? ids.map(Number).filter((n) => Number.isFinite(n) && n > 0) : [];
+        if (approvers.length ? approvers.includes(userId) : isAdmin) eligible.add(id);
+      }
+      // Apply the same assignment rule as approveDiffAndPromote before count and pagination.
+      const pendingFilter = {
+        ...filter,
+        state: 'waiting_approval',
+        approvalState: 'pending',
+        pipelineId: { $in: [...eligible] },
+      };
+      const mine = String(params.mine) === 'true';
+      const paged = params.page != null || params.pageSize != null;
+      const page = Number(params.page ?? 1);
+      const limit = Math.min(100, Math.max(1, Number(params.pageSize ?? params.limit ?? 25)));
+      if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(page * limit)) {
+        ctx.throw(400, 'Invalid page or page size');
+      }
+      const repo = app.db.getRepository(CI_GATE_RUNS_COLLECTION);
+      const options = { filter: mine ? pendingFilter : filter, sort: ['-id'], offset: (page - 1) * limit, limit };
+      const [rows, total] =
+        mine && !eligible.size ? [[], 0] : paged ? await repo.findAndCount(options) : [await repo.find(options), 0];
+      const runs = (rows as Model[]).map((r) => r.toJSON() as CiGateRunRecord);
+      for (const run of runs) {
+        run.canApprove =
+          run.state === 'waiting_approval' && run.approvalState === 'pending' && eligible.has(Number(run.pipelineId));
+        run.canRerun =
+          isAdmin &&
+          run.eventType === 'pre_deploy_gate' &&
+          run.state === 'failed' &&
+          run.deployOutcome === 'blocked' &&
+          run.verdictReasonCode === 'FLAKY_RECOVERED' &&
+          !!run.buildRunId &&
+          !run.promotionStartedAt;
+        if (filter.id && run.canApprove) {
+          run.reviewCurrent = await getService().isReviewCurrent(run);
+          const pipeline = byId.get(Number(run.pipelineId));
+          if (pipeline && run.eventType === 'pre_deploy_gate') {
+            run.reviewTarget = {
+              stackId: Number(pipeline.get('deployStackId')) || null,
+              endpointId: Number(pipeline.get('deployEndpointId')) || null,
+              instanceId: Number(pipeline.get('deployInstanceId') ?? pipeline.get('portainerInstanceId')) || null,
+            };
+          }
+        }
+      }
+      const pending = runs.filter((r) => r.canApprove && r.pendingJobId).map((r) => r.pendingJobId);
       if (pending.length && hasCollectionSafe(app, 'workflowManualTasks')) {
         const tasks = await app.db.getRepository('workflowManualTasks').find({
-          filter: { jobId: { $in: pending }, userId: Number(ctx.state.currentUser.id) },
+          filter: { jobId: { $in: pending }, userId, status: JOB_STATUS.PENDING },
         });
         const taskIds = new Map<number, number>();
         for (const task of tasks) taskIds.set(Number(task.get('jobId')), Number(task.get('id')));
         for (const run of runs) run.manualTaskId = taskIds.get(Number(run.pendingJobId)) ?? null;
       }
-      ctx.body = runs;
+      // Consumers without explicit pagination still receive the original array.
+      ctx.body = paged
+        ? {
+            items: runs,
+            total,
+            pendingCount: mine ? total : eligible.size ? await repo.count({ filter: pendingFilter }) : 0,
+          }
+        : runs;
       await next();
     },
 

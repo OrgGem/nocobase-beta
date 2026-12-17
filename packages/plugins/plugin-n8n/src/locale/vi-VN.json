@@ -176,6 +176,7 @@
   "Embedded n8n": "n8n nhúng",
   "Embedded Execution (Readonly)": "Xem Execution nhúng (Chỉ đọc)",
   "Provision Test Runner": "Khởi tạo Test Runner",
+  "This template checks GET /api/app:getInfo only. Other cases require a separate runner.": "Mẫu này chỉ kiểm tra GET /api/app:getInfo. Các case khác cần runner riêng.",
   "Test Runner Workflow Ready": "Đã sẵn sàng Workflow Test Runner",
   "Runner Webhook URL (for Test Manager Outbound Webhook)": "URL Webhook Runner (dùng cho Outbound Webhook của Test Manager)",
   "Triggers / Types": "Trigger / Loại",

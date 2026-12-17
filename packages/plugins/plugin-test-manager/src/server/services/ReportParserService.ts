@@ -149,6 +149,73 @@ interface PlaywrightSuiteLike {
   specs?: unknown[];
 }
 
+// Mirrors the standalone runner’s inline evidence contract. Never open a path supplied by a remote reporter.
+function readPlaywrightEvidence(body: unknown): {
+  caseCode?: string;
+  caseTitle?: string;
+  suiteKey?: string;
+  suiteKind?: TestSuiteKind;
+  actualOutput?: unknown;
+  artifacts: CaseArtifactBundle;
+} {
+  if (typeof body !== 'string' || !body) {
+    throw new ReportParseError('Playwright nocobase-evidence requires an inline attachment body');
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(Buffer.from(body, 'base64').toString('utf8'));
+  } catch {
+    throw new ReportParseError('Invalid encoded Playwright nocobase-evidence');
+  }
+  if (!isPlainRecord(data)) throw new ReportParseError('Invalid Playwright nocobase-evidence');
+  const artifacts: CaseArtifactBundle = {};
+  for (const field of ['logs', 'consoleErrors', 'networkErrors'] as const) {
+    const values = data[field];
+    if (values == null) continue;
+    if (!Array.isArray(values) || !values.every((entry) => typeof entry === 'string')) {
+      throw new ReportParseError(`Invalid Playwright evidence ${field}`);
+    }
+    if (values.length) artifacts[field] = values;
+  }
+  if (data.steps != null) {
+    if (
+      !Array.isArray(data.steps) ||
+      data.steps.some(
+        (step) =>
+          !isPlainRecord(step) ||
+          typeof step.name !== 'string' ||
+          typeof step.action !== 'string' ||
+          typeof step.passed !== 'boolean' ||
+          !Number.isInteger(step.index) ||
+          !Number.isFinite(step.durationMs),
+      )
+    ) {
+      throw new ReportParseError('Invalid Playwright evidence steps');
+    }
+    if (data.steps.length) artifacts.steps = data.steps;
+  }
+  const suiteKind = data.suiteKind;
+  return {
+    caseCode: typeof data.caseCode === 'string' ? data.caseCode.trim() : undefined,
+    caseTitle: typeof data.caseTitle === 'string' ? data.caseTitle.trim() : undefined,
+    suiteKey: typeof data.suiteKey === 'string' ? data.suiteKey.trim() : undefined,
+    suiteKind: suiteKind === 'api' || suiteKind === 'unit' || suiteKind === 'e2e_ui' ? suiteKind : undefined,
+    actualOutput: data.actualOutput,
+    artifacts,
+  };
+}
+
+function readPlaywrightLog(entries: unknown): string[] {
+  if (!Array.isArray(entries)) return [];
+  return entries
+    .filter(isPlainRecord)
+    .map((entry) => {
+      if (typeof entry.text === 'string') return entry.text.trimEnd();
+      return typeof entry.buffer === 'string' ? Buffer.from(entry.buffer, 'base64').toString('utf8').trimEnd() : '';
+    })
+    .filter(Boolean);
+}
+
 export function parsePlaywrightJsonReport(
   rawReport: unknown,
   defaults?: { suiteKey?: string; suiteKind?: TestSuiteKind },
@@ -221,13 +288,15 @@ export function parsePlaywrightJsonReport(
           }
 
           const totalDuration = results.reduce((acc, r) => acc + (typeof r.duration === 'number' ? r.duration : 0), 0);
-          const errObj = lastResult && isPlainRecord(lastResult.error) ? lastResult.error : undefined;
+          const firstError = lastResult?.error ?? (Array.isArray(lastResult?.errors) ? lastResult.errors[0] : null);
+          const errObj = isPlainRecord(firstError) ? firstError : undefined;
           let errorMessage = errObj && typeof errObj.message === 'string' ? errObj.message : undefined;
           if (!errorMessage && status === 'failed' && expectedStatus === 'failed' && lastRunStatus === 'passed') {
             errorMessage = 'Expected test to fail (expectedStatus="failed"), but it unexpectedly passed';
           }
           const stackTrace = errObj && typeof errObj.stack === 'string' ? errObj.stack : undefined;
 
+          let evidence: ReturnType<typeof readPlaywrightEvidence> | undefined;
           const screenshots: string[] = [];
           let traceUrl: string | null = null;
           let videoUrl: string | null = null;
@@ -236,6 +305,10 @@ export function parsePlaywrightJsonReport(
               if (!isPlainRecord(att)) continue;
               const p = typeof att.path === 'string' ? att.path : '';
               const ct = typeof att.contentType === 'string' ? att.contentType : '';
+              if (att.name === 'nocobase-evidence' || ct === 'application/vnd.nocobase.evidence+json') {
+                evidence = readPlaywrightEvidence(att.body);
+                continue;
+              }
               if (!p) continue;
               if (ct.startsWith('image/')) screenshots.push(p);
               else if (ct.includes('zip') || String(att.name || '').includes('trace')) traceUrl = p;
@@ -249,28 +322,33 @@ export function parsePlaywrightJsonReport(
             ...nextAncestors,
             specTitle,
           ];
-          const fullCode = sanitizeCaseCode(pathParts.join(' > '));
+          const title = [...nextAncestors, specTitle].join(' > ');
+          const codePattern = /\[([A-Za-z0-9][A-Za-z0-9._:-]{1,120})\]/;
+          const bracketedCode = codePattern.exec(specTitle)?.[1] ?? codePattern.exec(title)?.[1];
+          const artifacts = evidence?.artifacts ?? {};
+          const logs = [
+            ...readPlaywrightLog(lastResult?.stdout),
+            ...readPlaywrightLog(lastResult?.stderr),
+            ...(artifacts.logs || []),
+          ];
+          if (logs.length) artifacts.logs = logs;
+          if (screenshots.length) artifacts.screenshots = screenshots;
+          if (traceUrl) artifacts.traceUrl = traceUrl;
+          if (videoUrl) artifacts.videoUrl = videoUrl;
 
           cases.push({
-            caseCode: fullCode,
-            caseTitle: [...nextAncestors, specTitle].join(' > ') || specTitle,
-            suiteKey: defaults?.suiteKey || specFile || nextAncestors[0] || 'playwright-e2e',
+            caseCode: sanitizeCaseCode(evidence?.caseCode || bracketedCode || pathParts.join(' > ')),
+            caseTitle: evidence?.caseTitle || title,
+            suiteKey: evidence?.suiteKey || defaults?.suiteKey || specFile || nextAncestors[0] || 'playwright-e2e',
             suiteName: nextAncestors[0] || specFile || 'Playwright E2E',
-            suiteKind: defaults?.suiteKind || 'e2e_ui',
+            suiteKind: evidence?.suiteKind || defaults?.suiteKind || 'e2e_ui',
             filePath: specFile,
             status,
             durationMs: Math.max(0, Math.round(totalDuration)),
+            ...(evidence?.actualOutput !== undefined ? { actualOutput: evidence.actualOutput } : {}),
             errorMessage,
             stackTrace,
-            ...(screenshots.length > 0 || traceUrl || videoUrl
-              ? {
-                  artifacts: {
-                    ...(screenshots.length > 0 ? { screenshots } : {}),
-                    ...(traceUrl ? { traceUrl } : {}),
-                    ...(videoUrl ? { videoUrl } : {}),
-                  },
-                }
-              : {}),
+            ...(Object.keys(artifacts).length ? { artifacts } : {}),
           });
         }
       }

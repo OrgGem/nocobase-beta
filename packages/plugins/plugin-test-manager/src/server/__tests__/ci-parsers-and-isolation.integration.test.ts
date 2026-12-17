@@ -183,6 +183,79 @@ describe('plugin-test-manager CI parsers, ephemeral schema, superseded runs & fl
       if (sqliteDb) await sqliteDb.close();
     });
 
+    it('requires real UI evidence and keeps a flaky outcome when the same case also differs from baseline', async () => {
+      const service = (app.pm.get('plugin-test-manager') as PluginTestManagerServer).workflowService;
+      const tenant = await app.db.getRepository(TEST_TENANTS_COLLECTION).create({
+        values: {
+          key: 'orders_evidence',
+          name: 'Evidence',
+          postgresSchema: 'test_orders_evidence',
+          enabled: true,
+          schemaInitialized: true,
+        },
+      });
+      const tenantId = Number(tenant.get('id'));
+      const suite = await app.db.getRepository(TEST_SUITES_COLLECTION).create({
+        values: { tenantId, key: 'orders', name: 'Orders', kind: 'api', runnerMode: 'webhook_ingest', enabled: true },
+      });
+      const dataset = await app.db.getRepository(TEST_DATASETS_COLLECTION).create({
+        values: {
+          tenantId,
+          name: 'Missing order',
+          expectedOutput: { error: 'Missing order' },
+          diffRules: { expectedHttpStatus: 404 },
+        },
+      });
+      await app.db.getRepository(TEST_CASES_COLLECTION).create({
+        values: {
+          tenantId,
+          suiteId: Number(suite.get('id')),
+          datasetId: Number(dataset.get('id')),
+          enabled: true,
+          code: 'orders.missing',
+          title: 'Missing order',
+          requiredLayers: ['output', 'ui'],
+          endpointPath: '/orders/missing',
+        },
+      });
+      const exercise = async (status: 'flaky' | 'passed', action: string, error: string) => {
+        const run = await service.enqueueRun({ tenantId, triggerSource: 'manual' });
+        await waitForCondition(async () => (await service.getRunById(run.id))?.stage === 'waiting_callback');
+        const manifest = await service.getRunManifest(run.id);
+        expect(manifest.cases[0].expectedHttpStatus).toBe(404);
+        await service.ingestExternalResults({
+          runId: run.id,
+          cases: [
+            {
+              caseCode: 'orders.missing',
+              status,
+              actualOutput: { error },
+              artifacts: { steps: [{ index: 1, action, name: 'Check order', passed: true, durationMs: 30 }] },
+            },
+          ],
+          finished: true,
+        });
+        await waitForCondition(async () => (await service.getRunById(run.id))?.stage === 'completed');
+        const [result] = await service.listCaseResultsForRun(run.id);
+        return { run: await service.getRunById(run.id), result };
+      };
+
+      const apiOnly = await exercise('passed', 'api', 'Missing order');
+      expect(apiOnly.run).toMatchObject({ verdict: 'error', verdictReasonCode: 'MISSING_LAYER_EVIDENCE' });
+      expect(apiOnly.result).toMatchObject({ status: 'failed', errorMessage: expect.stringContaining('ui') });
+      const flaky = await exercise('flaky', 'click', 'Not found');
+      expect(flaky.result).toMatchObject({ status: 'flaky', diffReport: { matched: false } });
+      expect(flaky.run).toMatchObject({
+        verdict: 'diff_mismatch',
+        verdictReasonCode: 'FLAKY_RECOVERED',
+        summaryMetrics: { flaky: 1, passed: 0, passRate: 0 },
+      });
+      await expect(service.approveAllRunBaselines(flaky.run.id, 'qa')).rejects.toMatchObject({
+        code: 'BASELINE_FLAKY_RUN_REJECTED',
+      });
+      expect((await exercise('passed', 'assert', 'Missing order')).run?.verdict).toBe('passed');
+    });
+
     it('waits on zero-catalog git_mr run, auto-discovers JUnit XML cases, derives & drops ephemeral schema, and cancels superseded PR runs', async () => {
       const plugin = app.pm.get('plugin-test-manager') as PluginTestManagerServer;
       const dropSpy = vi.spyOn(plugin.tenantSchemaService, 'dropEphemeralSchema');

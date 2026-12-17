@@ -10,6 +10,7 @@
 import { createHash } from 'node:crypto';
 import { Database, type CollectionOptions, type Model, type Repository } from '@nocobase/database';
 import type Application from '@nocobase/server';
+import { QueryTypes, type Transaction } from 'sequelize';
 import {
   TEST_CASE_RESULTS_COLLECTION,
   TEST_CASES_COLLECTION,
@@ -29,6 +30,7 @@ import testDatasetsCollection from '../collections/test-datasets';
 import testRunsCollection from '../collections/test-runs';
 import testSuitesCollection from '../collections/test-suites';
 import { assertSafeTargetUrl } from './E2ERunnerService';
+import { registerDatasetEdits, unregisterDatasetEdits } from './dataset-baseline';
 import type { TenantSchemaService } from './TenantSchemaService';
 
 export type CustomTenantMetadataDbResolver = (tenant: TestTenantRecord) => Promise<Database | null>;
@@ -259,6 +261,7 @@ export class TenantMetadataStoreService {
         }
       }
 
+      registerDatasetEdits(entry.db);
       if (addedSuites) {
         entry.db.on(`${TEST_SUITES_COLLECTION}.beforeSave`, async (model: Model) => {
           if (
@@ -367,14 +370,35 @@ export class TenantMetadataStoreService {
     return db.getRepository(collectionName);
   }
 
+  private async postgresSequenceState(db: Database, qualified: string, transaction?: Transaction) {
+    const [state] = await db.sequelize.query<{ sequence: string | null; behind: boolean }>(
+      `SELECT seq AS sequence,
+              COALESCE(pg_sequence_last_value(seq::regclass), 0) < COALESCE((SELECT MAX("id") FROM ${qualified}), 0) AS behind
+         FROM (SELECT pg_get_serial_sequence(:qualified, 'id') AS seq) AS serial`,
+      { type: QueryTypes.SELECT, replacements: { qualified }, transaction },
+    );
+    return state;
+  }
+
   async bumpPostgresIdSequence(db: Database, schema: string, tableName: string): Promise<void> {
     if (db.sequelize.getDialect() !== 'postgres') return;
-    const qualified = `${quotePgIdent(schema, 'schema')}.${quotePgIdent(tableName, 'table')}`;
-    await db.sequelize
-      .query(
-        `SELECT setval(pg_get_serial_sequence('${qualified}', 'id'), COALESCE((SELECT MAX(id) FROM ${qualified}), 1), (SELECT COUNT(*) > 0 FROM ${qualified}))`,
-      )
-      .catch(() => undefined);
+    // Table names are case sensitive and can include a configured prefix.
+    const qualified = db.utils.quoteTable(db.getModel(tableName).getTableName());
+    if (!qualified.startsWith(`${quotePgIdent(schema, 'schema')}.`)) {
+      throw new Error(`Unexpected metadata schema for ${qualified}`);
+    }
+    await db.sequelize.transaction(async (transaction) => {
+      // Serialize the MAX(id) check with inserts. Never rewind a sequence after deletes or rollbacks.
+      await db.sequelize.query(`LOCK TABLE ${qualified} IN SHARE ROW EXCLUSIVE MODE`, { transaction });
+      const { sequence, behind } = await this.postgresSequenceState(db, qualified, transaction);
+      if (!sequence) throw new Error(`Missing PostgreSQL ID sequence for ${qualified}`);
+      if (behind) {
+        await db.sequelize.query(`SELECT setval(:sequence::regclass, (SELECT MAX("id") FROM ${qualified}))`, {
+          replacements: { sequence },
+          transaction,
+        });
+      }
+    });
   }
 
   private async upsertMigrationCheckpoint(
@@ -473,6 +497,8 @@ export class TenantMetadataStoreService {
 
         const totalMainCount = await mainRepo.count({ filter: { tenantId: tenant.id } });
         if (totalMainCount === 0) {
+          // Repair stores migrated before sequence synchronization was reliable.
+          await this.bumpPostgresIdSequence(extDb, cleanSchema, colName);
           verifiedIdsByCollection.set(colName, []);
           await this.upsertMigrationCheckpoint(tenant.id, cleanSchema, colName, {
             status: 'verified',
@@ -814,8 +840,16 @@ export class TenantMetadataStoreService {
         extDb !== this.app.db ? await extDb.getRepository(colName).count({ filter: { tenantId: tenant.id } }) : 0;
       const cp = await this.loadMigrationCheckpoint(tenant.id, colName);
       const cpStatus = cp ? String(cp.get('status') || 'none') : 'none';
-      const conflictDetail =
+      let conflictDetail =
         cp && isPlainRecord(cp.get('conflictDetail')) ? (cp.get('conflictDetail') as Record<string, unknown>) : null;
+      if (externalActive && extDb.sequelize.getDialect() === 'postgres') {
+        const qualified = extDb.utils.quoteTable(extDb.getModel(colName).getTableName());
+        const { sequence, behind } = await this.postgresSequenceState(extDb, qualified);
+        if (!sequence || behind) {
+          healthy = false;
+          conflictDetail ??= { collection: colName, reason: sequence ? 'id_sequence_behind' : 'id_sequence_missing' };
+        }
+      }
       if (cpStatus === 'conflict') {
         healthy = false;
       }
@@ -1023,6 +1057,7 @@ export class TenantMetadataStoreService {
     this.stores.clear();
     await Promise.allSettled(
       entries.map(async (entry) => {
+        unregisterDatasetEdits(entry.db);
         if (entry.ownInstance) {
           await entry.db.close();
         }

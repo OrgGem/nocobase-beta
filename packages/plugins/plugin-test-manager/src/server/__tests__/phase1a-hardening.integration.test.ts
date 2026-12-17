@@ -17,6 +17,7 @@ import { renderCandidateStack } from '../services/compose-candidate';
 import {
   TEST_CASE_RESULTS_COLLECTION,
   TEST_CASES_COLLECTION,
+  TEST_DATASET_REVISIONS_COLLECTION,
   TEST_DATASETS_COLLECTION,
   TEST_MANAGER_RESOURCE,
   TEST_RUNS_COLLECTION,
@@ -251,6 +252,40 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
       await runner.releaseQaStackLease(92);
     });
 
+    it('versions catalog edits with an atomic revision and rejects outdated editors', async () => {
+      const datasets = app.db.getRepository(TEST_DATASETS_COLLECTION);
+      const revisions = app.db.getRepository(TEST_DATASET_REVISIONS_COLLECTION);
+      const dataset = await datasets.create({
+        values: { tenantId: 1, name: 'Orders', expectedOutput: { version: 1 } },
+      });
+      const id = Number(dataset.get('id'));
+      const revisionFilter = { filter: { datasetId: id } };
+      await datasets.update({ filterByTk: id, values: { name: 'Renamed' } });
+      await datasets.update({ filterByTk: id, values: { baselineVersion: 1, expectedOutput: { version: 2 } } });
+      expect((await datasets.findOne({ filterByTk: id }))?.get('baselineVersion')).toBe(2);
+      expect(await revisions.count(revisionFilter)).toBe(1);
+      expect((await revisions.findOne(revisionFilter))?.toJSON()).toMatchObject({
+        baselineVersion: 2,
+        previousExpectedOutput: { version: 1 },
+        newExpectedOutput: { version: 2 },
+      });
+      await expect(
+        datasets.update({ filterByTk: id, values: { baselineVersion: 1, expectedOutput: { version: 3 } } }),
+      ).rejects.toMatchObject({ status: 409 });
+      await expect(
+        app.db.sequelize.transaction(async (transaction) => {
+          await datasets.update({ filterByTk: id, values: { diffRules: { numericTolerance: 0.1 } }, transaction });
+          expect(await revisions.count({ ...revisionFilter, transaction })).toBe(2);
+          throw new Error('Rollback edit');
+        }),
+      ).rejects.toThrow('Rollback edit');
+      expect(await revisions.count(revisionFilter)).toBe(1);
+      expect((await datasets.findOne({ filterByTk: id }))?.toJSON()).toMatchObject({
+        baselineVersion: 2,
+        expectedOutput: { version: 2 },
+      });
+    });
+
     it('halts tenant metadata migration on target conflict/error without deleting main DB source rows, then completes after conflict resolution', async () => {
       const { db: extDb, schema, dispose } = createMetadataFixture(app);
       try {
@@ -281,6 +316,25 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
           },
         });
         const suiteId = Number(srcSuite.get('id'));
+        const insertSuiteData = async (db: Database, sourceSuiteId: number, code: string) => {
+          const datasets = db.getRepository(TEST_DATASETS_COLLECTION);
+          const dataset = await datasets.create({ values: { tenantId, name: code } });
+          const datasetId = Number(dataset.get('id'));
+          await datasets.update({ filterByTk: datasetId, values: { expectedOutput: { code } } });
+          const revision = await db.getRepository(TEST_DATASET_REVISIONS_COLLECTION).findOne({
+            filter: { tenantId, datasetId, baselineVersion: 2 },
+          });
+          const links = { tenantId, suiteId: sourceSuiteId, datasetId };
+          const testCase = await db.getRepository(TEST_CASES_COLLECTION).create({
+            values: { ...links, code, title: code },
+          });
+          const caseId = Number(testCase.get('id'));
+          const result = await db.getRepository(TEST_CASE_RESULTS_COLLECTION).create({
+            values: { ...links, runId: 1, caseId, caseCode: code, caseTitle: code },
+          });
+          return { datasetId, caseId, resultId: Number(result.get('id')), revisionId: Number(revision?.get('id')) };
+        };
+        const original = await insertSuiteData(app.db, suiteId, 'core-api.list');
 
         // Identical ID, key and name but a different persisted execution setting must block cutover.
         const tenantSnapshot = tenantModel.toJSON();
@@ -328,6 +382,26 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
         const audit = await plugin.workflowService.metadataStore.auditTenantStoreIntegrity(tenantId);
         expect(audit.healthy).toBe(true);
         expect(audit.externalStoreVerified).toBe(true);
+        const suites = extDb.getRepository(TEST_SUITES_COLLECTION);
+        const inserted = await suites.create({ values: { tenantId, key: 'another-api', name: 'Another API' } });
+        expect(Number(inserted.get('id'))).toBeGreaterThan(suiteId);
+        const next = await insertSuiteData(extDb, Number(inserted.get('id')), 'another-api.list');
+        expect(next.datasetId).toBeGreaterThan(original.datasetId);
+        expect(next.caseId).toBeGreaterThan(original.caseId);
+        expect(next.resultId).toBeGreaterThan(original.resultId);
+        expect(next.revisionId).toBeGreaterThan(original.revisionId);
+        if (extDb.sequelize.getDialect() === 'postgres') {
+          const qualified = extDb.utils.quoteTable(extDb.getModel(TEST_SUITES_COLLECTION).getTableName());
+          await extDb.sequelize.query("SELECT setval(pg_get_serial_sequence(:qualified, 'id'), 1, false)", {
+            replacements: { qualified },
+          });
+          const store = plugin.workflowService.metadataStore;
+          expect((await store.auditTenantStoreIntegrity(tenantId)).healthy).toBe(false);
+          await store.syncAndMigrateTenantStore(tenantSnapshot);
+          const repaired = await suites.create({ values: { tenantId, key: 'repaired-api', name: 'Repaired API' } });
+          expect(Number(repaired.get('id'))).toBeGreaterThan(Number(inserted.get('id')));
+          expect((await store.auditTenantStoreIntegrity(tenantId)).healthy).toBe(true);
+        }
       } finally {
         await dispose();
       }
@@ -573,6 +647,25 @@ describe('plugin-test-manager v0.6.0 Phase 1A Hardening: 2-DB safety, parser acc
       const overviewAfterSkipped = await adminAgent.resource(TEST_MANAGER_RESOURCE).getReportOverview({ tenantId });
       expect(overviewAfterSkipped.status).toBe(200);
       expect(overviewAfterSkipped.body.data.kpis.latestPassRate).toBeNull();
+      expect(overviewAfterSkipped.body.data.kpis.totalCasesExecuted).toBe(0);
+      expect(overviewAfterSkipped.body.data.kpis.passRateDelta).toBeNull();
+      expect(overviewAfterSkipped.body.data.suiteBreakdown).toContainEqual(
+        expect.objectContaining({
+          suiteKey: 'api-group-a',
+          lastStatus: 'skipped',
+          skippedCases: 1,
+          passedCases: 0,
+          failedCases: 0,
+          flakyCases: 0,
+        }),
+      );
+      expect(overviewAfterSkipped.body.data.commitTrend.at(-1)).toMatchObject({
+        runId: skippedRun.id,
+        skipped: 1,
+        passed: 0,
+        failed: 0,
+        flaky: 0,
+      });
 
       // 3. Missing required case -> verdict='error', reasonCode='MISSING_REQUIRED_CASES'
       const partialRun = await plugin.workflowService.enqueueRun({

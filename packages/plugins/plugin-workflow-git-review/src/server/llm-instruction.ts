@@ -271,6 +271,7 @@ export class GitReviewLLMInstruction extends Instruction {
           this.workflow.db,
           reviewTarget.repositoryId,
           reviewTarget.headSha,
+          reviewTarget,
         );
         if (ciSummary) {
           parsedMessages = appendVerifiedCiToMessages(parsedMessages, ciSummary, reviewTarget.headSha);
@@ -381,7 +382,7 @@ export class GitReviewLLMInstruction extends Instruction {
         const outcome = await started.outcome;
         const finishedAt = new Date();
         const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
-        if (outcome.ok) {
+        if (outcome.ok === true) {
           status = JOB_STATUS.RESOLVED;
           const extracted = extractStructuredResult(outcome.response);
           const wrapper = isRecord(outcome.response) ? outcome.response : {};
@@ -465,9 +466,8 @@ export class GitReviewLLMInstruction extends Instruction {
   private async claimNode(requestId: ID, executionId: ID, nodeId: ID): Promise<boolean> {
     if (!/^\d+$/.test(String(nodeId))) throw new Error('Invalid review node');
     const claimed = await this.withOwnedRequest(requestId, executionId, async (request, transaction) => {
-      const existing = request.get('llmClaims');
-      if (existing != null && !isRecord(existing)) throw new Error('Invalid review LLM claims');
-      const claims = existing ?? {};
+      const claims = request.get('llmClaims') ?? {};
+      if (!isRecord(claims)) throw new Error('Invalid review LLM claims');
       if (Object.prototype.hasOwnProperty.call(claims, String(nodeId))) return false;
       const jobs = await this.workflow.db.getCollection('jobs').model.count({
         where: { executionId, nodeId },

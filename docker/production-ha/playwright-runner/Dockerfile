@@ -37,7 +37,7 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN npm run typecheck \
  && npm run build \
  && sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
- && chmod +x /usr/local/bin/docker-entrypoint.sh /opt/playwright-runner/dist/cli/run.js /opt/playwright-runner/dist/cli/self-check.js \
+ && chmod 0755 /usr/local/bin/docker-entrypoint.sh /opt/playwright-runner/dist/cli/run.js /opt/playwright-runner/dist/cli/self-check.js \
  && ln -sf /opt/playwright-runner/dist/cli/run.js /usr/local/bin/nb-playwright-runner \
  && ln -sf /opt/playwright-runner/dist/cli/self-check.js /usr/local/bin/nb-playwright-selfcheck \
  && node -e "require('node:fs').writeFileSync('/opt/playwright-runner/build-info.json', JSON.stringify({ name: 'nocobase-playwright-runner', version: process.env.IMAGE_VERSION || '${IMAGE_VERSION}', gitCommitSha: '${GIT_COMMIT_SHA}', gitBranch: '${GIT_BRANCH}', builtAt: '${BUILD_TIMESTAMP}' }, null, 2) + '\n')" \

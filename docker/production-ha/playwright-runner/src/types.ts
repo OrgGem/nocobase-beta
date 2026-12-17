@@ -45,6 +45,7 @@ export interface TestRunManifestCaseItem {
   requiredLayers?: Array<'output' | 'database' | 'ui'> | null;
   endpointPath?: string | null;
   httpMethod?: string | null;
+  expectedHttpStatus?: number | null;
   playwrightGrep?: string | null;
   gitFilePath?: string | null;
   datasetId?: number | null;

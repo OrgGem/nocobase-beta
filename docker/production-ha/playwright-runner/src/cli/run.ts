@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /**
  * This file is part of the NocoBase (R) project.
  * Copyright (c) 2020-2024 NocoBase Co., Ltd.
@@ -7,7 +8,6 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-#!/usr/bin/env node
 import { resolveRunnerConfig } from '../config';
 import { runPlaywrightOrchestrator } from '../orchestrator';
 

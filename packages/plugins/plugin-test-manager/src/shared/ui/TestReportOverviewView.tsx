@@ -32,7 +32,7 @@ import {
   message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { TEST_MANAGER_RESOURCE } from '../constants';
 import { useTestManagerRuntime } from '../runtime-context';
 import type { ReportOverviewPayload, TestBlockCommonProps, TestTenantRecord } from '../types';
@@ -51,6 +51,14 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
   const [loading, setLoading] = useState(false);
 
   const effectiveTenantKey = lockedTenantKey || selectedTenantKey;
+  const requestNumber = useRef(0);
+  const outcomes = [
+    { key: 'passed', field: 'passedCases', label: t('Passed first try'), color: '#13816a' },
+    { key: 'flaky', field: 'flakyCases', label: t('Passed after retry'), color: '#9454c4' },
+    { key: 'failed', field: 'failedCases', label: t('Failed'), color: '#cd3945' },
+    { key: 'diffMismatch', field: 'diffMismatchCases', label: t('Diff Mismatches'), color: '#bb740b' },
+    { key: 'skipped', field: 'skippedCases', label: t('Skipped cases'), color: '#8293ac' },
+  ] as const;
 
   const loadTenants = useCallback(async () => {
     try {
@@ -69,6 +77,7 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
   }, [api, lockedTenantKey, selectedTenantKey]);
 
   const loadOverview = useCallback(async () => {
+    const current = ++requestNumber.current;
     setLoading(true);
     try {
       const resp = await api.request<{ data?: ReportOverviewPayload }>({
@@ -79,11 +88,11 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
           ...(branchFilter ? { branchFilter } : {}),
         },
       });
-      setOverview(unwrapBody<ReportOverviewPayload>(resp));
+      if (current === requestNumber.current) setOverview(unwrapBody<ReportOverviewPayload>(resp));
     } catch (error) {
-      message.error(errorText(error));
+      if (current === requestNumber.current) message.error(errorText(error));
     } finally {
-      setLoading(false);
+      if (current === requestNumber.current) setLoading(false);
     }
   }, [api, branchFilter, effectiveTenantKey]);
 
@@ -92,7 +101,11 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
   }, [loadTenants]);
 
   useEffect(() => {
+    setOverview(null);
     loadOverview().catch(() => undefined);
+    return () => {
+      requestNumber.current += 1;
+    };
   }, [loadOverview]);
 
   useEffect(() => {
@@ -129,23 +142,29 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
       title: t('Verdict'),
       dataIndex: 'lastStatus',
       width: 150,
-      render: (status: string) => (status === 'never' ? <Tag>{t('Not run')}</Tag> : renderVerdictTag(status)),
+      render: (status: string) => {
+        if (status === 'never') return <Tag>{t('Not run')}</Tag>;
+        if (status === 'skipped') return <Tag>{t('No cases executed')}</Tag>;
+        return renderVerdictTag(status);
+      },
     },
     {
       title: t('Breakdown'),
       key: 'counts',
-      width: 240,
+      width: 320,
       render: (_, row) => (
-        <Space size={6}>
-          <Tag color="green">
-            {row.passedCases} {t('pass')}
-          </Tag>
-          <Tag color="gold">
-            {row.diffMismatchCases} {t('diff')}
-          </Tag>
-          <Tag color="red">
-            {row.failedCases} {t('fail')}
-          </Tag>
+        <Space size={4} wrap>
+          {outcomes.map(({ field, label, color }) =>
+            row[field] > 0 ? (
+              <Tag key={field}>
+                <span aria-hidden="true" style={{ color }}>
+                  ●{' '}
+                </span>
+                {label} {row[field]}
+              </Tag>
+            ) : null,
+          )}
+          {!row.totalCases && '—'}
         </Space>
       ),
     },
@@ -196,12 +215,20 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
                   value={kpis?.latestPassRate != null ? kpis.latestPassRate : '—'}
                   precision={kpis?.latestPassRate != null ? 1 : undefined}
                   suffix={kpis?.latestPassRate != null ? '%' : undefined}
-                  prefix={<CheckCircleOutlined style={{ color: '#52c41a' }} />}
+                  prefix={
+                    kpis?.latestPassRate != null ? <CheckCircleOutlined style={{ color: '#13816a' }} /> : undefined
+                  }
                 />
-                <Typography.Text type={(kpis?.passRateDelta ?? 0) >= 0 ? 'success' : 'danger'}>
-                  {(kpis?.passRateDelta ?? 0) >= 0 ? '+' : ''}
-                  {kpis?.passRateDelta ?? 0}% {t('vs previous run')}
-                </Typography.Text>
+                {kpis?.passRateDelta != null ? (
+                  <Typography.Text type={kpis.passRateDelta >= 0 ? 'success' : 'danger'}>
+                    {kpis.passRateDelta >= 0 ? '+' : ''}
+                    {kpis.passRateDelta} {t('percentage points vs previous run')}
+                  </Typography.Text>
+                ) : (
+                  <Typography.Text type="secondary">
+                    {kpis?.latestPassRate == null ? t('No cases executed') : t('No comparison available')}
+                  </Typography.Text>
+                )}
               </Card>
             </Col>
             <Col xs={12} md={6}>
@@ -212,7 +239,7 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
                   prefix={<WarningOutlined style={{ color: '#faad14' }} />}
                 />
                 <Typography.Text type="secondary">
-                  {t('Total cases')}: {kpis?.totalCasesExecuted ?? 0}
+                  {t('Executed cases')} {kpis?.totalCasesExecuted ?? 0}
                 </Typography.Text>
               </Card>
             </Col>
@@ -223,7 +250,7 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
                   value={kpis?.flakyCount ?? 0}
                   prefix={<BugOutlined style={{ color: '#722ed1' }} />}
                 />
-                <Typography.Text type="secondary">{t('Quarantine watch')}</Typography.Text>
+                <Typography.Text type="secondary">{t('A retry can still block deployment')}</Typography.Text>
               </Card>
             </Col>
             <Col xs={12} md={6}>
@@ -248,52 +275,54 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
                 description={t('No test runs recorded for this tenant yet.')}
               />
             ) : (
-              <Flex align="flex-end" gap={10} style={{ minHeight: 120, overflowX: 'auto', paddingBottom: 4 }}>
-                {overview.commitTrend.map((point) => {
-                  const total = Math.max(1, point.passed + point.diffMismatch + point.failed + point.skipped);
-                  const passPct = Math.round((point.passed / total) * 100);
-                  const diffPct = Math.round((point.diffMismatch / total) * 100);
-                  const failPct = Math.max(0, 100 - passPct - diffPct);
-                  return (
-                    <Tooltip
-                      key={point.runId}
-                      title={`#${point.runId} (${point.shortSha} @ ${point.branch}) — ${t('pass')}: ${
-                        point.passed
-                      }, ${t('diff')}: ${point.diffMismatch}, ${t('fail')}: ${point.failed}`}
-                    >
-                      <div
-                        style={{
-                          display: 'flex',
-                          flexDirection: 'column',
-                          alignItems: 'center',
-                          minWidth: 48,
-                        }}
-                      >
+              <Space direction="vertical" style={{ width: '100%' }}>
+                <Flex wrap="wrap" gap={14}>
+                  {outcomes.map(({ key, label, color }) => (
+                    <span key={key}>
+                      <span aria-hidden="true" style={{ color }}>
+                        ●{' '}
+                      </span>
+                      {label}
+                    </span>
+                  ))}
+                </Flex>
+                <Flex align="flex-end" gap={10} style={{ minHeight: 120, overflowX: 'auto', paddingBottom: 4 }}>
+                  {overview.commitTrend.map((point) => {
+                    const details = outcomes.map(({ key, label }) => `${label} ${point[key] ?? 0}`).join(', ');
+                    const title = `#${point.runId} (${point.shortSha} @ ${point.branch}) — ${details}`;
+                    return (
+                      <Tooltip key={point.runId} title={title}>
                         <div
-                          aria-label={`Build ${point.shortSha}`}
-                          style={{
-                            width: 26,
-                            height: 84,
-                            borderRadius: 4,
-                            overflow: 'hidden',
-                            display: 'flex',
-                            flexDirection: 'column-reverse',
-                            background: '#f0f0f0',
-                            border: '1px solid #d9d9d9',
-                          }}
+                          role="img"
+                          tabIndex={0}
+                          aria-label={title}
+                          style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', minWidth: 48 }}
                         >
-                          {passPct > 0 ? <div style={{ height: `${passPct}%`, background: '#52c41a' }} /> : null}
-                          {diffPct > 0 ? <div style={{ height: `${diffPct}%`, background: '#faad14' }} /> : null}
-                          {failPct > 0 ? <div style={{ height: `${failPct}%`, background: '#ff4d4f' }} /> : null}
+                          <div
+                            style={{
+                              width: 26,
+                              height: 84,
+                              borderRadius: 4,
+                              overflow: 'hidden',
+                              display: 'flex',
+                              flexDirection: 'column-reverse',
+                              background: '#f0f0f0',
+                              border: '1px solid #d9d9d9',
+                            }}
+                          >
+                            {outcomes.map(({ key, color }) =>
+                              point[key] > 0 ? <div key={key} style={{ flex: point[key], background: color }} /> : null,
+                            )}
+                          </div>
+                          <Typography.Text code style={{ fontSize: 11, marginTop: 4 }}>
+                            {point.shortSha}
+                          </Typography.Text>
                         </div>
-                        <Typography.Text code style={{ fontSize: 11, marginTop: 4 }}>
-                          {point.shortSha}
-                        </Typography.Text>
-                      </div>
-                    </Tooltip>
-                  );
-                })}
-              </Flex>
+                      </Tooltip>
+                    );
+                  })}
+                </Flex>
+              </Space>
             )}
           </Card>
 
@@ -302,6 +331,7 @@ export const TestReportOverviewView: React.FC<TestBlockCommonProps> = ({
               rowKey="suiteId"
               size="small"
               pagination={false}
+              scroll={{ x: 860 }}
               loading={loading}
               columns={suiteColumns}
               dataSource={overview.suiteBreakdown}

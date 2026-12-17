@@ -499,6 +499,21 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
     await plugin.gitPipelineService.provisionWorkflow();
   });
 
+  async function ensureCiPipelines() {
+    if (app.db.getCollection('ciPipelines')) return;
+    app.db.collection({
+      name: 'ciPipelines',
+      fields: [
+        { name: 'id', type: 'bigInt', autoIncrement: true, primaryKey: true },
+        { name: 'portainerPipelineId', type: 'bigInt' },
+        { name: 'enabled', type: 'boolean', defaultValue: true },
+        { name: 'deployGateMode', type: 'string', defaultValue: 'none' },
+        { name: 'lastKnownGoodSnapshot', type: 'json' },
+      ],
+    });
+    await app.db.sync();
+  }
+
   afterAll(async () => {
     vi.unstubAllGlobals();
     if (app) {
@@ -677,6 +692,56 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
     const buildCall = recorded.find((c) => c.method === 'PUT' && c.pathname === '/api/stacks/10/git/redeploy');
     expect((buildCall?.body as { repositoryReferenceName?: string })?.repositoryReferenceName).toBe(
       'refs/heads/release',
+    );
+  });
+
+  it('rejects direct deployment on save and at execution when a CI gate controls the pipeline', async () => {
+    await ensureCiPipelines();
+    const agent = await app.agent().login(adminUser);
+    const created = await agent.resource('portainerWorkflow').createPipeline({
+      values: {
+        name: 'CI release build',
+        gitRepositoryId: 1,
+        branch: 'main',
+        buildStackId: 10,
+        buildWaitMode: 'container_exit_zero',
+        deployEnabled: false,
+        deployStackId: 20,
+      },
+    });
+    expect(created.status).toBe(200);
+    const pipelineId = Number(created.body.data.id);
+    const gate = await app.db.getRepository('ciPipelines').create({
+      values: { portainerPipelineId: pipelineId, enabled: true, deployGateMode: 'gate_deploy' },
+    });
+    const enableDeploy = () =>
+      agent
+        .post(`/portainerWorkflow:updatePipeline?filterByTk=${pipelineId}`)
+        .send({ values: { deployEnabled: true } });
+    expect((await enableDeploy()).status).toBe(409);
+    const pipeline = await app.db.getRepository(PORTAINER_GIT_PIPELINES_COLLECTION).findOne({ filterByTk: pipelineId });
+    expect(pipeline?.get('deployEnabled')).toBe(false);
+
+    await gate.update({ enabled: false });
+    expect((await enableDeploy()).status).toBe(200);
+    // Simulate a conflicting configuration saved before the guard existed.
+    await gate.update({ enabled: true, deployGateMode: 'manual_on_diff_mismatch' });
+    await agent.resource('portainerWorkflow').runPipelineNow({ filterByTk: pipelineId });
+    const run = await waitFor(
+      () => app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION).findOne({ filter: { pipelineId } }),
+      (row) => row?.get('state') === 'failed',
+      'CI gate to prevent direct deploy',
+    );
+    expect(run?.get('errorMessage')).toContain('CI');
+    expect(run?.get('deployResult')).toBeNull();
+    expect(recorded.some((call) => call.method === 'PUT' && call.pathname.startsWith('/api/stacks/20'))).toBe(false);
+    await waitFor(
+      async () => {
+        const execution = await app.db.getRepository('executions').findOne({ filterByTk: run?.get('executionId') });
+        return Number(execution?.get('status'));
+      },
+      (status) => Number.isFinite(status) && status !== 0,
+      'blocked execution to settle',
     );
   });
 
@@ -904,17 +969,7 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
     expect(mockImages.some((img) => img.RepoTags?.includes('registry.local/portal:v1.0.0'))).toBe(true);
 
     // Protect v1.0.0 via ciPipelines.lastKnownGoodSnapshot -> cleanup must NOT delete or untag it!
-    if (!app.db.getCollection('ciPipelines')) {
-      app.db.collection({
-        name: 'ciPipelines',
-        fields: [
-          { name: 'id', type: 'bigInt', autoIncrement: true, primaryKey: true },
-          { name: 'portainerPipelineId', type: 'bigInt' },
-          { name: 'lastKnownGoodSnapshot', type: 'json' },
-        ],
-      });
-      await app.db.sync();
-    }
+    await ensureCiPipelines();
     await app.db.getRepository('ciPipelines').create({
       values: {
         portainerPipelineId: pipelineId,

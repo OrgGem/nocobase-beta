@@ -1,20 +1,30 @@
 # `plugin-test-manager` — Trung tâm Quản trị Kiểm thử E2E, Đối chiếu Diff & Phối hợp CI/n8n
 
-`plugin-test-manager` (`0.8.0`) là plugin điều phối kiểm thử đa Tenant cho NocoBase 2.x, đóng vai trò hạt nhân thực thi và chấm điểm chất lượng giữa chuỗi build/deploy của Portainer, cổng kiểm soát CI Gate, cụm Playwright Runner đóng gói sẵn (`nocobase-playwright-runner`) và n8n 2.x.
+`plugin-test-manager` (`0.8.2`) là plugin điều phối kiểm thử đa Tenant cho NocoBase 2.x, đóng vai trò hạt nhân thực thi và chấm điểm chất lượng giữa chuỗi build/deploy của Portainer, cổng kiểm soát CI Gate, cụm Playwright Runner đóng gói sẵn (`nocobase-playwright-runner`) và n8n 2.x.
 
 ---
+
+## Quy trình kiểm thử hằng ngày
+
+1. Mở **Lượt chạy**, chọn tenant, tìm theo mã lượt, nhánh, SHA hoặc nội dung commit. Link từ CI có thể mở thẳng lượt cần xem. Danh sách, kết quả và so sánh dùng chung tenant.
+2. Chọn **Tạo lượt chạy**. Kiểm tra nhánh, suite và số case trước khi gửi. Smoke lấy tất cả suite đang bật gắn thẻ `smoke`. Khi không có case phù hợp, chọn phạm vi khác. API `testManager:previewRun` trả về `scopeDigest`. Gửi lại giá trị này cùng lựa chọn qua `testManager:triggerRun`. Nếu nhận 409, tải lại bản xem trước.
+3. Với API khai báo trong manifest của Playwright, mặc định yêu cầu HTTP 2xx. Để kiểm tra một mã cụ thể, ví dụ 404, đặt `diffRules.expectedHttpStatus` trong dataset. Một request HTTP không chứng minh đã kiểm tra giao diện. Case yêu cầu lớp UI cần có thao tác giao diện hoặc kết quả xác nhận UI.
+4. Mỗi case thuộc một nhóm thống kê. Nếu case vừa flaky vừa lệch dữ liệu, giữ trạng thái flaky và xem chi tiết trong `diffReport`. Số case được thực thi loại trừ case bị bỏ qua. Nếu không case nào chạy, tỷ lệ đạt để trống.
+5. Đọc riêng kết quả test, quyết định QA và trạng thái triển khai. Với lượt do CI quản lý, mở CI Gate để duyệt thay đổi. Chạy lại case lỗi phục vụ chẩn đoán. Khi có flaky, chạy lại toàn bộ trên đúng build trước khi phát hành.
+
+Sửa input, seed, dữ liệu chuẩn hoặc quy tắc so sánh sẽ tăng `baselineVersion` và lưu revision. Các lượt cũ có dataset nhưng thiếu dấu kiểm nội dung cần chạy lại. Khi nâng cấp PostgreSQL, xác minh khả năng tạo mới suite, case, dataset, kết quả và revision sau khi chuyển dữ liệu.
 
 ## 1. Hệ sinh thái Custom Plugins & Thành phần phối hợp
 
 | Thành phần / Custom Plugin | Phiên bản tham chiếu | Vai trò chính trong luồng Test & CI/CD |
 | :--- | :--- | :--- |
 | **`plugin-git-manager`** & **`plugin-workflow-git-review`** | Custom plugins | Quản lý kho mã nguồn (`gitRepositories`, `gitAccounts`), tiếp nhận Git Webhook (`Push` / `PR` / `MR`) và đồng bộ trạng thái review code. |
-| **`plugin-workflow-portainer`** | `0.7.0` | Build Docker image ứng dụng (`deployEnabled=false` khi qua Gate, xuất `buildResult.serviceArtifacts` kèm `repoDigest`, `imageConfigId`, `dockerDaemonId`), build image Playwright Runner (`compose.build.yml`), cập nhật stack QA và promote stack đích. |
-| **`plugin-workflow-ci`** | `0.3.0` | Cổng kiểm soát phát hành (`workflow-ci-gate-pipeline`, `ciPipelines`, `ciGateRuns`) gồm 5 instruction: `ci-dispatch-run`, `ci-ai-triage`, `ci-publish-git-feedback`, `ci-wait-approval`, `ci-promote-deploy`. |
-| **`plugin-test-manager`** | `0.8.0` | Quản lý Tenant & External PostgreSQL (`postgres-external`), schema tạm `tm_ci_*`, lease stack QA (`testQaStackLeases`), đóng băng `FrozenRunManifest`, điều phối runner, chấm Diff 3 tầng (`output`, `database`, `ui`), chống flaky (`flakyAutoRetryCount`), auto-discover case mới và duyệt baseline. |
-| **`plugin-cluster-manager`** | Custom plugin | Khởi chạy container test dùng một lần (`launchOneShotRunner` ở chế độ `cluster_ephemeral`, `Binds: []`, `--security-opt no-new-privileges:true`), phát sự kiện `cluster-manager:hot-reload-completed` kích hoạt smoke run. |
+| **`plugin-workflow-portainer`** | `0.7.7` | Build Docker image ứng dụng (`deployEnabled=false` khi qua Gate, xuất `buildResult.serviceArtifacts` kèm `repoDigest`, `imageConfigId`, `dockerDaemonId`), build image Playwright Runner (`compose.build.yml`), cập nhật stack QA và promote stack đích. |
+| **`plugin-workflow-ci`** | `0.3.2` | Cổng kiểm soát phát hành (`workflow-ci-gate-pipeline`, `ciPipelines`, `ciGateRuns`) gồm 5 instruction: `ci-dispatch-run`, `ci-ai-triage`, `ci-publish-git-feedback`, `ci-wait-approval`, `ci-promote-deploy`. |
+| **`plugin-test-manager`** | `0.8.2` | Quản lý Tenant & External PostgreSQL (`postgres-external`), schema tạm `tm_ci_*`, lease stack QA (`testQaStackLeases`), đóng băng `FrozenRunManifest`, điều phối runner, chấm Diff 3 tầng (`output`, `database`, `ui`), chống flaky (`flakyAutoRetryCount`), auto-discover case mới và duyệt baseline. |
+| **`plugin-cluster-manager`** | Custom plugin | Phát sự kiện `cluster-manager:hot-reload-completed` để chạy smoke. Chế độ `cluster_ephemeral` chỉ khả dụng khi có adapter `orchestrator.launchOneShotRunner` cài riêng. |
 | **`nocobase-playwright-runner`** | Pre-baked Image (`0.1.0`) | Docker image (`docker/production-ha/playwright-runner`) chứa sẵn CLI `nb-playwright-runner`, fixture `nb` và bộ `tests/**/*.spec.ts`; tự đọc manifest, chạy Playwright headless và đẩy báo cáo về `testManager:ingestResults`. |
-| **`plugin-n8n`** (+ **`n8n` 2.x** & **`n8n-preview`**) | `1.3.3` | Provision workflow test runner (`n8nWorkflows:provisionTestRunner` -> `/webhook/nocobase-test-runner`), chạy flow kiểm thử API/đa hệ thống trả `n8nExecutionId`, giám sát Prometheus `/metrics` & `n8nAlertEvents`, và nhúng Readonly Execution / Visual Diff (`/workflows/demo`) qua `postMessage`. |
+| **`plugin-n8n`** (+ **`n8n` 2.x** & **`n8n-preview`**) | `1.3.5` | Provision workflow test runner (`n8nWorkflows:provisionTestRunner` -> `/webhook/nocobase-test-runner`), chạy flow kiểm thử API/đa hệ thống trả `n8nExecutionId`, giám sát Prometheus `/metrics` & `n8nAlertEvents`, và nhúng Readonly Execution / Visual Diff (`/workflows/demo`) qua `postMessage`. |
 
 ---
 
@@ -96,9 +106,10 @@ sequenceDiagram
 ### Bước 4 — Thực thi kiểm thử theo chế độ Runner (`plugin-test-manager`, `plugin-cluster-manager`, `plugin-n8n`)
 Instruction **`test-manager-dispatch-cases`** điều phối tùy theo cấu hình Suite / Tenant:
 - **Chế độ Container E2E (`cluster_ephemeral` / `portainer_ephemeral`)**:
-  - **`plugin-cluster-manager`** (`launchOneShotRunner`) hoặc **`plugin-workflow-portainer`** khởi chạy image `nocobase-playwright-runner` với `NOCOBASE_MANIFEST_URL`, `NOCOBASE_CALLBACK_URL`, `NOCOBASE_CALLBACK_TOKEN`.
+  - Adapter tùy chọn `launchOneShotRunner` hoặc **`plugin-workflow-portainer`** khởi chạy image `nocobase-playwright-runner` với `NOCOBASE_MANIFEST_URL`, `NOCOBASE_REPORT_URL`, `NOCOBASE_REPORT_TOKEN`.
   - Container runner thực thi `tests/**/*.spec.ts` chống lại QA Stack (hoặc `qaTargetUrl`), thu thập `actualOutput` + `uiAssertions` rồi POST về `POST /api/testManager:ingestResults` với header `x-test-callback-token`.
 - **Chế độ Webhook / Workflow (`outbound_webhook` + `plugin-n8n`)**:
+  - Mẫu mặc định chỉ kiểm tra `GET /api/app:getInfo`. Các case khác cần bước thực thi riêng. Với workflow đã tạo, giữ lại tùy chỉnh và cập nhật payload báo cáo v2 theo README của plugin n8n.
   - Người dùng bấm **`Provision Test Runner`** trong **`plugin-n8n`** để tự động dựng workflow mẫu `/webhook/nocobase-test-runner` (hoặc tùy chỉnh thêm bước gọi nhiều hệ thống).
   - **`plugin-test-manager`** gửi manifest tới webhook của n8n; n8n trả về `{ n8nInstanceId, n8nWorkflowId, n8nExecutionId }` để **`plugin-test-manager`** gắn link truy vết trực tiếp.
   - Sau khi flow kiểm thử hoàn tất, n8n callback kết quả về `POST /api/testManager:ingestResults`. QA có thể mở Drawer trong **`plugin-test-manager`** hoặc **`plugin-n8n`** để xem từng node chạy thực tế trên **`n8n-preview`** (`/workflows/demo` qua `openExecutionPreview`).

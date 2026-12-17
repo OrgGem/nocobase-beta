@@ -17,6 +17,7 @@ import {
   GIT_ACCOUNTS_COLLECTION,
   GIT_REPOSITORIES_COLLECTION,
   GIT_REVIEW_REQUESTS_COLLECTION,
+  NAMESPACE,
 } from '../../shared/constants';
 import type {
   CiGateRunRecord,
@@ -678,6 +679,10 @@ export class GitFeedbackService {
     }
   }
 
+  unverifiedImageMessage(): string {
+    return this.app.i18n.t('The tested QA image could not be verified against this commit.', { ns: NAMESPACE });
+  }
+
   buildStickyCommentMarkdown(params: {
     pipeline: CiPipelineRecord;
     gateRun: CiGateRunRecord;
@@ -693,11 +698,15 @@ export class GitFeedbackService {
     const deployOutcome = String(params.gateRun.deployOutcome || 'not_applicable').toUpperCase();
     const reasonCode = String(params.testRun?.verdictReasonCode || params.gateRun.verdictReasonCode || '');
 
+    const unverifiedImage =
+      params.gateRun.commitStatusState === 'error' &&
+      (verdict === 'PASSED' || (verdict === 'DIFF_MISMATCH' && approvalState === 'APPROVED'));
+    const successIcon = unverifiedImage ? '⚠️' : '✅';
     const badge =
       verdict === 'PASSED'
-        ? '✅ PASSED'
+        ? `${successIcon} PASSED`
         : verdict === 'DIFF_MISMATCH' && approvalState === 'APPROVED'
-          ? '✅ DIFF MISMATCH (QA APPROVED)'
+          ? `${successIcon} DIFF MISMATCH (QA APPROVED)`
           : verdict === 'DIFF_MISMATCH'
             ? '⚠️ DIFF MISMATCH'
             : verdict === 'CANCELED'
@@ -717,6 +726,7 @@ export class GitFeedbackService {
     const lines = [
       marker,
       `### NocoBase CI Quality Gate — ${badge}`,
+      ...(unverifiedImage ? ['', this.unverifiedImageMessage()] : []),
       '',
       `| Pipeline | Commit | Branch | Test Verdict | Approval | Deploy | Schema | Duration |`,
       `| --- | --- | --- | --- | --- | --- | --- | --- |`,
@@ -976,6 +986,11 @@ export class GitFeedbackService {
   async flushOutboxBatch(
     loadTestRun: (testRunId: number) => Promise<Record<string, unknown> | null>,
     limit = 15,
+    canPublishSuccess?: (
+      pipeline: CiPipelineRecord,
+      gate: CiGateRunRecord,
+      testRun: Record<string, unknown> | null,
+    ) => Promise<boolean>,
   ): Promise<number> {
     if (!this.hasCollection(CI_GIT_FEEDBACK_OUTBOX_COLLECTION)) return 0;
     const repo = this.app.db.getRepository(CI_GIT_FEEDBACK_OUTBOX_COLLECTION);
@@ -1019,14 +1034,33 @@ export class GitFeedbackService {
       let errText = '';
 
       if (kind === 'commit_status') {
+        let state = (payload.state as GitCommitStatusState) || 'error';
+        // An older pending status must not replace the final Git verdict after a transient failure.
+        if (gateRun.commitStatusState && state !== gateRun.commitStatusState) {
+          await item.update({ status: 'delivered', lastError: null });
+          deliveredCount += 1;
+          continue;
+        }
+        let description = String(payload.description || '');
+        if (state === 'success') {
+          const testRun = gateRun.testRunId ? await loadTestRun(gateRun.testRunId) : null;
+          if (
+            String(payload.commitSha || gateRun.commitSha) !== gateRun.commitSha ||
+            Number(payload.gitRepositoryId || gateRun.gitRepositoryId) !== Number(pipeline.gitRepositoryId) ||
+            !(await canPublishSuccess?.(pipeline, gateRun, testRun))
+          ) {
+            state = 'error';
+            description = this.unverifiedImageMessage();
+          }
+        }
         const res = await this.publishCommitStatus({
           gitRepositoryId:
             Number(payload.gitRepositoryId || gateRun.gitRepositoryId || pipeline.gitRepositoryId || 0) || null,
           commitSha: String(payload.commitSha || gateRun.commitSha),
           branch: payload.branch ? String(payload.branch) : gateRun.branch,
-          state: (payload.state as GitCommitStatusState) || 'error',
+          state,
           context: String(payload.context || pipeline.statusContext || 'nocobase/ci-test-manager'),
-          description: String(payload.description || ''),
+          description,
           targetUrl: payload.targetUrl ? String(payload.targetUrl) : undefined,
           skipOutboxOnError: true,
         });
@@ -1035,7 +1069,7 @@ export class GitFeedbackService {
         if (ok) {
           await gateModel
             .update({
-              commitStatusState: (payload.state as GitCommitStatusState) || gateRun.commitStatusState,
+              commitStatusState: state,
               gitFeedbackSyncState: 'synced',
             })
             .catch(() => undefined);

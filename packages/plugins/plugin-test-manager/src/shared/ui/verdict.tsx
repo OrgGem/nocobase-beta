@@ -10,47 +10,54 @@
 import { CheckCircleOutlined, CloseCircleOutlined, ExclamationCircleOutlined, SyncOutlined } from '@ant-design/icons';
 import { Tag } from 'antd';
 import React from 'react';
+import { useOptionalTestManagerRuntime } from '../runtime-context';
 import type { TestRunVerdict } from '../types';
 
 export function renderVerdictTag(verdict?: TestRunVerdict | string | null): React.ReactNode {
+  return <VerdictTag verdict={verdict} />;
+}
+
+const VerdictTag: React.FC<{ verdict?: string | null }> = ({ verdict }) => {
+  const runtime = useOptionalTestManagerRuntime();
+  const t = runtime?.t ?? ((key: string) => key);
   switch (verdict) {
     case 'passed':
       return (
         <Tag color="success" icon={<CheckCircleOutlined />}>
-          PASSED
+          {t('PASSED')}
         </Tag>
       );
     case 'diff_mismatch':
       return (
         <Tag color="warning" icon={<ExclamationCircleOutlined />}>
-          DIFF MISMATCH
+          {t('DIFF MISMATCH')}
         </Tag>
       );
     case 'failed':
     case 'error':
       return (
         <Tag color="error" icon={<CloseCircleOutlined />}>
-          {String(verdict).toUpperCase()}
+          {verdict === 'failed' ? t('FAILED') : t('ERROR')}
         </Tag>
       );
     case 'flaky':
-      return <Tag color="purple">FLAKY</Tag>;
+      return <Tag color="purple">{t('FLAKY')}</Tag>;
     case 'skipped':
-      return <Tag color="default">SKIPPED</Tag>;
+      return <Tag color="default">{t('SKIPPED')}</Tag>;
     case 'running':
       return (
         <Tag color="processing" icon={<SyncOutlined spin />}>
-          RUNNING
+          {t('RUNNING')}
         </Tag>
       );
     case 'canceled':
-      return <Tag color="default">CANCELED</Tag>;
+      return <Tag color="default">{t('CANCELED')}</Tag>;
     case 'queued':
-      return <Tag color="default">QUEUED</Tag>;
+      return <Tag color="default">{t('QUEUED')}</Tag>;
     default:
-      return <Tag>IDLE</Tag>;
+      return <Tag>{t('IDLE')}</Tag>;
   }
-}
+};
 
 export function isRunActive(verdict?: string | null): boolean {
   return verdict === 'queued' || verdict === 'running';

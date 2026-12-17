@@ -8,62 +8,95 @@ function normalizeSha(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+interface ReviewScope {
+  targetType?: string;
+  mrIid?: number | null;
+  branch?: string | null;
+}
+
+function gateSummary(matched: Model, sha: string): string {
+  const gateId = String(matched.get('id') ?? '');
+  const testVerdict = String(matched.get('testVerdict') || '').trim() || 'unavailable';
+  const reasonCode = matched.get('verdictReasonCode') ? String(matched.get('verdictReasonCode')).trim() : '';
+  const approvalState = matched.get('approvalState') ? String(matched.get('approvalState')).trim() : 'not_required';
+  const deployOutcome = matched.get('deployOutcome') ? String(matched.get('deployOutcome')).trim() : 'not_applicable';
+  const triage = matched.get('triageResult');
+  const triageNote =
+    isRecord(triage) && typeof triage.classification === 'string'
+      ? `; triage=${triage.classification}${
+          typeof triage.rootCause === 'string' && triage.rootCause ? ` (${triage.rootCause.slice(0, 240)})` : ''
+        }`
+      : '';
+
+  const scope = ['pipelineId', 'eventType', 'mrIid', 'state', 'commitStatusState']
+    .filter((field) => matched.get(field) != null)
+    .map((field) => `${field}=${matched.get(field)}`);
+  return `[NocoBase CI Verdict on ${sha.slice(0, 8)}] (commit=${sha}, gateRunId=${gateId}): testVerdict=${testVerdict}${
+    reasonCode ? ` [${reasonCode}]` : ''
+  }, approvalState=${approvalState}, deployOutcome=${deployOutcome}${
+    scope.length ? ', ' + scope.join(', ') : ''
+  }${triageNote}`;
+}
+
 export async function lookupVerifiedCiSummary(
   db: Pick<Database, 'getCollection' | 'getRepository'> | undefined,
   repositoryId: ID | null | undefined,
   headSha: string | null | undefined,
+  scope: ReviewScope = {},
 ): Promise<string> {
   const sha = normalizeSha(headSha);
   if (!db || repositoryId == null || !sha) return '';
-  if (typeof db.getCollection !== 'function' || !db.getCollection('ciGateRuns')) {
-    return '';
-  }
+  if (typeof db.getCollection !== 'function' || !db.getCollection('ciGateRuns')) return '';
 
+  const isMr = scope.targetType === 'mr' || scope.mrIid != null;
+  if (isMr && (!Number.isSafeInteger(scope.mrIid) || Number(scope.mrIid) < 1)) return '';
+  const branch = !isMr && scope.targetType === 'branch' ? scope.branch : undefined;
+  const events = isMr
+    ? ['merge_request']
+    : scope.targetType
+      ? ['push', 'pre_deploy_gate']
+      : ['merge_request', 'push', 'pre_deploy_gate'];
   try {
-    const gateRepo = db.getRepository('ciGateRuns');
-    const candidates = (await gateRepo.find({
+    const candidates = (await db.getRepository('ciGateRuns').find({
       filter: {
         gitRepositoryId: repositoryId,
         commitSha: sha,
+        eventType: { $in: events },
+        ...(isMr ? { mrIid: scope.mrIid } : {}),
+        ...(branch ? { branch } : {}),
       },
+      fields: [
+        'id',
+        'pipelineId',
+        'gitRepositoryId',
+        'commitSha',
+        'eventType',
+        'mrIid',
+        'branch',
+        'state',
+        'testVerdict',
+        'verdictReasonCode',
+        'approvalState',
+        'deployOutcome',
+        'commitStatusState',
+        'triageResult',
+      ],
       sort: ['-id'],
-      limit: 5,
     })) as Model[];
 
-    const matched = candidates.find((row) => {
-      const rowRepoId = row.get('gitRepositoryId');
-      const rowSha = normalizeSha(row.get('commitSha'));
-      const verdict = row.get('testVerdict');
-      return (
-        rowRepoId != null &&
-        String(rowRepoId) === String(repositoryId) &&
-        rowSha === sha &&
-        typeof verdict === 'string' &&
-        verdict.trim().length > 0
-      );
-    });
-
-    if (!matched) return '';
-
-    const gateId = String(matched.get('id') ?? '');
-    const testVerdict = String(matched.get('testVerdict') || '').trim();
-    const reasonCode = matched.get('verdictReasonCode') ? String(matched.get('verdictReasonCode')).trim() : '';
-    const approvalState = matched.get('approvalState') ? String(matched.get('approvalState')).trim() : 'not_required';
-    const deployOutcome = matched.get('deployOutcome') ? String(matched.get('deployOutcome')).trim() : 'not_applicable';
-    const triage = isRecord(matched.get('triageResult')) ? matched.get('triageResult') : null;
-    const triageNote =
-      triage && typeof triage.classification === 'string'
-        ? `; triage=${triage.classification}${
-            typeof triage.rootCause === 'string' && triage.rootCause ? ` (${triage.rootCause.slice(0, 240)})` : ''
-          }`
-        : '';
-
-    return `[NocoBase CI Verdict on ${sha.slice(
-      0,
-      8,
-    )}] (commit=${sha}, gateRunId=${gateId}): testVerdict=${testVerdict}${
-      reasonCode ? ` [${reasonCode}]` : ''
-    }, approvalState=${approvalState}, deployOutcome=${deployOutcome}${triageNote}`;
+    // A newer pending or canceled attempt supersedes a previous result on that pipeline only.
+    const latest = new Map<string, Model>();
+    for (const row of candidates) {
+      const event = String(row.get('eventType') || '');
+      if (String(row.get('gitRepositoryId')) !== String(repositoryId) || normalizeSha(row.get('commitSha')) !== sha)
+        continue;
+      if ((event || scope.targetType || isMr) && !events.includes(event)) continue;
+      if (isMr && Number(row.get('mrIid')) !== scope.mrIid) continue;
+      if (branch && row.get('branch') !== branch) continue;
+      const key = JSON.stringify([row.get('pipelineId'), event, row.get('mrIid'), row.get('branch')]);
+      if (!latest.has(key)) latest.set(key, row);
+    }
+    return Array.from(latest.values(), (row) => gateSummary(row, sha)).join('\n');
   } catch {
     return '';
   }
@@ -84,7 +117,7 @@ export async function resolveExecutionReviewTarget(
   db: Pick<Database, 'getCollection' | 'getRepository'> | undefined,
   executionId: ID,
   requestId: ID | null,
-): Promise<{ repositoryId: ID; headSha: string } | null> {
+): Promise<(ReviewScope & { repositoryId: ID; headSha: string }) | null> {
   if (!db || typeof db.getCollection !== 'function') return null;
 
   if (db.getCollection('jobs')) {
@@ -94,7 +127,13 @@ export async function resolveExecutionReviewTarget(
       })) as Model | null;
       const res = contextJob ? contextJob.get('result') : null;
       if (isRecord(res) && res.repositoryId != null && typeof res.headSha === 'string' && res.headSha.trim()) {
-        return { repositoryId: res.repositoryId as ID, headSha: res.headSha.trim() };
+        return {
+          repositoryId: res.repositoryId as ID,
+          headSha: res.headSha.trim(),
+          targetType: typeof res.targetType === 'string' ? res.targetType : undefined,
+          mrIid: res.mrIid != null ? Number(res.mrIid) : null,
+          branch: typeof res.branch === 'string' ? res.branch : null,
+        };
       }
     } catch {
       // Fall back to gitReviewRequests -> gitCodeReviews lookup below.
@@ -110,7 +149,13 @@ export async function resolveExecutionReviewTarget(
         const review = (await db.getRepository('gitCodeReviews').findOne({ filterByTk: reviewId })) as Model | null;
         const sha = normalizeSha(review?.get('headSha')) || normalizeSha(review?.get('commitSha'));
         if (sha) {
-          return { repositoryId: repoId as ID, headSha: sha };
+          return {
+            repositoryId: repoId as ID,
+            headSha: sha,
+            targetType: String(review?.get('targetType') || ''),
+            mrIid: review?.get('mrIid') != null ? Number(review.get('mrIid')) : null,
+            branch: String(review?.get('branch') || ''),
+          };
         }
       }
     } catch {
