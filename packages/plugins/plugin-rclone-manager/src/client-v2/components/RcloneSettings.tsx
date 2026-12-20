@@ -27,7 +27,7 @@ import {
   message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { SECRET_MASK } from '../../shared/constants';
 import type { RcloneConnectionPublic } from '../../shared/types';
 import { useRcloneApi } from '../api';
@@ -62,9 +62,22 @@ export const RcloneSettings: React.FC = () => {
   const [rawLoading, setRawLoading] = useState(false);
   const [savingOptions, setSavingOptions] = useState(false);
   const [savingRawConf, setSavingRawConf] = useState(false);
+  const [loadedConnectionId, setLoadedConnectionId] = useState<number | null>(null);
+  const selectedConnectionRef = useRef(selectedConnectionId);
+  const loadedConnectionRef = useRef(loadedConnectionId);
+  const settingsRequestRef = useRef(0);
+  selectedConnectionRef.current = selectedConnectionId;
+  loadedConnectionRef.current = loadedConnectionId;
 
   const loadRawSettings = useCallback(async () => {
+    const requestId = ++settingsRequestRef.current;
+    setLoadedConnectionId(null);
+    optionsForm.resetFields();
+    setConfigPath('');
+    setConfigDisabled(false);
+    setRawConfText('');
     if (!permissions.canRawConfig || !selectedConnectionId) {
+      setRawLoading(false);
       return;
     }
     setRawLoading(true);
@@ -73,19 +86,30 @@ export const RcloneSettings: React.FC = () => {
         api.getRuntimeOptions(selectedConnectionId),
         api.getRawConfig(selectedConnectionId),
       ]);
+      if (requestId !== settingsRequestRef.current || selectedConnectionRef.current !== selectedConnectionId) {
+        return;
+      }
       optionsForm.setFieldsValue(runtimeRes.options);
       setConfigPath(rawRes.path || runtimeRes.paths.config || '');
       setConfigDisabled(Boolean(rawRes.configDisabled));
       setRawConfText(rawRes.content);
+      setLoadedConnectionId(selectedConnectionId);
     } catch (err) {
-      message.error(getErrorMessage(err, t('Failed to load runtime options')));
+      if (requestId === settingsRequestRef.current && selectedConnectionRef.current === selectedConnectionId) {
+        message.error(getErrorMessage(err, t('Failed to load runtime options')));
+      }
     } finally {
-      setRawLoading(false);
+      if (requestId === settingsRequestRef.current && selectedConnectionRef.current === selectedConnectionId) {
+        setRawLoading(false);
+      }
     }
   }, [api, optionsForm, permissions.canRawConfig, selectedConnectionId, t]);
 
   useEffect(() => {
     loadRawSettings();
+    return () => {
+      settingsRequestRef.current += 1;
+    };
   }, [loadRawSettings]);
 
   const openNewConnection = () => {
@@ -176,11 +200,13 @@ export const RcloneSettings: React.FC = () => {
   };
 
   const handleSaveRuntimeOptions = async () => {
-    if (!selectedConnectionId) return;
+    const connectionId = selectedConnectionId;
+    if (!connectionId || loadedConnectionId !== connectionId) return;
     try {
       const vals = (await optionsForm.validateFields()) as Record<string, unknown>;
+      if (selectedConnectionRef.current !== connectionId || loadedConnectionRef.current !== connectionId) return;
       setSavingOptions(true);
-      await api.setRuntimeOptions({ connectionId: selectedConnectionId, ...vals });
+      await api.setRuntimeOptions({ ...vals, connectionId });
       message.success(t('Runtime options updated on rclone daemon'));
     } catch (err) {
       message.error(getErrorMessage(err, t('Failed to update runtime options')));
@@ -190,7 +216,7 @@ export const RcloneSettings: React.FC = () => {
   };
 
   const handleSaveRawConfig = async () => {
-    if (!selectedConnectionId) return;
+    if (!selectedConnectionId || loadedConnectionId !== selectedConnectionId) return;
     setSavingRawConf(true);
     try {
       await api.saveRawConfig(selectedConnectionId, rawConfText);
@@ -339,6 +365,7 @@ export const RcloneSettings: React.FC = () => {
                   type="primary"
                   icon={<SaveOutlined />}
                   loading={savingOptions}
+                  disabled={rawLoading || loadedConnectionId !== selectedConnectionId}
                   onClick={handleSaveRuntimeOptions}
                 >
                   {t('Apply Runtime Flags')}
@@ -351,7 +378,7 @@ export const RcloneSettings: React.FC = () => {
                 </Typography.Text>
                 <Input.TextArea
                   rows={10}
-                  disabled={configDisabled}
+                  disabled={configDisabled || rawLoading || loadedConnectionId !== selectedConnectionId}
                   placeholder={
                     configDisabled
                       ? t('Config file persistence is disabled on this daemon (RCLONE_CONFIG=/dev/null)')
@@ -366,7 +393,7 @@ export const RcloneSettings: React.FC = () => {
                   style={{ marginTop: 8 }}
                   type="primary"
                   danger
-                  disabled={configDisabled}
+                  disabled={configDisabled || rawLoading || loadedConnectionId !== selectedConnectionId}
                   icon={<SaveOutlined />}
                   loading={savingRawConf}
                   onClick={handleSaveRawConfig}

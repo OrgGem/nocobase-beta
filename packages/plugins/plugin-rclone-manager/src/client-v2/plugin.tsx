@@ -86,6 +86,15 @@ export class PluginRcloneManagerClientV2 extends Plugin<Record<string, never>, A
       componentLoader: () => import('./components/RcloneSettings'),
     });
 
+    this.pluginSettingsManager.addPageTabItem({
+      menuKey: SETTINGS_KEY,
+      key: 'raw-settings',
+      title: this.t('Daemon Performance, Logging & Raw rclone.conf'),
+      aclSnippet: RCLONE_SNIPPETS.rawConfig,
+      sort: 61,
+      componentLoader: () => import('./components/RcloneSettings'),
+    });
+
     for (const [index, item] of RCLONE_PERMISSION_ITEMS.entries()) {
       this.pluginSettingsManager.addPageTabItem({
         menuKey: SETTINGS_KEY,

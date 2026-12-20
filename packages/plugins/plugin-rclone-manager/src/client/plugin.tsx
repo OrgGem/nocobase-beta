@@ -78,6 +78,13 @@ export class PluginRcloneManagerClient extends Plugin {
       componentLoader: () => import('../client-v2/components/RcloneSettings'),
     });
 
+    this.app.pluginSettingsManager.add(`${SETTINGS_KEY}.raw-settings`, {
+      title: this.t('Daemon Performance, Logging & Raw rclone.conf'),
+      aclSnippet: RCLONE_SNIPPETS.rawConfig,
+      sort: 61,
+      componentLoader: () => import('../client-v2/components/RcloneSettings'),
+    });
+
     for (const [index, item] of RCLONE_PERMISSION_ITEMS.entries()) {
       this.app.pluginSettingsManager.add(`${SETTINGS_KEY}.${item.key}`, {
         title: this.t(item.title),

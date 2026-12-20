@@ -162,11 +162,13 @@ export const RcloneDashboard: React.FC = () => {
         const color =
           status === 'completed'
             ? 'success'
-            : status === 'running'
+            : status === 'running' || status === 'starting'
               ? 'processing'
-              : status === 'failed'
-                ? 'error'
-                : 'default';
+              : status === 'unverified'
+                ? 'warning'
+                : status === 'failed'
+                  ? 'error'
+                  : 'default';
         return <Tag color={color}>{t(status)}</Tag>;
       },
     },

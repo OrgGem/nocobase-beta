@@ -256,6 +256,27 @@ export interface DownloadStreamHandle {
 
 const GETFILE_CHUNK_BYTES = 1024 * 1024; // 1 MiB (safely within rclone's 2 MiB maxSize default)
 const METADATA_CACHE_TTL_MS = 30_000;
+const DIRECT_ENV_CLOUD_BACKENDS = new Set([
+  's3',
+  'drive',
+  'google cloud storage',
+  'onedrive',
+  'dropbox',
+  'sftp',
+  'webdav',
+  'azureblob',
+  'b2',
+  'box',
+  'ftp',
+  'swift',
+  'memory',
+]);
+
+interface RemoteMetadataSnapshot {
+  names: string[];
+  metadata: Map<string, { type: string; source: string }>;
+  dump: Record<string, Record<string, unknown>>;
+}
 
 export class RcloneRcClient {
   readonly baseUrl: string;
@@ -601,6 +622,14 @@ export class RcloneRcClient {
     await this.postJson('/job/stop', { jobid });
   }
 
+  private async fetchFsInfo(fs: string): Promise<RcloneFsInfoResponse | null> {
+    try {
+      return await this.postJson<RcloneFsInfoResponse>('/operations/fsinfo', { fs }, { timeoutMs: 8_000 });
+    } catch {
+      return null;
+    }
+  }
+
   async getFsInfo(fs: string): Promise<RcloneFsInfoResponse | null> {
     const key = String(fs ?? '').trim();
     if (!key) return null;
@@ -608,19 +637,153 @@ export class RcloneRcClient {
     if (cached && Date.now() < cached.expiresAt) {
       return cached.info;
     }
-    try {
-      const info = await this.postJson<RcloneFsInfoResponse>('/operations/fsinfo', { fs: key }, { timeoutMs: 8_000 });
+    const info = await this.fetchFsInfo(key);
+    if (info) {
       this.fsInfoCache.set(key, { expiresAt: Date.now() + METADATA_CACHE_TTL_MS, info });
-      return info;
-    } catch {
-      return null;
     }
+    return info;
+  }
+
+  private async getLegacyEnvironmentMetadata(): Promise<Map<string, { type: string; source: string }>> {
+    const metadata = new Map<string, { type: string; source: string }>();
+    try {
+      const response = await this.postJson<{ result?: unknown; error?: unknown }>(
+        '/core/command',
+        { command: 'listremotes', arg: ['--json', '--source', 'environment'] },
+        { timeoutMs: 8_000 },
+      );
+      if (response.error || typeof response.result !== 'string' || response.result.length > 1_000_000) {
+        return metadata;
+      }
+      const entries: unknown = JSON.parse(response.result);
+      if (!Array.isArray(entries)) {
+        return metadata;
+      }
+      const ambiguous = new Set<string>();
+      for (const entry of entries) {
+        if (!entry || typeof entry !== 'object') continue;
+        const item = entry as { name?: unknown; type?: unknown; source?: unknown };
+        if (item.source !== 'environment' || typeof item.name !== 'string' || typeof item.type !== 'string') {
+          continue;
+        }
+        const normalizedName = item.name.replace(/:$/, '');
+        if (!normalizedName) continue;
+        if (metadata.has(normalizedName) || ambiguous.has(normalizedName)) {
+          metadata.delete(normalizedName);
+          ambiguous.add(normalizedName);
+          continue;
+        }
+        metadata.set(normalizedName, { type: item.type.toLowerCase(), source: 'environment' });
+      }
+    } catch {
+      // Older daemons and restricted RC endpoints may not expose /core/command listremotes.
+    }
+    return metadata;
+  }
+
+  private async getRemoteMetadataSnapshot(): Promise<RemoteMetadataSnapshot> {
+    const [listRes, dumpRes] = await Promise.all([
+      this.postJson<{ remotes?: Array<string | { name?: unknown; type?: unknown; source?: unknown }> }>(
+        '/config/listremotes',
+        { long: true },
+      ),
+      this.postJson<Record<string, Record<string, unknown>>>('/config/dump'),
+    ]);
+    const metadata = new Map<string, { type: string; source: string }>();
+    const rawRemotes = Array.isArray(listRes.remotes) ? listRes.remotes : [];
+    const names = rawRemotes
+      .map((entry) => {
+        if (typeof entry === 'string') return entry;
+        if (!entry || typeof entry.name !== 'string') return '';
+        const normalizedName = entry.name.replace(/:$/, '');
+        if (!normalizedName) return '';
+        if (typeof entry.type === 'string' && typeof entry.source === 'string') {
+          metadata.set(normalizedName, { type: entry.type.toLowerCase(), source: entry.source });
+        } else {
+          metadata.set(normalizedName, { type: '', source: 'unknown' });
+        }
+        return normalizedName;
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.localeCompare(b));
+
+    const hasMissingDumpEntries = names.some((name) => {
+      const dumpEntry = dumpRes?.[name];
+      return !dumpEntry || typeof dumpEntry !== 'object' || typeof dumpEntry.type !== 'string' || !dumpEntry.type;
+    });
+    if (names.length > 0 && hasMissingDumpEntries && rawRemotes.every((entry) => typeof entry === 'string')) {
+      const legacyMetadata = await this.getLegacyEnvironmentMetadata();
+      for (const name of names) {
+        const item = legacyMetadata.get(name);
+        if (item) {
+          metadata.set(name, item);
+        }
+      }
+    }
+    return { names, metadata, dump: dumpRes };
+  }
+
+  private classifyRemoteEntry(
+    name: string,
+    snapshot: RemoteMetadataSnapshot,
+    fsInfo: RcloneFsInfoResponse | null,
+  ): { rawType: string; envDefined: boolean; locality: RcloneFsLocality } {
+    const dumpEntry = snapshot.dump?.[name];
+    const dumpType = typeof dumpEntry?.type === 'string' ? dumpEntry.type : '';
+    const remoteMetadata = snapshot.metadata.get(name);
+    const envDefined =
+      remoteMetadata?.source === 'environment' || !dumpEntry || typeof dumpEntry !== 'object' || !dumpType;
+    const envType = remoteMetadata?.source === 'environment' ? remoteMetadata.type : undefined;
+    const dumpLocality = classifyDumpEntry(name, snapshot.dump);
+    const rawType = envType || dumpType || inferTypeFromFsInfo(fsInfo);
+
+    if (Boolean(fsInfo?.Features?.IsLocal) || dumpLocality === 'local' || rawType.toLowerCase() === 'local') {
+      return { rawType, envDefined, locality: 'local' };
+    }
+
+    if (
+      remoteMetadata &&
+      remoteMetadata.source !== 'file' &&
+      remoteMetadata.source !== 'config' &&
+      remoteMetadata.source !== 'environment'
+    ) {
+      return { rawType, envDefined, locality: 'unknown' };
+    }
+
+    if (remoteMetadata?.source === 'environment') {
+      if (!envType || WRAPPER_REMOTE_TYPES.has(envType)) {
+        return { rawType, envDefined, locality: 'unknown' };
+      }
+      const fsName = String(fsInfo?.Name ?? '').replace(/\{.*\}$/, '');
+      const directVerified =
+        fsInfo?.Features?.IsLocal === false &&
+        DIRECT_ENV_CLOUD_BACKENDS.has(envType) &&
+        fsName.toLowerCase() === name.toLowerCase();
+      if (directVerified || inferVerifiedCloudBackendFromFsInfo(fsInfo) !== null) {
+        return { rawType, envDefined, locality: 'remote' };
+      }
+      return { rawType, envDefined, locality: 'unknown' };
+    }
+
+    if (dumpLocality === 'remote') {
+      if (remoteMetadata && remoteMetadata.type && remoteMetadata.type !== dumpType.toLowerCase()) {
+        return { rawType, envDefined, locality: 'unknown' };
+      }
+      return { rawType, envDefined, locality: 'remote' };
+    }
+
+    if (envDefined && inferVerifiedCloudBackendFromFsInfo(fsInfo) !== null) {
+      return { rawType, envDefined, locality: 'remote' };
+    }
+
+    return { rawType, envDefined, locality: 'unknown' };
   }
 
   /**
    * Classify whether `fs` targets a host local filesystem (`local`), a verified
    * non-local cloud backend (`remote`), or cannot be determined due to missing/failed
-   * daemon metadata (`unknown`).
+   * daemon metadata (`unknown`). Always bypasses presentation caches so authorization
+   * checks reflect live daemon configuration.
    */
   async classifyFsLocality(
     fs: string,
@@ -644,32 +807,29 @@ export class RcloneRcClient {
       }
     }
 
-    let summaries: RcloneRemoteSummary[] | null = null;
+    let snapshot: RemoteMetadataSnapshot | null = null;
+    let targetInfo: RcloneFsInfoResponse | null = null;
     try {
-      summaries = await this.inspectRemotes();
+      [snapshot, targetInfo] = await Promise.all([this.getRemoteMetadataSnapshot(), this.fetchFsInfo(trimmed)]);
     } catch {
-      summaries = null;
+      snapshot = null;
+      targetInfo = await this.fetchFsInfo(trimmed);
     }
 
-    if (summaries) {
-      const match = summaries.find((item) => item.name === remoteName);
-      if (match) {
-        return match.locality ?? (match.isLocal ? 'local' : 'remote');
-      }
-      const info = await this.getFsInfo(trimmed);
-      if (!info) {
-        return 'unknown';
-      }
-      if (info.Features?.IsLocal) {
-        return 'local';
-      }
-      return inferVerifiedCloudBackendFromFsInfo(info) ? 'remote' : 'unknown';
-    }
-
-    const info = await this.getFsInfo(trimmed);
-    if (info?.Features?.IsLocal) {
+    if (targetInfo?.Features?.IsLocal) {
       return 'local';
     }
+
+    if (snapshot) {
+      if (snapshot.names.includes(remoteName)) {
+        return this.classifyRemoteEntry(remoteName, snapshot, targetInfo).locality;
+      }
+      if (!targetInfo) {
+        return 'unknown';
+      }
+      return inferVerifiedCloudBackendFromFsInfo(targetInfo) ? 'remote' : 'unknown';
+    }
+
     return 'unknown';
   }
 
@@ -724,8 +884,11 @@ export class RcloneRcClient {
   }
 
   async listRemoteNames(): Promise<string[]> {
-    const res = await this.postJson<{ remotes?: string[] }>('/config/listremotes');
-    return Array.isArray(res.remotes) ? res.remotes : [];
+    const res = await this.postJson<{ remotes?: Array<string | { name?: unknown }> }>('/config/listremotes');
+    if (!Array.isArray(res.remotes)) return [];
+    return res.remotes
+      .map((entry) => (typeof entry === 'string' ? entry : typeof entry?.name === 'string' ? entry.name : ''))
+      .filter(Boolean);
   }
 
   async inspectRemotes(): Promise<RcloneRemoteSummary[]> {
@@ -733,31 +896,12 @@ export class RcloneRcClient {
       return this.remotesCache.data;
     }
 
-    const [listRes, dumpRes] = await Promise.all([
-      this.postJson<{ remotes?: string[] }>('/config/listremotes'),
-      this.postJson<Record<string, Record<string, unknown>>>('/config/dump'),
-    ]);
-    const names = Array.isArray(listRes.remotes) ? [...listRes.remotes].sort((a, b) => a.localeCompare(b)) : [];
+    const snapshot = await this.getRemoteMetadataSnapshot();
 
     const result = await Promise.all(
-      names.map(async (name): Promise<RcloneRemoteSummary> => {
-        const dumpEntry = dumpRes?.[name];
-        const dumpType = typeof dumpEntry?.type === 'string' ? dumpEntry.type : '';
-        const envDefined = !dumpEntry || typeof dumpEntry !== 'object' || !dumpType;
-        const dumpLocality = classifyDumpEntry(name, dumpRes);
+      snapshot.names.map(async (name): Promise<RcloneRemoteSummary> => {
         const fsInfo = await this.getFsInfo(`${name}:`);
-        const rawType = dumpType || inferTypeFromFsInfo(fsInfo);
-
-        let locality: RcloneFsLocality;
-        if (Boolean(fsInfo?.Features?.IsLocal) || dumpLocality === 'local' || rawType.toLowerCase() === 'local') {
-          locality = 'local';
-        } else if (dumpLocality === 'remote') {
-          locality = 'remote';
-        } else if (envDefined && inferVerifiedCloudBackendFromFsInfo(fsInfo) !== null) {
-          locality = 'remote';
-        } else {
-          locality = 'unknown';
-        }
+        const { rawType, envDefined, locality } = this.classifyRemoteEntry(name, snapshot, fsInfo);
 
         const isLocal = locality === 'local';
         const bucketBased = Boolean(fsInfo?.Features?.BucketBased && !fsInfo?.Root);

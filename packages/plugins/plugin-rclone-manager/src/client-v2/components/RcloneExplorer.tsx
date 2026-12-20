@@ -136,9 +136,9 @@ const ExplorerPane: React.FC<ExplorerPaneProps> = ({
   }, [filterText, items]);
 
   const handleMkdir = async () => {
-    const trimmed = newDirName.trim().replace(/^\/+|\/+$/g, '');
-    if (!trimmed) return;
-    const targetRemote = currentPath ? `${currentPath}/${trimmed}` : trimmed;
+    const dirName = newDirName.replace(/^\/+|\/+$/g, '');
+    if (!dirName.trim()) return;
+    const targetRemote = currentPath ? `${currentPath}/${dirName}` : dirName;
     try {
       await api.mkdir(connectionId, fs, targetRemote);
       message.success(t('Folder created'));
@@ -152,8 +152,14 @@ const ExplorerPane: React.FC<ExplorerPaneProps> = ({
 
   const handleRename = async () => {
     if (!renameTarget) return;
-    const nextName = renameValue.trim();
-    if (!nextName || nextName.includes('/') || nextName.includes('\\')) {
+    const nextName = renameValue;
+    if (
+      !nextName.trim() ||
+      nextName === '.' ||
+      nextName === '..' ||
+      nextName.includes('/') ||
+      nextName.includes('\\')
+    ) {
       message.warning(t('Enter a valid single item name without slashes'));
       return;
     }
@@ -435,6 +441,7 @@ export const RcloneExplorer: React.FC = () => {
   const [loadedConnectionId, setLoadedConnectionId] = useState<number | null>(null);
   const loadedConnRef = useRef<number | null>(null);
   const activeConnRef = useRef<number | null>(selectedConnectionId);
+  const sourceRequestRef = useRef(0);
   activeConnRef.current = selectedConnectionId;
 
   const [leftFs, setLeftFs] = useState('');
@@ -457,6 +464,7 @@ export const RcloneExplorer: React.FC = () => {
   const watchedDstRemote = Form.useWatch('dstRemote', transferForm) as string | undefined;
 
   const loadSources = useCallback(async () => {
+    const requestId = ++sourceRequestRef.current;
     const connId = selectedConnectionId;
     if (!connId) {
       setRemotes([]);
@@ -476,7 +484,7 @@ export const RcloneExplorer: React.FC = () => {
         api.listRemotes(connId),
         permissions.canLocalFs ? api.listDisks(connId).catch(() => []) : Promise.resolve([]),
       ]);
-      if (activeConnRef.current !== connId) {
+      if (sourceRequestRef.current !== requestId || activeConnRef.current !== connId) {
         return;
       }
       setRemotes(remoteList);
@@ -506,7 +514,7 @@ export const RcloneExplorer: React.FC = () => {
       loadedConnRef.current = connId;
       setLoadedConnectionId(connId);
     } catch (err) {
-      if (activeConnRef.current !== connId) {
+      if (sourceRequestRef.current !== requestId || activeConnRef.current !== connId) {
         return;
       }
       message.error(getErrorMessage(err, t('Failed to load storage sources')));
@@ -515,6 +523,9 @@ export const RcloneExplorer: React.FC = () => {
 
   useEffect(() => {
     loadSources();
+    return () => {
+      sourceRequestRef.current += 1;
+    };
   }, [loadSources]);
 
   const sourceOptions: PaneSourceOption[] = useMemo(() => {
@@ -544,7 +555,6 @@ export const RcloneExplorer: React.FC = () => {
     isUnrootedBucketTarget(watchedDstFs) &&
     (watchedOp === 'operations/copyfile' || watchedOp === 'operations/movefile') &&
     !String(watchedDstRemote ?? '')
-      .trim()
       .replace(/^\/+|\/+$/g, '')
       .includes('/');
 
