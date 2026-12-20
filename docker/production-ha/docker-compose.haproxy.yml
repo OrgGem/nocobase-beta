@@ -3,9 +3,15 @@
 # ==============================================================================
 #
 # Architecture:
-#   Client / Cloudflare Tunnel -> haproxy (:80 -> app1:13000, app2:13000)
+#   Client / Cloudflare Tunnel -> haproxy (:80 -> app1:13000, app2:13000, app3:13000)
 #                              -> Data Plane API v3 (:5555, managed by plugin-haproxy-dataplane)
 #                              -> Native Stats & Prometheus Exporter (:8404/stats, :8404/metrics)
+#
+#   Startup Coordination (works on 1 host or across N separate servers):
+#     Each app node acquires a PostgreSQL session advisory lock (pg_advisory_lock)
+#     before checking install/upgrade, so concurrent starts/upgrades never contend
+#     on DB migrations or double-load plugins; peers wait, see matching DB version,
+#     release the lock, and exec `yarn start` directly (without --quickstart).
 #
 #   Data & Assets:
 #     assets -> one-shot client asset extractor (shared app_storage volume)
@@ -23,8 +29,17 @@
 #   docker compose --project-directory C:\Users\Gem\nocobase-portal -p nocobase-portal \
 #     -f docker/production-ha/docker-compose.haproxy.yml up -d --no-deps --wait haproxy
 #
-# Both app nodes require plugin-cluster-manager. Install it in shared storage
-# before bootstrap and enable it before bringing the nodes into service.
+# All app nodes require plugin-cluster-manager in HA mode.
+# For first-time DB initialization or UI plugin installation on a single app node
+# (before plugin-cluster-manager is enabled), set in .env:
+#   NOCOBASE_INIT_MODE=true
+#   APP2_REPLICAS=0
+#   APP3_REPLICAS=0
+#   LOCK_ADAPTER_DEFAULT=local
+# Then run `docker compose -f compose.ha.yml up -d`, open http://127.0.0.1:13000,
+# install & enable plugin-cluster-manager on the UI, remove those 4 env vars, and
+# re-run `docker compose -f compose.ha.yml up -d` to enter full 3-app HA mode
+# (set APP3_REPLICAS=0 if you only want 2 app nodes).
 # An existing haproxy_data volume retains haproxy.cfg. See README for upgrades.
 #
 # Plugin connection (plugin-haproxy-dataplane):
@@ -83,18 +98,262 @@ x-app: &app
     CDN_BASE_URL: ${CDN_BASE_URL:-/dist/2.2.52/}
     NOCOBASE_EXTRACT_CLIENT_ASSETS: ${NOCOBASE_EXTRACT_CLIENT_ASSETS:-false}
     APPEND_PRESET_BUILT_IN_PLUGINS: ${APPEND_PRESET_BUILT_IN_PLUGINS:-}
+    NOCOBASE_INIT_MODE: ${NOCOBASE_INIT_MODE:-false}
+    SKIP_SAME_VERSION_UPGRADE: ${SKIP_SAME_VERSION_UPGRADE:-true}
+    PG_STARTUP_LOCK_ENABLED: ${PG_STARTUP_LOCK_ENABLED:-true}
+    PG_STARTUP_LOCK_TIMEOUT_SEC: ${PG_STARTUP_LOCK_TIMEOUT_SEC:-300}
     WORKER_MODE: ${WORKER_MODE:-}
     REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
-    CACHE_DEFAULT_STORE: redis
+    CACHE_DEFAULT_STORE: ${CACHE_DEFAULT_STORE:-redis}
     CACHE_REDIS_URL: ${CACHE_REDIS_URL:-redis://redis:6379/1}
-    PUBSUB_ADAPTER: redis
+    PUBSUB_ADAPTER: ${PUBSUB_ADAPTER:-redis}
     PUBSUB_ADAPTER_REDIS_URL: ${PUBSUB_ADAPTER_REDIS_URL:-redis://redis:6379/2}
-    QUEUE_ADAPTER: redis
+    QUEUE_ADAPTER: ${QUEUE_ADAPTER:-redis}
     QUEUE_ADAPTER_REDIS_URL: ${QUEUE_ADAPTER_REDIS_URL:-redis://redis:6379/3}
-    LOCK_ADAPTER_DEFAULT: redis
+    LOCK_ADAPTER_DEFAULT: ${LOCK_ADAPTER_DEFAULT:-redis}
     LOCK_ADAPTER_REDIS_URL: ${LOCK_ADAPTER_REDIS_URL:-redis://redis:6379/4}
     WORKER_ID_REDIS_URL: ${WORKER_ID_REDIS_URL:-redis://redis:6379/5}
     NODE_REGISTRY_REDIS_URL: ${NODE_REGISTRY_REDIS_URL:-redis://redis:6379/0}
+  entrypoint: ["/bin/sh", "-eu", "-c"]
+  command:
+    - |
+      if [ -f /app/commit_hash.txt ]; then
+        echo "COMMIT_HASH: $$(cat /app/commit_hash.txt)"
+      fi
+      if [ ! -f /app/nocobase/package.json ]; then
+        echo "Missing /app/nocobase/package.json; the image is expected to include a pre-extracted app directory." >&2
+        exit 1
+      fi
+
+      cd /app/nocobase
+      yarn nocobase postinstall
+
+      case "$${NOCOBASE_EXTRACT_CLIENT_ASSETS:-false}" in
+        1|true|TRUE|yes|YES)
+          echo 'NOCOBASE_EXTRACT_CLIENT_ASSETS is enabled; extracting client assets...'
+          yarn nocobase client:extract
+          ;;
+      esac
+
+      ACTIVE_VERSION_FILE='/app/nocobase/storage/dist-client/active-version'
+      if [ -z "$${CDN_BASE_URL:-}" ] && [ -f "$$ACTIVE_VERSION_FILE" ]; then
+        ACTIVE_VERSION="$$(tr -d '\r\n' < "$$ACTIVE_VERSION_FILE")"
+        if [ -n "$$ACTIVE_VERSION" ]; then
+          APP_PUBLIC_PATH_VALUE="$${APP_PUBLIC_PATH:-/}"
+          case "$$APP_PUBLIC_PATH_VALUE" in
+            /*) ;;
+            *) APP_PUBLIC_PATH_VALUE="/$$APP_PUBLIC_PATH_VALUE" ;;
+          esac
+          APP_PUBLIC_PATH_VALUE="$${APP_PUBLIC_PATH_VALUE%/}/"
+          export CDN_BASE_URL="$${APP_PUBLIC_PATH_VALUE%/}/dist/$${ACTIVE_VERSION}/"
+          echo "CDN_BASE_URL is not set; defaulting to $$CDN_BASE_URL"
+        fi
+      fi
+
+      yarn nocobase db:auth
+      yarn nocobase generate-instance-id
+
+      if [ -d /app/nocobase/storage/scripts ]; then
+        for f in /app/nocobase/storage/scripts/*.sh; do
+          [ -e "$$f" ] || continue
+          echo "Running $$f"
+          sh "$$f"
+        done
+      fi
+
+      if [ "$${PG_STARTUP_LOCK_ENABLED:-true}" != "true" ]; then
+        exec yarn start --quickstart
+      fi
+
+      cat > /tmp/pg-startup-gate.cjs << 'GATEEOF'
+      'use strict';
+      const crypto = require('crypto');
+      const fs = require('fs');
+      const path = require('path');
+      const { spawn } = require('child_process');
+      const { Client } = require('/app/nocobase/node_modules/pg');
+
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const quoteIdent = (id) => '"' + String(id).replace(/"/g, '""') + '"';
+
+      function deriveLockKeys(dbName, appName) {
+        const digest = crypto
+          .createHash('sha256')
+          .update('nocobase:startup-lock:' + dbName + ':' + appName)
+          .digest();
+        return [digest.readInt32BE(0), digest.readInt32BE(4)];
+      }
+
+      function runNocoBaseCli(args, doneRegex, extraEnv) {
+        return new Promise((resolve, reject) => {
+          const child = spawn('yarn', args, {
+            cwd: '/app/nocobase',
+            env: Object.assign({}, process.env, extraEnv || {}),
+            detached: process.platform !== 'win32',
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let settled = false;
+          let completed = false;
+          let tail = '';
+          let graceTimer = null;
+          let killTimer = null;
+
+          const cleanup = () => {
+            if (graceTimer) clearTimeout(graceTimer);
+            if (killTimer) clearTimeout(killTimer);
+          };
+
+          const terminateGroup = (signal) => {
+            try {
+              if (process.platform !== 'win32') process.kill(-child.pid, signal);
+              else child.kill(signal);
+            } catch (_err) {
+              // Child already exited.
+            }
+          };
+
+          const onChunk = (stream, chunk) => {
+            stream.write(chunk);
+            tail = (tail + chunk.toString('utf8')).slice(-4096);
+            if (!completed && doneRegex && doneRegex.test(tail)) {
+              completed = true;
+              graceTimer = setTimeout(() => {
+                console.log('[startup-lock] CLI completed; stopping lingering process...');
+                terminateGroup('SIGTERM');
+                killTimer = setTimeout(() => terminateGroup('SIGKILL'), 5000);
+                killTimer.unref();
+              }, 3000);
+              graceTimer.unref();
+            }
+          };
+
+          child.stdout.on('data', (c) => onChunk(process.stdout, c));
+          child.stderr.on('data', (c) => onChunk(process.stderr, c));
+          child.on('error', (err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+          });
+          child.on('exit', (code, signal) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (code === 0 || completed) return resolve();
+            reject(new Error('Command yarn ' + args.join(' ') + ' exited with code=' + code + ' signal=' + signal));
+          });
+        });
+      }
+
+      async function main() {
+        const storageDir = process.env.STORAGE_PATH || '/app/nocobase/storage';
+        const dbName = process.env.DB_DATABASE || 'nocobase_portal';
+        const appName = process.env.APP_NAME || 'main';
+        const schema = process.env.DB_SCHEMA || 'public';
+        const prefix = process.env.DB_TABLE_PREFIX || '';
+        const timeoutSec = Math.max(10, parseInt(process.env.PG_STARTUP_LOCK_TIMEOUT_SEC || '300', 10) || 300);
+        const pollMs = Math.max(20, parseInt(process.env.PG_STARTUP_LOCK_POLL_MS || '1000', 10) || 1000);
+        const skipSameVersion = process.env.SKIP_SAME_VERSION_UPGRADE === 'true';
+        const sslEnabled = ['true', '1', 'yes', 'require'].includes(String(process.env.DB_SSL || '').toLowerCase());
+        const pkgVersion = require('/app/nocobase/node_modules/@nocobase/server/package.json').version;
+        const [key1, key2] = deriveLockKeys(dbName, appName);
+
+        const client = new Client({
+          host: process.env.DB_HOST || 'db',
+          port: parseInt(process.env.DB_PORT || '5432', 10),
+          database: dbName,
+          user: process.env.DB_USER || 'nocobase_portal',
+          password: process.env.DB_PASSWORD,
+          ssl: sslEnabled ? { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true' } : false,
+          keepAlive: true,
+          application_name: 'nocobase-startup-gate',
+        });
+        client.on('error', (err) => {
+          console.error('[startup-lock] PostgreSQL connection error:', err.message);
+        });
+
+        await client.connect();
+        let locked = false;
+        try {
+          const startedAt = Date.now();
+          let lastLogAt = 0;
+          while (true) {
+            const res = await client.query('SELECT pg_try_advisory_lock($$1, $$2) AS locked', [key1, key2]);
+            if (res.rows[0] && res.rows[0].locked) {
+              locked = true;
+              console.log('[startup-lock] Acquired pg_advisory_lock(' + key1 + ', ' + key2 + ')');
+              break;
+            }
+            const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+            if (elapsedSec >= timeoutSec) {
+              throw new Error('Timed out waiting ' + timeoutSec + 's for pg_advisory_lock(' + key1 + ', ' + key2 + ')');
+            }
+            if (Date.now() - lastLogAt >= 10000) {
+              console.log('[startup-lock] Waiting for peer node install/upgrade (' + elapsedSec + 's/' + timeoutSec + 's)...');
+              lastLogAt = Date.now();
+            }
+            await sleep(pollMs);
+          }
+
+          const verCandidates = [prefix + 'applicationVersion', prefix + 'application_version'];
+          const colCandidates = [prefix + 'collections'];
+          const tblRes = await client.query(
+            'SELECT table_name FROM information_schema.tables WHERE table_schema = $$1 AND table_name = ANY($$2::text[])',
+            [schema, verCandidates.concat(colCandidates)],
+          );
+          const tables = tblRes.rows.map((r) => r.table_name);
+          const verTable = verCandidates.find((t) => tables.includes(t));
+          const isInstalled = Boolean(verTable || tables.includes(prefix + 'collections'));
+          const upgradingMarker = path.join(storageDir, '.upgrading');
+          const hasUpgradingMarker = fs.existsSync(upgradingMarker);
+
+          if (!isInstalled) {
+            console.log('[startup-lock] Fresh database detected; running yarn nocobase install...');
+            await runNocoBaseCli(['nocobase', 'install'], /app (?:re)?installed successfully/);
+          } else {
+            let dbVersion = null;
+            if (verTable) {
+              const vRes = await client.query(
+                'SELECT value FROM ' + quoteIdent(schema) + '.' + quoteIdent(verTable) + ' LIMIT 1',
+              );
+              dbVersion = vRes.rows[0] ? vRes.rows[0].value : null;
+            }
+            if (hasUpgradingMarker) {
+              console.log('[startup-lock] Found .upgrading marker; running forced upgrade...');
+              await runNocoBaseCli(['nocobase', 'upgrade'], /NocoBase has been upgraded/, {
+                SKIP_SAME_VERSION_UPGRADE: 'false',
+              });
+              try { fs.rmSync(upgradingMarker, { recursive: true, force: true }); } catch (_err) {}
+            } else if (skipSameVersion && dbVersion === pkgVersion) {
+              console.log('[startup-lock] DB version ' + dbVersion + ' matches package ' + pkgVersion + '; skipping upgrade.');
+            } else {
+              console.log('[startup-lock] Running upgrade (db=' + dbVersion + ', pkg=' + pkgVersion + ')...');
+              await runNocoBaseCli(['nocobase', 'upgrade'], /NocoBase has been upgraded/, {
+                SKIP_SAME_VERSION_UPGRADE: 'false',
+              });
+            }
+          }
+        } finally {
+          if (locked) {
+            try {
+              await client.query('SELECT pg_advisory_unlock($$1, $$2)', [key1, key2]);
+              console.log('[startup-lock] Released pg_advisory_lock(' + key1 + ', ' + key2 + ')');
+            } catch (_err) {
+              // Closing the session below releases advisory locks automatically.
+            }
+          }
+          await client.end().catch(() => {});
+        }
+      }
+
+      main().catch((err) => {
+        console.error('[startup-lock] Fatal:', err && err.stack ? err.stack : err);
+        process.exit(1);
+      });
+      GATEEOF
+
+      node /tmp/pg-startup-gate.cjs
+      exec yarn start
   volumes:
     - app_storage:/app/nocobase/storage
     - ./.secrets/rpa-money-bank-keys.json:/run/secrets/rpa-money-bank-keys.json:ro
@@ -104,7 +363,7 @@ x-app: &app
         "CMD",
         "node",
         "-e",
-        "require('http').get('http://127.0.0.1:13000/api/clusterManagerHealth:readiness',r=>{if(r.statusCode!==200)process.exit(1);let body='';r.on('data',c=>body+=c);r.on('end',()=>{try{const j=JSON.parse(body);process.exit((j.data?.status??j.status)==='ready'?0:1);}catch{process.exit(1);}});}).on('error',()=>process.exit(1));"
+        "const init=process.env.NOCOBASE_INIT_MODE==='true';require('http').get('http://127.0.0.1:13000'+(init?'/api/app:getInfo':'/api/clusterManagerHealth:readiness'),r=>{if(r.statusCode!==200)process.exit(1);let body='';r.on('data',c=>body+=c);r.on('end',()=>{try{const j=JSON.parse(body);const ok=init?(typeof(j.data?.version??j.version)==='string'&&(j.data?.version??j.version).length>0):((j.data?.status??j.status)==='ready');process.exit(ok?0:1);}catch{process.exit(1);}});}).on('error',()=>process.exit(1));"
       ]
     interval: 5s
     timeout: 5s
@@ -222,6 +481,14 @@ services:
   app2:
     <<: *app
     hostname: portal-app2
+    deploy:
+      replicas: ${APP2_REPLICAS:-1}
+
+  app3:
+    <<: *app
+    hostname: portal-app3
+    deploy:
+      replicas: ${APP3_REPLICAS:-1}
 
   # ============================================================================
   # HAProxy 3.0 + Data Plane API v3 (replaces Nginx)
@@ -231,7 +498,7 @@ services:
   # - Runs HAProxy master-worker (-W -db) directly as PID 1 (no `init: true`)
   #   with master runtime socket and reload helper for zero-downtime SIGUSR2.
   # - Starts independently without depends_on; Docker DNS resolver (127.0.0.11)
-  #   tracks app1/app2 container IP changes across rolling restarts.
+  #   tracks app1/app2/app3 container IP changes across rolling restarts.
   # ============================================================================
   haproxy:
     image: ${HAPROXY_IMAGE:-haproxytech/haproxy-alpine:3.0}
@@ -244,8 +511,10 @@ services:
       HAPROXY_DATAPLANE_USER: ${HAPROXY_DATAPLANE_USER:-dpadmin}
       HAPROXY_DATAPLANE_PASSWORD: ${HAPROXY_DATAPLANE_PASSWORD:-}
       HAPROXY_NODE_NAME: ${HAPROXY_NODE_NAME:-nocobase-haproxy}
+      NOCOBASE_INIT_MODE: ${NOCOBASE_INIT_MODE:-false}
       NOCOBASE_APP1_ADDR: ${NOCOBASE_APP1_ADDR:-app1:13000}
       NOCOBASE_APP2_ADDR: ${NOCOBASE_APP2_ADDR:-app2:13000}
+      NOCOBASE_APP3_ADDR: ${NOCOBASE_APP3_ADDR:-app3:13000}
       TZ: ${TZ:-Asia/Ho_Chi_Minh}
     volumes:
       - haproxy_data:/etc/haproxy-dp
@@ -269,7 +538,111 @@ services:
         NODE_NAME="$${HAPROXY_NODE_NAME:-nocobase-haproxy}"
         APP1_ADDR="$${NOCOBASE_APP1_ADDR:-app1:13000}"
         APP2_ADDR="$${NOCOBASE_APP2_ADDR:-app2:13000}"
+        APP3_ADDR="$${NOCOBASE_APP3_ADDR:-app3:13000}"
         SECRET_FILE="$$DP_ROOT/.dataplane-secret"
+
+        write_haproxy_head() {
+        cat << 'HAPROXY_HEAD'
+        global
+          master-worker
+          pidfile /var/run/haproxy.pid
+          maxconn 4096
+          tune.bufsize 32768
+          log stdout format raw local0 info
+          stats socket /var/run/haproxy.sock mode 660 level admin expose-fd listeners
+          stats timeout 30s
+
+        resolvers docker_dns
+          nameserver dns1 127.0.0.11:53
+          resolve_retries 3
+          timeout resolve 1s
+          timeout retry 1s
+          hold other 5s
+          hold refused 5s
+          hold nx 5s
+          hold timeout 5s
+          hold valid 5s
+          hold obsolete 5s
+
+        defaults
+          mode http
+          log global
+          option httplog
+          option dontlognull
+          option forwardfor
+          option redispatch
+          retries 2
+          retry-on conn-failure
+          http-reuse safe
+          timeout http-request 30s
+          timeout queue 30s
+          timeout connect 5s
+          timeout client 300s
+          timeout server 300s
+          timeout http-keep-alive 65s
+          timeout tunnel 3600s
+          timeout check 5s
+          default-server init-addr last,libc,none resolvers docker_dns resolve-prefer ipv4
+        HAPROXY_HEAD
+        }
+
+        write_haproxy_frontends() {
+        cat << 'HAPROXY_FE'
+        frontend fe_stats
+          bind *:8404 name stats_8404
+          http-request use-service prometheus-exporter if { path /metrics }
+          stats enable
+          stats uri /stats
+          stats refresh 10s
+
+        frontend fe_nocobase_http
+          bind *:80 name http_80
+          filter compression
+          compression algo gzip
+          compression type text/plain text/css text/javascript application/javascript application/json application/xml image/svg+xml
+          acl is_health path /haproxy-health /nginx-health
+          acl is_exact_v path /v
+          acl has_query query -m found
+          acl is_cacheable_dist path_beg /dist/
+          acl is_plugin_static path_beg /static/plugins/
+          acl is_plugin_dist_static path_reg ^/dist/[^/]+/static/plugins/
+          acl is_plugin_client_bundle path_reg ^/(dist/[^/]+/)?static/plugins/(@[^/]+/[^/]+|[^/]+)/dist/(client|client-v2)/
+          acl is_rfc8414_well_known path_reg ^/\.well-known/(oauth-authorization-server|openid-configuration)/.+
+          http-request set-log-level silent if is_health
+          http-request return status 200 content-type "text/plain" string "ok" if is_health
+          http-request redirect code 302 location /v/?%[query] if is_exact_v has_query
+          http-request redirect code 302 location /v/ if is_exact_v !has_query
+          http-request deny deny_status 403 if is_plugin_static !is_plugin_client_bundle
+          http-request deny deny_status 403 if is_plugin_dist_static !is_plugin_client_bundle
+          http-request set-var(txn.cache_static) int(1) if is_cacheable_dist
+          http-request set-var(txn.cache_static) int(1) if is_plugin_client_bundle
+          http-request replace-path ^/dist/[^/]+/(static/plugins/.*)$$ /\1 if is_plugin_dist_static
+          http-request replace-path ^/\.well-known/(oauth-authorization-server|openid-configuration)/(.+)$$ /\2/.well-known/\1 if is_rfc8414_well_known
+          http-request set-header X-Real-IP %[req.hdr(CF-Connecting-IP)] if { req.hdr(CF-Connecting-IP) -m found }
+          http-request set-header X-Real-IP %[src] if !{ req.hdr(X-Real-IP) -m found }
+          http-request set-header X-Forwarded-Proto https if { ssl_fc } !{ req.hdr(X-Forwarded-Proto) -m found }
+          http-request set-header X-Forwarded-Proto http if !{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -m found }
+          http-response set-header Cache-Control "public, max-age=31536000" if { status 200 } { var(txn.cache_static) -m int eq 1 } !{ res.hdr(Cache-Control) -m found }
+          default_backend be_nocobase
+        HAPROXY_FE
+        }
+
+        if [ "$${NOCOBASE_INIT_MODE:-false}" = "true" ]; then
+          # Single-app init/maintenance proxy: routes only to app1 without readiness
+          # gating and leaves persisted haproxy_data/haproxy.cfg untouched.
+          INIT_CFG=/tmp/haproxy-init.cfg
+          {
+            write_haproxy_head
+            printf '\n'
+            write_haproxy_frontends
+            printf '\nbackend be_nocobase\n'
+            printf '  balance leastconn\n'
+            printf '  http-response set-header X-KB-Validation-Upstream %%s\n'
+            printf '  server app1 %s check inter 2s fastinter 1s downinter 2s rise 2 fall 3\n' "$$APP1_ADDR"
+          } > "$$INIT_CFG"
+          haproxy -c -f "$$INIT_CFG"
+          exec haproxy -W -db -f "$$INIT_CFG"
+        fi
 
         if [ -n "$${HAPROXY_DATAPLANE_PASSWORD:-}" ]; then
           DP_PASS="$$HAPROXY_DATAPLANE_PASSWORD"
@@ -345,86 +718,10 @@ services:
 
         if [ ! -s "$$DP_ROOT/haproxy.cfg" ]; then
           {
-            cat << 'HAPROXY_HEAD'
-        global
-          master-worker
-          pidfile /var/run/haproxy.pid
-          maxconn 4096
-          tune.bufsize 32768
-          log stdout format raw local0 info
-          stats socket /var/run/haproxy.sock mode 660 level admin expose-fd listeners
-          stats timeout 30s
-
-        resolvers docker_dns
-          nameserver dns1 127.0.0.11:53
-          resolve_retries 3
-          timeout resolve 1s
-          timeout retry 1s
-          hold other 5s
-          hold refused 5s
-          hold nx 5s
-          hold timeout 5s
-          hold valid 5s
-          hold obsolete 5s
-
-        defaults
-          mode http
-          log global
-          option httplog
-          option dontlognull
-          option forwardfor
-          option redispatch
-          retries 2
-          retry-on conn-failure
-          http-reuse safe
-          timeout http-request 30s
-          timeout queue 30s
-          timeout connect 5s
-          timeout client 300s
-          timeout server 300s
-          timeout http-keep-alive 65s
-          timeout tunnel 3600s
-          timeout check 5s
-          default-server init-addr last,libc,none resolvers docker_dns resolve-prefer ipv4
-        HAPROXY_HEAD
+            write_haproxy_head
             printf '\nuserlist haproxy-dataplaneapi\n  user %s insecure-password %s\n\n' "$$DP_USER" "$$DP_PASS"
-            cat << 'HAPROXY_MID'
-        frontend fe_stats
-          bind *:8404 name stats_8404
-          http-request use-service prometheus-exporter if { path /metrics }
-          stats enable
-          stats uri /stats
-          stats refresh 10s
-
-        frontend fe_nocobase_http
-          bind *:80 name http_80
-          filter compression
-          compression algo gzip
-          compression type text/plain text/css text/javascript application/javascript application/json application/xml image/svg+xml
-          acl is_health path /haproxy-health /nginx-health
-          acl is_exact_v path /v
-          acl has_query query -m found
-          acl is_cacheable_dist path_beg /dist/
-          acl is_plugin_static path_beg /static/plugins/
-          acl is_plugin_dist_static path_reg ^/dist/[^/]+/static/plugins/
-          acl is_plugin_client_bundle path_reg ^/(dist/[^/]+/)?static/plugins/(@[^/]+/[^/]+|[^/]+)/dist/(client|client-v2)/
-          acl is_rfc8414_well_known path_reg ^/\.well-known/(oauth-authorization-server|openid-configuration)/.+
-          http-request set-log-level silent if is_health
-          http-request return status 200 content-type "text/plain" string "ok" if is_health
-          http-request redirect code 302 location /v/?%[query] if is_exact_v has_query
-          http-request redirect code 302 location /v/ if is_exact_v !has_query
-          http-request deny deny_status 403 if is_plugin_static !is_plugin_client_bundle
-          http-request deny deny_status 403 if is_plugin_dist_static !is_plugin_client_bundle
-          http-request set-var(txn.cache_static) int(1) if is_cacheable_dist
-          http-request set-var(txn.cache_static) int(1) if is_plugin_client_bundle
-          http-request replace-path ^/dist/[^/]+/(static/plugins/.*)$$ /\1 if is_plugin_dist_static
-          http-request replace-path ^/\.well-known/(oauth-authorization-server|openid-configuration)/(.+)$$ /\2/.well-known/\1 if is_rfc8414_well_known
-          http-request set-header X-Real-IP %[req.hdr(CF-Connecting-IP)] if { req.hdr(CF-Connecting-IP) -m found }
-          http-request set-header X-Real-IP %[src] if !{ req.hdr(X-Real-IP) -m found }
-          http-request set-header X-Forwarded-Proto https if { ssl_fc } !{ req.hdr(X-Forwarded-Proto) -m found }
-          http-request set-header X-Forwarded-Proto http if !{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -m found }
-          http-response set-header Cache-Control "public, max-age=31536000" if { status 200 } { var(txn.cache_static) -m int eq 1 } !{ res.hdr(Cache-Control) -m found }
-          default_backend be_nocobase
+            write_haproxy_frontends
+            cat << 'HAPROXY_BE'
 
         backend be_nocobase
           balance leastconn
@@ -434,10 +731,12 @@ services:
           http-check expect rstring '"status"[[:space:]]*:[[:space:]]*"ready"'
           use-server app1 if { req.hdr(X-KB-Test-Node) -i app1 }
           use-server app2 if { req.hdr(X-KB-Test-Node) -i app2 }
+          use-server app3 if { req.hdr(X-KB-Test-Node) -i app3 }
           http-response set-header X-KB-Validation-Upstream %s
-        HAPROXY_MID
+        HAPROXY_BE
             printf '  server app1 %s check inter 2s fastinter 1s downinter 2s rise 3 fall 2 slowstart 30s weight 100\n' "$$APP1_ADDR"
-            printf '  server app2 %s check inter 2s fastinter 1s downinter 2s rise 3 fall 2 slowstart 30s weight 100\n\n' "$$APP2_ADDR"
+            printf '  server app2 %s check inter 2s fastinter 1s downinter 2s rise 3 fall 2 slowstart 30s weight 100\n' "$$APP2_ADDR"
+            printf '  server app3 %s check inter 2s fastinter 1s downinter 2s rise 3 fall 2 slowstart 30s weight 100\n\n' "$$APP3_ADDR"
             cat << 'HAPROXY_TAIL'
         program api
           command /usr/local/bin/dataplaneapi -f /etc/haproxy-dp/dataplaneapi.yaml
@@ -452,7 +751,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "wget -Y off -q -O /dev/null http://127.0.0.1/haproxy-health && nc -z 127.0.0.1 5555"
+          'wget -Y off -q -O /dev/null http://127.0.0.1/haproxy-health && ([ "$${NOCOBASE_INIT_MODE:-false}" = "true" ] || nc -z 127.0.0.1 5555)'
         ]
       interval: 10s
       timeout: 3s

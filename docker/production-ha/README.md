@@ -8,11 +8,61 @@
 
 ## HAProxy 3.0 and Data Plane API v3
 
-Use [docker-compose.haproxy.yml](./docker-compose.haproxy.yml) for a single
-host with two app nodes behind HAProxy. Keep the same Compose project name,
+Use [docker-compose.haproxy.yml](./docker-compose.haproxy.yml) for a 3-node HA
+stack (`app1`, `app2`, `app3`) behind HAProxy (set `APP3_REPLICAS=0` if you
+only want 2 app nodes). Every app node coordinates startup through PostgreSQL
+`pg_advisory_lock` before running `install` or `upgrade`, then starts with
+plain `yarn start` (without `--quickstart`) so concurrent restarts never race
+on `db.sync()` or double-load plugins. Keep the same Compose project name,
 environment file and storage volumes throughout an upgrade.
 
 ### First installation
+
+#### Option A: Single-app UI bootstrap (recommended for an empty database)
+
+Use single-app init mode when starting from a fresh database and installing
+`plugin-cluster-manager` (and other custom plugins) through the NocoBase UI
+before enabling multi-node HA:
+
+1. Set the four init variables in `.env` so only `app1` starts, `app1` uses
+   the local lock adapter until Cluster Manager is enabled, and HAProxy
+   temporarily routes `http://127.0.0.1:13000` directly to `app1` without
+   writing or modifying `haproxy_data/haproxy.cfg`:
+
+```env
+NOCOBASE_INIT_MODE=true
+APP2_REPLICAS=0
+APP3_REPLICAS=0
+LOCK_ADAPTER_DEFAULT=local
+```
+
+2. Start the stack and wait for `app1` and `haproxy`:
+
+```sh
+docker compose -f docker-compose.haproxy.yml config --quiet
+docker compose -f docker-compose.haproxy.yml up -d
+```
+
+3. Open `http://127.0.0.1:13000` (or your `HAPROXY_HTTP_PORT`), sign in with
+   `INIT_ROOT_USERNAME` / `INIT_ROOT_PASSWORD`, and install + enable
+   `plugin-cluster-manager` (plus `plugin-ha-scheduler` /
+   `plugin-haproxy-dataplane` if needed) from the Plugin Manager UI.
+4. Remove or comment out the four init variables in `.env` (returning to the
+   HA defaults `NOCOBASE_INIT_MODE=false`, `APP2_REPLICAS=1`, `APP3_REPLICAS=1`,
+   `LOCK_ADAPTER_DEFAULT=redis`) and bring the cluster into HA mode:
+
+```sh
+docker compose -f docker-compose.haproxy.yml up -d --no-deps --wait app1
+docker compose -f docker-compose.haproxy.yml up -d --no-deps --wait app2
+docker compose -f docker-compose.haproxy.yml up -d --no-deps --wait app3
+docker compose -f docker-compose.haproxy.yml up -d --no-deps --wait haproxy
+```
+
+*(You can also reuse `NOCOBASE_INIT_MODE=true` + `APP2_REPLICAS=0` +
+`APP3_REPLICAS=0` later for single-app maintenance or plugin/schema updates on
+an existing cluster without altering the persisted `haproxy_data/haproxy.cfg`.)*
+
+#### Option B: Pre-seeded plugin volume
 
 1. Prepare the environment values required by the Compose file. Place the
    built `plugin-cluster-manager` package under
@@ -26,8 +76,9 @@ environment file and storage volumes throughout an upgrade.
    Manager during installation so the Redis lock adapter is registered.
    For an existing installation, verify Cluster Manager is enabled before
    switching health checks.
-3. Run the following from the directory containing the Compose file. Allow
-   the first app to complete installation before starting the second.
+3. Run the following from the directory containing the Compose file. The
+   `pg_advisory_lock` startup gate serializes DB `install`/`upgrade` across
+   all nodes automatically:
 
 ```sh
 docker compose -f docker-compose.haproxy.yml config --quiet
@@ -35,15 +86,32 @@ docker compose -f docker-compose.haproxy.yml up -d --wait db redis
 docker compose -f docker-compose.haproxy.yml run --rm --no-deps assets
 docker compose -f docker-compose.haproxy.yml up -d --no-deps --wait app1
 docker compose -f docker-compose.haproxy.yml up -d --no-deps --wait app2
+docker compose -f docker-compose.haproxy.yml up -d --no-deps --wait app3
 docker compose -f docker-compose.haproxy.yml up -d --no-deps --wait haproxy
 ```
 
 ### Upgrades and readiness
 
+Every app container runs an inline PostgreSQL `pg_advisory_lock` startup gate
+(`PG_STARTUP_LOCK_ENABLED=true`, `PG_STARTUP_LOCK_TIMEOUT_SEC=300`) with
+`SKIP_SAME_VERSION_UPGRADE=true` by default:
+
+- On routine same-version restarts (`dbVersion === pkgVersion`), the gate skips
+  `yarn nocobase upgrade` (0 `db.sync()` calls, no double plugin reload) and
+  execs plain `yarn start`.
+- On a NocoBase version upgrade (`dbVersion !== pkgVersion`), even if all three
+  nodes start together (on one host or across three separate servers pointing
+  at the same PostgreSQL), only the first node to acquire `pg_advisory_lock`
+  runs `yarn nocobase upgrade`; the peer nodes wait for the lock, observe the
+  updated `applicationVersion`, skip `upgrade`, and exec `yarn start`.
+- To force a same-version upgrade explicitly (for example after updating a
+  custom plugin with a migration outside the UI), run `yarn nocobase upgrade`
+  on `app1` or temporarily set `SKIP_SAME_VERSION_UPGRADE=false`.
+
 The initial seed only writes `haproxy.cfg` when it is absent. For an existing
 `haproxy_data` volume, back up the live configuration and use a validated
-Data Plane API change to add the second expectation below in
-`backend be_nocobase`. Preserve custom rules and verify both servers after
+Data Plane API change to add `app3` and the second expectation below in
+`backend be_nocobase`. Preserve custom rules and verify all servers after
 the reload. Recreating the container alone keeps the stored configuration.
 
 ```haproxy
@@ -51,21 +119,22 @@ http-check expect status 200
 http-check expect rstring '"status"[[:space:]]*:[[:space:]]*"ready"'
 ```
 
-Both app health checks require HTTP 200 and `ready` from
+All app health checks require HTTP 200 and `ready` from
 `/api/clusterManagerHealth:readiness`. A 404 fails the check even if
 `/api/app:getInfo` works. The proxy's own check covers its local HTTP
 handler and Data Plane API port. Verify the public readiness route through
-the proxy and check that both `be_nocobase` rows show `UP` at
+the proxy and check that all active `be_nocobase` rows show `UP` at
 `http://127.0.0.1:18404/stats` (default port).
 
 ### Rolling restart
 
 From this directory, run the script with the active project name and file.
 The default mode recreates each app. Use `-Mode restart` to keep the
-existing containers and their environment.
+existing containers and their environment. Pass `-Nodes app3,app2,app1` for
+the 3-node cluster:
 
 ```powershell
-./scripts/rolling-restart.ps1 -ProjectName nocobase-portal -ComposeFile ./docker-compose.haproxy.yml
+./scripts/rolling-restart.ps1 -ProjectName nocobase-portal -ComposeFile ./docker-compose.haproxy.yml -Nodes app3,app2,app1
 ```
 
 The script checks the other node before drain and again before calling
