@@ -1,12 +1,14 @@
 # Table render optimizer
 
-Custom plugin `plugin-table-render-optimizer`, version **0.1.2**, for existing NocoBase FlowEngine v2 table blocks.
+Custom plugin `plugin-table-render-optimizer`, version **0.2.0**, for existing NocoBase FlowEngine v2 table blocks.
 
 ## Behavior
 
-When enabled and the browser is reloaded, the plugin registers a subclass under the existing `TableBlockModel` identity. Saved block UIDs, `use`, columns, actions, resources and ACL metadata remain intact. Virtual rows use the existing column render functions; the plugin does not replace field models with plain text.
+When enabled and the browser is reloaded, the plugin registers a subclass under the existing `TableBlockModel` identity. Saved block UIDs, `use`, columns, actions, resources and ACL metadata remain intact.
 
 - Applies automatically to standard v2 tables, including those displayed in the legacy `/admin` shell; the modern entry is `/v` when that is the host's configured prefix.
+- **Synchronous fast-path cell & row-action rendering**: Eligible standard display columns (text, number, percent, enum/select, datetime, time, checkbox, URL, password, icon, JSON, and association title fields including `clickToOpen`) and static row actions render synchronously without per-cell `ForkFlowModel`, `Form.Item`, `<DndProvider>`, or async `useApplyAutoFlows` blank-frame delays. Forks are created lazily only on click. Columns or actions with dynamic instance flows, linkage rules, JS fields/columns, or custom components automatically fall back to the native renderer.
+- **2D virtualization with overscan & memoization**: Native-scroll virtual body (`components.body`) with 8-row vertical overscan, horizontal column windowing (`fixed` left/right columns remain pinned), variable row-height tracking, `React.memo` rows, CSS containment (`contain: layout style paint`), CSS-mask quick-edit triggers (no per-cell SVG icon tree), and per-`allowedActions` cached `canQuickEdit` checks.
 - Includes selection, pagination, sorting, row actions, quick edit, tree expansion, drag sorting, fixed columns and summary forwarding.
 - During pagination, the current data and page number stay visible while the resource requests the new page. The loading indicator can update independently of the table, and a failed request leaves the current page available for retry.
 - Only tables with row sorting enabled mount drag sensors, the accessibility announcements, and the drag overlay. Automatic height observes the table container, while fixed and full heights still account for the header and pagination controls.
@@ -37,7 +39,7 @@ Choose **Native** to revert one block. Disable the plugin and reload to revert a
 
 The candidate declares NocoBase **2.2.52–2.2.57** with the host's Ant Design **5.24.2** and dnd-kit sortable **7.x**. Tests run against checkout 2.2.57. The exact table block, table column, quick-edit form, plugin manager and FlowEngine registry source contracts were compared with the local 2.2.52 revision (`68de086c18dc59726026bd4a9f1b002ef392c22d^`) and are unchanged. This is source compatibility evidence, not a Docker installation test.
 
-**Deployed and verified on NocoBase 2.2.52, `nocobase-portal` app1/app2 on 2026-12-09.** Real-host `/v` + `/admin` checks passed for pagination, selection, refresh, quick-edit persistence, existing OCR popup actions, saved renderer modes and native fallback while designing. A 1,000-record/20-text-column QA workload reduced median pagination time by 79–90% at 100–200 records/page; small tables showed mixed results. See [the deployment report and measurement limits](docs/deployment.vi.md). Relation/JS fields, complex row/field ACL roles and long-duration host memory behavior still need workload-specific validation. This plugin cannot remedy slow SQL or oversized metadata responses.
+**Deployed and verified on NocoBase 2.2.52, `nocobase-portal` app1/app2/app3 on 2026-12-20 (v0.2.0).** Real-host `/v/admin/` + `/admin/` checks passed for 200-row × 31-column tables (23 mounted rows × 12 cells, 0 scroll long tasks, 0 blank cells, 0 skeletons), pagination (236–291 ms vs native timeout >60s), horizontal column windowing with fixed left/right columns, quick-edit persistence, fast row-action popups, live XSS/URL-scheme protection, and existing page compatibility (`/v/admin/ja6pdp81gpg`). See [the deployment report and measurement limits](docs/deployment.vi.md). Relation/JS fields, complex row/field ACL roles and long-duration host memory behavior still need workload-specific validation. This plugin cannot remedy slow SQL or oversized metadata responses.
 
 ## Local validation
 

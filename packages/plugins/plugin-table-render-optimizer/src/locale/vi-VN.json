@@ -8,5 +8,7 @@
   "Move row": "Di chuyển hàng",
   "Could not load table data": "Không thể tải dữ liệu bảng",
   "Could not move row": "Không thể di chuyển hàng",
-  "Could not open cell editor": "Không thể mở trình sửa ô"
+  "Could not open cell editor": "Không thể mở trình sửa ô",
+  "Expand row": "Mở rộng hàng",
+  "Collapse row": "Thu gọn hàng"
 }

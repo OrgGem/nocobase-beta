@@ -8,11 +8,56 @@
  */
 
 import type { Key } from 'react';
-import type { ColumnsType, ColumnType, SorterResult } from 'antd/es/table/interface';
+import type { ColumnsType, ColumnGroupType, ColumnType, SorterResult } from 'antd/es/table/interface';
 
 export type Row = Record<string, unknown> & { children?: Row[] };
 export type KeyField = string | string[];
 export type OptimizerSettings = { mode: 'auto' | 'native'; maxHeight: number };
+
+export type FlatRowItem = {
+  record: Row;
+  key: Key;
+  level: number;
+  index: number;
+  renderIndex: number;
+  hasChildren: boolean;
+  isExpanded: boolean;
+};
+
+export type NormalizedLeafColumn = {
+  key: string;
+  column: ColumnType<Row>;
+  width: number;
+  effectiveWidth: number;
+  fixed?: 'left' | 'right';
+  stickyOffset?: number;
+  isLastFixLeft?: boolean;
+  isFirstFixRight?: boolean;
+  isSelection?: boolean;
+  isFirstDataColumn?: boolean;
+};
+
+export type VirtualColumnLayout = {
+  tableColumns: ColumnsType<Row>;
+  leftColumns: NormalizedLeafColumn[];
+  centerColumns: NormalizedLeafColumn[];
+  rightColumns: NormalizedLeafColumn[];
+  centerOffsets: number[];
+  centerTotalWidth: number;
+  leftFixedWidth: number;
+  rightFixedWidth: number;
+  totalRowWidth: number;
+  tableScrollX: number;
+};
+
+export type VirtualWindowRange = {
+  start: number;
+  end: number;
+  leadingSpacer: number;
+  trailingSpacer: number;
+};
+
+const DEFAULT_COLUMN_WIDTH = 160;
 
 export function normalizeSettings(value?: Partial<OptimizerSettings>): OptimizerSettings {
   return {
@@ -40,6 +85,40 @@ export function flattenRows(rows: Row[], keyField: KeyField, expanded?: Readonly
   }
   visit(rows);
   return result;
+}
+
+export function flattenVisibleRows(
+  rows: readonly Row[],
+  getKey: (record: Row, index?: number) => Key,
+  expanded?: ReadonlySet<Key>,
+  childrenColumnName = 'children',
+): { items: FlatRowItem[]; hasTree: boolean } {
+  const items: FlatRowItem[] = [];
+  let hasTree = false;
+  function visit(nodes: readonly Row[], level: number) {
+    for (let siblingIndex = 0; siblingIndex < nodes.length; siblingIndex++) {
+      const record = nodes[siblingIndex];
+      const key = getKey(record, siblingIndex);
+      const rawChildren = record[childrenColumnName];
+      const children = Array.isArray(rawChildren) && rawChildren.length > 0 ? (rawChildren as Row[]) : undefined;
+      if (children) hasTree = true;
+      const isExpanded = Boolean(children && expanded && (expanded.has(key) || expanded.has(String(key))));
+      items.push({
+        record,
+        key,
+        level,
+        index: items.length,
+        renderIndex: siblingIndex,
+        hasChildren: Boolean(children),
+        isExpanded,
+      });
+      if (children && isExpanded) {
+        visit(children, level + 1);
+      }
+    }
+  }
+  visit(rows, 0);
+  return { items, hasTree };
 }
 
 // Copy only the changed path. Never write through an index captured before a page/sort change.
@@ -76,15 +155,330 @@ export function tableSort(
   return fields.length ? fields : dragField ? [dragField] : defaults;
 }
 
+export function resolveColumnWidth(width: ColumnType<Row>['width'], availableWidth: number): number {
+  if (typeof width === 'number' && Number.isFinite(width) && width > 0) return width;
+  if (typeof width === 'string' && width.endsWith('%')) {
+    const pct = Number.parseFloat(width);
+    if (Number.isFinite(pct) && pct > 0) return Math.max(1, Math.round((pct * availableWidth) / 100));
+  }
+  const parsed = typeof width === 'string' ? Number.parseFloat(width) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_COLUMN_WIDTH;
+}
+
 export function columnsWidth(columns: ColumnsType<Row>, availableWidth: number): number {
   return columns.reduce((sum, column) => {
-    if ('children' in column) return sum + columnsWidth(column.children, availableWidth);
-    const width = column.width;
-    if (typeof width === 'number' && Number.isFinite(width)) return sum + width;
-    if (typeof width === 'string' && width.endsWith('%')) {
-      return sum + (Number.parseFloat(width) * availableWidth) / 100;
+    if ('children' in column && Array.isArray(column.children)) {
+      return sum + columnsWidth(column.children, availableWidth);
     }
-    const parsed = typeof width === 'string' ? Number.parseFloat(width) : NaN;
-    return sum + (Number.isFinite(parsed) ? parsed : 160);
+    return sum + resolveColumnWidth(column.width, availableWidth);
   }, 0);
+}
+
+export function adjustColumnOrder<T extends { fixed?: boolean | 'left' | 'right' }>(columns: readonly T[]): T[] {
+  const left: T[] = [];
+  const middle: T[] = [];
+  const right: T[] = [];
+  for (const column of columns) {
+    if (column.fixed === 'left' || column.fixed === true) left.push(column);
+    else if (column.fixed === 'right') right.push(column);
+    else middle.push(column);
+  }
+  return [...left, ...middle, ...right];
+}
+
+function isColumnGroup(column: ColumnsType<Row>[number]): column is ColumnGroupType<Row> {
+  return 'children' in column && Array.isArray(column.children);
+}
+
+function normalizeFixed(fixed?: boolean | 'left' | 'right'): 'left' | 'right' | undefined {
+  if (fixed === 'left' || fixed === true) return 'left';
+  if (fixed === 'right') return 'right';
+  return undefined;
+}
+
+function isEmptyFillerColumn(column: ColumnsType<Row>[number]): boolean {
+  return (
+    !isColumnGroup(column) &&
+    column.key === 'empty' &&
+    column.dataIndex === undefined &&
+    column.render === undefined &&
+    column.title === undefined
+  );
+}
+
+function flattenWithNumericWidth(
+  columns: ColumnsType<Row>,
+  availableWidth: number,
+  inheritedFixed?: 'left' | 'right',
+): {
+  normalizedTree: ColumnsType<Row>;
+  leaves: Array<{ key: string; column: ColumnType<Row>; width: number; fixed?: 'left' | 'right' }>;
+} {
+  const normalizedTree: ColumnsType<Row> = [];
+  const leaves: Array<{ key: string; column: ColumnType<Row>; width: number; fixed?: 'left' | 'right' }> = [];
+
+  for (let i = 0; i < columns.length; i++) {
+    const col = columns[i];
+    if (col.hidden) continue;
+    const fixed = normalizeFixed(col.fixed) ?? inheritedFixed;
+    if (isColumnGroup(col)) {
+      const sub = flattenWithNumericWidth(col.children, availableWidth, fixed);
+      if (sub.leaves.length > 0) {
+        normalizedTree.push({ ...col, children: sub.normalizedTree });
+        leaves.push(...sub.leaves);
+      }
+    } else {
+      const width = resolveColumnWidth(col.width, availableWidth);
+      const nextCol: ColumnType<Row> = col.width === width ? col : { ...col, width };
+      normalizedTree.push(nextCol);
+      const key =
+        col.key !== undefined
+          ? String(col.key)
+          : Array.isArray(col.dataIndex)
+            ? col.dataIndex.join('.')
+            : col.dataIndex !== undefined
+              ? String(col.dataIndex)
+              : `col-${leaves.length}`;
+      leaves.push({ key, column: nextCol, width, fixed });
+    }
+  }
+
+  return { normalizedTree, leaves };
+}
+
+export function normalizeColumnsForVirtual(
+  columns: ColumnsType<Row>,
+  availableWidth: number,
+  selectionColumnWidth: number,
+  selectionFixed: boolean | 'left' | 'right' | undefined,
+  scrollbarSize: number,
+): VirtualColumnLayout {
+  const safeViewportWidth = Math.max(1, availableWidth);
+  const nonEmptyColumns = columns.filter((column) => !column.hidden && !isEmptyFillerColumn(column));
+  const realWidthSum = columnsWidth(nonEmptyColumns, safeViewportWidth) + selectionColumnWidth;
+  const hasEmptyFiller = columns.some((column) => !column.hidden && isEmptyFillerColumn(column));
+  const fillerWidth = Math.floor(safeViewportWidth - realWidthSum);
+
+  let sourceColumns: ColumnsType<Row>;
+  if (hasEmptyFiller && fillerWidth > 0) {
+    sourceColumns = columns
+      .filter((column) => !column.hidden)
+      .map((column) =>
+        isEmptyFillerColumn(column) ? { ...column, width: Math.max(scrollbarSize + 1, fillerWidth) } : column,
+      );
+  } else {
+    sourceColumns = nonEmptyColumns;
+  }
+
+  const { normalizedTree, leaves } = flattenWithNumericWidth(sourceColumns, safeViewportWidth);
+  const allLeaves: NormalizedLeafColumn[] = [];
+
+  if (selectionColumnWidth > 0) {
+    const firstLeafFixed = leaves[0]?.fixed;
+    const resolvedSelectionFixed = normalizeFixed(selectionFixed) ?? (firstLeafFixed === 'left' ? 'left' : undefined);
+    allLeaves.push({
+      key: '__selection__',
+      column: { key: '__selection__', width: selectionColumnWidth },
+      width: selectionColumnWidth,
+      effectiveWidth: selectionColumnWidth,
+      fixed: resolvedSelectionFixed,
+      isSelection: true,
+    });
+  }
+
+  let markedFirstData = false;
+  for (let i = 0; i < leaves.length; i++) {
+    const leaf = leaves[i];
+    const isEmpty = isEmptyFillerColumn(leaf.column);
+    const isFirstDataColumn = !markedFirstData && !isEmpty;
+    if (isFirstDataColumn) markedFirstData = true;
+    allLeaves.push({
+      key: leaf.key,
+      column: leaf.column,
+      width: leaf.width,
+      effectiveWidth: leaf.width,
+      fixed: leaf.fixed,
+      isFirstDataColumn,
+    });
+  }
+
+  if (allLeaves.length > 0 && scrollbarSize > 0) {
+    const last = allLeaves[allLeaves.length - 1];
+    last.effectiveWidth = Math.max(1, last.width - scrollbarSize);
+  }
+
+  const leftColumns: NormalizedLeafColumn[] = [];
+  const centerColumns: NormalizedLeafColumn[] = [];
+  const rightColumns: NormalizedLeafColumn[] = [];
+
+  for (const leaf of allLeaves) {
+    if (leaf.fixed === 'left') leftColumns.push(leaf);
+    else if (leaf.fixed === 'right') rightColumns.push(leaf);
+    else centerColumns.push(leaf);
+  }
+
+  let leftOffset = 0;
+  for (let i = 0; i < leftColumns.length; i++) {
+    leftColumns[i].stickyOffset = leftOffset;
+    leftColumns[i].isLastFixLeft = i === leftColumns.length - 1;
+    leftOffset += leftColumns[i].effectiveWidth;
+  }
+
+  let rightOffset = 0;
+  for (let i = rightColumns.length - 1; i >= 0; i--) {
+    rightColumns[i].stickyOffset = rightOffset;
+    rightColumns[i].isFirstFixRight = i === 0;
+    rightOffset += rightColumns[i].effectiveWidth;
+  }
+
+  const centerOffsets = new Array<number>(centerColumns.length + 1);
+  centerOffsets[0] = 0;
+  for (let i = 0; i < centerColumns.length; i++) {
+    centerOffsets[i + 1] = centerOffsets[i] + centerColumns[i].effectiveWidth;
+  }
+  const centerTotalWidth = centerOffsets[centerColumns.length];
+  const totalRowWidth = leftOffset + centerTotalWidth + rightOffset;
+  const tableScrollX = allLeaves.reduce((sum, leaf) => sum + leaf.width, 0);
+
+  return {
+    tableColumns: normalizedTree,
+    leftColumns,
+    centerColumns,
+    rightColumns,
+    centerOffsets,
+    centerTotalWidth,
+    leftFixedWidth: leftOffset,
+    rightFixedWidth: rightOffset,
+    totalRowWidth,
+    tableScrollX: Math.max(safeViewportWidth, tableScrollX),
+  };
+}
+
+export function applyScrollbarSize(layout: VirtualColumnLayout, scrollbarSize: number): VirtualColumnLayout {
+  if (!scrollbarSize || scrollbarSize <= 0) return layout;
+  const all = [...layout.leftColumns, ...layout.centerColumns, ...layout.rightColumns];
+  if (all.length === 0) return layout;
+
+  const lastLeaf = all[all.length - 1];
+  const adjustedLastWidth = Math.max(1, lastLeaf.width - scrollbarSize);
+  if (adjustedLastWidth === lastLeaf.effectiveWidth) return layout;
+
+  const leftColumns = layout.leftColumns.map((col) =>
+    col === lastLeaf ? { ...col, effectiveWidth: adjustedLastWidth } : col,
+  );
+  const centerColumns = layout.centerColumns.map((col) =>
+    col === lastLeaf ? { ...col, effectiveWidth: adjustedLastWidth } : col,
+  );
+  const rightColumns = layout.rightColumns.map((col) =>
+    col === lastLeaf ? { ...col, effectiveWidth: adjustedLastWidth } : { ...col },
+  );
+
+  let leftFixedWidth = 0;
+  for (let i = 0; i < leftColumns.length; i++) {
+    leftColumns[i] = { ...leftColumns[i], stickyOffset: leftFixedWidth };
+    leftFixedWidth += leftColumns[i].effectiveWidth;
+  }
+
+  let rightFixedWidth = 0;
+  for (let i = rightColumns.length - 1; i >= 0; i--) {
+    rightColumns[i] = { ...rightColumns[i], stickyOffset: rightFixedWidth };
+    rightFixedWidth += rightColumns[i].effectiveWidth;
+  }
+
+  const centerOffsets = new Array<number>(centerColumns.length + 1);
+  centerOffsets[0] = 0;
+  for (let i = 0; i < centerColumns.length; i++) {
+    centerOffsets[i + 1] = centerOffsets[i] + centerColumns[i].effectiveWidth;
+  }
+  const centerTotalWidth = centerOffsets[centerColumns.length];
+
+  return {
+    ...layout,
+    leftColumns,
+    centerColumns,
+    rightColumns,
+    centerOffsets,
+    centerTotalWidth,
+    leftFixedWidth,
+    rightFixedWidth,
+    totalRowWidth: leftFixedWidth + centerTotalWidth + rightFixedWidth,
+  };
+}
+
+export function buildRowOffsets(
+  items: readonly FlatRowItem[],
+  measuredHeights: ReadonlyMap<Key, number>,
+  estimatedHeight: number,
+): number[] {
+  const offsets = new Array<number>(items.length + 1);
+  offsets[0] = 0;
+  for (let i = 0; i < items.length; i++) {
+    const h = measuredHeights.get(items[i].key);
+    offsets[i + 1] = offsets[i] + (h !== undefined && h > 0 ? h : estimatedHeight);
+  }
+  return offsets;
+}
+
+function findIndexAtOffset(offsets: readonly number[], count: number, targetOffset: number): number {
+  let low = 0;
+  let high = count - 1;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (offsets[mid + 1] <= targetOffset) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+}
+
+export function findVerticalRange(
+  offsets: readonly number[],
+  totalCount: number,
+  scrollTop: number,
+  viewportHeight: number,
+  overscan: number,
+): VirtualWindowRange {
+  if (totalCount <= 0) {
+    return { start: 0, end: -1, leadingSpacer: 0, trailingSpacer: 0 };
+  }
+  const clampedScrollTop = Math.max(0, scrollTop);
+  const visibleBottom = clampedScrollTop + Math.max(1, viewportHeight);
+  const rawStart = findIndexAtOffset(offsets, totalCount, clampedScrollTop);
+  const rawEnd = findIndexAtOffset(offsets, totalCount, visibleBottom);
+  const start = Math.max(0, rawStart - overscan);
+  const end = Math.min(totalCount - 1, rawEnd + overscan);
+  const totalHeight = offsets[totalCount];
+  return {
+    start,
+    end,
+    leadingSpacer: offsets[start],
+    trailingSpacer: Math.max(0, totalHeight - offsets[end + 1]),
+  };
+}
+
+export function findHorizontalRange(
+  centerOffsets: readonly number[],
+  centerCount: number,
+  scrollLeft: number,
+  centerViewportWidth: number,
+  overscan: number,
+): VirtualWindowRange {
+  if (centerCount <= 0) {
+    return { start: 0, end: -1, leadingSpacer: 0, trailingSpacer: 0 };
+  }
+  const clampedScrollLeft = Math.max(0, scrollLeft);
+  const visibleRight = clampedScrollLeft + Math.max(1, centerViewportWidth);
+  const rawStart = findIndexAtOffset(centerOffsets, centerCount, clampedScrollLeft);
+  const rawEnd = findIndexAtOffset(centerOffsets, centerCount, visibleRight);
+  const start = Math.max(0, rawStart - overscan);
+  const end = Math.min(centerCount - 1, rawEnd + overscan);
+  const totalWidth = centerOffsets[centerCount];
+  return {
+    start,
+    end,
+    leadingSpacer: centerOffsets[start],
+    trailingSpacer: Math.max(0, totalWidth - centerOffsets[end + 1]),
+  };
 }

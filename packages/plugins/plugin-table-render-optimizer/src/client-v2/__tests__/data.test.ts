@@ -8,7 +8,21 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { columnsWidth, flattenRows, normalizeSettings, Row, rowKey, tableSort, updateRow } from '../data';
+import {
+  applyScrollbarSize,
+  buildRowOffsets,
+  columnsWidth,
+  findHorizontalRange,
+  findVerticalRange,
+  flattenRows,
+  flattenVisibleRows,
+  normalizeColumnsForVirtual,
+  normalizeSettings,
+  Row,
+  rowKey,
+  tableSort,
+  updateRow,
+} from '../data';
 
 describe('table rendering data contracts', () => {
   it('keeps valid settings and defaults old schemas without a migration', () => {
@@ -70,5 +84,84 @@ describe('table rendering data contracts', () => {
 
   it('calculates numeric scroll width including grouped and percentage columns', () => {
     expect(columnsWidth([{ width: 100 }, { width: '25%' }, { children: [{ width: '120px' }, {}] }], 800)).toBe(580);
+  });
+
+  it('flattens visible tree rows while tracking levels and expansion state', () => {
+    const rows: Row[] = [{ code: 'a', children: [{ code: 'a1', children: [{ code: 'a1a' }] }] }, { code: 'b' }];
+    const collapsed = flattenVisibleRows(rows, (row) => String(row.code), new Set());
+    expect(collapsed.hasTree).toBe(true);
+    expect(collapsed.items.map((item) => [item.key, item.level, item.hasChildren, item.isExpanded])).toEqual([
+      ['a', 0, true, false],
+      ['b', 0, false, false],
+    ]);
+
+    const expanded = flattenVisibleRows(rows, (row) => String(row.code), new Set(['a']));
+    expect(expanded.items.map((item) => [item.key, item.level, item.isExpanded])).toEqual([
+      ['a', 0, true],
+      ['a1', 1, false],
+      ['b', 0, false],
+    ]);
+  });
+
+  it('normalizes 2D virtual column layout with sticky offsets, filler handling and scrollbar adjustment', () => {
+    const cols = [
+      { key: 'id', dataIndex: 'id', width: 100, fixed: 'left' as const },
+      { key: 'a', dataIndex: 'a', width: 200 },
+      { key: 'b', dataIndex: 'b', width: 200 },
+      { key: 'empty' },
+      { key: 'actions', width: 120, fixed: 'right' as const },
+    ];
+    // Narrow table keeps the empty filler column to stretch to viewport width.
+    const narrow = normalizeColumnsForVirtual(cols, 900, 50, undefined, 0);
+    expect(narrow.leftColumns.map((c) => [c.key, c.stickyOffset])).toEqual([
+      ['__selection__', 0],
+      ['id', 50],
+    ]);
+    expect(narrow.centerColumns.map((c) => c.key)).toEqual(['a', 'b', 'empty']);
+    expect(narrow.rightColumns.map((c) => [c.key, c.stickyOffset])).toEqual([['actions', 0]]);
+    expect(narrow.totalRowWidth).toBe(900);
+
+    // Wide table drops the empty filler column and subtracts scrollbar size from the last column.
+    const wide = normalizeColumnsForVirtual(cols, 500, 50, undefined, 0);
+    expect(wide.centerColumns.map((c) => c.key)).toEqual(['a', 'b']);
+    expect(wide.totalRowWidth).toBe(670);
+
+    const adjusted = applyScrollbarSize(wide, 15);
+    expect(adjusted.rightColumns[0].effectiveWidth).toBe(105);
+    expect(adjusted.totalRowWidth).toBe(655);
+  });
+
+  it('computes vertical and horizontal virtual window ranges with overscan and spacers', () => {
+    const items = Array.from({ length: 100 }, (_, i) => ({
+      record: { id: i },
+      key: i,
+      level: 0,
+      index: i,
+      renderIndex: i,
+      hasChildren: false,
+      isExpanded: false,
+    }));
+    const heights = new Map<React.Key, number>([
+      [0, 80],
+      [1, 60],
+    ]);
+    const offsets = buildRowOffsets(items, heights, 40);
+    expect(offsets[0]).toBe(0);
+    expect(offsets[1]).toBe(80);
+    expect(offsets[2]).toBe(140);
+    expect(offsets[3]).toBe(180);
+
+    const vRange = findVerticalRange(offsets, items.length, 400, 200, 5);
+    expect(vRange.start).toBe(3);
+    expect(vRange.end).toBe(18);
+    expect(vRange.leadingSpacer).toBe(offsets[3]);
+    expect(vRange.trailingSpacer).toBe(offsets[100] - offsets[19]);
+
+    const colOffsets = Array.from({ length: 51 }, (_, i) => i * 100);
+    const hRange = findHorizontalRange(colOffsets, 50, 1000, 500, 2);
+    expect(hRange.start).toBe(8);
+    expect(hRange.end).toBe(17);
+    expect(hRange.leadingSpacer).toBe(800);
+    expect(hRange.trailingSpacer).toBe(3200);
   });
 });

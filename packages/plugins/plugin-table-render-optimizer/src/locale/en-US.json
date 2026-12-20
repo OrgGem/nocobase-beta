@@ -8,5 +8,7 @@
   "Move row": "Move row",
   "Could not load table data": "Could not load table data",
   "Could not move row": "Could not move row",
-  "Could not open cell editor": "Could not open cell editor"
+  "Could not open cell editor": "Could not open cell editor",
+  "Expand row": "Expand row",
+  "Collapse row": "Collapse row"
 }

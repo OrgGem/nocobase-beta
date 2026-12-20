@@ -7,10 +7,10 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
-import React, { createContext, forwardRef, useCallback, useContext, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Table } from 'antd';
 import type { TableProps } from 'antd';
-import { EditOutlined, HolderOutlined } from '@ant-design/icons';
+import { HolderOutlined } from '@ant-design/icons';
 import {
   closestCenter,
   DndContext,
@@ -21,17 +21,12 @@ import {
   useSensors,
 } from '@dnd-kit/core';
 import type { KeyboardCoordinateGetter } from '@dnd-kit/core';
-import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
-import type { TableColumnModel } from '@nocobase/client-v2';
-import type { Row } from './data';
+import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable';
+import { normalizeColumnsForVirtual, Row } from './data';
+import { DragRowContext, EditCell, Labels, VirtualBody } from './VirtualBody';
 import './style.css';
 
-type EditCell = (record: Row, column: TableColumnModel, target: HTMLElement) => Promise<void>;
-type Labels = { edit: string; drag: string };
-const ViewContext = createContext<{ onEdit?: EditCell; labels: Labels }>({ labels: { edit: '', drag: '' } });
-const DragRowContext = createContext<
-  Pick<ReturnType<typeof useSortable>, 'attributes' | 'listeners' | 'setActivatorNodeRef'>
->({ attributes: undefined, listeners: undefined, setActivatorNodeRef: () => undefined });
+const ViewContext = createContext<{ labels: Labels }>({ labels: { edit: '', drag: '' } });
 
 export function RowControls({
   index,
@@ -68,127 +63,204 @@ function DragHandle() {
   );
 }
 
-type RowProps = React.HTMLAttributes<HTMLDivElement> & { 'data-row-key'?: string; rowIndex?: number };
-const PlainRow = forwardRef<HTMLDivElement, RowProps>(function PlainRow({ rowIndex, ...props }, ref) {
-  return <div {...props} role="row" ref={ref} />;
-});
-
-const SortableRow = forwardRef<HTMLDivElement, RowProps>(function SortableRow({ rowIndex, style, ...props }, ref) {
-  const sortable = useSortable({ id: String(props['data-row-key'] ?? ''), disabled: props['data-row-key'] == null });
-  const { setNodeRef } = sortable;
-  const attach = useCallback(
-    (node: HTMLDivElement | null) => {
-      setNodeRef(node);
-      if (typeof ref === 'function') ref(node);
-      else if (ref) ref.current = node;
-    },
-    [ref, setNodeRef],
-  );
-  const value = useMemo(
-    () => ({
-      attributes: sortable.attributes,
-      listeners: sortable.listeners,
-      setActivatorNodeRef: sortable.setActivatorNodeRef,
-    }),
-    [sortable.attributes, sortable.listeners, sortable.setActivatorNodeRef],
-  );
-  // Keep rows at their measured positions; the overlay moves while the server owns their order.
-  return (
-    <DragRowContext.Provider value={value}>
-      <div
-        {...props}
-        role="row"
-        ref={attach}
-        style={{ ...style, opacity: sortable.isDragging ? 0.4 : style?.opacity }}
-      />
-    </DragRowContext.Provider>
-  );
-});
-
-type CellProps = Omit<React.HTMLAttributes<HTMLDivElement>, 'title'> & {
-  editable?: boolean;
-  record?: Row;
-  recordIndex?: number | string;
-  dataIndex?: string;
-  width?: number;
-  model?: TableColumnModel;
-  title?: React.ReactNode;
-  rowSpan?: number;
-  colSpan?: number;
-};
-
-const VirtualCell = forwardRef<HTMLDivElement, CellProps>(function VirtualCell(
-  { editable, record, recordIndex, dataIndex, width, model, children, title, rowSpan, colSpan, ...props },
-  ref,
-) {
-  const { onEdit, labels } = useContext(ViewContext);
-  const edit =
-    editable && record && model && onEdit
-      ? async (event: React.MouseEvent<HTMLButtonElement>) => {
-          event.stopPropagation();
-          await onEdit(record, model, event.currentTarget);
-        }
-      : undefined;
-  return (
-    <div
-      {...props}
-      role="cell"
-      ref={ref}
-      aria-colspan={colSpan}
-      aria-rowspan={rowSpan}
-      title={typeof title === 'string' ? title : undefined}
-    >
-      <div className="nb-table-optimizer-cell-content">{children}</div>
-      {edit && (
-        <button type="button" className="nb-table-optimizer-edit" aria-label={labels.edit} onClick={edit}>
-          <EditOutlined />
-        </button>
-      )}
-    </div>
-  );
-});
-
 export type TableViewProps = Omit<TableProps<Row>, 'virtual'> & {
   dragItems: string[];
   onMove?: (source: string, target: string) => Promise<void>;
   onEdit?: EditCell;
   labels: Labels;
+  viewportWidth?: number;
   // The nonvirtual path is used by the isolated comparison fixture, not the model override.
   virtual?: boolean;
 };
 
-export function TableView({ dragItems, onMove, onEdit, labels, components, virtual = true, ...props }: TableViewProps) {
-  const sortable = Boolean(virtual && onMove);
-  const cellContext = useMemo(() => ({ onEdit, labels }), [onEdit, labels]);
-  const mergedComponents = useMemo(
-    () =>
-      virtual ? { ...components, body: { row: sortable ? SortableRow : PlainRow, cell: VirtualCell } } : components,
-    [components, sortable, virtual],
+type ScrollBodyInfo = {
+  scrollbarSize: number;
+  ref: React.Ref<{ scrollLeft: number }>;
+  onScroll: (info: { currentTarget?: HTMLElement; scrollLeft?: number }) => void;
+};
+
+export function TableView({
+  dragItems,
+  onMove,
+  onEdit,
+  labels,
+  components,
+  columns,
+  dataSource,
+  rowKey,
+  rowSelection,
+  expandable,
+  rowClassName,
+  onRow,
+  scroll,
+  size,
+  viewportWidth,
+  virtual = true,
+  ...props
+}: TableViewProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [measuredWidth, setMeasuredWidth] = useState<number>(() =>
+    viewportWidth && viewportWidth > 0 ? viewportWidth : 1200,
   );
-  const table = <Table<Row> {...props} virtual={virtual} components={mergedComponents} />;
+
+  useLayoutEffect(() => {
+    if (viewportWidth && viewportWidth > 0) return;
+    const node = containerRef.current;
+    if (!node) return;
+    const updateWidth = () => {
+      const next = Math.floor(node.clientWidth);
+      if (next > 0) setMeasuredWidth((prev) => (prev === next ? prev : next));
+    };
+    updateWidth();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [viewportWidth]);
+
+  const effectiveViewportWidth = viewportWidth && viewportWidth > 0 ? viewportWidth : measuredWidth;
+  const viewportHeight = typeof scroll?.y === 'number' && scroll.y > 0 ? scroll.y : 600;
+  const sortable = Boolean(virtual && onMove);
+  const stableLabels = useMemo(
+    () => ({ edit: labels.edit, drag: labels.drag, expand: labels.expand, collapse: labels.collapse }),
+    [labels.edit, labels.drag, labels.expand, labels.collapse],
+  );
+  const viewContextValue = useMemo(() => ({ labels: stableLabels }), [stableLabels]);
+
+  const getRowKey = useCallback(
+    (record: Row, index?: number): React.Key => {
+      if (typeof rowKey === 'function') return rowKey(record, index);
+      if (typeof rowKey === 'string') {
+        const val = record[rowKey];
+        return typeof val === 'string' || typeof val === 'number' ? val : String(index ?? '');
+      }
+      const fallback = record.key ?? record.id;
+      return typeof fallback === 'string' || typeof fallback === 'number' ? fallback : String(index ?? '');
+    },
+    [rowKey],
+  );
+
+  const normalizedRowSelection = useMemo<TableProps<Row>['rowSelection']>(() => {
+    if (!rowSelection) return undefined;
+    if (typeof rowSelection.columnWidth === 'number' && rowSelection.columnWidth > 0) return rowSelection;
+    return { ...rowSelection, columnWidth: Number(rowSelection.columnWidth) || 50 };
+  }, [rowSelection]);
+  const selectionColumnWidth = normalizedRowSelection ? Number(normalizedRowSelection.columnWidth) || 50 : 0;
+  const baseLayout = useMemo(
+    () =>
+      virtual
+        ? normalizeColumnsForVirtual(
+            columns || [],
+            effectiveViewportWidth,
+            selectionColumnWidth,
+            normalizedRowSelection?.fixed,
+            0,
+          )
+        : undefined,
+    [virtual, columns, effectiveViewportWidth, selectionColumnWidth, normalizedRowSelection?.fixed],
+  );
+
+  const hasData = Boolean(dataSource && dataSource.length > 0);
+
+  const renderVirtualBody = useCallback(
+    (rawData: readonly Row[], info: ScrollBodyInfo) => {
+      if (!baseLayout) return null;
+      return (
+        <VirtualBody
+          rawData={rawData}
+          scrollbarSize={info.scrollbarSize}
+          bodyRef={info.ref as unknown as React.Ref<HTMLDivElement>}
+          onHeaderScrollSync={info.onScroll}
+          layout={baseLayout}
+          viewportWidth={effectiveViewportWidth}
+          viewportHeight={viewportHeight}
+          size={size}
+          getRowKey={getRowKey}
+          rowSelection={normalizedRowSelection}
+          expandable={expandable}
+          rowClassName={rowClassName}
+          onRow={onRow}
+          sortable={sortable}
+          onEdit={onEdit}
+          labels={stableLabels}
+        />
+      );
+    },
+    [
+      baseLayout,
+      effectiveViewportWidth,
+      viewportHeight,
+      size,
+      getRowKey,
+      normalizedRowSelection,
+      expandable,
+      rowClassName,
+      onRow,
+      sortable,
+      onEdit,
+      stableLabels,
+    ],
+  );
+
+  const mergedComponents = useMemo(() => {
+    if (!virtual) return components;
+    return {
+      ...components,
+      body: hasData ? (renderVirtualBody as unknown as NonNullable<TableProps<Row>['components']>['body']) : undefined,
+    };
+  }, [components, hasData, renderVirtualBody, virtual]);
+
+  const effectiveScroll = useMemo(() => {
+    if (!virtual || !baseLayout) return scroll;
+    return {
+      ...scroll,
+      x: baseLayout.tableScrollX,
+      y: viewportHeight,
+    };
+  }, [virtual, baseLayout, scroll, viewportHeight]);
+
+  const table = (
+    <Table<Row>
+      {...props}
+      columns={virtual && baseLayout ? baseLayout.tableColumns : columns}
+      dataSource={dataSource}
+      rowKey={rowKey}
+      rowSelection={virtual ? normalizedRowSelection : rowSelection}
+      expandable={expandable}
+      rowClassName={rowClassName}
+      onRow={onRow}
+      size={size}
+      scroll={effectiveScroll}
+      virtual={false}
+      components={mergedComponents}
+    />
+  );
 
   return (
-    <ViewContext.Provider value={cellContext}>
+    <ViewContext.Provider value={viewContextValue}>
       {sortable && onMove ? (
-        <SortableTable dragItems={dragItems} onMove={onMove}>
+        <SortableTable containerRef={containerRef} dragItems={dragItems} onMove={onMove}>
           {table}
         </SortableTable>
       ) : (
-        <div className="nb-table-optimizer">{table}</div>
+        <div ref={containerRef} className="nb-table-optimizer">
+          {table}
+        </div>
       )}
     </ViewContext.Provider>
   );
 }
 
 function SortableTable({
+  containerRef,
   dragItems,
   onMove,
   children,
 }: React.PropsWithChildren<{
+  containerRef: React.RefObject<HTMLDivElement>;
   dragItems: string[];
   onMove: NonNullable<TableViewProps['onMove']>;
 }>) {
-  const root = useRef<HTMLDivElement>(null);
   const [snapshot, setSnapshot] = useState<HTMLElement>();
   const keyboardCoordinates = useCallback<KeyboardCoordinateGetter>(
     (event, { currentCoordinates, context }) => {
@@ -203,10 +275,12 @@ function SortableTable({
       const rect = droppableRects.get(next);
       if (rect) return { x: currentCoordinates.x, y: currentCoordinates.y + rect.top - collisionRect.top };
       // The source row may already be unmounted. Navigate by stable keys and reveal the next virtual window.
-      root.current?.querySelector('.ant-table-tbody-virtual-holder')?.scrollBy(0, direction * collisionRect.height);
+      containerRef.current
+        ?.querySelector('.ant-table-tbody-virtual-holder')
+        ?.scrollBy(0, direction * collisionRect.height);
       return { x: currentCoordinates.x, y: currentCoordinates.y + direction * collisionRect.height };
     },
-    [dragItems],
+    [containerRef, dragItems],
   );
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -220,12 +294,12 @@ function SortableTable({
   );
 
   return (
-    <div ref={root} className="nb-table-optimizer">
+    <div ref={containerRef} className="nb-table-optimizer">
       <DndContext
         sensors={sensors}
         collisionDetection={closestCenter}
         onDragStart={({ active }) => {
-          const source = Array.from(root.current?.querySelectorAll<HTMLElement>('[data-row-key]') || []).find(
+          const source = Array.from(containerRef.current?.querySelectorAll<HTMLElement>('[data-row-key]') || []).find(
             (element) => element.dataset.rowKey === String(active.id),
           );
           if (source) {

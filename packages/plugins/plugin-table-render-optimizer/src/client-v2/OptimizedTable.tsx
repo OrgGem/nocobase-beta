@@ -106,7 +106,12 @@ export const OptimizedTable = observer(function OptimizedTable({
   );
   const editLabel = model.context.t('Edit cell', { ns: NAMESPACE });
   const dragLabel = model.context.t('Move row', { ns: NAMESPACE });
-  const labels = useMemo(() => ({ edit: editLabel, drag: dragLabel }), [editLabel, dragLabel]);
+  const expandLabel = model.context.t('Expand row', { ns: NAMESPACE });
+  const collapseLabel = model.context.t('Collapse row', { ns: NAMESPACE });
+  const labels = useMemo(
+    () => ({ edit: editLabel, drag: dragLabel, expand: expandLabel, collapse: collapseLabel }),
+    [editLabel, dragLabel, expandLabel, collapseLabel],
+  );
 
   const renderControls = useCallback(
     (record: Row, index: number, origin?: React.ReactNode) => (
@@ -117,19 +122,37 @@ export const OptimizedTable = observer(function OptimizedTable({
     [model, dragField, showIndex],
   );
 
+  const handleSelectionChange = useCallback(
+    (_keys: React.Key[], rows: Row[]) => resource.setSelectedRows(rows),
+    [resource],
+  );
+  const renderSelectionCell = useCallback(
+    (_checked: boolean, record: Row, index: number, origin: React.ReactNode) => renderControls(record, index, origin),
+    [renderControls],
+  );
+
   const rowSelection = useMemo<TableRowSelection<Row> | undefined>(
     () =>
       selectionEnabled
         ? {
             columnWidth: dragField ? 90 : showIndex ? 70 : 50,
             type: 'checkbox',
-            onChange: (_keys, rows) => resource.setSelectedRows(rows),
+            onChange: handleSelectionChange,
             selectedRowKeys: selectedRows.map(getKey),
-            renderCell: (_checked, record, index, origin) => renderControls(record, index, origin),
+            renderCell: renderSelectionCell,
             ...model.rowSelectionProps,
           }
         : undefined,
-    [selectionEnabled, dragField, showIndex, resource, selectedRows, getKey, renderControls, model.rowSelectionProps],
+    [
+      selectionEnabled,
+      dragField,
+      showIndex,
+      handleSelectionChange,
+      selectedRows,
+      getKey,
+      renderSelectionCell,
+      model.rowSelectionProps,
+    ],
   );
 
   const renderedColumns = useMemo<ColumnsType<Row>>(() => {
@@ -340,6 +363,7 @@ export const OptimizedTable = observer(function OptimizedTable({
               summary={model.props.summary}
               tableLayout="fixed"
               scroll={scroll}
+              viewportWidth={viewport.width}
               dragItems={dragItems}
               onMove={dragField ? move : undefined}
               onEdit={edit}

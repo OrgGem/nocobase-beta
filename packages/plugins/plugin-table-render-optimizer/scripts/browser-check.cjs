@@ -93,6 +93,61 @@ async function main() {
       `Keyboard must cross the virtual window: ${JSON.stringify(longMove)}`,
     );
 
+    // 2D horizontal column virtualization + in-page vertical scroll latency & blank-cell verification.
+    await configure({ count: 200, cols: 50, virtual: true });
+    const initialCellsPerRow = await page
+      .locator('.ant-table-row[data-row-key="row-0"] [role="cell"]')
+      .count();
+    assert(
+      initialCellsPerRow > 0 && initialCellsPerRow <= 22,
+      `Expected horizontally bounded cells on 50-column table; received ${initialCellsPerRow}`,
+    );
+    await page.locator('.ant-table-tbody-virtual-holder').evaluate((element) => {
+      element.scrollLeft = 3600;
+      element.dispatchEvent(new Event('scroll'));
+    });
+    await page.waitForTimeout(100);
+    const scrolledColText = await page.locator('.ant-table-row[data-row-key="row-0"]').textContent();
+    assert(
+      scrolledColText?.includes('row-0') && scrolledColText?.includes('32:0:0') && scrolledColText?.includes('49:0:0'),
+      `Horizontal scroll must pin fixed columns and reveal middle columns: ${scrolledColText}`,
+    );
+
+    await configure({ count: 1000, cols: 20, virtual: true });
+    const scrollMetrics = await page.evaluate(async () => {
+      const holder = document.querySelector('.ant-table-tbody-virtual-holder');
+      const longTasks = [];
+      const observer = new PerformanceObserver((list) => longTasks.push(...list.getEntries()));
+      observer.observe({ type: 'longtask' });
+      const stepMs = [];
+      let blankCells = 0;
+      for (let step = 1; step <= 15; step++) {
+        const start = performance.now();
+        holder.scrollTop = step * 1200;
+        holder.dispatchEvent(new Event('scroll'));
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        stepMs.push(performance.now() - start);
+        const rows = holder.querySelectorAll('.ant-table-row[data-row-key]');
+        for (const row of rows) {
+          const cells = row.querySelectorAll('[role="cell"]');
+          for (let c = 1; c < cells.length; c++) {
+            if (!cells[c].textContent.trim()) blankCells++;
+          }
+        }
+      }
+      observer.disconnect();
+      stepMs.sort((a, b) => a - b);
+      return {
+        medianStepMs: stepMs[Math.floor(stepMs.length / 2)],
+        p95StepMs: stepMs[Math.min(stepMs.length - 1, Math.floor(stepMs.length * 0.95))],
+        longTasks: longTasks.length,
+        blankCells,
+      };
+    });
+    console.log(JSON.stringify({ scrollMetrics, initialCellsPerRow }));
+    assert.equal(scrollMetrics.blankCells, 0, 'In-page scrolling must not produce blank cells');
+    assert.equal(scrollMetrics.longTasks, 0, `In-page scrolling produced long tasks: ${scrollMetrics.longTasks}`);
+
     const results = [];
     for (const count of [20, 50, 100, 500, 1000]) {
       const modes = {};
@@ -146,6 +201,8 @@ async function main() {
         'Isolated production profiling React/AntD renderer with synthetic field cells; not a full NocoBase host benchmark or API measurement. Paint time is a two-requestAnimationFrame proxy. Warmup: 5; samples: 20; memory: 50 updates with forced GC.',
       interactions: [
         'bounded DOM',
+        'horizontal column virtualization',
+        'in-page scroll zero blank cells',
         'tree expand',
         'selection',
         'editor survives row unmount',
@@ -153,6 +210,8 @@ async function main() {
         'pointer drag',
       ],
       initialMountedRows: rowCount,
+      initialCellsPerRowOn50Cols: initialCellsPerRow,
+      scrollMetrics,
       results,
       memory,
       errors,

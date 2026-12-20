@@ -8,5 +8,7 @@
   "Move row": "移动行",
   "Could not load table data": "无法加载表格数据",
   "Could not move row": "无法移动行",
-  "Could not open cell editor": "无法打开单元格编辑器"
+  "Could not open cell editor": "无法打开单元格编辑器",
+  "Expand row": "展开行",
+  "Collapse row": "收起行"
 }
