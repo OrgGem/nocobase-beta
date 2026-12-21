@@ -13,6 +13,7 @@
   "Default LLM service": "默认 LLM 服务",
   "Enable user quotas": "启用用户配额",
   "Default reserved output tokens": "默认预留输出令牌数",
+  "Minimum output headroom reserved from each model context window. Actual output limits scale dynamically up to the model max completion tokens based on remaining context.": "在每个模型上下文窗口中至少为输出保留的最小余量。实际输出上限会根据剩余上下文动态调整，最高不超过模型的最大输出 token 数。",
   "Refresh": "刷新",
   "Model pricing": "模型定价",
   "User quotas": "用户配额",

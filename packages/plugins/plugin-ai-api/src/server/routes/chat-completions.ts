@@ -182,8 +182,6 @@ export async function handleChatCompletions(ctx: Context, plugin: PluginAiApiSer
     // Pass through optional parameters
     if (body.temperature !== undefined) modelOptions.temperature = body.temperature;
     if (body.top_p !== undefined) modelOptions.topP = body.top_p;
-    if (body.max_completion_tokens !== undefined) modelOptions.maxTokens = body.max_completion_tokens;
-    else if (body.max_tokens !== undefined) modelOptions.maxTokens = body.max_tokens;
     if (body.frequency_penalty !== undefined) modelOptions.frequencyPenalty = body.frequency_penalty;
     if (body.presence_penalty !== undefined) modelOptions.presencePenalty = body.presence_penalty;
     if (body.stop !== undefined) modelOptions.stop = body.stop;
@@ -202,9 +200,7 @@ export async function handleChatCompletions(ctx: Context, plugin: PluginAiApiSer
     });
     messages = preparedContext.messages;
     recordPreparedContext(ctx, preparedContext);
-    if (body.max_completion_tokens === undefined && body.max_tokens === undefined) {
-      modelOptions.maxTokens = preparedContext.reservedOutputTokens;
-    }
+    modelOptions.maxTokens = preparedContext.reservedOutputTokens;
 
     await prepareLlmBilling(ctx, resolved, preparedContext);
 

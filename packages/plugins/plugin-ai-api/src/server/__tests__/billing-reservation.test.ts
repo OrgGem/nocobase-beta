@@ -20,6 +20,7 @@ function context(
     tokenLimit?: number;
     costLimit?: string;
     contextWindow?: number;
+    maxCompletionTokens?: number;
     systemPrompt?: string;
     truncate?: boolean;
     history?: string;
@@ -96,7 +97,7 @@ function context(
             return record({
               enabled: true,
               contextWindow: options.contextWindow ?? 128000,
-              maxCompletionTokens: 8192,
+              maxCompletionTokens: options.maxCompletionTokens ?? 8192,
               systemPrompt: options.systemPrompt,
             });
           if (name === 'aiApiModelPrices')
@@ -230,6 +231,31 @@ describe('gateway quota matches the provider request', () => {
     expect(providerOptions[0].maxTokens).toBe(prepared.reservedOutputTokens);
     expect(Number(bucketValues.reservedTokens)).toBe(prepared.estimatedInputTokens + prepared.reservedOutputTokens);
   });
+
+  it.each([
+    [
+      'chat',
+      handleChatCompletions,
+      { messages: [{ role: 'user', content: 'x'.repeat(900_000) }], max_tokens: 100_000, stream: false },
+    ],
+    ['legacy', handleCompletions, { prompt: 'x'.repeat(900_000), max_tokens: 100_000, stream: false }],
+    ['responses', handleResponses, { input: 'x'.repeat(900_000), max_output_tokens: 100_000, store: false }],
+  ] as const)(
+    'clamps explicit max output tokens to remaining context consistently for provider and billing in %s',
+    async (_name, handler, body) => {
+      const { ctx, providerOptions, bucketValues } = context(
+        { model: 'svc/model', ...body },
+        { contextWindow: 360_000, maxCompletionTokens: 300_000, tokenLimit: 1_000_000 },
+      );
+      await handler(ctx, plugin);
+      expect(ctx.status).toBe(200);
+      const prepared = ctx.state.aiApiPreparedContext;
+      expect(prepared.reservedOutputTokens).toBe(360_000 - prepared.estimatedInputTokens);
+      expect(prepared.reservedOutputTokens).toBeLessThan(100_000);
+      expect(providerOptions[0].maxTokens).toBe(prepared.reservedOutputTokens);
+      expect(Number(bucketValues.reservedTokens)).toBe(360_000);
+    },
+  );
 
   it('rejects a large embedding input before invoking the embedding provider', async () => {
     const { ctx, embedDocuments } = context({ model: 'svc/model', input: 'x'.repeat(40000) }, { tokenLimit: 5000 });

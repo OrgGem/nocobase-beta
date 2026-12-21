@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Context } from '@nocobase/actions';
 import { getAiApiConfig, resolveRequestUserGroup } from './request-cache';
 
@@ -14,6 +23,7 @@ export interface OpenAIMessage {
 interface ModelMetadata {
   contextWindow: number;
   maxCompletionTokens: number;
+  defaultReservedOutputTokens: number;
   systemPrompt?: string;
 }
 
@@ -314,6 +324,7 @@ function messagesWithTurns(messages: OpenAIMessage[], turns: OpenAIMessage[][]):
  */
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
 export const DEFAULT_MAX_COMPLETION_TOKENS = 8_192;
+export const DEFAULT_RESERVATION_OUTPUT_TOKENS = 4_096;
 
 async function loadModelMetadata(ctx: Context, serviceName: string, modelId: string): Promise<ModelMetadata> {
   const row = await ctx.db.getRepository('aiApiModelMetadata').findOne({
@@ -328,9 +339,16 @@ async function loadModelMetadata(ctx: Context, serviceName: string, modelId: str
     positiveInteger(getValue<unknown>(row, 'maxCompletionTokens')) ??
     positiveInteger(getValue<unknown>(config, 'defaultMaxCompletionTokens')) ??
     DEFAULT_MAX_COMPLETION_TOKENS;
+  const defaultReservedOutputTokens =
+    positiveInteger(getValue<unknown>(config, 'defaultReservationOutputTokens')) ?? DEFAULT_RESERVATION_OUTPUT_TOKENS;
   const systemPromptValue = getValue<unknown>(row, 'systemPrompt');
   const systemPrompt = typeof systemPromptValue === 'string' ? systemPromptValue.trim() : '';
-  return { contextWindow, maxCompletionTokens, ...(systemPrompt ? { systemPrompt } : {}) };
+  return {
+    contextWindow,
+    maxCompletionTokens,
+    defaultReservedOutputTokens,
+    ...(systemPrompt ? { systemPrompt } : {}),
+  };
 }
 
 async function resolveOverflowBehavior(ctx: Context): Promise<ContextOverflowBehavior> {
@@ -340,7 +358,10 @@ async function resolveOverflowBehavior(ctx: Context): Promise<ContextOverflowBeh
   return group.contextOverflowBehavior === 'truncate' ? 'truncate' : 'reject';
 }
 
-function resolveReservedOutputTokens(options: ContextPreparationOptions, metadata: ModelMetadata): number {
+function resolveOutputLimits(
+  options: ContextPreparationOptions,
+  metadata: ModelMetadata,
+): { maxOutputTokens: number; minOutputTokens: number } {
   const requested = positiveInteger(options.maxCompletionTokens ?? options.maxTokens);
   if (requested && requested > metadata.maxCompletionTokens) {
     throw new DirectLlmContextError(
@@ -348,7 +369,12 @@ function resolveReservedOutputTokens(options: ContextPreparationOptions, metadat
       `Requested max completion tokens (${requested}) exceeds the model limit (${metadata.maxCompletionTokens}).`,
     );
   }
-  return requested ?? metadata.maxCompletionTokens;
+  const maxOutputTokens = requested ?? metadata.maxCompletionTokens;
+  // Reserve only a minimum output headroom when computing the input budget so large maxCompletionTokens values
+  // (e.g. 100k-300k on a 360k window) do not starve long-context requests. The effective output limit sent upstream
+  // and reserved in billing is dynamically clamped to the remaining context window after estimating input tokens.
+  const minOutputTokens = Math.min(maxOutputTokens, metadata.defaultReservedOutputTokens);
+  return { maxOutputTokens, minOutputTokens };
 }
 
 export async function prepareDirectLlmContext(
@@ -359,23 +385,24 @@ export async function prepareDirectLlmContext(
     loadModelMetadata(ctx, options.serviceName, options.modelId),
     options.overflowBehavior ? Promise.resolve(options.overflowBehavior) : resolveOverflowBehavior(ctx),
   ]);
-  const reservedOutputTokens = resolveReservedOutputTokens(options, metadata);
-  const inputTokenBudget = metadata.contextWindow - reservedOutputTokens;
+  const { maxOutputTokens, minOutputTokens } = resolveOutputLimits(options, metadata);
+  const inputTokenBudget = metadata.contextWindow - minOutputTokens;
   if (inputTokenBudget <= 0) {
     throw new DirectLlmContextError(
       'context_length_exceeded',
-      `The model context window (${metadata.contextWindow}) leaves no input capacity after reserving ${reservedOutputTokens} output tokens.`,
+      `The model context window (${metadata.contextWindow}) leaves no input capacity after reserving ${minOutputTokens} output tokens.`,
     );
   }
+  const effectiveOutputTokens = (estimatedInputTokens: number) =>
+    Math.min(maxOutputTokens, metadata.contextWindow - estimatedInputTokens);
 
   const fixedOverheadTokens =
     estimateValueTokens(options.tools) +
     (options.tools === undefined ? 0 : 4) +
     estimateValueTokens(options.responseFormat);
-  // The initial system prompt from model metadata is prepended before every
-  // client message — including the client's own system prompt, which is kept.
-  // Being a system message, it is a fixed instruction that truncation never
-  // drops, and it counts toward the input budget.
+  // The initial system prompt from model metadata is prepended before every client message, including the client's own
+  // system prompt, which is kept. Being a system message, it is a fixed instruction that truncation never drops, and it
+  // counts toward the input budget.
   const baseMessages: OpenAIMessage[] = metadata.systemPrompt
     ? [{ role: 'system', content: metadata.systemPrompt }, ...options.messages]
     : options.messages;
@@ -385,7 +412,7 @@ export async function prepareDirectLlmContext(
       messages: baseMessages,
       estimatedInputTokens: originalEstimate,
       inputTokenBudget,
-      reservedOutputTokens,
+      reservedOutputTokens: effectiveOutputTokens(originalEstimate),
       truncated: false,
       originalEstimatedInputTokens: originalEstimate,
       droppedMessages: 0,
@@ -422,7 +449,7 @@ export async function prepareDirectLlmContext(
     messages,
     estimatedInputTokens,
     inputTokenBudget,
-    reservedOutputTokens,
+    reservedOutputTokens: effectiveOutputTokens(estimatedInputTokens),
     truncated: messages.length !== baseMessages.length,
     originalEstimatedInputTokens: originalEstimate,
     droppedMessages: baseMessages.length - messages.length,

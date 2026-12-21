@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { Context } from '@nocobase/actions';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -7,7 +16,15 @@ import {
   parseImageDimensions,
 } from '../utils/direct-llm-context';
 
-function context({ behavior = 'reject', metadata = { contextWindow: 120, maxCompletionTokens: 40 } } = {}): Context {
+function context({
+  behavior = 'reject',
+  metadata = { contextWindow: 120, maxCompletionTokens: 40 },
+  config,
+}: {
+  behavior?: 'reject' | 'truncate';
+  metadata?: { contextWindow: number; maxCompletionTokens: number; systemPrompt?: string };
+  config?: Record<string, unknown>;
+} = {}): Context {
   return {
     state: { currentUser: { id: 1 } },
     db: {
@@ -15,6 +32,11 @@ function context({ behavior = 'reject', metadata = { contextWindow: 120, maxComp
         if (name === 'aiApiModelMetadata') {
           return {
             findOne: vi.fn().mockResolvedValue({ get: (key: string) => metadata[key as keyof typeof metadata] }),
+          };
+        }
+        if (name === 'aiApiConfig') {
+          return {
+            findOne: vi.fn().mockResolvedValue(config ? { get: (key: string) => config[key], ...config } : null),
           };
         }
         if (name === 'aiApiGroupMembers') {
@@ -342,6 +364,91 @@ describe('direct LLM context preparation', () => {
 
     expect(prepared.truncated).toBe(true);
     expect(prepared.messages).toEqual([{ role: 'system', content: 'Initial prompt' }, messages[2]]);
+  });
+
+  it('dynamically sizes output tokens so large maxCompletionTokens does not starve input budget', async () => {
+    const ctx = context({
+      metadata: { contextWindow: 360_000, maxCompletionTokens: 300_000 },
+      config: { defaultReservationOutputTokens: 4_096 },
+    });
+
+    // Small prompt receives the full model maxCompletionTokens.
+    const small = await prepareDirectLlmContext(ctx, request([{ role: 'user', content: 'hello' }]));
+    expect(small.inputTokenBudget).toBe(355_904);
+    expect(small.reservedOutputTokens).toBe(300_000);
+
+    // Long prompt (~100k estimated tokens) fits instead of being blocked at 60k, and clamps output to remaining window.
+    const long = await prepareDirectLlmContext(ctx, request([{ role: 'user', content: 'x'.repeat(300_000) }]));
+    expect(long.inputTokenBudget).toBe(355_904);
+    expect(long.estimatedInputTokens).toBeGreaterThan(95_000);
+    expect(long.reservedOutputTokens).toBe(360_000 - long.estimatedInputTokens);
+    expect(long.estimatedInputTokens + long.reservedOutputTokens).toBe(360_000);
+  });
+
+  it('clamps explicit max_tokens dynamically when remaining context is smaller than requested', async () => {
+    const ctx = context({
+      metadata: { contextWindow: 360_000, maxCompletionTokens: 100_000 },
+      config: { defaultReservationOutputTokens: 4_096 },
+    });
+
+    // Coding agent passes max_tokens: 100_000 alongside a ~300k token input.
+    const prepared = await prepareDirectLlmContext(ctx, {
+      ...request([{ role: 'user', content: 'x'.repeat(900_000) }]),
+      maxTokens: 100_000,
+    });
+    expect(prepared.inputTokenBudget).toBe(355_904);
+    expect(prepared.reservedOutputTokens).toBe(360_000 - prepared.estimatedInputTokens);
+    expect(prepared.reservedOutputTokens).toBeGreaterThanOrEqual(4_096);
+    expect(prepared.reservedOutputTokens).toBeLessThan(100_000);
+  });
+
+  it('uses explicit small max_tokens as minimum headroom when smaller than defaultReservationOutputTokens', async () => {
+    const ctx = context({
+      metadata: { contextWindow: 360_000, maxCompletionTokens: 100_000 },
+      config: { defaultReservationOutputTokens: 8_192 },
+    });
+
+    const prepared = await prepareDirectLlmContext(ctx, {
+      ...request([{ role: 'user', content: 'hello' }]),
+      maxCompletionTokens: 1_000,
+    });
+    expect(prepared.inputTokenBudget).toBe(359_000);
+    expect(prepared.reservedOutputTokens).toBe(1_000);
+  });
+
+  it('respects configured defaultReservationOutputTokens as the minimum output headroom', async () => {
+    const ctx = context({
+      metadata: { contextWindow: 360_000, maxCompletionTokens: 100_000 },
+      config: { defaultReservationOutputTokens: 16_384 },
+    });
+
+    const prepared = await prepareDirectLlmContext(ctx, request([{ role: 'user', content: 'hello' }]));
+    expect(prepared.inputTokenBudget).toBe(343_616);
+
+    await expect(
+      prepareDirectLlmContext(ctx, request([{ role: 'user', content: 'x'.repeat(1_050_000) }])),
+    ).rejects.toMatchObject<Partial<DirectLlmContextError>>({ code: 'context_length_exceeded' });
+  });
+
+  it('recomputes dynamic output headroom after truncating oldest turns', async () => {
+    const ctx = context({
+      behavior: 'truncate',
+      metadata: { contextWindow: 20_000, maxCompletionTokens: 16_000 },
+      config: { defaultReservationOutputTokens: 4_096 },
+    });
+    const messages: OpenAIMessage[] = [
+      { role: 'user', content: 'old '.repeat(12_000) },
+      { role: 'assistant', content: 'old answer' },
+      { role: 'user', content: 'a'.repeat(30_000) },
+    ];
+
+    const prepared = await prepareDirectLlmContext(ctx, request(messages));
+    expect(prepared.truncated).toBe(true);
+    expect(prepared.inputTokenBudget).toBe(15_904);
+    expect(prepared.messages).toEqual([messages[2]]);
+    expect(prepared.reservedOutputTokens).toBe(20_000 - prepared.estimatedInputTokens);
+    expect(prepared.reservedOutputTokens).toBeGreaterThanOrEqual(4_096);
+    expect(prepared.reservedOutputTokens).toBeLessThan(16_000);
   });
 });
 

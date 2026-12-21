@@ -495,7 +495,7 @@ export async function handleResponses(ctx: Context, plugin: PluginAiApiServer): 
     };
     if (chatBody.temperature !== undefined) modelOptions.temperature = chatBody.temperature;
     if (chatBody.top_p !== undefined) modelOptions.topP = chatBody.top_p;
-    modelOptions.maxTokens = chatBody.max_completion_tokens ?? prepared.reservedOutputTokens;
+    modelOptions.maxTokens = prepared.reservedOutputTokens;
     if (chatBody.reasoning !== undefined) modelOptions.reasoning = chatBody.reasoning;
     if (chatBody.service_tier !== undefined) modelOptions.service_tier = chatBody.service_tier;
     if (chatBody.promptCacheKey !== undefined) modelOptions.promptCacheKey = chatBody.promptCacheKey;

@@ -139,8 +139,6 @@ export async function handleCompletions(ctx: Context, plugin: PluginAiApiServer)
 
     if (body.temperature !== undefined) modelOptions.temperature = body.temperature;
     if (body.top_p !== undefined) modelOptions.topP = body.top_p;
-    if (body.max_completion_tokens !== undefined) modelOptions.maxTokens = body.max_completion_tokens;
-    else if (body.max_tokens !== undefined) modelOptions.maxTokens = body.max_tokens;
     if (body.stop !== undefined) modelOptions.stop = body.stop;
 
     // ─── Convert prompt to message tuple ───
@@ -162,9 +160,7 @@ export async function handleCompletions(ctx: Context, plugin: PluginAiApiServer)
       maxTokens: body.max_tokens,
     });
     recordPreparedContext(ctx, preparedContext);
-    if (body.max_completion_tokens === undefined && body.max_tokens === undefined) {
-      modelOptions.maxTokens = preparedContext.reservedOutputTokens;
-    }
+    modelOptions.maxTokens = preparedContext.reservedOutputTokens;
     await prepareLlmBilling(ctx, resolved, preparedContext);
 
     const Provider = providerMeta.provider;

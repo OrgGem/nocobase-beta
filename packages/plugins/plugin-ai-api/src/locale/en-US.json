@@ -13,6 +13,7 @@
   "Default LLM service": "Default LLM service",
   "Enable user quotas": "Enable user quotas",
   "Default reserved output tokens": "Default reserved output tokens",
+  "Minimum output headroom reserved from each model context window. Actual output limits scale dynamically up to the model max completion tokens based on remaining context.": "Minimum output headroom reserved from each model context window. Actual output limits scale dynamically up to the model max completion tokens based on remaining context.",
   "Refresh": "Refresh",
   "Model pricing": "Model pricing",
   "User quotas": "User quotas",

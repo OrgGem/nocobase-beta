@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useCallback, useEffect, useState } from 'react';
 import { Alert, Button, Card, Form, InputNumber, Select, Space, Switch, Typography, message } from 'antd';
 import { useApp } from '@nocobase/client-v2';
@@ -135,6 +144,9 @@ export default function GeneralPage() {
         <Form.Item
           name="defaultReservationOutputTokens"
           label={t('Default reserved output tokens')}
+          extra={t(
+            'Minimum output headroom reserved from each model context window. Actual output limits scale dynamically up to the model max completion tokens based on remaining context.',
+          )}
           rules={[{ required: true }]}
         >
           <InputNumber min={1} style={{ width: '100%' }} />

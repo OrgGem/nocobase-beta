@@ -13,6 +13,7 @@
   "Default LLM service": "Dịch vụ LLM mặc định",
   "Enable user quotas": "Bật quota theo người dùng",
   "Default reserved output tokens": "Số output token giữ chỗ mặc định",
+  "Minimum output headroom reserved from each model context window. Actual output limits scale dynamically up to the model max completion tokens based on remaining context.": "Lượng output token tối thiểu được giữ chỗ trong cửa sổ ngữ cảnh của mỗi model. Giới hạn output thực tế sẽ tự điều chỉnh linh hoạt theo phần ngữ cảnh còn lại, tối đa bằng Max completion tokens của model.",
   "Refresh": "Làm mới",
   "Model pricing": "Bảng giá model",
   "User quotas": "Quota người dùng",
