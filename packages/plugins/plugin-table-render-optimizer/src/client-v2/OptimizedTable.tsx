@@ -157,11 +157,14 @@ export const OptimizedTable = observer(function OptimizedTable({
 
   const renderedColumns = useMemo<ColumnsType<Row>>(() => {
     if (selectionEnabled || (!showIndex && !dragField)) return columns;
+    const firstVisible = columns.find((col) => !col.hidden);
+    const pinLeft = firstVisible?.fixed === 'left' || firstVisible?.fixed === true;
     return [
       {
         key: '__rowSelectionDisabledAuxiliary__',
         width: dragField ? 74 : 50,
         align: 'center',
+        ...(pinLeft ? { fixed: 'left' as const } : {}),
         render: (_value: unknown, record: Row, index: number) => renderControls(record, index),
       },
       ...columns,

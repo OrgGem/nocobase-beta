@@ -41,6 +41,7 @@ export const DragRowContext = React.createContext<DragRowContextValue>({
 
 export const ROW_OVERSCAN = 8;
 export const COL_OVERSCAN = 2;
+const HORIZONTAL_VIRTUAL_WRAP_COLUMN_LIMIT = 40;
 const EMPTY_KEY_SET: ReadonlySet<React.Key> = new Set();
 
 type ExtendedCellAttributes = Omit<React.HTMLAttributes<HTMLDivElement>, 'title'> & {
@@ -347,6 +348,7 @@ type VirtualRowProps = {
   hasTree: boolean;
   indentSize: number;
   selected: boolean;
+  rowMinHeight?: number;
   rowClassName?: string;
   onRow?: TableProps<Row>['onRow'];
   hasRowSelection: boolean;
@@ -375,6 +377,7 @@ function BaseVirtualRow({
   hasTree,
   indentSize,
   selected,
+  rowMinHeight,
   rowClassName,
   onRow,
   hasRowSelection,
@@ -443,6 +446,7 @@ function BaseVirtualRow({
       style={{
         ...extraRowStyle,
         width: layout.totalRowWidth,
+        ...(rowMinHeight !== undefined ? { minHeight: rowMinHeight } : undefined),
         ...(draggingOpacity !== undefined ? { opacity: draggingOpacity } : undefined),
       }}
     >
@@ -484,6 +488,7 @@ function areVirtualRowPropsEqual(prev: VirtualRowProps, next: VirtualRowProps): 
     prev.hasTree === next.hasTree &&
     prev.indentSize === next.indentSize &&
     prev.selected === next.selected &&
+    prev.rowMinHeight === next.rowMinHeight &&
     prev.rowClassName === next.rowClassName &&
     prev.onRow === next.onRow &&
     prev.hasRowSelection === next.hasRowSelection &&
@@ -527,6 +532,7 @@ const SortableVirtualRow = React.memo(function SortableVirtualRow(props: Virtual
 export type VirtualBodyProps = {
   rawData: readonly Row[];
   scrollbarSize: number;
+  onScrollbarSizeChange?: (size: number) => void;
   bodyRef: React.Ref<HTMLDivElement>;
   onHeaderScrollSync: (info: { currentTarget?: HTMLElement; scrollLeft?: number }) => void;
   layout: VirtualColumnLayout;
@@ -546,6 +552,7 @@ export type VirtualBodyProps = {
 export function VirtualBody({
   rawData,
   scrollbarSize,
+  onScrollbarSizeChange,
   bodyRef,
   onHeaderScrollSync,
   layout: baseLayout,
@@ -564,14 +571,20 @@ export function VirtualBody({
   const layout = useMemo(() => applyScrollbarSize(baseLayout, scrollbarSize), [baseLayout, scrollbarSize]);
   const holderRef = useRef<HTMLDivElement | null>(null);
   const measuredHeightsRef = useRef<Map<React.Key, number>>(new Map());
+  const recordByKeyCacheRef = useRef<Map<React.Key, Row>>(new Map());
   const mountedRowNodesRef = useRef<Map<React.Key, HTMLDivElement>>(new Map());
   const elementToKeyRef = useRef<WeakMap<Element, React.Key>>(new WeakMap());
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
   const scrollRafRef = useRef<number | null>(null);
   const [measuredHeights, setMeasuredHeights] = useState<ReadonlyMap<React.Key, number>>(() => new Map());
 
+  useEffect(() => {
+    onScrollbarSizeChange?.(scrollbarSize);
+  }, [scrollbarSize, onScrollbarSizeChange]);
+
   const defaultRowHeight = getEstimatedRowHeight(size);
   const prevDefaultHeightRef = useRef<number>(defaultRowHeight);
+  const prevRowWidthRef = useRef<number>(layout.totalRowWidth);
   const [baselineHeight, setBaselineHeight] = useState<number>(defaultRowHeight);
   const baselineHeightRef = useRef<number>(defaultRowHeight);
   const baselineAdoptedRef = useRef<boolean>(false);
@@ -588,6 +601,16 @@ export function VirtualBody({
     setMeasuredHeights(new Map());
   }, [defaultRowHeight]);
 
+  // Column or viewport width changes can change text wrapping; re-measure row heights cleanly.
+  useEffect(() => {
+    if (prevRowWidthRef.current === layout.totalRowWidth) return;
+    prevRowWidthRef.current = layout.totalRowWidth;
+    if (measuredHeightsRef.current.size > 0) {
+      measuredHeightsRef.current.clear();
+      setMeasuredHeights(new Map());
+    }
+  }, [layout.totalRowWidth]);
+
   const expandedKeySet = useMemo<ReadonlySet<React.Key>>(() => {
     const keys = expandable?.expandedRowKeys;
     return keys && keys.length > 0 ? new Set(keys) : EMPTY_KEY_SET;
@@ -598,13 +621,21 @@ export function VirtualBody({
     [rawData, getRowKey, expandedKeySet, childrenColumnName],
   );
 
-  // Drop cached heights for rows no longer in the dataset so memory stays bounded across pages.
+  // Drop cached heights when rows leave the dataset or their record reference changes (e.g. after quick-edit).
   useEffect(() => {
-    const activeKeys = new Set<React.Key>();
-    for (let i = 0; i < flatRows.length; i++) activeKeys.add(flatRows[i].key);
+    const activeRecords = new Map<React.Key, Row>();
     let pruned = false;
+    for (let i = 0; i < flatRows.length; i++) {
+      const { key, record } = flatRows[i];
+      activeRecords.set(key, record);
+      const prevRecord = recordByKeyCacheRef.current.get(key);
+      if (prevRecord && prevRecord !== record && measuredHeightsRef.current.delete(key)) {
+        pruned = true;
+      }
+    }
+    recordByKeyCacheRef.current = activeRecords;
     for (const cachedKey of measuredHeightsRef.current.keys()) {
-      if (!activeKeys.has(cachedKey)) {
+      if (!activeRecords.has(cachedKey)) {
         measuredHeightsRef.current.delete(cachedKey);
         pruned = true;
       }
@@ -624,6 +655,11 @@ export function VirtualBody({
   flatRowsRef.current = flatRows;
 
   const centerViewportWidth = Math.max(1, viewportWidth - layout.leftFixedWidth - layout.rightFixedWidth);
+  // Keep all center columns mounted when multi-line/wrap columns are present (up to 40 columns) so rows never jump height on horizontal scroll.
+  const virtualizeColumnsHorizontally =
+    !layout.hasVariableHeightCenter || layout.centerColumns.length > HORIZONTAL_VIRTUAL_WRAP_COLUMN_LIMIT;
+  const virtualizeColumnsRef = useRef(virtualizeColumnsHorizontally);
+  virtualizeColumnsRef.current = virtualizeColumnsHorizontally;
 
   const computeRange = useCallback(
     (scrollTop: number, scrollLeft: number): ScrollRange => {
@@ -634,6 +670,14 @@ export function VirtualBody({
         viewportHeight,
         ROW_OVERSCAN,
       );
+      if (!virtualizeColumnsHorizontally) {
+        return {
+          rowStart: vRange.start,
+          rowEnd: vRange.end,
+          colStart: 0,
+          colEnd: layout.centerColumns.length - 1,
+        };
+      }
       const hRange = findHorizontalRange(
         layout.centerOffsets,
         layout.centerColumns.length,
@@ -648,7 +692,13 @@ export function VirtualBody({
         colEnd: hRange.end,
       };
     },
-    [viewportHeight, layout.centerOffsets, layout.centerColumns.length, centerViewportWidth],
+    [
+      viewportHeight,
+      virtualizeColumnsHorizontally,
+      layout.centerOffsets,
+      layout.centerColumns.length,
+      centerViewportWidth,
+    ],
   );
 
   const [range, setRange] = useState<ScrollRange>(() => computeRange(0, 0));
@@ -732,11 +782,16 @@ export function VirtualBody({
       }
 
       const currentBaseline = baselineHeightRef.current;
+      const keepPeakHeight = virtualizeColumnsRef.current;
       const updates: Array<{ key: React.Key; height: number }> = [];
       for (let i = 0; i < measuredBatch.length; i++) {
         const { key, height } = measuredBatch[i];
         const prev = measuredHeightsRef.current.get(key);
-        if (prev === undefined ? Math.abs(height - currentBaseline) >= 1 : Math.abs(height - prev) >= 1) {
+        if (prev === undefined) {
+          if (Math.abs(height - currentBaseline) >= 1) {
+            updates.push({ key, height });
+          }
+        } else if (keepPeakHeight ? height - prev >= 1 : Math.abs(height - prev) >= 1) {
           updates.push({ key, height });
         }
       }
@@ -936,6 +991,7 @@ export function VirtualBody({
                 hasTree={hasTree}
                 indentSize={indentSize}
                 selected={selectedKeySet.has(item.key)}
+                rowMinHeight={measuredHeights.get(item.key)}
                 rowClassName={cls}
                 onRow={onRow}
                 hasRowSelection={hasRowSelection}

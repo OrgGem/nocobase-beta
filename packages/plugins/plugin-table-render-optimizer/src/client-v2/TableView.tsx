@@ -102,6 +102,7 @@ export function TableView({
   const [measuredWidth, setMeasuredWidth] = useState<number>(() =>
     viewportWidth && viewportWidth > 0 ? viewportWidth : 1200,
   );
+  const [scrollbarSize, setScrollbarSize] = useState<number>(0);
 
   useLayoutEffect(() => {
     if (viewportWidth && viewportWidth > 0) return;
@@ -140,11 +141,22 @@ export function TableView({
     [rowKey],
   );
 
+  const firstVisibleFixedLeft = useMemo(() => {
+    const first = (columns || []).find((col) => !col.hidden);
+    return first?.fixed === 'left' || first?.fixed === true;
+  }, [columns]);
+
   const normalizedRowSelection = useMemo<TableProps<Row>['rowSelection']>(() => {
     if (!rowSelection) return undefined;
-    if (typeof rowSelection.columnWidth === 'number' && rowSelection.columnWidth > 0) return rowSelection;
-    return { ...rowSelection, columnWidth: Number(rowSelection.columnWidth) || 50 };
-  }, [rowSelection]);
+    const hasNumericWidth = typeof rowSelection.columnWidth === 'number' && rowSelection.columnWidth > 0;
+    const needsPinLeft = rowSelection.fixed === undefined && firstVisibleFixedLeft;
+    if (hasNumericWidth && !needsPinLeft) return rowSelection;
+    return {
+      ...rowSelection,
+      ...(hasNumericWidth ? {} : { columnWidth: Number(rowSelection.columnWidth) || 50 }),
+      ...(needsPinLeft ? { fixed: 'left' as const } : {}),
+    };
+  }, [rowSelection, firstVisibleFixedLeft]);
   const selectionColumnWidth = normalizedRowSelection ? Number(normalizedRowSelection.columnWidth) || 50 : 0;
   const baseLayout = useMemo(
     () =>
@@ -154,11 +166,15 @@ export function TableView({
             effectiveViewportWidth,
             selectionColumnWidth,
             normalizedRowSelection?.fixed,
-            0,
+            scrollbarSize,
           )
         : undefined,
-    [virtual, columns, effectiveViewportWidth, selectionColumnWidth, normalizedRowSelection?.fixed],
+    [virtual, columns, effectiveViewportWidth, selectionColumnWidth, normalizedRowSelection?.fixed, scrollbarSize],
   );
+
+  const handleScrollbarSizeChange = useCallback((nextSize: number) => {
+    setScrollbarSize((prev) => (prev === nextSize ? prev : nextSize));
+  }, []);
 
   const hasData = Boolean(dataSource && dataSource.length > 0);
 
@@ -169,6 +185,7 @@ export function TableView({
         <VirtualBody
           rawData={rawData}
           scrollbarSize={info.scrollbarSize}
+          onScrollbarSizeChange={handleScrollbarSizeChange}
           bodyRef={info.ref as unknown as React.Ref<HTMLDivElement>}
           onHeaderScrollSync={info.onScroll}
           layout={baseLayout}
@@ -199,6 +216,7 @@ export function TableView({
       sortable,
       onEdit,
       stableLabels,
+      handleScrollbarSizeChange,
     ],
   );
 

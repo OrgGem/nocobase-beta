@@ -1,5 +1,5 @@
 {
-  "date": "2026-12-20T02:49:14.714Z",
+  "date": "2026-12-21T03:07:09.895Z",
   "browser": "159.0.8154.108",
   "scope": "Isolated production profiling React/AntD renderer with synthetic field cells; not a full NocoBase host benchmark or API measurement. Paint time is a two-requestAnimationFrame proxy. Warmup: 5; samples: 20; memory: 50 updates with forced GC.",
   "interactions": [
@@ -15,8 +15,8 @@
   "initialMountedRows": 24,
   "initialCellsPerRowOn50Cols": 14,
   "scrollMetrics": {
-    "medianStepMs": 37,
-    "p95StepMs": 69.30000001192093,
+    "medianStepMs": 34.5,
+    "p95StepMs": 41.19999998807907,
     "longTasks": 0,
     "blankCells": 0
   },
@@ -24,112 +24,112 @@
     {
       "count": 20,
       "nonvirtual": {
-        "medianMs": 33.5,
+        "medianMs": 33.60000002384186,
         "p95Ms": 34.69999998807907,
-        "medianReactRenderMs": 8.09999993443489,
-        "p95ReactRenderMs": 12.300000011920929,
+        "medianReactRenderMs": 10.400000035762787,
+        "p95ReactRenderMs": 14.5,
         "longTasks": 0,
         "longTaskMs": 0,
         "mountedRows": 20
       },
       "virtual": {
         "medianMs": 33.5,
-        "p95Ms": 34.19999998807907,
-        "medianReactRenderMs": 4.300000011920929,
-        "p95ReactRenderMs": 5.5999999940395355,
+        "p95Ms": 34.30000001192093,
+        "medianReactRenderMs": 5.800000011920929,
+        "p95ReactRenderMs": 7.200000107288361,
         "longTasks": 0,
         "longTaskMs": 0,
         "mountedRows": 20
       },
-      "reduction": 0
+      "reduction": 0.0029761911836577726
     },
     {
       "count": 50,
       "nonvirtual": {
-        "medianMs": 39.5,
-        "p95Ms": 56.69999998807907,
-        "medianReactRenderMs": 19.799999952316284,
-        "p95ReactRenderMs": 25.09999990463257,
+        "medianMs": 38.89999997615814,
+        "p95Ms": 58.39999997615814,
+        "medianReactRenderMs": 19.199999928474426,
+        "p95ReactRenderMs": 28.20000010728836,
         "longTasks": 0,
         "longTaskMs": 0,
         "mountedRows": 50
       },
       "virtual": {
-        "medianMs": 33.599999994039536,
-        "p95Ms": 33.900000005960464,
-        "medianReactRenderMs": 5,
-        "p95ReactRenderMs": 8.099999994039536,
+        "medianMs": 33.700000047683716,
+        "p95Ms": 34.39999997615814,
+        "medianReactRenderMs": 4.699999928474426,
+        "p95ReactRenderMs": 8.099999964237213,
         "longTasks": 0,
         "longTaskMs": 0,
         "mountedRows": 24
       },
-      "reduction": 0.1493670887584928
+      "reduction": 0.13367609078821374
     },
     {
       "count": 100,
       "nonvirtual": {
-        "medianMs": 85.09999999403954,
-        "p95Ms": 115,
-        "medianReactRenderMs": 39.49999991059303,
-        "p95ReactRenderMs": 65.59999996423721,
-        "longTasks": 10,
-        "longTaskMs": 608,
+        "medianMs": 77.79999995231628,
+        "p95Ms": 86.19999998807907,
+        "medianReactRenderMs": 37.89999985694885,
+        "p95ReactRenderMs": 44,
+        "longTasks": 5,
+        "longTaskMs": 291,
         "mountedRows": 100
       },
       "virtual": {
-        "medianMs": 33.400000005960464,
-        "p95Ms": 34.5,
-        "medianReactRenderMs": 4.800000011920929,
-        "p95ReactRenderMs": 7.699999988079071,
+        "medianMs": 33.59999996423721,
+        "p95Ms": 34.30000001192093,
+        "medianReactRenderMs": 4.399999976158142,
+        "p95ReactRenderMs": 7,
         "longTasks": 0,
         "longTaskMs": 0,
         "mountedRows": 24
       },
-      "reduction": 0.6075205639447729
+      "reduction": 0.5681233935111736
     },
     {
       "count": 500,
       "nonvirtual": {
-        "medianMs": 401,
-        "p95Ms": 466,
-        "medianReactRenderMs": 193.90000015497208,
-        "p95ReactRenderMs": 223.79999977350235,
+        "medianMs": 372.4000000357628,
+        "p95Ms": 432.7000000476837,
+        "medianReactRenderMs": 180.6000002026558,
+        "p95ReactRenderMs": 199.9999998807907,
         "longTasks": 40,
-        "longTaskMs": 7973,
+        "longTaskMs": 7472,
         "mountedRows": 500
       },
       "virtual": {
-        "medianMs": 33.599999994039536,
-        "p95Ms": 34.29999998211861,
-        "medianReactRenderMs": 4.5999999940395355,
-        "p95ReactRenderMs": 10.499999970197678,
+        "medianMs": 33.5,
+        "p95Ms": 34.19999998807907,
+        "medianReactRenderMs": 5.100000023841858,
+        "p95ReactRenderMs": 7.500000059604645,
         "longTasks": 0,
         "longTaskMs": 0,
         "mountedRows": 24
       },
-      "reduction": 0.9162094763240909
+      "reduction": 0.9100429645628816
     },
     {
       "count": 1000,
       "nonvirtual": {
-        "medianMs": 814.6999999880791,
-        "p95Ms": 870.5,
-        "medianReactRenderMs": 403.6999998688698,
-        "p95ReactRenderMs": 462.2999999821186,
+        "medianMs": 764.6999999880791,
+        "p95Ms": 866.1999999880791,
+        "medianReactRenderMs": 378.1000002026558,
+        "p95ReactRenderMs": 477.09999948740005,
         "longTasks": 40,
-        "longTaskMs": 15776,
+        "longTaskMs": 15264,
         "mountedRows": 1000
       },
       "virtual": {
-        "medianMs": 33.5,
-        "p95Ms": 34.400000005960464,
-        "medianReactRenderMs": 5.5,
-        "p95ReactRenderMs": 7.900000035762787,
+        "medianMs": 33.39999997615814,
+        "p95Ms": 34.30000001192093,
+        "medianReactRenderMs": 4.800000011920929,
+        "p95ReactRenderMs": 6.100000023841858,
         "longTasks": 0,
         "longTaskMs": 0,
         "mountedRows": 24
       },
-      "reduction": 0.9588805695341964
+      "reduction": 0.9563227409746583
     }
   ],
   "memory": {
@@ -137,24 +137,24 @@
       "before": {
         "JSEventListeners": 962,
         "Nodes": 17152,
-        "JSHeapUsedSize": 33693472
+        "JSHeapUsedSize": 33732636
       },
       "after": {
         "JSEventListeners": 962,
         "Nodes": 17152,
-        "JSHeapUsedSize": 33702320
+        "JSHeapUsedSize": 33781776
       }
     },
     "virtual": {
       "before": {
         "JSEventListeners": 558,
         "Nodes": 6463,
-        "JSHeapUsedSize": 13741336
+        "JSHeapUsedSize": 13811592
       },
       "after": {
         "JSEventListeners": 558,
         "Nodes": 6463,
-        "JSHeapUsedSize": 13821056
+        "JSHeapUsedSize": 13891824
       }
     }
   },

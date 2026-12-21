@@ -1,6 +1,6 @@
 # Table render optimizer
 
-Custom plugin `plugin-table-render-optimizer`, version **0.2.0**, for existing NocoBase FlowEngine v2 table blocks.
+Custom plugin `plugin-table-render-optimizer`, version **0.2.1**, for existing NocoBase FlowEngine v2 table blocks.
 
 ## Behavior
 

@@ -13,7 +13,7 @@ import type { FlowModel } from '@nocobase/flow-engine';
 import { observable } from '@nocobase/flow-engine';
 import type { ColumnsType, ColumnType } from 'antd/es/table/interface';
 import { OptimizedTable } from './OptimizedTable';
-import { adjustColumnOrder, normalizeSettings, Row } from './data';
+import { adjustColumnOrder, markVariableHeightColumn, normalizeSettings, Row } from './data';
 import { canFastRenderTableColumn, createFastColumnRenderer } from './fastCell';
 import { createFastActionsColumnRenderer, isTableActionsColumn } from './fastActions';
 import { tExpr } from './locale';
@@ -90,19 +90,26 @@ export class OptimizedTableBlockModel extends TableBlockModel {
     if (column instanceof TableColumnModel) {
       const optimizedOnCell = this.buildCachedOnCell(column);
       if (canFastRenderTableColumn(column)) {
-        return {
+        const field = !Array.isArray(column.subModels?.field) ? column.subModels?.field : undefined;
+        const fieldOverflow = (field?.getProps?.() as { overflowMode?: unknown } | undefined)?.overflowMode;
+        const colOverflow = (column.props as { overflowMode?: unknown }).overflowMode;
+        const fastColumn: ColumnType<Row> = {
           ...colProps,
           onCell: optimizedOnCell,
           render: createFastColumnRenderer(column),
         };
+        if (fieldOverflow === 'wrap' || colOverflow === 'wrap') {
+          markVariableHeightColumn(fastColumn);
+        }
+        return fastColumn;
       }
-      return {
+      return markVariableHeightColumn({
         ...colProps,
         onCell: optimizedOnCell,
-      };
+      });
     }
 
-    return colProps;
+    return markVariableHeightColumn({ ...colProps });
   }
 
   getColumns() {

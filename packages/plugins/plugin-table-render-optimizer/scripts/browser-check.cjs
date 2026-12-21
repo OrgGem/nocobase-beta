@@ -93,7 +93,7 @@ async function main() {
       `Keyboard must cross the virtual window: ${JSON.stringify(longMove)}`,
     );
 
-    // 2D horizontal column virtualization + in-page vertical scroll latency & blank-cell verification.
+    // 2D horizontal column virtualization + fixed header alignment + in-page vertical scroll latency & blank-cell verification.
     await configure({ count: 200, cols: 50, virtual: true });
     const initialCellsPerRow = await page
       .locator('.ant-table-row[data-row-key="row-0"] [role="cell"]')
@@ -102,11 +102,48 @@ async function main() {
       initialCellsPerRow > 0 && initialCellsPerRow <= 22,
       `Expected horizontally bounded cells on 50-column table; received ${initialCellsPerRow}`,
     );
+    const headerBefore = await page.evaluate(() => {
+      const ths = Array.from(document.querySelectorAll('.ant-table-header th'));
+      const col0Th = ths.find((th) => th.textContent?.trim() === 'Column 0');
+      const col49Th = ths.find((th) => th.textContent?.trim() === 'Column 49');
+      const row0 = document.querySelector('.ant-table-row[data-row-key="row-0"]');
+      return {
+        col0X: Math.round(col0Th?.getBoundingClientRect().x ?? -1),
+        col49X: Math.round(col49Th?.getBoundingClientRect().x ?? -1),
+        row0H: Math.round(row0?.getBoundingClientRect().height ?? -1),
+      };
+    });
     await page.locator('.ant-table-tbody-virtual-holder').evaluate((element) => {
       element.scrollLeft = 3600;
       element.dispatchEvent(new Event('scroll'));
     });
     await page.waitForTimeout(100);
+    const headerAfter = await page.evaluate(() => {
+      const ths = Array.from(document.querySelectorAll('.ant-table-header th'));
+      const col0Th = ths.find((th) => th.textContent?.trim() === 'Column 0');
+      const col49Th = ths.find((th) => th.textContent?.trim() === 'Column 49');
+      const row0 = document.querySelector('.ant-table-row[data-row-key="row-0"]');
+      const bodyCells = Array.from(row0?.querySelectorAll('[role="cell"]') || []);
+      return {
+        col0X: Math.round(col0Th?.getBoundingClientRect().x ?? -1),
+        col49X: Math.round(col49Th?.getBoundingClientRect().x ?? -1),
+        bodyCol0X: Math.round(bodyCells[1]?.getBoundingClientRect().x ?? -1),
+        bodyCol49X: Math.round(bodyCells[bodyCells.length - 1]?.getBoundingClientRect().x ?? -1),
+        row0H: Math.round(row0?.getBoundingClientRect().height ?? -1),
+      };
+    });
+    assert(
+      Math.abs(headerAfter.col0X - headerBefore.col0X) <= 1 &&
+        Math.abs(headerAfter.col0X - headerAfter.bodyCol0X) <= 1 &&
+        Math.abs(headerAfter.col49X - headerBefore.col49X) <= 1 &&
+        Math.abs(headerAfter.col49X - headerAfter.bodyCol49X) <= 1,
+      `Fixed headers must stay pinned and aligned with body cells: before=${JSON.stringify(headerBefore)} after=${JSON.stringify(headerAfter)}`,
+    );
+    assert.equal(
+      headerAfter.row0H,
+      headerBefore.row0H,
+      `Row height must remain stable during horizontal scroll: ${headerBefore.row0H} -> ${headerAfter.row0H}`,
+    );
     const scrolledColText = await page.locator('.ant-table-row[data-row-key="row-0"]').textContent();
     assert(
       scrolledColText?.includes('row-0') && scrolledColText?.includes('32:0:0') && scrolledColText?.includes('49:0:0'),

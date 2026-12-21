@@ -22,7 +22,16 @@
   display: flex;
   align-items: stretch;
   box-sizing: border-box;
+  min-height: 55px;
   background: var(--ant-color-bg-container, #ffffff);
+}
+
+.nb-table-optimizer .ant-table-middle .ant-table-tbody-virtual .ant-table-row {
+  min-height: 47px;
+}
+
+.nb-table-optimizer .ant-table-small .ant-table-tbody-virtual .ant-table-row {
+  min-height: 39px;
 }
 
 .nb-table-optimizer .ant-table-tbody-virtual .ant-table-cell {
@@ -77,9 +86,30 @@
 .nb-table-optimizer-cell-content {
   min-width: 0;
   width: 100%;
+  line-height: 22px;
   overflow: hidden;
   text-overflow: ellipsis;
   contain: layout style;
+}
+
+/* Keep inline Tags and single-line Form.Item fallback cells at exact 22px line box so horizontal scroll never jitters row height. */
+.nb-table-optimizer .nb-table-optimizer-cell-content .ant-tag {
+  vertical-align: top;
+  margin-block: 0;
+  line-height: 20px;
+}
+
+.nb-table-optimizer .nb-table-optimizer-cell-content .ant-form-item {
+  margin-bottom: 0;
+}
+
+.nb-table-optimizer .nb-table-optimizer-cell-content .ant-form-item-control-input {
+  min-height: 22px;
+}
+
+.nb-table-optimizer .nb-table-optimizer-actions .ant-btn-sm {
+  height: 22px;
+  line-height: 20px;
 }
 
 .nb-table-optimizer-ellipsis {

@@ -13,7 +13,7 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import type { ColumnsType } from 'antd/es/table/interface';
 import type { TableColumnModel } from '@nocobase/client-v2';
 import { TableView } from '../TableView';
-import type { Row } from '../data';
+import { markVariableHeightColumn, Row } from '../data';
 
 beforeEach(() => {
   Object.defineProperty(window, 'matchMedia', {
@@ -417,5 +417,145 @@ describe('2D virtual table body', () => {
     expect(renderCounts.get('r1')).toBe(r1Before + 1);
     expect(renderCounts.get('r2')).toBe(r2Before);
     expect(renderCounts.get('r3')).toBe(r3Before);
+  });
+
+  it('keeps multiple fixed left and right header cells sticky at exact offsets instead of sliding on horizontal scroll', () => {
+    const rows: Row[] = [{ id: 'r1', l1: 'L1', l2: 'L2', m1: 'M1', r1: 'R1', r2: 'R2' }];
+    const columns: ColumnsType<Row> = [
+      { key: 'l1', dataIndex: 'l1', title: 'Left 1', width: 120, fixed: 'left' },
+      { key: 'l2', dataIndex: 'l2', title: 'Left 2', width: 150, fixed: 'left' },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        key: `m${i}`,
+        dataIndex: 'm1',
+        title: `Mid ${i}`,
+        width: 140,
+      })),
+      { key: 'r1', dataIndex: 'r1', title: 'Right 1', width: 140, fixed: 'right' },
+      { key: 'r2', dataIndex: 'r2', title: 'Right 2', width: 120, fixed: 'right' },
+    ];
+
+    const { container } = render(
+      <TableView
+        virtual
+        columns={columns}
+        dataSource={rows}
+        rowKey="id"
+        rowSelection={{ columnWidth: 50, selectedRowKeys: [], onChange: () => undefined }}
+        scroll={{ x: 2000, y: 300 }}
+        viewportWidth={800}
+        dragItems={[]}
+        labels={{ edit: 'Edit cell', drag: 'Move row' }}
+        pagination={false}
+      />,
+    );
+
+    const ths = Array.from(container.querySelectorAll('.ant-table-header th')) as HTMLElement[];
+    const left1Th = ths.find((th) => th.textContent?.includes('Left 1'));
+    const left2Th = ths.find((th) => th.textContent?.includes('Left 2'));
+    const right1Th = ths.find((th) => th.textContent?.includes('Right 1'));
+    const right2Th = ths.find((th) => th.textContent?.includes('Right 2'));
+
+    expect(left1Th?.style.position).toBe('sticky');
+    expect(left1Th?.style.left).toBe('50px');
+    expect(left2Th?.style.position).toBe('sticky');
+    expect(left2Th?.style.left).toBe('170px');
+    expect(right2Th?.style.position).toBe('sticky');
+    expect(right2Th?.style.right).toBe('0px');
+    expect(right1Th?.style.position).toBe('sticky');
+    expect(right1Th?.style.right).toBe('120px');
+  });
+
+  it('keeps all center columns mounted when a wrap/variable-height column is present and prevents height collapse under horizontal virtualization', () => {
+    const rows: Row[] = [
+      {
+        id: 'r1',
+        ...Object.fromEntries(Array.from({ length: 24 }, (_, c) => [`c${c}`, `V${c}`])),
+      },
+    ];
+    const colsWithWrap: ColumnsType<Row> = Array.from({ length: 24 }, (_, c) => {
+      const col = { key: `c${c}`, dataIndex: `c${c}`, title: `Col ${c}`, width: 140 };
+      return c === 20 ? markVariableHeightColumn(col) : col;
+    });
+
+    const { container } = render(
+      <TableView
+        virtual
+        columns={colsWithWrap}
+        dataSource={rows}
+        rowKey="id"
+        scroll={{ x: 3360, y: 300 }}
+        viewportWidth={700}
+        dragItems={[]}
+        labels={{ edit: 'Edit cell', drag: 'Move row' }}
+        pagination={false}
+      />,
+    );
+
+    // Column 20 (variable height) is already mounted at scrollLeft=0 so scrolling right cannot change row height.
+    const row = container.querySelector('.ant-table-row[data-row-key="r1"]');
+    expect(row?.textContent).toContain('V20');
+
+    // When > 40 center columns force horizontal virtualization, high-water mark minHeight prevents shrinking back down.
+    cleanup();
+    const callbacks: ResizeObserverCallback[] = [];
+    const OriginalRO = globalThis.ResizeObserver;
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        callbacks.push(cb);
+      }
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    try {
+      const wideCols: ColumnsType<Row> = Array.from({ length: 45 }, (_, c) => {
+        const col = { key: `c${c}`, dataIndex: `c${c}`, title: `Col ${c}`, width: 120 };
+        return c === 20 ? markVariableHeightColumn(col) : col;
+      });
+      const wideRows: Row[] = [
+        { id: 'w1', ...Object.fromEntries(Array.from({ length: 45 }, (_, c) => [`c${c}`, `W${c}`])) },
+      ];
+      const { container: wideContainer } = render(
+        <TableView
+          virtual
+          columns={wideCols}
+          dataSource={wideRows}
+          rowKey="id"
+          scroll={{ x: 5400, y: 300 }}
+          viewportWidth={700}
+          dragItems={[]}
+          labels={{ edit: 'Edit cell', drag: 'Move row' }}
+          pagination={false}
+        />,
+      );
+      const rowEl = wideContainer.querySelector('.ant-table-row[data-row-key="w1"]') as HTMLElement;
+      const bodyCb = callbacks[callbacks.length - 1];
+      // Initial baseline adoption at 47px
+      act(() => {
+        bodyCb(
+          [{ target: rowEl, borderBoxSize: [{ blockSize: 47, inlineSize: 5400 }] } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+      });
+      // Simulate tall column entering view -> grows to 96px
+      act(() => {
+        bodyCb(
+          [{ target: rowEl, borderBoxSize: [{ blockSize: 96, inlineSize: 5400 }] } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+      });
+      expect(rowEl.style.minHeight).toBe('96px');
+      // Simulate scrolling past tall column -> observer reports 47px, but minHeight stays locked at 96px
+      act(() => {
+        bodyCb(
+          [{ target: rowEl, borderBoxSize: [{ blockSize: 47, inlineSize: 5400 }] } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+      });
+      expect(rowEl.style.minHeight).toBe('96px');
+    } finally {
+      globalThis.ResizeObserver = OriginalRO;
+    }
   });
 });

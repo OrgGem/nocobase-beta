@@ -48,7 +48,19 @@ export type VirtualColumnLayout = {
   rightFixedWidth: number;
   totalRowWidth: number;
   tableScrollX: number;
+  hasVariableHeightCenter: boolean;
 };
+
+const VARIABLE_HEIGHT_COLUMN = Symbol.for('plugin-table-render-optimizer.variableHeight');
+
+export function markVariableHeightColumn<T extends ColumnType<Row>>(column: T): T {
+  Reflect.set(column, VARIABLE_HEIGHT_COLUMN, true);
+  return column;
+}
+
+export function isVariableHeightColumn(column: ColumnType<Row>): boolean {
+  return Boolean(Reflect.get(column, VARIABLE_HEIGHT_COLUMN));
+}
 
 export type VirtualWindowRange = {
   start: number;
@@ -246,6 +258,69 @@ function flattenWithNumericWidth(
   return { normalizedTree, leaves };
 }
 
+type FixedHeaderOffset = { fixed: 'left' | 'right'; offset: number };
+
+function wrapFixedHeaderCell<T extends ColumnType<Row> | ColumnGroupType<Row>>(
+  col: T,
+  fixedOffset: FixedHeaderOffset,
+): T {
+  const existingOnHeaderCell = col.onHeaderCell;
+  const stickyStyle: React.CSSProperties =
+    fixedOffset.fixed === 'left'
+      ? { position: 'sticky', left: fixedOffset.offset }
+      : { position: 'sticky', right: fixedOffset.offset };
+  return {
+    ...col,
+    onHeaderCell: (column, index) => {
+      const base = existingOnHeaderCell ? existingOnHeaderCell(column, index) || {} : {};
+      return {
+        ...base,
+        style: {
+          ...base.style,
+          ...stickyStyle,
+        },
+      };
+    },
+  };
+}
+
+function attachFixedHeaderOffsets(
+  tree: ColumnsType<Row>,
+  leafOffsetMap: ReadonlyMap<ColumnType<Row>, FixedHeaderOffset>,
+): { columns: ColumnsType<Row>; firstLeft?: FixedHeaderOffset; lastRight?: FixedHeaderOffset } {
+  const result: ColumnsType<Row> = [];
+  let firstLeft: FixedHeaderOffset | undefined;
+  let lastRight: FixedHeaderOffset | undefined;
+
+  for (let i = 0; i < tree.length; i++) {
+    const col = tree[i];
+    if (isColumnGroup(col)) {
+      const sub = attachFixedHeaderOffsets(col.children, leafOffsetMap);
+      const groupFixed = normalizeFixed(col.fixed);
+      let nextGroup: ColumnGroupType<Row> = { ...col, children: sub.columns };
+      if (groupFixed === 'left' && sub.firstLeft) {
+        nextGroup = wrapFixedHeaderCell(nextGroup, sub.firstLeft);
+      } else if (groupFixed === 'right' && sub.lastRight) {
+        nextGroup = wrapFixedHeaderCell(nextGroup, sub.lastRight);
+      }
+      if (!firstLeft && sub.firstLeft) firstLeft = sub.firstLeft;
+      if (sub.lastRight) lastRight = sub.lastRight;
+      result.push(nextGroup);
+    } else {
+      const offsetInfo = leafOffsetMap.get(col);
+      if (offsetInfo) {
+        if (offsetInfo.fixed === 'left' && !firstLeft) firstLeft = offsetInfo;
+        if (offsetInfo.fixed === 'right') lastRight = offsetInfo;
+        result.push(wrapFixedHeaderCell(col, offsetInfo));
+      } else {
+        result.push(col);
+      }
+    }
+  }
+
+  return { columns: result, firstLeft, lastRight };
+}
+
 export function normalizeColumnsForVirtual(
   columns: ColumnsType<Row>,
   availableWidth: number,
@@ -317,10 +392,14 @@ export function normalizeColumnsForVirtual(
     else centerColumns.push(leaf);
   }
 
+  const leafHeaderOffsets = new Map<ColumnType<Row>, FixedHeaderOffset>();
   let leftOffset = 0;
   for (let i = 0; i < leftColumns.length; i++) {
     leftColumns[i].stickyOffset = leftOffset;
     leftColumns[i].isLastFixLeft = i === leftColumns.length - 1;
+    if (!leftColumns[i].isSelection) {
+      leafHeaderOffsets.set(leftColumns[i].column, { fixed: 'left', offset: leftOffset });
+    }
     leftOffset += leftColumns[i].effectiveWidth;
   }
 
@@ -328,8 +407,15 @@ export function normalizeColumnsForVirtual(
   for (let i = rightColumns.length - 1; i >= 0; i--) {
     rightColumns[i].stickyOffset = rightOffset;
     rightColumns[i].isFirstFixRight = i === 0;
+    if (!rightColumns[i].isSelection) {
+      leafHeaderOffsets.set(rightColumns[i].column, { fixed: 'right', offset: rightOffset + scrollbarSize });
+    }
     rightOffset += rightColumns[i].effectiveWidth;
   }
+
+  // Override rc-table's broken zero stickyOffsets when components.body is customized (MeasureRow never mounts).
+  const tableColumns =
+    leafHeaderOffsets.size > 0 ? attachFixedHeaderOffsets(normalizedTree, leafHeaderOffsets).columns : normalizedTree;
 
   const centerOffsets = new Array<number>(centerColumns.length + 1);
   centerOffsets[0] = 0;
@@ -339,9 +425,10 @@ export function normalizeColumnsForVirtual(
   const centerTotalWidth = centerOffsets[centerColumns.length];
   const totalRowWidth = leftOffset + centerTotalWidth + rightOffset;
   const tableScrollX = allLeaves.reduce((sum, leaf) => sum + leaf.width, 0);
+  const hasVariableHeightCenter = centerColumns.some((leaf) => isVariableHeightColumn(leaf.column));
 
   return {
-    tableColumns: normalizedTree,
+    tableColumns,
     leftColumns,
     centerColumns,
     rightColumns,
@@ -351,6 +438,7 @@ export function normalizeColumnsForVirtual(
     rightFixedWidth: rightOffset,
     totalRowWidth,
     tableScrollX: Math.max(safeViewportWidth, tableScrollX),
+    hasVariableHeightCenter,
   };
 }
 

@@ -7,6 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import type { ColumnsType } from 'antd/es/table/interface';
 import { describe, expect, it } from 'vitest';
 import {
   applyScrollbarSize,
@@ -16,6 +17,7 @@ import {
   findVerticalRange,
   flattenRows,
   flattenVisibleRows,
+  markVariableHeightColumn,
   normalizeColumnsForVirtual,
   normalizeSettings,
   Row,
@@ -163,5 +165,39 @@ describe('table rendering data contracts', () => {
     expect(hRange.end).toBe(17);
     expect(hRange.leadingSpacer).toBe(800);
     expect(hRange.trailingSpacer).toBe(3200);
+  });
+
+  it('attaches sticky onHeaderCell offsets for left/right fixed columns while honoring scrollbarSize', () => {
+    const wrappedCenter = markVariableHeightColumn({ key: 'notes', dataIndex: 'notes', width: 200 });
+    const cols: ColumnsType<Row> = [
+      {
+        key: 'l1',
+        dataIndex: 'l1',
+        width: 120,
+        fixed: 'left',
+        onHeaderCell: () => ({ className: 'custom-th', style: { fontWeight: 700 } }),
+      },
+      { key: 'l2', dataIndex: 'l2', width: 150, fixed: 'left' },
+      wrappedCenter,
+      { key: 'r1', dataIndex: 'r1', width: 140, fixed: 'right' },
+      { key: 'r2', dataIndex: 'r2', width: 120, fixed: 'right' },
+    ];
+    const layout = normalizeColumnsForVirtual(cols, 1000, 50, 'left', 15);
+    expect(layout.hasVariableHeightCenter).toBe(true);
+
+    const [l1, l2, _notes, r1, r2] = layout.tableColumns;
+    const l1Header = l1.onHeaderCell?.({ key: 'l1' }, 0);
+    const l2Header = l2.onHeaderCell?.({ key: 'l2' }, 1);
+    const r1Header = r1.onHeaderCell?.({ key: 'r1' }, 3);
+    const r2Header = r2.onHeaderCell?.({ key: 'r2' }, 4);
+
+    // Selection is 50px at left:0, so l1 pins at left:50 and l2 pins at left:170.
+    expect(l1Header?.className).toBe('custom-th');
+    expect(l1Header?.style).toMatchObject({ fontWeight: 700, position: 'sticky', left: 50 });
+    expect(l2Header?.style).toMatchObject({ position: 'sticky', left: 170 });
+
+    // Rightmost column r2 effective width is 120 - 15 = 105 next to the 15px scrollbar column.
+    expect(r2Header?.style).toMatchObject({ position: 'sticky', right: 15 });
+    expect(r1Header?.style).toMatchObject({ position: 'sticky', right: 120 });
   });
 });
