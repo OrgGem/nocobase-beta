@@ -3,22 +3,18 @@
 import { createMockClient } from '@nocobase/client-v2';
 import { describe, expect, it } from 'vitest';
 import PluginNextAppClient from '../plugin';
-import { NextAppRuntime } from '../NextAppRuntime';
 
-describe('Next App native application registration', () => {
-  it('keeps the native page/tab/view children when replacing the layout entry with the isolated Hub runtime', async () => {
+describe('Next App client registration', () => {
+  it('adds the management page and leaves app routes to the UI layout plugin', async () => {
     const app = createMockClient();
-    const plugin = new PluginNextAppClient({}, app);
-    await plugin.load();
+    await new PluginNextAppClient({}, app).load();
+
     const routes = app.router.getRoutes();
-    expect(routes.hub).toMatchObject({ path: '/hub/:appPath', Component: NextAppRuntime, authCheck: true });
-    expect(routes['hub.__page']).toMatchObject({ path: ':name', authCheck: true });
-    expect(routes['hub.__pageTab']).toMatchObject({ path: ':name/tab/:tabUid' });
-    expect(routes['hub.__pageView']).toMatchObject({ path: ':name/view/*' });
-    expect(routes['hub.__pageTabView']).toMatchObject({ path: ':name/tab/:tabUid/view/*' });
-    expect(app.layoutManager.getLayout('hub').authCheck).toBe(true);
-    const menu = app.pluginSettingsManager.getList().find((item) => item.name === 'next-app-routes');
-    expect(menu?.aclSnippet).toBe('pm.nextApp');
-    expect(menu?.children?.[0].aclSnippet).toBe('pm.nextApp');
+    expect(routes['next-app-legacy-redirect']).toMatchObject({ path: '/next-app/*', authCheck: true });
+    expect(Object.values(routes).filter((route) => route.path?.startsWith('/hub'))).toEqual([]);
+
+    const menu = app.pluginSettingsManager.getList().find((item) => item.name === 'next-apps');
+    expect(menu?.aclSnippet).toBe('pm.plugin-next-app-client');
+    expect(menu?.children?.[0].aclSnippet).toBe('pm.plugin-next-app-client');
   });
 });

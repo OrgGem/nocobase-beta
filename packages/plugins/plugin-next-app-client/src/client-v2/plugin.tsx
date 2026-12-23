@@ -1,59 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Plugin, Application } from '@nocobase/client-v2';
+import { Application, Plugin } from '@nocobase/client-v2';
 import type PluginACLClient from '@nocobase/plugin-acl/client-v2';
-import {
-  HubLegacyRedirect,
-  HubTabsRedirect,
-  NextAppLayoutModel,
-  NextAppRuntime,
-  HUB_LAYOUT_UID,
-} from './NextAppRuntime';
+import { NEXT_APP_ACL_SNIPPET } from '../shared/nextApp';
+import { NextAppLegacyRedirect } from './NextAppLegacyRedirect';
 
+/**
+ * Each app is a `uiLayouts` record, so the UI layout plugin registers its routes and renders it with the desktop (or
+ * mobile) client. This plugin only adds the pages that manage apps and their route permissions.
+ */
 export class PluginNextAppClientClient extends Plugin<Record<string, never>, Application> {
   async load() {
-    this.flowEngine.registerModels({ NextAppLayoutModel });
-    this.app.layoutManager.registerLayout({
-      routeName: 'hub',
-      routePath: '/hub/:appPath',
-      uid: HUB_LAYOUT_UID,
-      layoutModelClass: 'NextAppLayoutModel',
-      authCheck: true,
-    });
-    this.app.router.add('hub', { path: '/hub/:appPath', Component: NextAppRuntime, authCheck: true });
-    this.app.router.add('hub.legacy-tabs', { path: ':name/tabs/:tabUid', Component: HubTabsRedirect, authCheck: true });
     this.app.router.add('next-app-legacy-redirect', {
       path: '/next-app/*',
-      Component: HubLegacyRedirect,
+      Component: NextAppLegacyRedirect,
       authCheck: true,
     });
     this.pluginSettingsManager.addMenuItem({
-      key: 'next-app-routes',
-      title: this.t('Next App routes'),
+      key: 'next-apps',
+      title: this.t('Next apps'),
       icon: 'AppstoreOutlined',
-      aclSnippet: 'pm.nextApp',
+      aclSnippet: NEXT_APP_ACL_SNIPPET,
     });
-
     this.pluginSettingsManager.addPageTabItem({
-      menuKey: 'next-app-routes',
+      menuKey: 'next-apps',
       key: 'index',
-      title: this.t('Next App routes'),
-      aclSnippet: 'pm.nextApp',
+      title: this.t('Next apps'),
+      aclSnippet: NEXT_APP_ACL_SNIPPET,
       componentLoader: () => import('./NextAppSettings'),
     });
-    this.app.pm.get<PluginACLClient>('acl')?.settingsUI.addPermissionsTab(({ currentUserRole }) => {
-      const snippets = currentUserRole?.snippets || [];
-      if (
-        currentUserRole &&
-        (!snippets.some((value) => ['pm.nextApp', 'pm.*', '*'].includes(value)) || snippets.includes('!pm.nextApp'))
-      )
-        return null;
-      return {
-        key: 'next-app-menu',
-        label: String(this.t('Next App routes')),
-        sort: 26,
-        componentLoader: () => import('./MenuPermissions'),
-      };
+    this.app.pm.get<PluginACLClient>('acl')?.settingsUI.addPermissionsTab({
+      key: 'next-app-routes',
+      label: String(this.t('App routes')),
+      sort: 26,
+      componentLoader: () => import('./NextAppPermissionsTab'),
     });
   }
 }
