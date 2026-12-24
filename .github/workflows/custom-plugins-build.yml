@@ -105,6 +105,18 @@ jobs:
     concurrency:
       group: custom-plugin-${{ matrix.tag }}
       cancel-in-progress: false
+    services:
+      testdb:
+        image: ${{ (matrix.plugin == 'plugin-test-manager' || matrix.plugin == 'plugin-workflow-ci') && 'postgres:16-alpine' || '' }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ephemeral_test_db
+          POSTGRES_DB: nocobase_ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d nocobase_ci"
+          --health-interval 3s --health-timeout 3s --health-retries 20
     env:
       PLUGIN: ${{ matrix.plugin }}
       PLUGIN_VERSION: ${{ matrix.version }}
@@ -206,7 +218,20 @@ jobs:
       - name: Run sequential plugin verification tests
         if: steps.release.outputs.build == 'true'
         shell: pwsh
+        env:
+          TEST_POSTGRES_PORT: ${{ job.services.testdb.ports[5432] }}
         run: |
+          if ($env:PLUGIN -in @('plugin-test-manager', 'plugin-workflow-ci')) {
+            if (!$env:TEST_POSTGRES_PORT) { throw 'PostgreSQL service unavailable' }
+            $env:DB_DIALECT = 'postgres'
+            $env:DB_HOST = '127.0.0.1'
+            $env:DB_PORT = $env:TEST_POSTGRES_PORT
+            $env:DB_USER = 'postgres'
+            $env:DB_PASSWORD = 'ephemeral_test_db'
+            $env:DB_DATABASE = 'nocobase_ci'
+            $env:DB_SCHEMA = 'public'
+          }
+          if ((git rev-parse HEAD).Trim() -ne $env:BUILD_SHA) { throw 'Source checkout does not match BUILD_SHA' }
           $gatedPlugins = @(
             'plugin-test-manager',
             'plugin-workflow-ci',
@@ -247,7 +272,7 @@ jobs:
           foreach ($file in $serverFiles) {
             $rel = [System.IO.Path]::GetRelativePath($env:GITHUB_WORKSPACE, $file.FullName) -replace '\\', '/'
             Write-Host "Running sequential server test ($($executed + 1)): $rel"
-            yarn test $rel
+            yarn test $rel --run
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $executed++
           }
@@ -305,6 +330,9 @@ jobs:
           }
           $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  $env:PLUGIN-$env:PLUGIN_VERSION.tgz" | Set-Content "$archive.sha256" -Encoding ascii
+          if ($env:TESTS_REQUIRED -eq 'true' -and ($env:TESTS_PASSED -ne 'true' -or [int]$env:TESTS_EXECUTED_COUNT -lt 1)) {
+            throw "Cannot publish $env:PLUGIN without passing required tests"
+          }
           $provenancePath = Join-Path $out "$env:PLUGIN-$env:PLUGIN_VERSION.provenance.json"
           $provenance = [ordered]@{
             schemaVersion = 1
@@ -388,7 +416,7 @@ jobs:
 
   npm:
     needs: [select, build]
-    if: always() && needs.select.result == 'success' && needs.select.outputs.count != '0'
+    if: "!cancelled() && needs.select.result == 'success' && needs.select.outputs.count != '0'"
     name: npm ${{ matrix.plugin }} @ ${{ matrix.version }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -402,6 +430,18 @@ jobs:
     concurrency:
       group: custom-plugin-npm-${{ matrix.tag }}
       cancel-in-progress: false
+    services:
+      testdb:
+        image: ${{ (matrix.plugin == 'plugin-test-manager' || matrix.plugin == 'plugin-workflow-ci') && 'postgres:16-alpine' || '' }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ephemeral_test_db
+          POSTGRES_DB: nocobase_ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d nocobase_ci"
+          --health-interval 3s --health-timeout 3s --health-retries 20
     env:
       PLUGIN: ${{ matrix.plugin }}
       PLUGIN_VERSION: ${{ matrix.version }}
@@ -483,8 +523,8 @@ jobs:
             if (provenanceAsset) {
               const provRaw = (await download(provenanceName)).toString('utf8');
               const prov = JSON.parse(provRaw);
-              if (prov.plugin !== process.env.PLUGIN || prov.version !== process.env.PLUGIN_VERSION) {
-                throw new Error(`Provenance package/version mismatch in ${provenanceName}`);
+              if (prov.plugin !== process.env.PLUGIN || prov.version !== process.env.PLUGIN_VERSION || prov.tag !== process.env.PLUGIN_TAG) {
+                throw new Error(`Provenance package/version/tag mismatch in ${provenanceName}`);
               }
               if (prov.buildSha !== process.env.BUILD_SHA) {
                 throw new Error(`Provenance buildSha (${prov.buildSha}) does not match BUILD_SHA (${process.env.BUILD_SHA})`);
@@ -524,7 +564,21 @@ jobs:
         if: steps.archive.outputs.available == 'true' && steps.archive.outputs.needs_backfill_test == 'true'
         shell: pwsh
         working-directory: backfill-verify-src
+        env:
+          TEST_POSTGRES_PORT: ${{ job.services.testdb.ports[5432] }}
         run: |
+          if ($env:PLUGIN -in @('plugin-test-manager', 'plugin-workflow-ci')) {
+            if (!$env:TEST_POSTGRES_PORT) { throw 'PostgreSQL service unavailable' }
+            $env:DB_DIALECT = 'postgres'
+            $env:DB_HOST = '127.0.0.1'
+            $env:DB_PORT = $env:TEST_POSTGRES_PORT
+            $env:DB_USER = 'postgres'
+            $env:DB_PASSWORD = 'ephemeral_test_db'
+            $env:DB_DATABASE = 'nocobase_ci'
+            $env:DB_SCHEMA = 'public'
+          }
+          if ((git rev-parse HEAD).Trim() -ne $env:BUILD_SHA) { throw 'Backfill checkout does not match BUILD_SHA' }
+          $executed = 0
           $yarnVersion = (yarn --version 2>$null | Select-Object -First 1)
           if ($yarnVersion -ne '1.22.22') {
             npm install --global yarn@1.22.22
@@ -548,8 +602,9 @@ jobs:
             }
             foreach ($file in $serverFiles) {
               $rel = [System.IO.Path]::GetRelativePath($wsRoot, $file.FullName) -replace '\\', '/'
-              yarn test $rel
+              yarn test $rel --run
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $executed++
             }
           }
           foreach ($lane in @('client', 'client-v2')) {
@@ -560,9 +615,11 @@ jobs:
                 $rel = [System.IO.Path]::GetRelativePath($wsRoot, $file.FullName) -replace '\\', '/'
                 yarn test $rel --run
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                $executed++
               }
             }
           }
+          if ($executed -lt 1) { throw "Missing required backfill tests for $env:PLUGIN at $env:BUILD_SHA" }
       - uses: actions/setup-node@v4
         if: steps.archive.outputs.available == 'true'
         with:
