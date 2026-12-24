@@ -20,6 +20,7 @@ const state = vi.hoisted(() => ({
   remove: vi.fn(),
   list: vi.fn(),
   success: vi.fn(),
+  updateRole: vi.fn(),
 }));
 
 vi.mock('@nocobase/client-v2', async () => ({ Table: (await import('antd')).Table }));
@@ -29,7 +30,7 @@ vi.mock('@nocobase/flow-engine', () => ({
       resource: (name: string) =>
         name === 'desktopRoutes'
           ? {
-              list: state.routesList.mockImplementation(async () => ({
+              listRolePermissionTargets: state.routesList.mockImplementation(async () => ({
                 data: {
                   data: [
                     ...state.routes,
@@ -51,7 +52,9 @@ vi.mock('@nocobase/flow-engine', () => ({
                 },
               })),
             }
-          : { list: state.list, add: state.add, remove: state.remove, set: state.set },
+          : name === 'roles'
+            ? { update: state.updateRole }
+            : { list: state.list, add: state.add, remove: state.remove, set: state.set },
     },
     message: { success: state.success },
   }),
@@ -69,14 +72,22 @@ function renderPermissions() {
   );
 }
 
+function routeRow(label: HTMLElement) {
+  const row = label.closest('tr');
+  if (!row) {
+    throw new Error(`Missing route row for ${label.textContent}`);
+  }
+  return within(row);
+}
+
 function checkbox(title: string) {
-  return within(screen.getByText(title).closest('tr')!).getByRole('checkbox');
+  return routeRow(screen.getByText(title)).getByRole('checkbox');
 }
 
 async function expandRoutes() {
   for (const title of ['Root', 'Group', 'Page']) {
-    const row = (await screen.findByText(title)).closest('tr');
-    fireEvent.click(within(row!).getByRole('button', { name: 'Expand row' }));
+    const row = routeRow(await screen.findByText(title));
+    fireEvent.click(row.getByRole('button', { name: 'Expand row' }));
   }
   await waitFor(() => expect(state.list).toHaveBeenCalled());
 }
@@ -111,7 +122,7 @@ describe('DesktopRoutesPermissionsTab', () => {
     await waitFor(() => expect(checkbox('V1 page')).toBeChecked());
     expect(checkbox('V2 page')).not.toBeChecked();
     const filter = { hidden: { $ne: true }, 'uiLayouts.uid': 'admin-layout-model' };
-    expect(state.routesList).toHaveBeenCalledWith({ tree: true, sort: 'sort', paginate: false, filter });
+    expect(state.routesList).toHaveBeenCalledWith({ layout: 'admin-layout-model' });
     expect(state.list).toHaveBeenCalledWith({ paginate: false, filter });
 
     fireEvent.click(checkbox('V2 page'));
@@ -128,9 +139,33 @@ describe('DesktopRoutesPermissionsTab', () => {
 
     fireEvent.click(screen.getByRole('checkbox', { name: 'Allow access' }));
     await waitFor(() => expect(state.success).toHaveBeenCalledTimes(3));
-    expect(state.set).toHaveBeenCalledWith({ values: [6, 7, 1, 2, 3, 4, 5] });
+    expect(state.add).toHaveBeenLastCalledWith({ values: [6, 1, 2, 3, 4, 5] });
+    expect(state.set).not.toHaveBeenCalled();
     expect(checkbox('V1 page')).toBeChecked();
     expect(checkbox('V2 page')).toBeChecked();
+  });
+
+  it('disables select-all when no role permission targets are returned', async () => {
+    state.selected = [1];
+    state.routesList.mockResolvedValueOnce({ data: { data: [] } });
+    renderPermissions();
+    await waitFor(() => expect(state.list).toHaveBeenCalled());
+    const all = screen.getByRole('checkbox', { name: 'Allow access' });
+    expect(all).toBeDisabled();
+    fireEvent.click(all);
+    expect(state.remove).not.toHaveBeenCalled();
+    expect(state.set).not.toHaveBeenCalled();
+  });
+
+  it('preserves grants outside the editable layout when clearing the desktop selection', async () => {
+    state.selected = [1, 2, 3, 4, 5, 99];
+    renderPermissions();
+    const all = screen.getByRole('checkbox', { name: 'Allow access' });
+    await waitFor(() => expect(all).toBeChecked());
+    fireEvent.click(all);
+    await waitFor(() => expect(state.remove).toHaveBeenCalledWith({ values: [1, 2, 3, 4, 5] }));
+    expect(state.selected).toEqual([99]);
+    expect(state.set).not.toHaveBeenCalled();
   });
 
   it('selects and persists every ancestor without selecting siblings, including after reloading', async () => {
@@ -187,5 +222,44 @@ describe('DesktopRoutesPermissionsTab', () => {
     await waitFor(() => expect(state.success).toHaveBeenCalled());
     expect(state.remove).toHaveBeenCalledWith({ values: [3, 4] });
     expect(state.selected).toEqual([1, 2, 5]);
+  });
+
+  it('prompts the user to select a role before configuring route permissions', () => {
+    render(
+      <DesktopRoutesPermissionsTab activeKey="menu" activeRole={null} currentUserRole={null} onRoleChange={vi.fn()} />,
+    );
+
+    expect(screen.getByText('Select a role to configure permissions')).toBeInTheDocument();
+  });
+
+  it('updates whether new routes are allowed by default', async () => {
+    const onRoleChange = vi.fn();
+    const role = {
+      name: 'member',
+      title: 'Member',
+      allowNewMenu: false,
+    };
+
+    render(
+      <DesktopRoutesPermissionsTab
+        activeKey="menu"
+        activeRole={role}
+        currentUserRole={null}
+        onRoleChange={onRoleChange}
+      />,
+    );
+
+    fireEvent.click(screen.getByLabelText('New routes are allowed to be accessed by default'));
+
+    await waitFor(() => {
+      expect(state.updateRole).toHaveBeenCalledWith({
+        filterByTk: 'member',
+        values: { allowNewMenu: true },
+      });
+    });
+    expect(onRoleChange).toHaveBeenCalledWith({
+      ...role,
+      allowNewMenu: true,
+    });
   });
 });

@@ -5,6 +5,298 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.2.64](https://github.com/nocobase/nocobase/compare/v2.2.63...v2.2.64) - 2026-12-23
+
+### 🚀 Improvements
+
+- **[client]** In the classic client, **Add menu item** now offers a single **Page** option that creates a v2 page. ([#12351](https://github.com/nocobase/nocobase/pull/12351))
+
+### 🐛 Bug Fixes
+
+- **[client-v2]** Fixed a missing Fields button in popup subtable headers when configuring an approval form with the global UI editor off. ([#12428](https://github.com/nocobase/nocobase/pull/12428))
+
+- **[Flow engine]** Fixed an issue where saving field or layout settings in an outdated editor could bring back a deleted block with missing fields. ([#12413](https://github.com/nocobase/nocobase/pull/12413))
+
+- **[Action: Import records]** When the database rejects a row during an Excel import, the error now names the range of rows that failed instead of the wrong row. ([#12290](https://github.com/nocobase/nocobase/pull/12290))
+
+- **[AI employees]** Fixed report previews in AI chat box blocks. The selected report stays open when another finishes in the same block. Charts stay mounted while chat messages stream, and switching versions clears the previous HTML preview. ([#12451](https://github.com/nocobase/nocobase/pull/12451))
+
+- **[Version control]** The default shortcut for creating a version is now Ctrl+Alt+V on Windows and Linux or ⌘⌥V on macOS. Existing shortcuts other than the previous default are preserved.
+Reference: [Version control](https://github.com/nocobase/nocobase/blob/1664e2a2183bffe8fedfb536a0507b674aefd554/docs/docs/en/ops-management/version-control/index.md)
+- **[Action: Import records Pro]**
+  - Asynchronous Excel imports now show the failed batch’s row range when the exact row is unknown, including failures in later batches.
+
+  - Fixed an issue that could cause asynchronous Excel imports to fail when worksheet data appeared before workbook settings in an XLSX file.
+
+- **[Workflow: Approval]** Starting an approval or saving a new draft in the To-do Center now requires permission to create records in the target collection, including when records are saved only after approval.
+Reference: [Approval](https://github.com/nocobase/nocobase/blob/v2.2.63/docs/docs/en/workflow/triggers/approval.md)
+## [v2.2.63](https://github.com/nocobase/nocobase/compare/v2.2.62...v2.2.63) - 2026-12-21
+
+### 🐛 Bug Fixes
+
+- **[client]** Classic now hides empty settings groups and opens the first accessible tab without leaving the settings home blank. ([#12376](https://github.com/nocobase/nocobase/pull/12376))
+
+- **[Access control]**
+  - Fixed settings group checkboxes and saved tab permissions getting out of sync in Classic and V2. ([#12387](https://github.com/nocobase/nocobase/pull/12387))
+
+  - Upgrades now clear obsolete role settings for the retired mobile client (`/mobile`) while preserving current mobile permissions. ([#12349](https://github.com/nocobase/nocobase/pull/12349))
+
+  - Fixed Select all in the classic role editor when plugins are disabled or Plugin manager is unchecked. Returning to a role and changing a system switch now preserves the latest choice even when an earlier refresh is delayed. ([#12342](https://github.com/nocobase/nocobase/pull/12342))
+
+  - Fixed an issue where administrators could not restore data source access after upgrading with plugin configuration disabled for a role. ([#12366](https://github.com/nocobase/nocobase/pull/12366))
+
+  - Fixed an issue where disabling reference template management in a role did not take effect for template changes. ([#12356](https://github.com/nocobase/nocobase/pull/12356))
+
+  - Classic and V2 now keep settings group checkboxes in sync with their tabs, including when tabs are restored individually. ([#12377](https://github.com/nocobase/nocobase/pull/12377))
+
+  - Fixed backup permissions so the list and settings can be controlled separately. Disabling Backup manager now blocks both tabs. ([#12340](https://github.com/nocobase/nocobase/pull/12340))
+
+  - Selecting or clearing all plugin settings no longer changes permission to install, activate or disable plugins. ([#12371](https://github.com/nocobase/nocobase/pull/12371))
+
+  - Fixed an issue where clearing all system permissions in Classic could leave Mobile enabled in V2 when the legacy mobile menu was unavailable. ([#12353](https://github.com/nocobase/nocobase/pull/12353))
+
+  - Fixed data source settings access in classic and V2, including roles that could not regain access after plugin configuration was turned back on. ([#12322](https://github.com/nocobase/nocobase/pull/12322))
+
+  - Classic and V2 now share one UI templates permission. Upgrades use the main switch from the previous version for all template types, including Classic reference and inherited templates. ([#12357](https://github.com/nocobase/nocobase/pull/12357))
+
+  - Fixed changes to route permissions in one layout affecting assignments in other layouts. ([#12304](https://github.com/nocobase/nocobase/pull/12304))
+
+  - Fixed duplicate migration management switches in Classic when the tabs share one permission. ([#12358](https://github.com/nocobase/nocobase/pull/12358))
+
+  - Fixed the Locale tester settings page staying hidden or remaining visible after changing its permission in another client. ([#12339](https://github.com/nocobase/nocobase/pull/12339))
+
+  - Fixed inconsistent route management permissions in classic and V2. The Routes switch now controls both management tabs. ([#12341](https://github.com/nocobase/nocobase/pull/12341))
+
+  - Fixed a missing AI employees permission in V2 and made employee management respect the same permission in both clients. ([#12323](https://github.com/nocobase/nocobase/pull/12323))
+
+  - Classic and V2 now show one Verification permission. Upgrades remove obsolete permission entries while preserving existing access to verifier settings. ([#12352](https://github.com/nocobase/nocobase/pull/12352))
+
+  - Fixed the map settings entry remaining visible after access was disabled. ([#12316](https://github.com/nocobase/nocobase/pull/12316))
+
+  - Fixed inconsistent variables and secrets settings permissions across classic and V2. ([#12321](https://github.com/nocobase/nocobase/pull/12321))
+
+  - Fixed the API keys page staying hidden after access was restored and old API keys settings interfering with bulk permission changes. ([#12315](https://github.com/nocobase/nocobase/pull/12315))
+
+  - Fixed log access not following the log settings permission. ([#12320](https://github.com/nocobase/nocobase/pull/12320))
+
+  - Fixed system permission changes overwriting other settings on the same role. ([#12305](https://github.com/nocobase/nocobase/pull/12305))
+
+  - Fixed the localization settings entry remaining visible after access was disabled. ([#12318](https://github.com/nocobase/nocobase/pull/12318))
+
+  - Fixed an issue in V2 where disabling a child permission made its parent appear unchecked and could cause a click on the parent to re-enable excluded permissions. ([#12333](https://github.com/nocobase/nocobase/pull/12333))
+
+  - Fixed the file manager settings page remaining visible after storage management was disabled. ([#12317](https://github.com/nocobase/nocobase/pull/12317))
+
+  - Fixed inconsistent access to the public forms list and configuration page. ([#12319](https://github.com/nocobase/nocobase/pull/12319))
+
+- **[AI employees]**
+  - Removed the retired AI data source settings and fixed inconsistent role selections when switching between Classic and V2. ([#12355](https://github.com/nocobase/nocobase/pull/12355))
+Reference: [Built-in tables](https://github.com/nocobase/nocobase/blob/fix/acl-retire-ai-datasource-permission/docs/docs/en/ops-management/migration-manager/built-in-tables.md)
+  - Fixed an issue where clearing the AI settings permission in Classic or V2 still allowed users to view and change AI settings. ([#12335](https://github.com/nocobase/nocobase/pull/12335))
+
+- **[Block: iframe]** The Iframe HTML editor now hides the Variables and secrets group. You can still insert record fields and other supported variables. ([#12282](https://github.com/nocobase/nocobase/pull/12282))
+
+- **[Multi-space]** Fixed an issue where turning off space management for a role did not fully apply to space management actions.
+
+- **[Version control]** Separated version list and settings access. Turning off Version control now blocks both, and the topbar loads only the shortcut.
+
+- **[Migration manager]** Unified access to migration lists, rules and logs under the Migration manager permission.
+
+## [v2.2.62](https://github.com/nocobase/nocobase/compare/v2.2.61...v2.2.62) - 2026-12-18
+
+### 🚀 Improvements
+
+- **[Workflow]** Improved loading times for workflow execution history by indexing `executions(key, id)`, narrowing `executions:list` to non-JSON scalar fields, removing unnecessary `appends[]=workflow` on canvas history, and skipping redundant count queries in the execution switcher. ([#12232](https://github.com/nocobase/nocobase/pull/12232))
+
+### 🐛 Bug Fixes
+
+- **[client-v2]** Fixed an issue that prevented configuring blocks in subtable popups on approval forms when the global UI editor was off. ([#12233](https://github.com/nocobase/nocobase/pull/12233))
+
+- **[cache]** Fixed excessive Redis cache connections and an application crash that could occur when Redis disconnected a cache client. ([#12260](https://github.com/nocobase/nocobase/pull/12260))
+
+- **[Custom variables]** New aggregate variables can be created and selected only in menu and page tab badge editors. Existing references elsewhere continue to work. ([#12174](https://github.com/nocobase/nocobase/pull/12174))
+
+- **[Collection: SQL]** SQL collections now check for additional restricted keywords during preview and save, including matches in identifiers, text and comments. ([#12190](https://github.com/nocobase/nocobase/pull/12190))
+
+- **[Departments]** Fixed missing department information and member counts after selecting a user from search in department settings. ([#12264](https://github.com/nocobase/nocobase/pull/12264))
+
+## [v2.2.61](https://github.com/nocobase/nocobase/compare/v2.2.60...v2.2.61) - 2026-12-17
+
+### 🐛 Bug Fixes
+
+- **[client]** Updated the LiquidJS template engine bundled with Flow Engine to address CVE-2026-45618. ([#12147](https://github.com/nocobase/nocobase/pull/12147))
+
+- **[client-v2]** V2 URL pickers now hide encrypted environment variables for Link buttons, event flow navigation, redirects after submission, Iframes and custom requests. The same rule applies to query parameters for links, navigation and Iframes. ([#12182](https://github.com/nocobase/nocobase/pull/12182))
+
+- **[AI employees]**
+  - Users can now view details only for their own AI chats and for workflow tasks assigned to them. ([#12128](https://github.com/nocobase/nocobase/pull/12128))
+
+  - Updated AI documentation search and its XML parser, reduced the AI plugin size and retained TypeScript 5.1 compatibility. ([#12185](https://github.com/nocobase/nocobase/pull/12185))
+
+- **[File manager]**
+  - Updated Tencent COS storage to SDK 3.0.0. Custom endpoints must use a bucket-specific domain with path-style access disabled. ([#12184](https://github.com/nocobase/nocobase/pull/12184))
+
+  - Updated the AWS SDK for S3 storage and preserved multipart uploads and accurate file sizes for streamed files. ([#12183](https://github.com/nocobase/nocobase/pull/12183))
+
+  - Fixed missing text and images in previews of some scanned PDFs. ([#12133](https://github.com/nocobase/nocobase/pull/12133))
+
+- **[API documentation]** Access to the Swagger document list and schemas now follows the role’s API documentation permission. ([#12171](https://github.com/nocobase/nocobase/pull/12171))
+Reference: [API documentation](https://docs.nocobase.com/en/integration/api-doc/)
+- **[File storage: S3(Pro)]**
+  - S3 Pro storage settings now let you choose between access keys and automatic AWS credentials, including IAM roles.
+
+  - Updated the AWS SDK for S3 Pro and preserved multipart uploads and accurate file sizes for streamed files.
+
+## [v2.2.60](https://github.com/nocobase/nocobase/compare/v2.2.59...v2.2.60) - 2026-12-15
+
+### 🚀 Improvements
+
+- **[Workflow]** Workflow todos now opens My approvals by default on desktop and mobile when available. The menu order stays the same. ([#12104](https://github.com/nocobase/nocobase/pull/12104))
+
+- **[Data source manager]** In role settings, you can now search collections by name or display name and filter them by permission policy. ([#12106](https://github.com/nocobase/nocobase/pull/12106))
+
+- **[Workflow: Custom action event]** In client-v2, workflow owners can choose which roles can trigger each custom action event. ([#12087](https://github.com/nocobase/nocobase/pull/12087))
+
+### 🐛 Bug Fixes
+
+- **[client-v2]**
+  - Fixed a 403 error that users without UI configuration permissions could see when opening a V2 page before the app switcher was configured. ([#12113](https://github.com/nocobase/nocobase/pull/12113))
+
+  - Fixed an issue where dragging child rows to reorder them had no effect after manually expanding a tree table row. ([#12094](https://github.com/nocobase/nocobase/pull/12094))
+
+- **[AI employees]** Fixed an HTTP 400 error when testing or chatting with Claude Opus 5.5 and Sonnet 5.5 through Anthropic. ([#12108](https://github.com/nocobase/nocobase/pull/12108))
+
+- **[Action: Custom request]** Custom requests now automatically include the current user's session token only for relative paths to the current application's API. Absolute URLs require explicit authentication if needed. ([#11997](https://github.com/nocobase/nocobase/pull/11997))
+
+- **[Data source manager]** Long collection names and display names now wrap in the v2 role permissions list. ([#12112](https://github.com/nocobase/nocobase/pull/12112))
+
+- **[Flow engine]** Fixed an issue where custom requests could omit the current popup record ID for users without configuration permissions. ([#12109](https://github.com/nocobase/nocobase/pull/12109))
+
+## [v2.2.59](https://github.com/nocobase/nocobase/compare/v2.2.58...v2.2.59) - 2026-12-14
+
+### 🚀 Improvements
+
+- **[undefined]** Skip the client docs deploy step on pull requests from forks instead of failing the check ([#10497](https://github.com/nocobase/nocobase/pull/10497))
+
+- **[client]** The client now supports Persian, and European Portuguese is available across the client and many plugins. Traditional Chinese, Korean, Japanese and French screens show more localized labels and messages. ([#12062](https://github.com/nocobase/nocobase/pull/12062))
+Reference: [Locale index](https://github.com/nocobase/nocobase/blob/374755fbe2f190cee41a0f5fc2bf47c28b7510f4/locales/README.md)
+- **[AI employees]** Japanese users see fewer English labels and clearer prompts in AI chats, workflows, forms and settings. ([#12060](https://github.com/nocobase/nocobase/pull/12060))
+
+- **[AI: Knowledge base]**
+  - Japanese users can read knowledge base settings and see that removing members only affects the selected space.
+
+  - Added European Portuguese translations for commercial plugin settings and messages and filled gaps in the Korean interface.
+
+- **[Workflow: Webhook]** Added European Portuguese translations for workflow webhooks.
+
+- **[Workflow: Subflow]** Added European Portuguese translations for subflows.
+
+- **[Migration manager]**
+  - Added European Portuguese translations for migration management and filled gaps in the Korean interface.
+
+  - Japanese users can review migration prerequisites, backup warnings and missing plugins in their language.
+
+- **[Template print]** Added European Portuguese translations for template printing and filled gaps in the Korean interface.
+
+- **[File storage: S3(Pro)]** Added European Portuguese translations for S3 storage settings and filled gaps in the Korean interface.
+
+- **[Auth: OIDC]** Added European Portuguese translations for OIDC sign-in and filled gaps in the Korean interface.
+
+- **[Record history]**
+  - Record history settings and the multiline snapshot synchronization warning are now available in Japanese.
+
+  - Added European Portuguese translations for record history.
+
+- **[Workflow: Approval]**
+  - Approval forms, task cards and interface migration prompts now have clearer Japanese instructions.
+
+  - Added European Portuguese translations for workflow approvals and filled gaps in the Korean interface.
+
+- **[Data source: External Oracle]** Added European Portuguese translations for Oracle data sources.
+
+- **[Audit logs]** Added European Portuguese translations for audit logs.
+
+- **[Email manager]**
+  - Added European Portuguese translations for email management and filled gaps in the Korean interface.
+
+  - Japanese users can more easily identify sender addresses, check alias availability and follow mail sync progress.
+
+- **[App supervisor]** Application management, database options and sign-in settings now have Japanese guidance.
+
+- **[Auth: OAuth2]** OAuth2 sign-in, sign-out and redirect settings now have Japanese labels and guidance.
+
+- **[WeCom]** Added European Portuguese translations for WeCom sign-in and filled gaps in the Korean interface.
+
+- **[DingTalk]**
+  - DingTalk sign-in settings and notification card options now have Japanese labels and guidance.
+
+  - Added European Portuguese translations for DingTalk sign-in.
+
+- **[Auth: LDAP]** Added European Portuguese translations for LDAP sign-in and filled gaps in the Korean interface.
+
+- **[Feishu / Lark]** Feishu and Lark sign-in, callback settings and message options now have Japanese translations.
+
+### 🐛 Bug Fixes
+
+- **[client]** The iframe payment permission tooltip now explains that blocking access to the Payment Request API causes a SecurityError. ([#12065](https://github.com/nocobase/nocobase/pull/12065))
+
+- **[acl]**
+  - Fixed an issue where clearing all writable fields for Create could still allow values to be saved, including under Full permissions. ([#12041](https://github.com/nocobase/nocobase/pull/12041))
+Reference: [Role union](https://docs.nocobase.com/users-permissions/acl/union)
+  - Fixed missing actions under Full permissions when a role inherits permissions on one collection and has individual permissions on another. ([#12005](https://github.com/nocobase/nocobase/pull/12005))
+Reference: [Role union](https://docs.nocobase.com/users-permissions/acl/union)
+- **[Block: Comment]** Korean screens now consistently display “작업” for the Actions label, including in AI settings. ([#12064](https://github.com/nocobase/nocobase/pull/12064))
+
+- **[Data source: Main]** Fixed an issue that allowed unrelated collections to be selected when viewing or editing inherited records. Clients can omit the target collection or provide a valid name. Empty or conflicting values are rejected. ([#12044](https://github.com/nocobase/nocobase/pull/12044))
+
+- **[Data source manager]**
+  - Main ([#12003](https://github.com/nocobase/nocobase/pull/12003))
+
+  - Simplified Chinese ([#12006](https://github.com/nocobase/nocobase/pull/12006))
+
+- **[File manager]** Fixed uploads and signed downloads for Aliyun OSS buckets that require V4 signatures. ([#12040](https://github.com/nocobase/nocobase/pull/12040))
+Reference: [OSS V4 migration guide](https://www.alibabacloud.com/help/en/oss/developer-reference/guidelines-for-upgrading-v1-signatures-to-v4-signatures)
+- **[Block: template (deprecated)]** Inherited template (v1) management now respects the role's template permission. Opening and editing a template layout requires interface configuration permission. ([#11993](https://github.com/nocobase/nocobase/pull/11993))
+
+- **[UI templates]** Fixed an issue that prevented users from navigating past the first page of block and popup templates. ([#12000](https://github.com/nocobase/nocobase/pull/12000))
+
+- **[Users]** Fixed how records track their creator and last editor while preserving user assignments in automated workflows. ([#11978](https://github.com/nocobase/nocobase/pull/11978))
+
+- **[Office File Previewer]** You can now open the current Office attachment in a new window from the V2 preview. ([#12001](https://github.com/nocobase/nocobase/pull/12001))
+
+- **[Collection field: Encryption]** Fixed collection workflows triggering on an unchanged encrypted field when a record was updated.
+
+- **[Deprecated, do not use!]** The Actions label in multi-app and version control now appears as “작업” in Korean.
+
+- **[Workflow: Approval]**
+  - Improved deletion performance for approval workflows with large initiator lists.
+
+  - Fixed an issue where saving an approval node cleared the assignee scopes for delegation and adding approvers.
+
+- **[Email manager]** The Actions label in email management now appears as “작업” in Korean.
+
+## [v2.2.58](https://github.com/nocobase/nocobase/compare/v2.2.57...v2.2.58) - 2026-12-10
+
+### 🎉 New Features
+
+- **[client-v2]** Mobile pages now support a Settings block where users can switch between available roles and sign out. ([#11952](https://github.com/nocobase/nocobase/pull/11952))
+Reference: [Mobile layout](https://docs.nocobase.com/en/interface-builder/ui-layout/mobile)
+### 🚀 Improvements
+
+- **[Collection: Connect to foreign data (FDW) (deprecated)]** The FDW collection plugin is deprecated and appears in the plugin manager only where it is already enabled. ([#11974](https://github.com/nocobase/nocobase/pull/11974))
+Reference: [FDW](https://docs.nocobase.com/handbook/collection-fdw)
+### 🐛 Bug Fixes
+
+- **[Workflow]** The modern mobile tab bar now supports workflow todos, with a pending count and separate views for pending and completed approvals. ([#11927](https://github.com/nocobase/nocobase/pull/11927))
+
+- **[Collection: SQL]** Fixed an issue where updating collection settings or syncing fields could unexpectedly change the saved SQL query. ([#11976](https://github.com/nocobase/nocobase/pull/11976))
+
+- **[Flow engine]** Fix association dropdown selects saving the loaded records into the page configuration ([#11923](https://github.com/nocobase/nocobase/pull/11923))
+
+- **[AI employees]** Fixed PostgreSQL overwrite restores failing when restoring MCP clients with the AI plugin enabled. ([#11928](https://github.com/nocobase/nocobase/pull/11928))
+
+- **[Workflow: Approval]** Approval details now fit narrow mobile previews and show the complete processing status and timeline.
+
 ## [v2.2.56](https://github.com/nocobase/nocobase/compare/v2.2.55...v2.2.56) - 2026-12-06
 
 ### 🚀 Improvements
