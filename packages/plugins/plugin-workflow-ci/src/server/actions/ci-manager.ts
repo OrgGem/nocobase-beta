@@ -70,6 +70,10 @@ export function createCiManagerResourceActions(app: Application, getService: () 
       if (!ctx.state?.currentUser?.id) {
         ctx.throw(401, 'Authentication required');
       }
+      // Lists users, repositories and deploy targets for the pipeline settings form.
+      if (!isCiAdminContext(app, ctx)) {
+        ctx.throw(403, 'CI Quality Gate admin permission is required');
+      }
 
       const tenants = hasCollectionSafe(app, TEST_TENANTS_COLLECTION)
         ? ((await app.db.getRepository(TEST_TENANTS_COLLECTION).find({ limit: 100, sort: ['id'] })) as Model[]).map(
@@ -172,6 +176,8 @@ export function createCiManagerResourceActions(app: Application, getService: () 
         const approvers = Array.isArray(ids) ? ids.map(Number).filter((n) => Number.isFinite(n) && n > 0) : [];
         if (approvers.length ? approvers.includes(userId) : isAdmin) eligible.add(id);
       }
+      // Gate rows carry deploy targets, logs and errors: a non-admin only sees pipelines they approve.
+      const visibleFilter = isAdmin ? filter : { ...filter, pipelineId: { $in: [...eligible] } };
       // Apply the same assignment rule as approveDiffAndPromote before count and pagination.
       const pendingFilter = {
         ...filter,
@@ -187,9 +193,19 @@ export function createCiManagerResourceActions(app: Application, getService: () 
         ctx.throw(400, 'Invalid page or page size');
       }
       const repo = app.db.getRepository(CI_GATE_RUNS_COLLECTION);
-      const options = { filter: mine ? pendingFilter : filter, sort: ['-id'], offset: (page - 1) * limit, limit };
+      const options = {
+        filter: mine ? pendingFilter : visibleFilter,
+        sort: ['-id'],
+        offset: (page - 1) * limit,
+        limit,
+      };
+      // An empty $in is not a safe "match nothing", so skip the query.
       const [rows, total] =
-        mine && !eligible.size ? [[], 0] : paged ? await repo.findAndCount(options) : [await repo.find(options), 0];
+        (mine || !isAdmin) && !eligible.size
+          ? [[], 0]
+          : paged
+            ? await repo.findAndCount(options)
+            : [await repo.find(options), 0];
       const runs = (rows as Model[]).map((r) => r.toJSON() as CiGateRunRecord);
       for (const run of runs) {
         run.canApprove =

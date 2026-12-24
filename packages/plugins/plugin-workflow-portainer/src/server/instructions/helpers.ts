@@ -19,7 +19,7 @@ import {
 } from '@nocobase/plugin-workflow';
 import type Application from '@nocobase/server';
 import { DEFAULT_TIMEOUT_MS, PORTAINER_INSTANCES_COLLECTION, SECRET_MASK } from '../../shared/constants';
-import { isLikelySensitiveKey } from '../../shared/env';
+import { isLikelySensitiveKey, parseDynamicEnvWithSecrets } from '../../shared/env';
 import type { ID } from '../../shared/types';
 import { clampTimeoutMs, PortainerApiError, PortainerClient } from '../services/PortainerClient';
 
@@ -123,6 +123,17 @@ function maskWebhookId(raw?: unknown): string | null {
   return `${token.slice(0, 4)}...${token.slice(-4)}`;
 }
 
+function maskDynamicEnv(input: unknown): unknown {
+  try {
+    const { pairs, secretNames } = parseDynamicEnvWithSecrets(input);
+    return Object.fromEntries(
+      pairs.map(({ name, value }) => [name, secretNames.has(name) || isLikelySensitiveKey(name) ? SECRET_MASK : value]),
+    );
+  } catch {
+    return SECRET_MASK;
+  }
+}
+
 export function sanitizePortainerInput(config: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const key of [
@@ -158,12 +169,8 @@ export function sanitizePortainerInput(config: Record<string, unknown>): Record<
   if (typeof config.envText === 'string' && config.envText.trim()) {
     out.hasEnvText = true;
   }
-  if (config.dynamicEnv && typeof config.dynamicEnv === 'object') {
-    const dyn: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(config.dynamicEnv as Record<string, unknown>)) {
-      dyn[k] = isLikelySensitiveKey(k) ? SECRET_MASK : v;
-    }
-    out.dynamicEnv = dyn;
+  if (config.dynamicEnv) {
+    out.dynamicEnv = maskDynamicEnv(config.dynamicEnv);
   }
   return out;
 }

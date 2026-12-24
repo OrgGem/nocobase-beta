@@ -255,6 +255,8 @@ export async function executePortainerRedeploy(
     totalCount: health.totalCount,
     healthy,
     containers,
+    // Only a Compose stack (type 2) is guaranteed to expose its containers under the compose project label.
+    composeProject: stackDetail.type === 2,
     ...(containerInspectionError ? { containerInspectionError } : {}),
     startedAt: startedAt.toISOString(),
     finishedAt: finishedAt.toISOString(),

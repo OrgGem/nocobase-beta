@@ -1181,7 +1181,9 @@ export function GitDeployPipelinesPage() {
                 <Form.Item
                   name="imageTagTemplate"
                   label={t('Image tag value template')}
-                  extra={t('Supports {{shortSha}}, {{sha}}, and {{branch}}.')}
+                  extra={t(
+                    'Supports {{shortSha}}, {{sha}}, {{branch}}, {{date}} (yyyy-mm-dd), and {{time}} (hhmmss). Date and time use the server time zone.',
+                  )}
                   style={{ flex: '1 1 260px', marginBottom: 0 }}
                 >
                   <Input placeholder="{{shortSha}}" autoCorrect="off" autoCapitalize="none" spellCheck={false} />

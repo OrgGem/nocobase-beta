@@ -11,9 +11,11 @@ import { createHmac } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Database } from '@nocobase/database';
+import { EXECUTION_STATUS, JOB_STATUS } from '@nocobase/plugin-workflow';
 import { getApp } from '@nocobase/plugin-workflow-test';
 import type { MockServer } from '@nocobase/test';
 import { Sequelize } from 'sequelize';
+import ScrubStackSnapshots from '../migrations/20261224000001-scrub-stack-snapshots';
 import PluginTestManagerServer, {
   TEST_CASE_RESULTS_COLLECTION,
   TEST_CASES_COLLECTION,
@@ -30,6 +32,7 @@ import {
   CI_GATE_RUNS_COLLECTION,
   CI_GIT_FEEDBACK_OUTBOX_COLLECTION,
   CI_MANAGER_ACL_SNIPPET,
+  CI_MANAGED_WORKFLOW_KEY,
   CI_MANAGER_RESOURCE,
   CI_PIPELINES_COLLECTION,
   GIT_ACCOUNTS_COLLECTION,
@@ -1400,6 +1403,11 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
       expect(settledB?.get('testVerdict')).toBe('diff_mismatch');
       expect(settledB?.get('approvalState')).toBe('approved');
       expect(settledB?.get('deployOutcome')).toBe('deployed');
+      // The captured stack env and compose file stay on the pipeline row, not on the gate run or its job result.
+      expect(settledB?.get('deployTargetSummary')).not.toHaveProperty('updatedGoodSnapshot');
+      expect(settledB?.get('deployTargetSummary')).not.toHaveProperty('previousGoodSnapshot');
+      const jobsB = await app.db.getRepository('jobs').find({ filter: { executionId: settledB?.get('executionId') } });
+      expect(JSON.stringify(jobsB.map((job) => job.get('result')))).not.toContain('GoodSnapshot');
 
       // 7. Commit C passes all tests cleanly, promotes to Prod #99, but container C is unhealthy -> Auto-Rollback to Commit B!
       const shaC = 'cccc333344445555666677778888999900001111';
@@ -1685,5 +1693,193 @@ describe('plugin-workflow-ci v0.2.0 Hardened Quality Gate, QA Lease, CAS Approva
     const last = await actor.resource(CI_MANAGER_RESOURCE).listGateRuns({ page: 2, pageSize: 30 });
     expect(last.body.data.items).toHaveLength(1);
     expect(last.body.data.items[0].id).toBe(approval.get('id'));
+  });
+
+  it('keeps gate runs and settings lists away from users who are neither CI admins nor approvers', async () => {
+    await app.db.getRepository('roles').create({ values: { name: 'plain_member', snippets: [] } });
+    const users = app.db.getRepository('users');
+    const approver = await users.create({ values: { username: 'gate-approver', roles: ['plain_member'] } });
+    const outsider = await users.create({ values: { username: 'outsider', roles: ['plain_member'] } });
+    const pipelines = app.db.getRepository(CI_PIPELINES_COLLECTION);
+    const mine = await pipelines.create({
+      values: { name: 'Mine', key: 'mine', tenantId: 1, gateApproverIds: [Number(approver.get('id'))] },
+    });
+    const other = await pipelines.create({ values: { name: 'Other', key: 'other', tenantId: 1 } });
+    const gates = app.db.getRepository(CI_GATE_RUNS_COLLECTION);
+    const common = { tenantId: 1, branch: 'main', commitSha: 'abcdef', state: 'succeeded' };
+    await gates.create({ values: { ...common, pipelineId: mine.get('id') } });
+    await gates.create({ values: { ...common, pipelineId: other.get('id') } });
+
+    const approverAgent = app.agent();
+    await approverAgent.login(approver);
+    const outsiderAgent = app.agent();
+    await outsiderAgent.login(outsider);
+
+    expect((await approverAgent.resource(CI_MANAGER_RESOURCE).listMeta()).status).toBe(403);
+    const visible = await approverAgent.resource(CI_MANAGER_RESOURCE).listGateRuns({ page: 1 });
+    expect(visible.body.data).toMatchObject({ total: 1, items: [{ pipelineId: mine.get('id') }] });
+    const hidden = await outsiderAgent.resource(CI_MANAGER_RESOURCE).listGateRuns({ page: 1 });
+    expect(hidden.body.data).toMatchObject({ total: 0, items: [] });
+    const probed = await outsiderAgent
+      .resource(CI_MANAGER_RESOURCE)
+      .listGateRuns({ pipelineId: Number(mine.get('id')) });
+    expect(probed.body.data).toEqual([]);
+  });
+
+  it('times out the deploy phase from approval and fails approvals whose workflow is gone', async () => {
+    const ci = app.pm.get('plugin-workflow-ci') as PluginWorkflowCiServer;
+    const flow = await app.db
+      .getRepository('workflows')
+      .findOne({ filter: { key: CI_MANAGED_WORKFLOW_KEY, enabled: true } });
+    expect(flow?.get('options')).not.toHaveProperty('timeout');
+
+    const pipeline = await app.db
+      .getRepository(CI_PIPELINES_COLLECTION)
+      .create({ values: { name: 'Timing', key: 'timing', tenantId: 1 } });
+    const gates = app.db.getRepository(CI_GATE_RUNS_COLLECTION);
+    const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
+    const common = { pipelineId: pipeline.get('id'), tenantId: 1, branch: 'main', commitSha: 'abcdef' };
+    const justApproved = await gates.create({
+      values: {
+        ...common,
+        state: 'promoting_deploy',
+        startedAt: hourAgo,
+        approvalRecord: { approvedAt: new Date().toISOString() },
+      },
+    });
+    const stuck = await gates.create({ values: { ...common, state: 'promoting_deploy', startedAt: hourAgo } });
+    const orphaned = await gates.create({
+      values: { ...common, state: 'waiting_approval', approvalState: 'pending', pendingJobId: 123 },
+    });
+
+    const later = Date.now() + 60_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      await ci.workflowService.reconcile();
+    } finally {
+      clock.mockRestore();
+    }
+
+    const stateOf = async (row: { get(key: string): unknown }) =>
+      (await gates.findOne({ filterByTk: row.get('id') as number }))?.get('state');
+    expect(await stateOf(justApproved)).toBe('promoting_deploy');
+    expect(await stateOf(stuck)).toBe('failed');
+    expect(await stateOf(orphaned)).toBe('failed');
+    expect((await gates.findOne({ filterByTk: orphaned.get('id') as number }))?.get('approvalState')).toBe(
+      'invalidated',
+    );
+  });
+
+  it('rejects approval with 409 without mutating baselines when the workflow execution has ended', async () => {
+    const ci = app.pm.get('plugin-workflow-ci') as PluginWorkflowCiServer;
+    const flow = await app.db
+      .getRepository('workflows')
+      .findOne({ filter: { key: CI_MANAGED_WORKFLOW_KEY, enabled: true } });
+    const execution = await app.db.getRepository('executions').create({
+      values: { workflowId: flow?.get('id'), status: EXECUTION_STATUS.CANCELED },
+    });
+    const waitNode = await app.db.getRepository('flow_nodes').findOne({
+      filter: { workflowId: flow?.get('id'), key: 'ci_wait_approval' },
+    });
+    const job = await app.db.getRepository('jobs').create({
+      values: { id: 900001, executionId: execution.get('id'), nodeId: waitNode?.get('id'), status: JOB_STATUS.PENDING },
+    });
+    const tenant = await app.db.getRepository(TEST_TENANTS_COLLECTION).create({
+      values: {
+        key: 'expired_approval_tenant',
+        name: 'Expired Approval Tenant',
+        postgresSchema: 'test_expired_approval',
+      },
+    });
+    const pipeline = await app.db.getRepository(CI_PIPELINES_COLLECTION).create({
+      values: {
+        name: 'Expired approval',
+        key: 'expired-approval',
+        tenantId: tenant.get('id'),
+        deployGateMode: 'manual_on_diff_mismatch',
+      },
+    });
+    const testRun = await app.db.getRepository(TEST_RUNS_COLLECTION).create({
+      values: {
+        tenantId: tenant.get('id'),
+        verdict: 'diff_mismatch',
+        summaryMetrics: { total: 1, executed: 1, failed: 0, flaky: 0, diffMismatch: 1 },
+        environmentSnapshot: {},
+      },
+    });
+    const gate = await app.db.getRepository(CI_GATE_RUNS_COLLECTION).create({
+      values: {
+        pipelineId: pipeline.get('id'),
+        tenantId: tenant.get('id'),
+        testRunId: testRun.get('id'),
+        branch: 'main',
+        commitSha: 'deadbeef1234',
+        state: 'waiting_approval',
+        approvalState: 'pending',
+        executionId: execution.get('id'),
+        pendingJobId: job.get('id'),
+      },
+    });
+
+    await expect(
+      ci.workflowService.approveDiffAndPromote(Number(gate.get('id')), {
+        userId: 1,
+        username: 'admin',
+        isCiAdmin: true,
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining('workflow execution waiting for this approval has ended'),
+    });
+
+    const settled = await app.db.getRepository(CI_GATE_RUNS_COLLECTION).findOne({ filterByTk: gate.get('id') });
+    expect(settled?.get('state')).toBe('failed');
+    expect(settled?.get('approvalState')).toBe('invalidated');
+    const refreshedTestRun = await app.db
+      .getRepository(TEST_RUNS_COLLECTION)
+      .findOne({ filterByTk: testRun.get('id') });
+    expect(refreshedTestRun?.get('environmentSnapshot')).toEqual({});
+  });
+
+  it('scrubs stack snapshots that earlier releases stored on gate runs and workflow jobs', async () => {
+    const gates = app.db.getRepository(CI_GATE_RUNS_COLLECTION);
+    const flow = await app.db
+      .getRepository('workflows')
+      .findOne({ filter: { key: CI_MANAGED_WORKFLOW_KEY, enabled: true } });
+    const execution = await app.db.getRepository('executions').create({
+      values: { workflowId: flow?.get('id'), status: EXECUTION_STATUS.RESOLVED },
+    });
+    const promoteNode = await app.db.getRepository('flow_nodes').findOne({
+      filter: { workflowId: flow?.get('id'), key: 'ci_promote' },
+    });
+    const snapshot = { env: [{ name: 'DB_PASSWORD', value: 'p4ss' }] };
+    const job = await app.db.getRepository('jobs').create({
+      values: {
+        id: 900002,
+        executionId: execution.get('id'),
+        nodeId: promoteNode?.get('id'),
+        status: JOB_STATUS.RESOLVED,
+        result: {
+          gateRunId: 1,
+          promotion: { detail: 'kept', previousGoodSnapshot: snapshot, updatedGoodSnapshot: snapshot },
+        },
+      },
+    });
+    const row = await gates.create({
+      values: {
+        pipelineId: 1,
+        tenantId: 1,
+        branch: 'main',
+        commitSha: 'abcdef',
+        state: 'succeeded',
+        executionId: execution.get('id'),
+        deployTargetSummary: { detail: 'kept', previousGoodSnapshot: snapshot, updatedGoodSnapshot: snapshot },
+      },
+    });
+    await new ScrubStackSnapshots({ db: app.db } as never).up();
+    const scrubbed = await gates.findOne({ filterByTk: row.get('id') });
+    expect(scrubbed?.get('deployTargetSummary')).toEqual({ detail: 'kept' });
+    const scrubbedJob = await app.db.getRepository('jobs').findOne({ filterByTk: job.get('id') });
+    expect(scrubbedJob?.get('result')).toEqual({ gateRunId: 1, promotion: { detail: 'kept' } });
   });
 });

@@ -45,6 +45,7 @@ import {
   assertValidDockerTag,
   assertValidImageRefOrId,
   clampTimeoutMs,
+  normalizeBaseUrl,
   PortainerApiError,
   PortainerClient,
   summarizeContainersHealth,
@@ -66,7 +67,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function getRequestParam(ctx: Context, key: string): unknown {
+export function getRequestParam(ctx: Context, key: string): unknown {
   const params = isPlainRecord(ctx.action?.params) ? ctx.action.params : {};
   const outerValues = isPlainRecord(params.values) ? params.values : {};
   const innerValues = isPlainRecord(outerValues.values) ? outerValues.values : {};
@@ -348,6 +349,17 @@ export function createPortainerResourceActions(app: Application) {
             .getRepository(PORTAINER_INSTANCES_COLLECTION)
             .findOne({ filterByTk: Number(instanceId) });
           if (existing) {
+            const sameTarget =
+              normalizeBaseUrl(baseUrl) === normalizeBaseUrl(existing.get('baseUrl')) &&
+              (!allowInsecureTls || Boolean(existing.get('allowInsecureTls')));
+            if (!sameTarget) {
+              throw new PortainerApiError(
+                ctx.t('Enter the API key (and Git token, if set) again to use a different server URL or TLS setting', {
+                  ns: PLUGIN_NAMESPACE,
+                }),
+                { code: 'INVALID_PARAM', status: 400 },
+              );
+            }
             apiKey = await decryptIfNeeded(app, existing.get('apiKey'));
           }
         }

@@ -17,11 +17,12 @@ import {
   PORTAINER_ACL_SNIPPET,
   PORTAINER_GIT_PIPELINES_COLLECTION,
   PORTAINER_INSTANCES_COLLECTION,
+  PLUGIN_NAMESPACE,
   PORTAINER_RESOURCE,
   SECRET_MASK,
 } from '../shared/constants';
 import { createGitPipelineResourceActions } from './actions/git-pipelines';
-import { createPortainerResourceActions } from './actions/portainer';
+import { createPortainerResourceActions, getRequestParam } from './actions/portainer';
 import { PortainerStackControlInstruction } from './instructions/PortainerStackControlInstruction';
 import { PortainerStackRedeployInstruction } from './instructions/PortainerStackRedeployInstruction';
 import {
@@ -29,20 +30,11 @@ import {
   GitPipelineService,
   PortainerGitPipelineInstruction,
 } from './services/GitPipelineService';
-import { assertValidPortainerUrl, clampTimeoutMs } from './services/PortainerClient';
+import { assertValidPortainerUrl, clampTimeoutMs, normalizeBaseUrl } from './services/PortainerClient';
 
 const ENCRYPTED_FIELDS = ['apiKey', 'gitAccessToken'] as const;
-const METADATA_READ_ACTIONS = [
-  'listInstances',
-  'listEndpoints',
-  'listStacks',
-  'getStackDetail',
-  'getStackOverview',
-  'listContainers',
-  'getContainersStats',
-  'getContainerLogs',
-  'listImages',
-] as const;
+/** Actions that workflow node pickers need; everything else stays behind the plugin permission snippet. */
+const WORKFLOW_EDITOR_ACTIONS = ['listInstances', 'listEndpoints', 'listStacks', 'getStackDetail'] as const;
 
 function maskSecretFields(payload: unknown): unknown {
   if (!payload || typeof payload !== 'object') {
@@ -76,12 +68,14 @@ function maskSecretFields(payload: unknown): unknown {
 export class PluginWorkflowPortainerServer extends Plugin {
   public gitPipelineService!: GitPipelineService;
 
-  private canReadWorkflowMetadata(ctx: Context, action: (typeof METADATA_READ_ACTIONS)[number]): boolean {
+  private canReadWorkflowMetadata(ctx: Context, action: (typeof WORKFLOW_EDITOR_ACTIONS)[number]): boolean {
     const userId = ctx.state?.currentUser?.id;
     const roles = ctx.state?.currentRoles;
     if (!userId || !Array.isArray(roles)) {
       return false;
     }
+    const includeValues = getRequestParam(ctx, 'includeValues');
+    const wantsValues = includeValues === true || includeValues === 'true';
     return roles.some((role) => {
       if (typeof role !== 'string') {
         return false;
@@ -91,6 +85,9 @@ export class PluginWorkflowPortainerServer extends Plugin {
       }
       if (this.app.acl.can({ role, resource: PORTAINER_RESOURCE, action })) {
         return true;
+      }
+      if (wantsValues) {
+        return false;
       }
       if (this.app.acl.can({ role, resource: 'workflows', action: 'update' })) {
         return true;
@@ -122,6 +119,25 @@ export class PluginWorkflowPortainerServer extends Plugin {
       }
       if (model.changed('defaultTimeoutMs') && model.get('defaultTimeoutMs') !== null) {
         model.set('defaultTimeoutMs', clampTimeoutMs(Number(model.get('defaultTimeoutMs'))));
+      }
+      const retargeted =
+        !model.isNewRecord &&
+        ((model.changed('baseUrl') &&
+          normalizeBaseUrl(model.get('baseUrl')) !== normalizeBaseUrl(model.previous('baseUrl'))) ||
+          (model.changed('allowInsecureTls') &&
+            Boolean(model.get('allowInsecureTls')) &&
+            !model.previous('allowInsecureTls')));
+      const keepsSecret = ENCRYPTED_FIELDS.some((field) =>
+        model.changed(field) ? model.get(field) === SECRET_MASK : Boolean(model.get(field)),
+      );
+      if (retargeted && keepsSecret) {
+        const message = this.app.i18n.t(
+          'Enter the API key (and Git token, if set) again to use a different server URL or TLS setting',
+          {
+            ns: PLUGIN_NAMESPACE,
+          },
+        );
+        throw Object.assign(new Error(message), { status: 400 });
       }
       const encryptor = (this.app as unknown as { aesEncryptor?: { encrypt(v: string): Promise<string> | string } })
         .aesEncryptor;
@@ -195,7 +211,7 @@ export class PluginWorkflowPortainerServer extends Plugin {
       actions: [`${PORTAINER_INSTANCES_COLLECTION}:*`, `${PORTAINER_RESOURCE}:*`],
     });
 
-    for (const action of METADATA_READ_ACTIONS) {
+    for (const action of WORKFLOW_EDITOR_ACTIONS) {
       this.app.acl.allow(PORTAINER_RESOURCE, action, (ctx: Context) => this.canReadWorkflowMetadata(ctx, action));
     }
 

@@ -42,15 +42,31 @@ export function PortainerEnvEditor({ stackContext }: { stackContext?: StaticStac
     }
     setLoadingStackEnv(true);
     try {
-      const res = await api.request<{ data?: { env?: StackEnvEntry[] } }>({
-        url: `${PORTAINER_RESOURCE}:getStackDetail`,
-        method: 'get',
-        params: {
-          ...(stackContext?.instanceId ? { instanceId: stackContext.instanceId } : {}),
-          stackId,
-          includeValues: true,
-        },
-      });
+      const fetchDetail = (includeValues: boolean) =>
+        api.request<{ data?: { env?: StackEnvEntry[] } }>({
+          url: `${PORTAINER_RESOURCE}:getStackDetail`,
+          method: 'get',
+          params: {
+            ...(stackContext?.instanceId ? { instanceId: stackContext.instanceId } : {}),
+            stackId,
+            ...(includeValues ? { includeValues: true } : {}),
+          },
+        });
+
+      let keysOnly = false;
+      let res: { data?: { data?: { env?: StackEnvEntry[] } } };
+      try {
+        res = await fetchDetail(true);
+      } catch (err) {
+        const status =
+          (err as { response?: { status?: number }; status?: number })?.response?.status ??
+          (err as { status?: number })?.status;
+        if (status !== 403) {
+          throw err;
+        }
+        keysOnly = true;
+        res = await fetchDetail(false);
+      }
       const remoteEnv = Array.isArray(res?.data?.data?.env) ? res.data.data.env : [];
       const currentPairs = (form.getFieldValue(['config', 'envPairs']) as ConfigurableEnvItem[] | undefined) ?? [];
       const existingNames = new Set(currentPairs.map((item) => String(item?.name ?? '').trim()).filter(Boolean));
@@ -78,7 +94,13 @@ export function PortainerEnvEditor({ stackContext }: { stackContext?: StaticStac
       }
 
       form.setFieldValue(['config', 'envPairs'], nextPairs);
-      if (skippedSensitiveCount > 0) {
+      if (keysOnly) {
+        message.info(
+          t('Loaded {{count}} variable names from Portainer Stack (values require Portainer permission)', {
+            count: importedCount,
+          }),
+        );
+      } else if (skippedSensitiveCount > 0) {
         message.info(
           t('Loaded {{count}} variables ({{sensitive}} sensitive keys stay preserved on Portainer in Merge mode)', {
             count: importedCount,
@@ -121,6 +143,7 @@ export function PortainerEnvEditor({ stackContext }: { stackContext?: StaticStac
               <Button
                 size="small"
                 htmlType="button"
+                aria-label={t('Load Env from Stack')}
                 icon={<CloudDownloadOutlined />}
                 loading={loadingStackEnv}
                 onClick={handleLoadFromStack}

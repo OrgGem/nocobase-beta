@@ -42,6 +42,7 @@ import type {
   ID,
   PortainerBuiltServiceArtifact,
   PortainerContainerInspectSummary,
+  PortainerContainerSummary,
   PortainerGitPipelineRecord,
   PortainerGitPipelineRunRecord,
   PortainerGitPipelineStageSummary,
@@ -50,7 +51,7 @@ import type {
 import { redactLogText, resolvePortainerInstance, type PortainerLogFn } from '../instructions/helpers';
 import { executePortainerRedeploy } from '../instructions/PortainerStackRedeployInstruction';
 import { fetchRemoteBranchHead } from './GitBranchWatcher';
-import { clampTimeoutMs, PortainerApiError, splitDockerImageRef } from './PortainerClient';
+import { clampTimeoutMs, PortainerApiError, splitDockerImageRef, summarizeContainersHealth } from './PortainerClient';
 import {
   clampImageKeepCount,
   clampImageMaxAgeDays,
@@ -149,11 +150,18 @@ export function sanitizeDockerTagBranch(branch: string): string {
 
 export function renderImageTagTemplate(
   template: string | null | undefined,
-  vars: { sha: string; shortSha: string; branch: string },
+  vars: { sha: string; shortSha: string; branch: string; startedAt: Date },
 ): string {
   const raw = String(template ?? '').trim() || '{{shortSha}}';
   const branchSlug = sanitizeDockerTagBranch(vars.branch);
+  // Server local time, so the container's TZ decides which day and hour end up in the tag.
+  const at = vars.startedAt;
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const date = `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
+  const time = `${pad(at.getHours())}${pad(at.getMinutes())}${pad(at.getSeconds())}`;
   return raw
+    .replace(/\{\{\s*date\s*\}\}/g, date)
+    .replace(/\{\{\s*time\s*\}\}/g, time)
     .replace(/\{\{\s*shortSha\s*\}\}/g, vars.shortSha)
     .replace(/\{\{\s*sha\s*\}\}/g, vars.sha)
     .replace(/\{\{\s*branch\s*\}\}/g, branchSlug);
@@ -165,6 +173,7 @@ export function buildGitDynamicEnv(params: {
   imageTagTemplate?: string | null;
   commitSha: string;
   branch: string;
+  startedAt: Date;
 }): Record<string, string> {
   const shortSha = params.commitSha.slice(0, 7);
   const env: Record<string, string> = {};
@@ -179,6 +188,7 @@ export function buildGitDynamicEnv(params: {
       sha: params.commitSha,
       shortSha,
       branch: params.branch,
+      startedAt: params.startedAt,
     });
   }
   return env;
@@ -222,6 +232,132 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
     }
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+export interface RolloutResult {
+  instanceId: number;
+  endpointId?: number | null;
+  stackName?: string | null;
+  containers: PortainerContainerSummary[];
+  healthy: boolean;
+  runningCount: number;
+  totalCount: number;
+  composeProject?: boolean;
+  containerInspectionError?: string;
+}
+
+type RolloutErrorCode = 'UNHEALTHY_RUNTIME_STACK' | 'BUILD_CONTAINER_FAILED';
+
+function rolloutError(message: string, code: RolloutErrorCode): PortainerApiError {
+  return new PortainerApiError(message, { code, status: 502 });
+}
+
+/** A redeploy that cannot be inspected, or left a Compose stack empty, proves nothing. */
+function assertRolloutInspected(rollout: RolloutResult, label: string, code: RolloutErrorCode): void {
+  if (rollout.containerInspectionError) {
+    throw rolloutError(
+      `${label} stack "${rollout.stackName}" could not be inspected: ${rollout.containerInspectionError}`,
+      code,
+    );
+  }
+  if (rollout.composeProject && rollout.containers.length === 0) {
+    throw rolloutError(`${label} stack "${rollout.stackName}" has no containers after redeploy`, code);
+  }
+}
+
+/** Watches a settled stack over a short window so crash loops and pending health checks cannot pass on one sample. */
+export async function verifySettledStack(params: {
+  app: Application;
+  rollout: RolloutResult;
+  label: string;
+  errorCode: RolloutErrorCode;
+  allowCleanExit?: boolean;
+  signal: AbortSignal;
+  stabilityMs: number;
+  pollIntervalMs: number;
+  deadlineMs: number;
+}): Promise<void> {
+  const { rollout, label, errorCode, allowCleanExit = false, signal } = params;
+  assertRolloutInspected(rollout, label, errorCode);
+  // Swarm and Kubernetes stacks expose no compose-labelled containers to watch.
+  if (rollout.containers.length === 0) return;
+  const stack = `${label} stack "${rollout.stackName}"`;
+  if (!allowCleanExit && !rollout.healthy) {
+    throw rolloutError(
+      `${stack} settled with unhealthy or stopped containers (${rollout.runningCount}/${rollout.totalCount} running)`,
+      errorCode,
+    );
+  }
+
+  const instance = await resolvePortainerInstance(params.app, rollout.instanceId);
+  const endpointId = Number(rollout.endpointId);
+
+  const filterActiveRunning = async (
+    containers: PortainerContainerSummary[],
+    phase: 'initial' | 'poll',
+  ): Promise<PortainerContainerSummary[]> => {
+    if (!allowCleanExit) {
+      if (!summarizeContainersHealth(containers).healthy) {
+        throw rolloutError(`${stack} became unhealthy or stopped right after the redeploy`, errorCode);
+      }
+      return containers;
+    }
+    if (containers.length === 0) {
+      throw rolloutError(`${stack} lost all containers right after the redeploy`, errorCode);
+    }
+    const running: PortainerContainerSummary[] = [];
+    for (const container of containers) {
+      if (container.state === 'running' && container.healthy) {
+        running.push(container);
+        continue;
+      }
+      if (container.state === 'exited') {
+        const inspected = await instance.client.inspectContainer(endpointId, container.id, signal);
+        if (inspected.exitCode === 0 && !inspected.oomKilled) continue;
+      }
+      throw rolloutError(
+        phase === 'initial'
+          ? `${stack} settled with failed container "${container.name}" (${container.status || container.state})`
+          : `${stack} failed container "${container.name}" right after the redeploy (${
+              container.status || container.state
+            })`,
+        errorCode,
+      );
+    }
+    return running;
+  };
+
+  let running = await filterActiveRunning(rollout.containers, 'initial');
+  if (running.length === 0) return;
+
+  const readStartTimes = async (containers: PortainerContainerSummary[]) => {
+    const inspected = await Promise.all(
+      containers.map((c) => instance.client.inspectContainer(endpointId, c.id, signal)),
+    );
+    return new Map(inspected.map((c) => [c.id, c.startedAt ?? '']));
+  };
+
+  const initialStartTimes = await readStartTimes(running);
+  const stableAfterMs = Date.now() + params.stabilityMs;
+  for (;;) {
+    const starting = running.some((c) => /health: starting/i.test(c.status));
+    if (!starting && Date.now() >= stableAfterMs) break;
+    if (starting && Date.now() >= params.deadlineMs) {
+      throw rolloutError(`${stack} health check did not pass before the timeout`, errorCode);
+    }
+    await sleepWithAbort(params.pollIntervalMs, signal);
+    const listed = await instance.client.listStackContainers(endpointId, String(rollout.stackName ?? ''), signal);
+    running = await filterActiveRunning(listed, 'poll');
+    if (running.length === 0) return;
+  }
+
+  const finalStartTimes = await readStartTimes(running);
+  const restarted =
+    (!allowCleanExit && finalStartTimes.size !== initialStartTimes.size) ||
+    Array.from(finalStartTimes.entries()).some(([id, startedAt]) => initialStartTimes.get(id) !== startedAt);
+  if (restarted) {
+    throw rolloutError(`${stack} restarted containers right after the redeploy`, errorCode);
+  }
 }
 
 export async function waitForBuildStackExitZero(params: {
@@ -662,6 +798,8 @@ export class GitPipelineService {
   private activeControllers = new Set<AbortController>();
   private activeRuns = new Set<Promise<unknown>>();
   private containerPollIntervalMs?: number;
+  private deployStabilityMs = 10_000;
+  private cancelPollIntervalMs = 2_000;
   private startupDelayMs?: number;
 
   constructor(
@@ -1234,7 +1372,29 @@ export class GitPipelineService {
       imageTagTemplate: (pipeline.get('imageTagTemplate') as string | null) ?? '{{shortSha}}',
       commitSha,
       branch,
+      startedAt,
     });
+
+    let cancelCheckInFlight = false;
+    const pollCancelled = async () => {
+      if (cancelCheckInFlight || controller.signal.aborted) return;
+      cancelCheckInFlight = true;
+      try {
+        await this.abortIfExecutionEnded(executionId, controller);
+      } finally {
+        cancelCheckInFlight = false;
+      }
+    };
+    const assertNotAborted = async () => {
+      await this.abortIfExecutionEnded(executionId, controller);
+      if (controller.signal.aborted) {
+        throw new PortainerApiError('Pipeline execution aborted', { code: 'ECONNABORTED' });
+      }
+    };
+    // processor.exit() already left the running state, so a manual cancel never reaches externalSignal.
+    const cancelWatch = setInterval(() => {
+      pollCancelled();
+    }, this.cancelPollIntervalMs);
 
     let buildSummary: PortainerGitPipelineStageSummary | null = null;
     let deploySummary: PortainerGitPipelineStageSummary | { skipped: true } | null = null;
@@ -1259,6 +1419,7 @@ export class GitPipelineService {
         }
       }
 
+      await assertNotAborted();
       const buildStartMs = Date.now();
       emitLog(
         'PIPELINE_BUILD',
@@ -1314,6 +1475,20 @@ export class GitPipelineService {
         emitLog('BUILD_EXITED', `All ${exitStates.length} builder container(s) exited with code 0`);
       }
 
+      if (buildWaitMode === 'settlement') {
+        await verifySettledStack({
+          app: this.app,
+          rollout: buildExec,
+          label: 'Build',
+          errorCode: 'BUILD_CONTAINER_FAILED',
+          allowCleanExit: true,
+          signal: controller.signal,
+          stabilityMs: this.deployStabilityMs,
+          pollIntervalMs: Math.max(50, this.containerPollIntervalMs ?? 1500),
+          deadlineMs: buildStartMs + buildTimeoutMs,
+        });
+      }
+
       const provenance = await this.captureBuildArtifactProvenance({
         pipeline,
         buildRunId: claimedRunId,
@@ -1337,7 +1512,7 @@ export class GitPipelineService {
         instanceName: buildExec.instanceName,
         stackType: buildExec.stackType === 'git' ? 'git' : 'compose',
         waitMode: buildWaitMode,
-        healthy: buildWaitMode === 'container_exit_zero' ? true : buildExec.healthy,
+        healthy: true,
         runningCount: buildExec.runningCount,
         totalCount: buildExec.totalCount,
         durationMs: Math.max(0, Date.now() - buildStartMs),
@@ -1390,6 +1565,7 @@ export class GitPipelineService {
 
         // A CI gate may have been linked while the build was running.
         await assertDirectDeployAllowed(this.app, pipelineId);
+        await assertNotAborted();
         const deployStartMs = Date.now();
         emitLog(
           'PIPELINE_DEPLOY',
@@ -1414,12 +1590,16 @@ export class GitPipelineService {
           emitLog,
         );
 
-        if (deployExec.containers.length > 0 && !deployExec.healthy) {
-          throw new PortainerApiError(
-            `Runtime deploy stack "${deployExec.stackName}" settled with unhealthy or stopped containers (${deployExec.runningCount}/${deployExec.totalCount} running)`,
-            { code: 'UNHEALTHY_RUNTIME_STACK', status: 502 },
-          );
-        }
+        await verifySettledStack({
+          app: this.app,
+          rollout: deployExec,
+          label: 'Runtime deploy',
+          errorCode: 'UNHEALTHY_RUNTIME_STACK',
+          signal: controller.signal,
+          stabilityMs: this.deployStabilityMs,
+          pollIntervalMs: Math.max(50, this.containerPollIntervalMs ?? 1500),
+          deadlineMs: deployStartMs + deployTimeoutMs,
+        });
 
         deploySummary = {
           stackId: Number(deployExec.stackId),
@@ -1439,6 +1619,7 @@ export class GitPipelineService {
       }
 
       if (hasCleanup) {
+        await assertNotAborted();
         await flushChain;
         await runsRepo.update({
           filter: { id: claimedRunId, state: 'running' },
@@ -1451,6 +1632,7 @@ export class GitPipelineService {
         cleanupSummary = await this.runPostPipelineCleanup(pipeline, dynamicEnv, controller.signal, emitLog);
       }
 
+      await assertNotAborted();
       emitLog('COMPLETED', `Pipeline run #${claimedRunId} completed successfully`);
       await flushChain;
       return await this.finalizeRun(claimedRunId, pipelineId, executionId, {
@@ -1481,8 +1663,23 @@ export class GitPipelineService {
       });
       throw error;
     } finally {
+      clearInterval(cancelWatch);
       externalSignal?.removeEventListener('abort', onExternalAbort);
       this.activeControllers.delete(controller);
+    }
+  }
+
+  private async abortIfExecutionEnded(executionId: ID | null, controller: AbortController): Promise<void> {
+    if (executionId == null || controller.signal.aborted) return;
+    try {
+      const execution = await this.app.db.getRepository('executions').findOne({ filterByTk: executionId });
+      const status = execution?.get('status');
+      if (!execution || (typeof status === 'number' && status !== EXECUTION_STATUS.STARTED)) {
+        controller.abort();
+      }
+    } catch (error) {
+      // A transient read failure is retried on the next tick.
+      this.app.logger.warn('[portainer] could not check for pipeline cancellation', { executionId, error });
     }
   }
 
@@ -1708,6 +1905,9 @@ export class GitPipelineService {
       );
       return compact;
     } catch (error) {
+      if (signal.aborted) {
+        throw error;
+      }
       const msg = error instanceof Error ? error.message : String(error);
       emitLog('WARN', `Post-pipeline image cleanup warning: ${msg}`);
       return null;

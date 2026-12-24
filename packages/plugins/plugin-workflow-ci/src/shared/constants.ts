@@ -17,7 +17,7 @@ export const CI_GIT_FEEDBACK_OUTBOX_COLLECTION = 'ciGitFeedbackOutbox';
 
 export const CI_MANAGED_WORKFLOW_KEY = 'workflow-ci-gate-pipeline';
 export const CI_WORKFLOW_TEMPLATE_MARKER = 'workflowCiManaged';
-export const CI_WORKFLOW_TEMPLATE_VERSION = 2;
+export const CI_WORKFLOW_TEMPLATE_VERSION = 3;
 export const CI_WORKFLOW_GROUP_KEY = 'extended';
 
 export const CI_INSTRUCTIONS = {

@@ -97,19 +97,23 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Normalize dynamic workflow env input from an array (`[{ name, value }]`), record (`{ KEY: val }`),
- * JSON string, or `.env` text fallback.
+ * Normalize dynamic workflow env input from an array (`[{ name, value, secret? }]`), record (`{ KEY: val }`),
+ * JSON string, or `.env` text fallback, collecting any array entries explicitly marked `secret: true`.
  */
-export function parseDynamicEnvInput(input: unknown): PortainerEnvPair[] {
+export function parseDynamicEnvWithSecrets(input: unknown): {
+  pairs: PortainerEnvPair[];
+  secretNames: Set<string>;
+} {
+  const secretNames = new Set<string>();
   if (input === null || typeof input === 'undefined' || input === '') {
-    return [];
+    return { pairs: [], secretNames };
   }
 
   let resolved: unknown = input;
   if (typeof input === 'string') {
     const trimmed = input.trim();
     if (!trimmed) {
-      return [];
+      return { pairs: [], secretNames };
     }
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
@@ -118,7 +122,7 @@ export function parseDynamicEnvInput(input: unknown): PortainerEnvPair[] {
         throw new Error('Dynamic environment JSON is invalid');
       }
     } else {
-      return parseDotEnvText(trimmed);
+      return { pairs: parseDotEnvText(trimmed), secretNames };
     }
   }
 
@@ -137,8 +141,11 @@ export function parseDynamicEnvInput(input: unknown): PortainerEnvPair[] {
         name,
         value: stringifyEnvValue(item.value),
       });
+      if (item.secret) {
+        secretNames.add(name);
+      }
     }
-    return pairs;
+    return { pairs, secretNames };
   }
 
   if (isPlainRecord(resolved)) {
@@ -153,10 +160,14 @@ export function parseDynamicEnvInput(input: unknown): PortainerEnvPair[] {
         value: stringifyEnvValue(val),
       });
     }
-    return pairs;
+    return { pairs, secretNames };
   }
 
-  return [];
+  return { pairs: [], secretNames };
+}
+
+export function parseDynamicEnvInput(input: unknown): PortainerEnvPair[] {
+  return parseDynamicEnvWithSecrets(input).pairs;
 }
 
 export interface MergedEnvResult {
@@ -188,8 +199,12 @@ export function buildEffectiveStackEnv(options: {
     }
   }
 
-  for (const item of parseDynamicEnvInput(options.dynamicEnv)) {
+  const dynamicParsed = parseDynamicEnvWithSecrets(options.dynamicEnv);
+  for (const item of dynamicParsed.pairs) {
     map.set(item.name, item.value);
+  }
+  for (const name of dynamicParsed.secretNames) {
+    explicitSecrets.add(name);
   }
 
   for (const item of parseDotEnvText(options.envText)) {

@@ -142,6 +142,14 @@ interface TestStackRenderer {
   };
 }
 
+/** Stack snapshots carry the production stack env and compose file, so they stay on the pipeline row only. */
+export function withoutStackSnapshots<T extends object>(value: T) {
+  const rest = { ...value } as T & { previousGoodSnapshot?: unknown; updatedGoodSnapshot?: unknown };
+  delete rest.previousGoodSnapshot;
+  delete rest.updatedGoodSnapshot;
+  return rest;
+}
+
 export class EphemeralContainerService {
   private fetchImpl: HttpFetchLike = (url, init) => fetch(url, init);
   public rolloutPollIntervalMs = 1000;

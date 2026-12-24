@@ -43,7 +43,11 @@ import type {
   ID,
 } from '../../shared/types';
 import { AiTriageService } from './AiTriageService';
-import { type BuildProvenanceInput, EphemeralContainerService } from './EphemeralContainerService';
+import {
+  type BuildProvenanceInput,
+  EphemeralContainerService,
+  withoutStackSnapshots,
+} from './EphemeralContainerService';
 import { GitFeedbackService, matchesBranchPattern } from './GitFeedbackService';
 
 interface LockHandleLike {
@@ -526,8 +530,8 @@ export class CiGateWorkflowService {
                 mode: 1,
                 condition: { workflowKey: { $eq: CI_MANAGED_WORKFLOW_KEY } },
               },
+              // No workflow timeout: an approval may wait for days. reconcile() times out the automated stages.
               options: {
-                timeout: DEFAULT_CI_TIMEOUT_MS * 2,
                 [CI_WORKFLOW_TEMPLATE_MARKER]: {
                   managed: true,
                   templateVersion: CI_WORKFLOW_TEMPLATE_VERSION,
@@ -2036,7 +2040,7 @@ export class CiGateWorkflowService {
       testVerdict: verdict,
       verdictReasonCode: reasonCode,
       deployOutcome: promotion.deployOutcome,
-      deployTargetSummary: promotion as unknown as Record<string, unknown>,
+      deployTargetSummary: withoutStackSnapshots(promotion) as Record<string, unknown>,
       rollbackRecord: promotion.rollbackRecord ?? null,
       errorMessage: succeeded ? null : promotion.detail,
       logs,
@@ -2048,7 +2052,7 @@ export class CiGateWorkflowService {
       gateRunId,
       state: succeeded ? 'succeeded' : 'failed',
       deployOutcome: promotion.deployOutcome,
-      promotion,
+      promotion: withoutStackSnapshots(promotion),
     };
   }
 
@@ -2208,6 +2212,14 @@ export class CiGateWorkflowService {
             err.status = 409;
             throw err;
           }
+        }
+
+        if (gateRun.pendingJobId && !(await this.isJobResumable(gateRun.pendingJobId))) {
+          const message = 'The workflow execution waiting for this approval has ended; start a new gate run';
+          await this.markGateRunFailed(gateRunId, message);
+          const err = new Error(`Gate Run #${gateRunId}: ${message}`) as Error & { status?: number };
+          err.status = 409;
+          throw err;
         }
 
         // 3. Atomic CAS claim on ciGateRuns so double-click / concurrent requests approve & promote AT MOST ONCE!
@@ -2523,6 +2535,15 @@ export class CiGateWorkflowService {
     return triggeredCount;
   }
 
+  /** An approval can only resume a workflow whose waiting job and execution are both still open. */
+  private async isJobResumable(jobId: number): Promise<boolean> {
+    const job = (await this.app.db.getRepository('jobs').findOne({ filterByTk: jobId })) as JobModel | null;
+    if (job?.status !== JOB_STATUS.PENDING) return false;
+    const execution = await job.getExecution();
+    if (!execution || (await this.workflow?.abortExecutionIfExpired?.(execution))) return false;
+    return execution.status === EXECUTION_STATUS.STARTED;
+  }
+
   async settleJobExclusively(
     jobId: number | null | undefined,
     targetStatus: number,
@@ -2611,6 +2632,8 @@ export class CiGateWorkflowService {
           : gateRun.deployOutcome ?? 'not_applicable',
       errorMessage,
       pendingJobId: null,
+      // A failed gate can no longer be approved, so it must not keep reading as waiting for a reviewer.
+      ...(gateRun.approvalState === 'pending' ? { approvalState: 'invalidated' } : {}),
       ...(cleared ? { ephemeralContainerId: null } : {}),
       finishedAt: new Date().toISOString(),
       durationMs: Math.max(0, Date.now() - startedMs),
@@ -2689,6 +2712,40 @@ export class CiGateWorkflowService {
             });
           }
         }
+        // A canceled or expired execution can never be approved, so stop showing its gate as waiting.
+        const waiting = (await approvalRepo.find({
+          filter: {
+            state: 'waiting_approval',
+            approvalState: 'pending',
+            pendingJobId: { $ne: null },
+            updatedAt: { $lt: cutoffIso },
+          },
+          limit: 20,
+        })) as Model[];
+        for (const model of waiting) {
+          const gateId = Number(model.get('id'));
+          // Share the approval lock and recheck state so a concurrent approve cannot be failed mid-deploy.
+          await this.runWithLock(
+            `workflow-ci:approve:${gateId}`,
+            10_000,
+            async () => {
+              const fresh = (await approvalRepo.findOne({ filterByTk: gateId })) as Model | null;
+              const pendingJobId = Number(fresh?.get('pendingJobId') || 0);
+              if (
+                !fresh ||
+                fresh.get('state') !== 'waiting_approval' ||
+                fresh.get('approvalState') !== 'pending' ||
+                !pendingJobId
+              ) {
+                return;
+              }
+              if (await this.isJobResumable(pendingJobId)) return;
+              await this.markGateRunFailed(gateId, 'The workflow execution waiting for this approval has ended');
+            },
+            0,
+          );
+        }
+
         const unstarted = (await this.app.db.getRepository(CI_GATE_RUNS_COLLECTION).find({
           filter: {
             state: 'queued',
@@ -2809,11 +2866,10 @@ export class CiGateWorkflowService {
             }
           }
 
-          const startedMs = gateRun.startedAt
-            ? new Date(gateRun.startedAt).getTime()
-            : gateRun.createdAt
-              ? new Date(gateRun.createdAt).getTime()
-              : nowMs;
+          // Count from the latest phase start: time spent waiting for approval must not expire the deploy.
+          const phaseStartedAt =
+            gateRun.promotionStartedAt ?? gateRun.approvalRecord?.approvedAt ?? gateRun.startedAt ?? gateRun.createdAt;
+          const startedMs = phaseStartedAt ? new Date(phaseStartedAt).getTime() : nowMs;
           if (nowMs - startedMs > DEFAULT_CI_TIMEOUT_MS) {
             const staleJobId = gateRun.pendingJobId;
             await this.markGateRunFailed(gateRun.id, `CI Gate run exceeded timeout (${DEFAULT_CI_TIMEOUT_MS}ms)`);

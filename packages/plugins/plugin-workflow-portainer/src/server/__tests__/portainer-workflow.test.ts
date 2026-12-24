@@ -12,11 +12,18 @@ import type { AddressInfo } from 'node:net';
 import type { Context } from '@nocobase/actions';
 import type Application from '@nocobase/server';
 import { SECRET_MASK } from '../../shared/constants';
-import { buildEffectiveStackEnv, normalizeGitReference, parseDotEnvText } from '../../shared/env';
+import {
+  buildEffectiveStackEnv,
+  normalizeGitReference,
+  parseDotEnvText,
+  parseDynamicEnvWithSecrets,
+} from '../../shared/env';
 import { createPortainerResourceActions } from '../actions/portainer';
 import { executePortainerControl } from '../instructions/PortainerStackControlInstruction';
+import { sanitizePortainerInput } from '../instructions/helpers';
 import { executePortainerRedeploy } from '../instructions/PortainerStackRedeployInstruction';
 import { PluginWorkflowPortainerServer } from '../plugin';
+import { GitPipelineService } from '../services/GitPipelineService';
 import {
   canUserAccessGitRepository,
   listAccessibleGitRepositories,
@@ -334,6 +341,21 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
     expect(merged.maskedEnv.IMAGE_TAG).toBe('v1.1.0');
   });
 
+  it('masks secret dynamic env values in every input shape before they are logged', () => {
+    const asArray = sanitizePortainerInput({
+      dynamicEnv: [
+        { name: 'DB_PASSWORD', value: 'p4ss' },
+        { name: 'LICENSE', value: 'flagged', secret: true },
+        { name: 'PUBLIC', value: 'ok' },
+      ],
+    });
+    expect(asArray.dynamicEnv).toEqual({ DB_PASSWORD: SECRET_MASK, LICENSE: SECRET_MASK, PUBLIC: 'ok' });
+    expect(JSON.stringify(sanitizePortainerInput({ dynamicEnv: 'API_TOKEN=abc\nA=1' }))).not.toContain('abc');
+    expect(sanitizePortainerInput({ dynamicEnv: '{broken' }).dynamicEnv).toBe(SECRET_MASK);
+    expect(sanitizePortainerInput({ dynamicEnv: '[broken' }).dynamicEnv).toBe(SECRET_MASK);
+    expect(() => parseDynamicEnvWithSecrets('[broken')).toThrow('Dynamic environment JSON is invalid');
+  });
+
   it('normalizes Git references while preserving existing refs/* values', () => {
     expect(normalizeGitReference('', 'refs/heads/release')).toBe('refs/heads/release');
     expect(normalizeGitReference('feature/ci', 'refs/heads/main')).toBe('refs/heads/feature/ci');
@@ -406,6 +428,7 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
 
     expect(result.ok).toBe(true);
     expect(result.stackType).toBe('compose');
+    expect(result.composeProject).toBe(true);
     expect(result.appliedEnv).toEqual({ IMAGE_TAG: 'v1.4.0', PORT: '9090' });
 
     const composePut = recorded.find((r) => r.method === 'PUT' && r.url.startsWith('/api/stacks/20?'));
@@ -545,6 +568,17 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
     expect(checkListStacks?.({ state: { currentUser: { id: 3 }, currentRoles: ['workflow_editor'] } })).toBe(true);
     expect(checkListStacks?.({ state: { currentUser: { id: 1 }, currentRoles: ['root'] } })).toBe(true);
 
+    const editor = { currentUser: { id: 3 }, currentRoles: ['workflow_editor'] };
+    expect(allowRules.has('getContainerLogs')).toBe(false);
+    expect(allowRules.has('getStackOverview')).toBe(false);
+    expect(allowRules.has('listContainers')).toBe(false);
+    expect(allowRules.has('getContainersStats')).toBe(false);
+    expect(allowRules.has('listImages')).toBe(false);
+    expect(allowRules.get('getStackDetail')?.({ state: editor })).toBe(true);
+    expect(allowRules.get('getStackDetail')?.({ state: editor, action: { params: { includeValues: 'true' } } })).toBe(
+      false,
+    );
+
     const ctx: Record<string, unknown> = {
       action: { resourceName: 'portainerInstances' },
       body: {
@@ -562,12 +596,37 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
     const maskedRow = (ctx.body as { data: Array<Record<string, string>> }).data[0];
     expect(maskedRow.apiKey).toBe(SECRET_MASK);
     expect(maskedRow.gitAccessToken).toBe(SECRET_MASK);
-    expect(allowRules.has('getStackOverview')).toBe(true);
-    expect(allowRules.has('listContainers')).toBe(true);
-    expect(allowRules.has('getContainersStats')).toBe(true);
-    expect(allowRules.has('getContainerLogs')).toBe(true);
     expect(allowRules.has('controlStack')).toBe(false);
     expect(allowRules.has('controlContainer')).toBe(false);
+  });
+
+  it('aborts when a pipeline execution row is deleted and rethrows cleanup aborts instead of succeeding', async () => {
+    const fakeApp = {
+      db: {
+        getRepository: () => ({
+          findOne: vi.fn(async () => null),
+        }),
+      },
+      logger: { warn: vi.fn() },
+    } as unknown as Application;
+    const service = new GitPipelineService(fakeApp) as unknown as {
+      abortIfExecutionEnded: (executionId: number | null, controller: AbortController) => Promise<void>;
+      runPostPipelineCleanup: (
+        pipeline: { get(k: string): unknown },
+        dynamicEnv: Record<string, string>,
+        signal: AbortSignal,
+        emitLog: (stage: string, msg: string) => void,
+      ) => Promise<unknown>;
+    };
+
+    const controller = new AbortController();
+    await service.abortIfExecutionEnded(999, controller);
+    expect(controller.signal.aborted).toBe(true);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    const pipelineStub = { get: () => null };
+    await expect(service.runPostPipelineCleanup(pipelineStub, {}, aborted.signal, () => {})).rejects.toThrow();
   });
 
   it('computes live Docker container stats, demuxes binary log frames, and builds getStackOverview', async () => {

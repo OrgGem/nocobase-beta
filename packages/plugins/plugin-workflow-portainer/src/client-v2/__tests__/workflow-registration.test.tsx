@@ -7,10 +7,12 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Form } from 'antd';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import PluginWorkflowPortainerClient from '../../client';
+import { PortainerEnvEditor } from '../components/PortainerEnvEditor';
 import { formatBytes } from '../components/StackDetailDrawer';
 import PluginWorkflowPortainerClientV2 from '../index';
 import { INSTRUCTION_GROUP_KEY, INSTRUCTION_TYPES } from '../../shared/constants';
@@ -20,7 +22,8 @@ const runtimes = vi.hoisted(() => {
   class V1Instruction {}
   class V2Instruction {}
   const ExtendCollectionsProvider = () => null;
-  return { V1Instruction, V2Instruction, ExtendCollectionsProvider };
+  const apiRequest = vi.fn(async () => ({ data: { data: [] } }));
+  return { V1Instruction, V2Instruction, ExtendCollectionsProvider, apiRequest };
 });
 
 vi.mock('@nocobase/client', () => ({ Plugin: class Plugin {} }));
@@ -29,7 +32,7 @@ vi.mock('@nocobase/client-v2', () => ({
   ExtendCollectionsProvider: runtimes.ExtendCollectionsProvider,
   useApp: () => ({
     i18n: { t: (key: string) => key },
-    apiClient: { request: vi.fn(async () => ({ data: { data: [] } })) },
+    apiClient: { request: runtimes.apiRequest },
   }),
 }));
 vi.mock('@nocobase/plugin-workflow/client', () => ({
@@ -292,5 +295,64 @@ describe('Portainer workflow dual-runtime client registration', () => {
     expect(formatBytes(0)).toBe('0 B');
     expect(formatBytes(1536)).toBe('1.5 KB');
     expect(formatBytes(104857600)).toBe('100 MB');
+  });
+
+  it('falls back to loading variable names only when getStackDetail(includeValues=true) returns 403', async () => {
+    runtimes.apiRequest.mockReset();
+    runtimes.apiRequest.mockRejectedValueOnce({ response: { status: 403 } }).mockResolvedValueOnce({
+      data: {
+        data: {
+          env: [
+            { name: 'IMAGE_TAG', value: '', sensitive: false },
+            { name: 'DB_PASSWORD', value: '', sensitive: true },
+          ],
+        },
+      },
+    } as never);
+
+    let formRef: ReturnType<typeof Form.useForm>[0] | undefined;
+    function Harness() {
+      const [form] = Form.useForm();
+      formRef = form;
+      return (
+        <Form form={form}>
+          <PortainerEnvEditor
+            stackContext={{
+              instanceId: 1,
+              stack: { id: 20, name: 'app', endpointId: 2, type: 2, status: 1, isGitStack: false, envCount: 2 },
+            }}
+          />
+        </Form>
+      );
+    }
+
+    try {
+      render(<Harness />);
+      fireEvent.click(screen.getByRole('button', { name: 'Load Env from Stack' }));
+      await waitFor(() => {
+        expect(runtimes.apiRequest).toHaveBeenCalledTimes(2);
+      });
+      expect(runtimes.apiRequest).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          url: 'portainerWorkflow:getStackDetail',
+          params: { instanceId: 1, stackId: 20, includeValues: true },
+        }),
+      );
+      expect(runtimes.apiRequest).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          url: 'portainerWorkflow:getStackDetail',
+          params: { instanceId: 1, stackId: 20 },
+        }),
+      );
+      await waitFor(() => {
+        expect(formRef?.getFieldValue(['config', 'envPairs'])).toEqual([
+          { name: 'IMAGE_TAG', value: '', secret: false },
+        ]);
+      });
+    } finally {
+      cleanup();
+    }
   });
 });

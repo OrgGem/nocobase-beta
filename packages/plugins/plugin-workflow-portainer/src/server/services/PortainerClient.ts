@@ -195,6 +195,13 @@ export function assertValidPortainerUrl(rawUrl: string): URL {
   return parsed;
 }
 
+/** Comparable form of a configured Portainer URL. */
+export function normalizeBaseUrl(value: unknown): string {
+  return String(value ?? '')
+    .trim()
+    .replace(/\/+$/, '');
+}
+
 export function assertPositiveInt(value: ID | null | undefined, label: string): number {
   const num = typeof value === 'number' ? value : Number(String(value ?? '').trim());
   if (!Number.isSafeInteger(num) || num <= 0) {

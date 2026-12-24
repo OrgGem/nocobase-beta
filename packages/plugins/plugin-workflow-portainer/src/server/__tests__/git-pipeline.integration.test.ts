@@ -16,6 +16,7 @@ import {
   PORTAINER_GIT_PIPELINE_RUNS_COLLECTION,
   PORTAINER_GIT_PIPELINES_COLLECTION,
   PORTAINER_INSTANCES_COLLECTION,
+  SECRET_MASK,
 } from '../../shared/constants';
 import PluginWorkflowPortainerServer from '../plugin';
 
@@ -52,6 +53,10 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
   let currentGitCommitMsg = 'Initial baseline commit on main';
   let builderPollCount = 0;
   let builderExitCode = 0;
+  let builderRunningPolls = 2;
+  let runtimeCrashLoop = false;
+  let runtimeEmptyContainers = false;
+  let runtimeInspectCount = 0;
   let builderLogOutput = 'Step 4/4: pushed registry.local/portal:main-2222222\n';
 
   interface MockDockerImage {
@@ -134,6 +139,7 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
               Id: 10,
               Name: 'portal-builder',
               EndpointId: 2,
+              Type: 2,
               Status: 1,
               Env: [{ name: 'DOCKER_BUILDKIT', value: '1' }],
               GitConfig: {
@@ -157,7 +163,7 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
           const filters = url.searchParams.get('filters') || '';
           if (filters.includes('portal-builder')) {
             builderPollCount += 1;
-            const isRunning = builderPollCount < 2;
+            const isRunning = builderPollCount < builderRunningPolls;
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(
               JSON.stringify([
@@ -176,20 +182,24 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
           if (filters.includes('portal-runtime')) {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(
-              JSON.stringify([
-                {
-                  Id: '99999912345678909999991234567890',
-                  Names: ['/portal-runtime-web-1'],
-                  Image: 'registry.local/portal:latest',
-                  ImageID: 'sha256:bbbb222222222222222222222222222222222222222222222222222222222222',
-                  State: 'running',
-                  Status: 'Up 3 seconds (healthy)',
-                  Labels: {
-                    'com.docker.compose.project': 'portal-runtime',
-                    'com.docker.compose.service': 'web',
-                  },
-                },
-              ]),
+              JSON.stringify(
+                runtimeEmptyContainers
+                  ? []
+                  : [
+                      {
+                        Id: '99999912345678909999991234567890',
+                        Names: ['/portal-runtime-web-1'],
+                        Image: 'registry.local/portal:latest',
+                        ImageID: 'sha256:bbbb222222222222222222222222222222222222222222222222222222222222',
+                        State: 'running',
+                        Status: 'Up 3 seconds (healthy)',
+                        Labels: {
+                          'com.docker.compose.project': 'portal-runtime',
+                          'com.docker.compose.service': 'web',
+                        },
+                      },
+                    ],
+              ),
             );
             return;
           }
@@ -332,7 +342,7 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
         }
 
         if (req.method === 'GET' && url.pathname === '/api/endpoints/2/docker/containers/abcdef123456/json') {
-          const isRunning = builderPollCount < 2;
+          const isRunning = builderPollCount < builderRunningPolls;
           const nowIso = new Date().toISOString();
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
@@ -365,6 +375,7 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
               Id: 20,
               Name: 'portal-runtime',
               EndpointId: 2,
+              Type: 2,
               Status: 1,
               Env: [
                 { name: 'APP_ENV', value: 'production' },
@@ -389,6 +400,25 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
         if (req.method === 'PUT' && url.pathname === '/api/stacks/20') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ Id: 20, Name: 'portal-runtime', EndpointId: 2, Status: 1 }));
+          return;
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/endpoints/2/docker/containers/999999123456/json') {
+          runtimeInspectCount += 1;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              Id: '99999912345678909999991234567890',
+              Name: '/portal-runtime-web-1',
+              State: {
+                Status: 'running',
+                Running: true,
+                ExitCode: 0,
+                // A new start time on every look is what a restart loop looks like between two "running" samples.
+                StartedAt: runtimeCrashLoop ? `2026-01-01T00:00:${10 + runtimeInspectCount}Z` : '2026-01-01T00:00:00Z',
+              },
+            }),
+          );
           return;
         }
 
@@ -495,7 +525,11 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
 
     const plugin = app.pm.get('workflow-portainer') as PluginWorkflowPortainerServer;
     // Speed up container polling in tests
-    (plugin.gitPipelineService as unknown as { containerPollIntervalMs?: number }).containerPollIntervalMs = 60;
+    Object.assign(plugin.gitPipelineService as object, {
+      containerPollIntervalMs: 60,
+      deployStabilityMs: 200,
+      cancelPollIntervalMs: 50,
+    });
     await plugin.gitPipelineService.provisionWorkflow();
   });
 
@@ -526,6 +560,10 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
     recorded = [];
     builderExitCode = 0;
     builderPollCount = 0;
+    builderRunningPolls = 2;
+    runtimeCrashLoop = false;
+    runtimeEmptyContainers = false;
+    runtimeInspectCount = 0;
     builderLogOutput = 'Step 4/4: pushed registry.local/portal:main-2222222\n';
     resetMockImages();
     await app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION).destroy({ filter: { id: { $gt: 0 } } });
@@ -795,6 +833,127 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
     expect(failedRun.deployResult).toBeNull();
     // Runtime Stack #20 must NEVER be touched when Step 1 Build fails
     expect(recorded.some((c) => c.pathname.startsWith('/api/stacks/20'))).toBe(false);
+  });
+
+  async function runPipelineToFailure(values: Record<string, unknown>) {
+    const agent = await app.agent().login(adminUser);
+    const createRes = await agent.resource('portainerWorkflow').createPipeline({
+      values: { enabled: true, gitRepositoryId: 1, branch: 'main', buildStackId: 10, ...values },
+    });
+    const pipelineId = createRes.body.data.id as number;
+    await agent.resource('portainerWorkflow').runPipelineNow({ filterByTk: pipelineId });
+    return waitFor(
+      async () => {
+        const res = await agent.resource('portainerWorkflow').listPipelineRuns({ pipelineId });
+        const rows = Array.isArray(res.body.data) ? res.body.data : res.body.data?.rows;
+        return rows?.[0] as { state: string; errorMessage: string | null };
+      },
+      (row) => Boolean(row && row.state === 'failed'),
+      `run of "${String(values.name)}" to fail`,
+    );
+  }
+
+  it('fails the deploy when runtime containers restart right after the redeploy', async () => {
+    runtimeCrashLoop = true;
+    const run = await runPipelineToFailure({
+      name: 'Crash loop guard',
+      buildWaitMode: 'container_exit_zero',
+      deployEnabled: true,
+      deployStackId: 20,
+    });
+    expect(run.errorMessage).toContain('restarted containers');
+  });
+
+  it('fails the deploy when a Compose runtime stack reports zero containers', async () => {
+    runtimeEmptyContainers = true;
+    const run = await runPipelineToFailure({
+      name: 'Empty runtime guard',
+      buildWaitMode: 'container_exit_zero',
+      deployEnabled: true,
+      deployStackId: 20,
+    });
+    expect(run.errorMessage).toContain('has no containers');
+  });
+
+  it('fails a settlement-mode build whose one-shot builder exits non-zero, without deploying', async () => {
+    builderExitCode = 2;
+    builderRunningPolls = 0;
+    const run = await runPipelineToFailure({
+      name: 'Settlement build guard',
+      buildWaitMode: 'settlement',
+      deployEnabled: true,
+      deployStackId: 20,
+    });
+    expect(run.errorMessage).toContain('failed container');
+    expect(recorded.some((c) => c.pathname.startsWith('/api/stacks/20'))).toBe(false);
+  });
+
+  it('stops before the runtime deploy when the execution is canceled during the build', async () => {
+    builderRunningPolls = Number.MAX_SAFE_INTEGER;
+    const agent = await app.agent().login(adminUser);
+    const createRes = await agent.resource('portainerWorkflow').createPipeline({
+      values: {
+        name: 'Cancel guard',
+        enabled: true,
+        gitRepositoryId: 1,
+        branch: 'main',
+        buildStackId: 10,
+        buildWaitMode: 'container_exit_zero',
+        deployEnabled: true,
+        deployStackId: 20,
+      },
+    });
+    const pipelineId = createRes.body.data.id as number;
+    await agent.resource('portainerWorkflow').runPipelineNow({ filterByTk: pipelineId });
+    const readRun = async () => {
+      const res = await agent.resource('portainerWorkflow').listPipelineRuns({ pipelineId });
+      const rows = Array.isArray(res.body.data) ? res.body.data : res.body.data?.rows;
+      return rows?.[0] as { state: string; executionId: number | null; errorMessage: string | null };
+    };
+    const running = await waitFor(
+      readRun,
+      (row) => Boolean(row?.executionId) && builderPollCount > 1,
+      'build to start polling',
+    );
+
+    const cancelRes = await agent.resource('executions').cancel({ filterByTk: running.executionId });
+    expect(cancelRes.status).toBe(200);
+
+    const stopped = await waitFor(readRun, (row) => row?.state === 'failed', 'canceled run to stop');
+    expect(stopped.errorMessage).toContain('aborted');
+    expect(recorded.some((c) => c.pathname.startsWith('/api/stacks/20'))).toBe(false);
+  });
+
+  it('never sends the stored API key to a different Portainer URL', async () => {
+    const agent = await app.agent().login(adminUser);
+    const instance = await app.db.getRepository(PORTAINER_INSTANCES_COLLECTION).findOne({});
+    const filterByTk = instance.get('id');
+    const elsewhere = 'http://127.0.0.1:9';
+
+    const draft = await agent
+      .resource('portainerWorkflow')
+      .testConnectionDraft({ values: { id: filterByTk, baseUrl: elsewhere, apiKey: SECRET_MASK } });
+    expect(draft.status).toBe(400);
+
+    const draftTls = await agent.resource('portainerWorkflow').testConnectionDraft({
+      values: { id: filterByTk, baseUrl: portainerBaseUrl, allowInsecureTls: true, apiKey: SECRET_MASK },
+    });
+    expect(draftTls.status).toBe(400);
+
+    const moved = await agent
+      .resource(PORTAINER_INSTANCES_COLLECTION)
+      .update({ filterByTk, values: { baseUrl: elsewhere, apiKey: SECRET_MASK } });
+    expect(moved.status).toBe(400);
+
+    const relaxedTls = await agent
+      .resource(PORTAINER_INSTANCES_COLLECTION)
+      .update({ filterByTk, values: { allowInsecureTls: true, apiKey: SECRET_MASK } });
+    expect(relaxedTls.status).toBe(400);
+
+    const unchanged = await agent
+      .resource(PORTAINER_INSTANCES_COLLECTION)
+      .update({ filterByTk, values: { baseUrl: `${portainerBaseUrl}/`, apiKey: SECRET_MASK } });
+    expect(unchanged.status).toBe(200);
   });
 
   it('denies unauthenticated access to Git build & deploy actions', async () => {
