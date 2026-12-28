@@ -22,14 +22,18 @@ import {
 import { PostgresAddCollection } from './AddCollectionAction';
 import enUS from '../locale/en-US.json';
 import zhCN from '../locale/zh-CN.json';
+import viVN from '../locale/vi-VN.json';
+import { registerPostgresTrigger } from '../client-v2/postgres-trigger';
 
 export class PluginDataSourcePostgresClient extends Plugin {
   async afterAdd() {
     this.app.i18n.addResources('en-US', NAMESPACE, enUS);
     this.app.i18n.addResources('zh-CN', NAMESPACE, zhCN);
+    this.app.i18n.addResources('vi-VN', NAMESPACE, viVN);
   }
 
   async load() {
+    registerPostgresTrigger(this.app);
     const dsManagerPlugin = this.app.pm.get(PluginDataSourceManagerClient);
     if (!dsManagerPlugin) {
       return;

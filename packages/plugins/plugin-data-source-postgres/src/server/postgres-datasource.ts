@@ -17,11 +17,14 @@ import {
   SequelizeDataSource,
 } from '@nocobase/data-source-manager';
 import { QueryTypes } from 'sequelize';
+import { DELETE_EVENTS } from '../delete-sql';
 import { NAMESPACE } from '../constants';
 import { isPostgresPhysicalArrayRawType, PostgresCollectionManager } from './postgres-collection-manager';
 import { PostgresValidationError } from './utils/validation-error';
+import { PostgresListener } from './workflow/listener';
 
 interface PostgresOptions {
+  name?: string;
   host?: string;
   port?: string | number;
   database?: string;
@@ -109,7 +112,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function databaseOptions(options: PostgresOptions): DatabaseOptions {
+function databaseOptions(options: PostgresOptions) {
   const parsedPort = Number(options.port || 5432);
   if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
     throw new PostgresValidationError('Invalid PostgreSQL port');
@@ -131,7 +134,7 @@ function databaseOptions(options: PostgresOptions): DatabaseOptions {
       ssl: options.ssl ? { rejectUnauthorized: true, ...(options.sslCa ? { ca: options.sslCa } : {}) } : false,
     },
     pool: { max: defaultPoolMax, min: 0, idle: defaultPoolIdle, evict: 5000, acquire: 15000, ...(options.pool || {}) },
-  };
+  } satisfies DatabaseOptions;
 }
 
 function selectedTables(names: unknown): string[] {
@@ -142,6 +145,7 @@ function selectedTables(names: unknown): string[] {
 
 export class PostgresDataSource extends SequelizeDataSource {
   declare collectionManager: PostgresCollectionManager;
+  private notifications?: PostgresListener;
   private isLoaded = false;
   private isClosed = false;
   private reusedDatabase: boolean;
@@ -349,6 +353,12 @@ export class PostgresDataSource extends SequelizeDataSource {
 
   async prepareTables(tables: string[], localData: LoadedCollections = {}): Promise<CollectionOptions[]> {
     const tableNames = selectedTables(tables);
+    if (
+      tableNames.includes(DELETE_EVENTS) &&
+      !(await this.collectionManager.discoverTables()).includes(DELETE_EVENTS)
+    ) {
+      tableNames.splice(tableNames.indexOf(DELETE_EVENTS), 1);
+    }
     if (!tableNames.length) return [];
     const schema = this.collectionManager.db.options.schema || 'public';
 
@@ -510,9 +520,33 @@ export class PostgresDataSource extends SequelizeDataSource {
     return true;
   }
 
+  listenForChanges(onPayload: (payload: string) => Promise<void>) {
+    if (this.notifications || this.isClosed) return;
+    const { host, port, database, username, password, dialectOptions } = databaseOptions(this.options);
+    this.notifications = new PostgresListener(
+      { host, port: Number(port), database, user: username, password, ssl: dialectOptions.ssl },
+      onPayload,
+      (error) => this.logger?.warn('PostgreSQL notification listener error', { dataSourceKey: this.name, error }),
+    );
+    this.notifications.start();
+  }
+
+  async stopListening() {
+    const listener = this.notifications;
+    this.notifications = undefined;
+    await listener?.stop();
+  }
+
+  // The data source manager can replace a source while retaining its Sequelize pool.
+  async cleanCache() {
+    await this.stopListening();
+    await super.cleanCache();
+  }
+
   async close(): Promise<void> {
     if (this.isClosed) return;
     this.isClosed = true;
+    await this.stopListening();
     await this.collectionManager.db.close();
   }
 }

@@ -33,3 +33,6 @@ export interface SavedPostgresConnection {
   hasPassword: boolean;
   hasSslCa: boolean;
 }
+
+export const POSTGRES_TRIGGER = 'postgres-notify';
+export const POSTGRES_CHANNEL = 'nocobase_changes';

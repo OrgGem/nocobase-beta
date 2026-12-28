@@ -13,6 +13,7 @@ import { DATA_SOURCE_TYPE, DEFAULT_PORT, DEFAULT_SCHEMA } from '../constants';
 import { PostgresAddCollection } from './PostgresAddCollection';
 import PostgresConfigForm from './PostgresConfigForm';
 import { PostgresDeleteCollection } from './PostgresDeleteCollection';
+import { registerPostgresTrigger } from './postgres-trigger';
 
 const UNSUPPORTED_CREATE_FIELD_INTERFACES = [
   'formula',
@@ -29,6 +30,7 @@ const UNSUPPORTED_CREATE_FIELD_INTERFACES = [
 
 export class PluginDataSourcePostgresClientV2 extends Plugin<Record<string, never>, Application> {
   async load() {
+    registerPostgresTrigger(this.app);
     const manager = this.app.pm.get(PluginDataSourceManagerClientV2);
     manager?.registerType(DATA_SOURCE_TYPE, {
       label: String(this.t('External PostgreSQL Database')),

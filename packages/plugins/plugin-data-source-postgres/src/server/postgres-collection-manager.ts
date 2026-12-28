@@ -11,6 +11,7 @@ import { CollectionOptions, SequelizeCollectionManager } from '@nocobase/data-so
 import { cloneDeep } from 'lodash';
 import { ColumnsDescription, QueryTypes, SyncOptions, Transaction } from 'sequelize';
 import { createHash } from 'crypto';
+import { DELETE_EVENTS, DELETE_MARKER } from '../delete-sql';
 import { PostgresValidationError } from './utils/validation-error';
 
 interface FieldOptions {
@@ -540,6 +541,7 @@ export class PostgresCollectionManager extends SequelizeCollectionManager {
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        WHERE n.nspname = :schema AND c.relkind IN ('r', 'p', 'v', 'm')
+         AND (c.relname <> '${DELETE_EVENTS}' OR pg_catalog.obj_description(c.oid, 'pg_class') IS DISTINCT FROM '${DELETE_MARKER}')
          AND (pg_catalog.has_table_privilege(c.oid, 'SELECT') OR pg_catalog.has_any_column_privilege(c.oid, 'SELECT'))
        ORDER BY c.relname`,
       { replacements: { schema: this.db.options.schema || 'public' }, type: QueryTypes.SELECT },

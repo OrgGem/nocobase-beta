@@ -10,6 +10,8 @@
 import type { Context, Next } from '@nocobase/actions';
 import type { DataSource, LoadedCollections } from '@nocobase/data-source-manager';
 import type { Collection, Model } from '@nocobase/database';
+import type WorkflowPlugin from '@nocobase/plugin-workflow';
+import type { WorkflowModel } from '@nocobase/plugin-workflow';
 import { Plugin } from '@nocobase/server';
 import { isValidFilter } from '@nocobase/utils';
 import { cloneDeep, isEqual, omit, pick } from 'lodash';
@@ -19,6 +21,7 @@ import {
   DEFAULT_PORT,
   DEFAULT_SCHEMA,
   LIST_SAVED_CONNECTIONS_ACTION,
+  POSTGRES_TRIGGER,
   type SavedPostgresConnection,
 } from '../constants';
 import { PostgresSQLCollection } from './collections/sql-collection';
@@ -34,6 +37,8 @@ import { applyPostgresArrayDataType } from './postgres-collection-manager';
 import { PostgresDataSource } from './postgres-datasource';
 import { checkSQL } from './utils/sql-validator';
 import { PostgresValidationError, translate, translateError } from './utils/validation-error';
+import { setupPostgresNotifications } from './workflow/setup';
+import { PostgresNotifyTrigger } from './workflow/trigger';
 
 const FIELD_ACTIONS = new Set(['create', 'update', 'apply', 'destroy']);
 const WRITE_ACTIONS = new Set([
@@ -1091,6 +1096,18 @@ export class PluginDataSourcePostgresServer extends Plugin {
   }
 
   async load() {
+    const workflow = this.app.pm?.get<WorkflowPlugin>('workflow');
+    if (workflow?.registerTrigger) {
+      const trigger = new PostgresNotifyTrigger(workflow, (key) => String(this.t(key)));
+      workflow.registerTrigger(POSTGRES_TRIGGER, trigger);
+      // The workflow enable action can omit config and bypass the trigger's action-level validation.
+      this.app.db.on('workflows.beforeSave', (model: WorkflowModel) => {
+        if (model.type !== POSTGRES_TRIGGER || !model.enabled) return;
+        const errors = trigger.validateConfig(model.config);
+        if (errors) throw new PostgresValidationError(Object.values(errors)[0]);
+      });
+    }
+
     this.app.db?.on?.(
       'dataSources.afterDestroy',
       async (
@@ -1138,9 +1155,13 @@ export class PluginDataSourcePostgresServer extends Plugin {
       if (dataSourcesResource && !dataSourcesResource.actions?.has('listPostgresConnections')) {
         dataSourcesResource.addAction?.('listPostgresConnections', listSavedConnectionsHandler);
       }
+      if (workflow?.registerTrigger && !dataSourcesResource?.actions?.has('setupPostgresNotifications')) {
+        dataSourcesResource?.addAction?.('setupPostgresNotifications', setupPostgresNotifications);
+      }
     } else {
       this.app.resourceManager.registerActionHandlers?.({
         [LIST_SAVED_CONNECTIONS_ACTION]: listSavedConnectionsHandler,
+        ...(workflow?.registerTrigger ? { 'dataSources:setupPostgresNotifications': setupPostgresNotifications } : {}),
       });
     }
     this.app.resourceManager.registerPreActionHandler('dataSources:readTables', async (ctx, next) => {
