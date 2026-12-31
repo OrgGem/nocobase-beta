@@ -9,6 +9,7 @@
 
 import {
   DEFAULT_BUILD_TIMEOUT_MS,
+  DEFAULT_DEPLOY_COOLDOWN_BUFFER_SEC,
   DEFAULT_IMAGE_KEEP_COUNT,
   DEFAULT_IMAGE_MAX_AGE_DAYS,
   DEFAULT_POLL_INTERVAL_SEC,
@@ -78,6 +79,8 @@ export const portainerGitPipelinesCollection = {
     { name: 'deployPrune', type: 'boolean', defaultValue: false },
     { name: 'deployEnvText', type: 'text' },
     { name: 'deployTimeoutMs', type: 'integer', defaultValue: DEFAULT_TIMEOUT_MS },
+    { name: 'deployWaitCooldown', type: 'boolean', defaultValue: true },
+    { name: 'deployCooldownBufferSec', type: 'integer', defaultValue: DEFAULT_DEPLOY_COOLDOWN_BUFFER_SEC },
     { name: 'imageRepoFilter', type: 'string' },
     { name: 'imageCleanupEnabled', type: 'boolean', defaultValue: false },
     { name: 'imageKeepCount', type: 'integer', defaultValue: DEFAULT_IMAGE_KEEP_COUNT },

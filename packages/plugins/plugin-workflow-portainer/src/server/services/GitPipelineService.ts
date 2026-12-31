@@ -30,6 +30,7 @@ import {
   INSTRUCTION_TYPES,
   MAX_POLL_INTERVAL_SEC,
   MIN_POLL_INTERVAL_SEC,
+  normalizeDeployCooldownBufferSec,
   PLUGIN_NAMESPACE,
   PORTAINER_GIT_PIPELINE_RUNS_COLLECTION,
   PORTAINER_GIT_PIPELINES_COLLECTION,
@@ -565,6 +566,8 @@ export function serializePipelineRow(
     deployRepullImage: row.get('deployRepullImage') !== false,
     deployPrune: Boolean(row.get('deployPrune')),
     deployEnvText: (row.get('deployEnvText') as string | null) ?? null,
+    deployWaitCooldown: row.get('deployWaitCooldown') !== false,
+    deployCooldownBufferSec: normalizeDeployCooldownBufferSec(row.get('deployCooldownBufferSec')),
     deployTimeoutMs: clampTimeoutMs(Number(row.get('deployTimeoutMs') ?? DEFAULT_TIMEOUT_MS), DEFAULT_TIMEOUT_MS),
     imageRepoFilter: (row.get('imageRepoFilter') as string | null) ?? null,
     imageCleanupEnabled: Boolean(row.get('imageCleanupEnabled')),
@@ -1571,35 +1574,77 @@ export class GitPipelineService {
           'PIPELINE_DEPLOY',
           `Step 2 runtime deploy stackId=${deployStackId} ref=${effectiveDeployGitRef ?? 'default'}`,
         );
-        const deployExec = await executePortainerRedeploy(
-          this.app,
-          {
-            instanceId: deployInstanceId,
-            mode: 'stack',
-            endpointId: pipeline.get('deployEndpointId') != null ? Number(pipeline.get('deployEndpointId')) : null,
-            stackId: deployStackId,
-            gitReference: effectiveDeployGitRef,
-            repullImage: pipeline.get('deployRepullImage') !== false,
-            prune: Boolean(pipeline.get('deployPrune')),
-            envStrategy: 'merge',
-            dynamicEnv,
-            envText: (pipeline.get('deployEnvText') as string | null) ?? null,
-            timeoutMs: deployTimeoutMs,
-          },
-          controller.signal,
-          emitLog,
+        // One deadline covers all runtime writes, waits and health checks. The build has already completed.
+        const deadlineMs = deployStartMs + deployTimeoutMs;
+        const timeoutError = new PortainerApiError(
+          this.app.i18n.t('Runtime deployment exceeded its timeout.', { ns: PLUGIN_NAMESPACE }),
+          { code: 'ECONNABORTED', status: 504 },
         );
+        const bufferSec = normalizeDeployCooldownBufferSec(pipeline.get('deployCooldownBufferSec'));
+        let retries = 0;
+        const waitForCooldown = async (retryAfterSec: number) => {
+          const delayMs = (retryAfterSec + bufferSec) * 1000;
+          if (Date.now() + delayMs >= deadlineMs) {
+            emitLog(
+              'DEPLOY_COOLDOWN',
+              `Stack #${deployStackId} requires ${delayMs / 1000}s, beyond the remaining deploy timeout`,
+            );
+            throw new PortainerApiError(
+              this.app.i18n.t('The Portainer cooldown exceeds the remaining deploy timeout.', { ns: PLUGIN_NAMESPACE }),
+              { code: 'ECONNABORTED', status: 504 },
+            );
+          }
+          emitLog(
+            'DEPLOY_COOLDOWN',
+            `Stack #${deployStackId} cooldown ${retryAfterSec}s + ${bufferSec}s buffer. Retrying runtime deployment only (retry #${++retries})`,
+          );
+          await sleepWithAbort(delayMs, controller.signal);
+          // A manual cancellation or a newly linked CI gate must also stop a pending retry.
+          await assertNotAborted();
+          await assertDirectDeployAllowed(this.app, pipelineId);
+          if (Date.now() >= deadlineMs) throw timeoutError;
+        };
 
-        await verifySettledStack({
-          app: this.app,
-          rollout: deployExec,
-          label: 'Runtime deploy',
-          errorCode: 'UNHEALTHY_RUNTIME_STACK',
-          signal: controller.signal,
-          stabilityMs: this.deployStabilityMs,
-          pollIntervalMs: Math.max(50, this.containerPollIntervalMs ?? 1500),
-          deadlineMs: deployStartMs + deployTimeoutMs,
-        });
+        let deployExec: Awaited<ReturnType<typeof executePortainerRedeploy>>;
+        const timeout = setTimeout(() => controller.abort(timeoutError), deployTimeoutMs);
+        try {
+          deployExec = await executePortainerRedeploy(
+            this.app,
+            {
+              instanceId: deployInstanceId,
+              mode: 'stack',
+              endpointId: pipeline.get('deployEndpointId') != null ? Number(pipeline.get('deployEndpointId')) : null,
+              stackId: deployStackId,
+              gitReference: effectiveDeployGitRef,
+              repullImage: pipeline.get('deployRepullImage') !== false,
+              prune: Boolean(pipeline.get('deployPrune')),
+              envStrategy: 'merge',
+              dynamicEnv,
+              envText: (pipeline.get('deployEnvText') as string | null) ?? null,
+              timeoutMs: deployTimeoutMs,
+            },
+            controller.signal,
+            emitLog,
+            pipeline.get('deployWaitCooldown') === false ? undefined : waitForCooldown,
+          );
+
+          await verifySettledStack({
+            app: this.app,
+            rollout: deployExec,
+            label: 'Runtime deploy',
+            errorCode: 'UNHEALTHY_RUNTIME_STACK',
+            signal: controller.signal,
+            stabilityMs: this.deployStabilityMs,
+            pollIntervalMs: Math.max(50, this.containerPollIntervalMs ?? 1500),
+            deadlineMs,
+          });
+          if (controller.signal.aborted) throw controller.signal.reason;
+        } catch (error) {
+          if (controller.signal.reason === timeoutError) throw timeoutError;
+          throw error;
+        } finally {
+          clearTimeout(timeout);
+        }
 
         deploySummary = {
           stackId: Number(deployExec.stackId),

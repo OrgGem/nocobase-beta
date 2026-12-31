@@ -409,6 +409,8 @@ export interface PortainerGitPipelineRecord {
   deployPrune: boolean;
   deployEnvText?: string | null;
   deployTimeoutMs: number;
+  deployWaitCooldown: boolean;
+  deployCooldownBufferSec: number;
   imageRepoFilter?: string | null;
   imageCleanupEnabled: boolean;
   imageKeepCount: number;
@@ -452,6 +454,8 @@ export interface PortainerGitPipelineInput {
   deployPrune?: boolean;
   deployEnvText?: string | null;
   deployTimeoutMs?: number;
+  deployWaitCooldown?: boolean;
+  deployCooldownBufferSec?: number;
   imageRepoFilter?: string | null;
   imageCleanupEnabled?: boolean;
   imageKeepCount?: number;

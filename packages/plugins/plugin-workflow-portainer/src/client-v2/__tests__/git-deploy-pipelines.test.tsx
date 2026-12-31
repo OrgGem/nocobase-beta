@@ -20,6 +20,8 @@ interface RecordedApiCall {
   data?: unknown;
 }
 
+type MockApiRequest = Omit<RecordedApiCall, 'method'> & { method?: string };
+
 const mocks = vi.hoisted(() => {
   const i18n = {
     t: (key: string, opts?: Record<string, unknown>) => {
@@ -66,12 +68,14 @@ const mocks = vi.hoisted(() => {
       deployRepullImage: true,
       deployPrune: false,
       deployTimeoutMs: 600_000,
+      deployWaitCooldown: false,
+      deployCooldownBufferSec: 0,
       lastRunId: 7,
       lastRunState: 'succeeded' as const,
       lastRunAt: '2026-11-30T00:05:00.000Z',
     },
   ];
-  const requestMock = vi.fn(async (cfg: { url: string; method?: string; params?: unknown; data?: unknown }) => {
+  const requestMock = vi.fn(async (cfg: MockApiRequest): Promise<{ data: { data: unknown } }> => {
     calls.push({
       url: cfg.url,
       method: String(cfg.method ?? 'get').toUpperCase(),
@@ -547,6 +551,36 @@ describe('GitDeployPipelinesPage UI', () => {
       screen.getByText('Wait for builder container(s) to finish with ExitCode = 0 (one-shot image builder)'),
     ).toBeInTheDocument();
     expect(screen.getByText('4. Image Management & Auto-Cleanup Rule (Optional)')).toBeInTheDocument();
+
+    expect(screen.queryByText('Wait for Portainer cooldown and retry')).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole('switch', { name: 'Run deploy on a separate Runtime Stack after Step 1 succeeds' }),
+    );
+    expect(await screen.findByRole('checkbox', { name: 'Wait for Portainer cooldown and retry' })).toBeChecked();
+    expect(screen.getByLabelText('Extra wait after cooldown (seconds)')).toHaveValue('2');
+  });
+
+  it('edits cooldown retry settings and keeps a zero buffer when retries are disabled', async () => {
+    render(<GitDeployPipelinesPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit pipeline: Portal Main CI/CD' }));
+
+    const retry = await screen.findByRole('checkbox', { name: 'Wait for Portainer cooldown and retry' });
+    const buffer = screen.getByLabelText('Extra wait after cooldown (seconds)');
+    expect(retry).not.toBeChecked();
+    expect(buffer).toBeDisabled();
+    expect(buffer).toHaveValue('0');
+
+    fireEvent.click(retry);
+    expect(buffer).toBeEnabled();
+    fireEvent.change(buffer, { target: { value: '7' } });
+    fireEvent.blur(buffer);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => {
+      expect(mocks.calls.find((call) => call.url === 'portainerWorkflow:updatePipeline')).toMatchObject({
+        params: { filterByTk: 1 },
+        data: { values: { deployWaitCooldown: true, deployCooldownBufferSec: 7 } },
+      });
+    });
   });
 
   it('opens live Build & Deploy Logs drawer from pipeline row', async () => {

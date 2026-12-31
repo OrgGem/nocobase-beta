@@ -89,12 +89,12 @@ function createStrictWorkflow(baseClass: new (...args: never[]) => object) {
     registerInstructionGroup(key: string, group: { key: string; label: string }) {
       groups.set(key, group);
     },
-    registerInstruction(type: string, ctorOrInstance: object | (new () => object)) {
+    registerInstruction(type: string, ctorOrInstance: Record<string, unknown> | (new () => Record<string, unknown>)) {
       const instance = typeof ctorOrInstance === 'function' ? new ctorOrInstance() : ctorOrInstance;
       if (!(instance instanceof baseClass)) {
         throw new TypeError(`Instruction ${type} does not match runtime Instruction base class`);
       }
-      instructions.set(type, instance as Record<string, unknown>);
+      instructions.set(type, instance);
     },
   };
 }

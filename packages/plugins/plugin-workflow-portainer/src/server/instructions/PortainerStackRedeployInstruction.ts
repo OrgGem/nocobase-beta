@@ -14,6 +14,7 @@ import type { PortainerContainerSummary, PortainerStackRedeployConfig } from '..
 import {
   assertPositiveInt,
   clampTimeoutMs,
+  deploymentCooldownSeconds,
   PortainerApiError,
   summarizeContainersHealth,
   toStackDetail,
@@ -69,6 +70,7 @@ export async function executePortainerRedeploy(
   config: PortainerStackRedeployConfig,
   signal?: AbortSignal,
   appendLog?: PortainerLogFn,
+  waitForCooldown?: (retryAfterSec: number) => Promise<void>,
 ) {
   const startedAt = new Date();
   const inputSummary = sanitizePortainerInput((config ?? {}) as Record<string, unknown>);
@@ -138,11 +140,12 @@ export async function executePortainerRedeploy(
 
   const prune = Boolean(config.prune);
   const repullImage = Boolean(config.repullImage);
-  let updatedStack: RawPortainerStack;
+  let submit: () => Promise<RawPortainerStack>;
   let gitReferenceUsed: string | null = null;
 
   if (stackDetail.isGitStack) {
-    gitReferenceUsed = normalizeGitReference(config.gitReference, stackDetail.gitReference);
+    const reference = normalizeGitReference(config.gitReference, stackDetail.gitReference);
+    gitReferenceUsed = reference;
     const gitAuth = resolveGitAuthPayload(rawStack, instance);
     appendLog?.(
       'REDEPLOY_GIT',
@@ -150,18 +153,19 @@ export async function executePortainerRedeploy(
         gitReferenceUsed ?? 'default'
       } repull=${repullImage} prune=${prune} envCount=${env.length}`,
     );
-    updatedStack = await instance.client.redeployGitStack(
-      stackId,
-      endpointId,
-      {
-        env,
-        prune,
-        repullImage,
-        repositoryReferenceName: gitReferenceUsed,
-        ...gitAuth,
-      },
-      { timeoutMs, signal },
-    );
+    submit = () =>
+      instance.client.redeployGitStack(
+        stackId,
+        endpointId,
+        {
+          env,
+          prune,
+          repullImage,
+          repositoryReferenceName: reference,
+          ...gitAuth,
+        },
+        { timeoutMs, signal },
+      );
   } else {
     const stackFileContent = await instance.client.getStackFile(stackId, signal);
     if (!stackFileContent.trim()) {
@@ -173,35 +177,48 @@ export async function executePortainerRedeploy(
       'UPDATE_COMPOSE',
       `Updating Compose stack "${stackDetail.name}" (#${stackId}) on endpoint #${endpointId} repull=${repullImage} prune=${prune} envCount=${env.length}`,
     );
-    updatedStack = await instance.client.updateComposeStack(
-      stackId,
-      endpointId,
-      {
-        stackFileContent,
-        env,
-        prune,
-        repullImage,
-      },
-      { timeoutMs, signal },
-    );
+    submit = () =>
+      instance.client.updateComposeStack(
+        stackId,
+        endpointId,
+        {
+          stackFileContent,
+          env,
+          prune,
+          repullImage,
+        },
+        { timeoutMs, signal },
+      );
   }
 
   const seenDeployMessages = new Set<string>();
-  updatedStack = await instance.client.waitForStackSettlement(stackId, updatedStack, {
-    timeoutMs,
-    signal,
-    onPoll: (polled) => {
-      const entries = Array.isArray(polled?.DeploymentStatus) ? polled.DeploymentStatus : [];
-      const latest = entries[entries.length - 1];
-      if (latest?.Message) {
-        const key = `${latest.Time ?? 0}:${latest.Status ?? 0}:${latest.Message}`;
-        if (!seenDeployMessages.has(key)) {
-          seenDeployMessages.add(key);
-          appendLog?.('DEPLOYING', `Portainer stack #${stackId}: ${latest.Message}`);
-        }
+  const onPoll = (polled: RawPortainerStack) => {
+    const entries = Array.isArray(polled?.DeploymentStatus) ? polled.DeploymentStatus : [];
+    const latest = entries[entries.length - 1];
+    if (latest?.Message) {
+      const key = `${latest.Time ?? 0}:${latest.Status ?? 0}:${latest.Message}`;
+      if (!seenDeployMessages.has(key)) {
+        seenDeployMessages.add(key);
+        appendLog?.('DEPLOYING', `Portainer stack #${stackId}: ${latest.Message}`);
       }
-    },
-  });
+    }
+  };
+
+  // Only the runtime pipeline supplies a wait callback. Replay the same stack payload and image tag.
+  let updatedStack: RawPortainerStack;
+  for (;;) {
+    let submitted = false;
+    try {
+      const initial = await submit();
+      submitted = true;
+      updatedStack = await instance.client.waitForStackSettlement(stackId, initial, { timeoutMs, signal, onPoll });
+      break;
+    } catch (error) {
+      const seconds = deploymentCooldownSeconds(error, submitted);
+      if (!waitForCooldown || seconds === undefined || signal?.aborted) throw error;
+      await waitForCooldown(seconds);
+    }
+  }
   const stackStatus = Number(updatedStack?.Status ?? rawStack.Status ?? 1);
   const stackName = String(updatedStack?.Name ?? rawStack.Name ?? '');
   appendLog?.('SETTLED', `Stack "${stackName}" (#${stackId}) settled with status=${stackStatus}`);

@@ -21,6 +21,7 @@ import {
 import PluginWorkflowPortainerServer from '../plugin';
 
 interface RecordedPortainerCall {
+  time: number;
   method: string;
   pathname: string;
   query: string;
@@ -54,6 +55,10 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
   let builderPollCount = 0;
   let builderExitCode = 0;
   let builderRunningPolls = 2;
+  const cooldownError = 'failed to deploy a stack: Docker host deployment cooldown is active; retry in 1 seconds';
+  let firstRuntimeDeployError: string | null = null;
+  let rejectRuntimePut = false;
+  const runtimeUpdates = () => recorded.filter((c) => c.method === 'PUT' && c.pathname === '/api/stacks/20');
   let runtimeCrashLoop = false;
   let runtimeEmptyContainers = false;
   let runtimeInspectCount = 0;
@@ -126,6 +131,7 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
         }
         const url = new URL(req.url || '/', 'http://127.0.0.1');
         recorded.push({
+          time: Date.now(),
           method: req.method || 'GET',
           pathname: url.pathname,
           query: url.search,
@@ -369,6 +375,7 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
         }
 
         if (req.method === 'GET' && url.pathname === '/api/stacks/20') {
+          const failed = firstRuntimeDeployError && runtimeUpdates().length === 1;
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
@@ -376,7 +383,8 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
               Name: 'portal-runtime',
               EndpointId: 2,
               Type: 2,
-              Status: 1,
+              Status: failed ? 4 : 1,
+              DeploymentStatus: failed ? [{ Status: 4, Message: firstRuntimeDeployError }] : [],
               Env: [
                 { name: 'APP_ENV', value: 'production' },
                 { name: 'IMAGE_TAG', value: 'old' },
@@ -398,8 +406,14 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
         }
 
         if (req.method === 'PUT' && url.pathname === '/api/stacks/20') {
+          if (rejectRuntimePut) {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ message: 'Deployment refused', details: cooldownError }));
+            return;
+          }
+          const deploying = firstRuntimeDeployError && runtimeUpdates().length === 1;
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ Id: 20, Name: 'portal-runtime', EndpointId: 2, Status: 1 }));
+          res.end(JSON.stringify({ Id: 20, Name: 'portal-runtime', EndpointId: 2, Status: deploying ? 3 : 1 }));
           return;
         }
 
@@ -558,6 +572,8 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
 
   beforeEach(async () => {
     recorded = [];
+    firstRuntimeDeployError = null;
+    rejectRuntimePut = false;
     builderExitCode = 0;
     builderPollCount = 0;
     builderRunningPolls = 2;
@@ -852,6 +868,125 @@ describe('Portainer Git Build & Deploy scheduled workflow integration', () => {
       `run of "${String(values.name)}" to fail`,
     );
   }
+
+  it('waits for a polled deployment cooldown and retries only the runtime stack with the same image', async () => {
+    const agent = await app.agent().login(adminUser);
+    currentGitHeadSha = '2222222222222222222222222222222222222222';
+    builderRunningPolls = 0;
+    firstRuntimeDeployError = cooldownError;
+    const created = await agent.resource('portainerWorkflow').createPipeline({
+      values: {
+        name: 'Runtime cooldown',
+        gitRepositoryId: 1,
+        branch: 'main',
+        imageTagTemplate: '{{branch}}-{{shortSha}}',
+        buildStackId: 10,
+        buildWaitMode: 'settlement',
+        deployEnabled: true,
+        deployStackId: 20,
+        deployRepullImage: false,
+      },
+    });
+    expect(created.status).toBe(200);
+    const pipelineId = created.body.data.id;
+    const updated = await agent
+      .post(`/portainerWorkflow:updatePipeline?filterByTk=${pipelineId}`)
+      .send({ values: { deployCooldownBufferSec: 0 } });
+    expect(updated.status).toBe(200);
+
+    const started = await agent.resource('portainerWorkflow').runPipelineNow({ filterByTk: pipelineId });
+    expect(started.status).toBe(200);
+    const run = await waitFor(
+      () => app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION).findOne({ filterByTk: started.body.data.id }),
+      (row) => ['succeeded', 'failed'].includes(row?.get('state')),
+      'runtime deployment after cooldown',
+    );
+    expect(run.get('state')).toBe('succeeded');
+    expect(run.get('logs')).toContain('[DEPLOY_COOLDOWN]');
+    expect(run.get('deployResult')).toMatchObject({ stackId: 20, healthy: true });
+    expect(created.body.data).toMatchObject({ deployWaitCooldown: true, deployCooldownBufferSec: 2 });
+    expect(updated.body.data).toMatchObject({ deployWaitCooldown: true, deployCooldownBufferSec: 0 });
+
+    const writes = recorded.filter((call) => call.method === 'PUT');
+    expect(writes.map((call) => call.pathname)).toEqual([
+      '/api/stacks/10/git/redeploy',
+      '/api/stacks/20',
+      '/api/stacks/20',
+    ]);
+    const failurePoll = recorded
+      .slice(recorded.indexOf(writes[1]) + 1)
+      .find((call) => call.method === 'GET' && call.pathname === '/api/stacks/20');
+    expect(writes[2].time - failurePoll.time).toBeGreaterThanOrEqual(990);
+    expect(writes[2].body).toEqual(writes[1].body);
+    expect(writes[2].body).toMatchObject({
+      pullImage: false,
+      env: expect.arrayContaining([{ name: 'IMAGE_TAG', value: 'main-2222222' }]),
+    });
+  }, 20_000);
+
+  it.each([
+    [false, cooldownError],
+    [true, 'failed to deploy a stack: invalid compose file'],
+  ] as const)('does not retry with deployWaitCooldown=%s and error "%s"', async (deployWaitCooldown, message) => {
+    builderRunningPolls = 0;
+    firstRuntimeDeployError = message;
+    const run = await runPipelineToFailure({
+      name: 'Runtime failure',
+      buildWaitMode: 'settlement',
+      deployEnabled: true,
+      deployStackId: 20,
+      deployWaitCooldown,
+    });
+    expect(run.errorMessage).toContain(message);
+    expect(runtimeUpdates()).toHaveLength(1);
+  });
+
+  it('counts the buffer against the deployment timeout on a synchronous cooldown rejection', async () => {
+    builderRunningPolls = 0;
+    rejectRuntimePut = true;
+    const run = await runPipelineToFailure({
+      name: 'Cooldown deadline',
+      deployEnabled: true,
+      deployStackId: 20,
+      deployTimeoutMs: 2500,
+    });
+    expect(run.errorMessage).toContain('cooldown exceeds the remaining deploy timeout');
+    expect(runtimeUpdates()).toHaveLength(1);
+  });
+
+  it.each(['cancel', 'CI gate'])('stops a pending runtime retry after %s', async (action) => {
+    await ensureCiPipelines();
+    builderRunningPolls = 0;
+    rejectRuntimePut = true;
+    const agent = await app.agent().login(adminUser);
+    const created = await agent.resource('portainerWorkflow').createPipeline({
+      values: {
+        name: 'Interrupted retry',
+        gitRepositoryId: 1,
+        branch: 'main',
+        buildStackId: 10,
+        deployEnabled: true,
+        deployStackId: 20,
+      },
+    });
+    const pipelineId = created.body.data.id;
+    const started = await agent.resource('portainerWorkflow').runPipelineNow({ filterByTk: pipelineId });
+    const read = () =>
+      app.db.getRepository(PORTAINER_GIT_PIPELINE_RUNS_COLLECTION).findOne({ filterByTk: started.body.data.id });
+    const waiting = await waitFor(read, (row) => row?.get('logs')?.includes('[DEPLOY_COOLDOWN]'), 'runtime cooldown');
+    expect(waiting.get('logs')).toContain('1s + 2s');
+    if (action === 'cancel') {
+      const canceled = await agent.resource('executions').cancel({ filterByTk: waiting.get('executionId') });
+      expect(canceled.status).toBe(200);
+    } else {
+      await app.db.getRepository('ciPipelines').create({
+        values: { portainerPipelineId: pipelineId, enabled: true, deployGateMode: 'gate_deploy' },
+      });
+    }
+    const stopped = await waitFor(read, (row) => row?.get('state') === 'failed', 'stop retry');
+    expect(stopped.get('errorMessage')).toContain(action === 'cancel' ? 'aborted' : 'CI');
+    expect(runtimeUpdates()).toHaveLength(1);
+  });
 
   it('fails the deploy when runtime containers restart right after the redeploy', async () => {
     runtimeCrashLoop = true;

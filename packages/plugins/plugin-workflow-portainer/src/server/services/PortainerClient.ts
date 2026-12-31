@@ -49,6 +49,21 @@ export class PortainerApiError extends Error {
   }
 }
 
+// Portainer can reject the PUT directly or report the rejection later in DeploymentStatus.
+export function deploymentCooldownSeconds(error: unknown, submitted: boolean): number | undefined {
+  if (!(error instanceof PortainerApiError)) return;
+  if (submitted ? error.code !== 'DEPLOYMENT_FAILED' : !/^HTTP_(400|409|429|500|502|503)$/.test(error.code ?? ''))
+    return;
+
+  const details = error.details as { details?: unknown } | undefined;
+  for (const message of [error.message, details?.details]) {
+    if (typeof message !== 'string') continue;
+    const match =
+      /(?:^|:\s*)Docker host deployment cooldown is active;\s*retry in ([1-9]\d{0,3}) seconds?\.?\s*$/i.exec(message);
+    if (match && Number(match[1]) <= 3600) return Number(match[1]);
+  }
+}
+
 export interface RawPortainerGitAuth {
   Username?: string;
   Password?: string;
@@ -928,7 +943,7 @@ export class PortainerClient {
 
     if (Number(current?.Status) === 4) {
       const entries = Array.isArray(current.DeploymentStatus) ? current.DeploymentStatus : [];
-      const lastError = [...entries].reverse().find((item) => item?.Status === 4 && item?.Message);
+      const lastError = [...entries].reverse().find((item) => item?.Status === 4);
       const message = lastError?.Message
         ? `Portainer deployment failed: ${lastError.Message}`
         : `Portainer Stack #${stackId} entered error status`;

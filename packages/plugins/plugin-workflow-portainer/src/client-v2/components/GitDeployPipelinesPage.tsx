@@ -50,11 +50,13 @@ import type { ColumnsType } from 'antd/es/table';
 import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   DEFAULT_BUILD_TIMEOUT_MS,
+  DEFAULT_DEPLOY_COOLDOWN_BUFFER_SEC,
   DEFAULT_IMAGE_KEEP_COUNT,
   DEFAULT_IMAGE_MAX_AGE_DAYS,
   DEFAULT_POLL_INTERVAL_SEC,
   DEFAULT_PROTECTED_IMAGE_TAGS,
   DEFAULT_TIMEOUT_MS,
+  MAX_DEPLOY_COOLDOWN_BUFFER_SEC,
   MAX_POLL_INTERVAL_SEC,
   MAX_TIMEOUT_MS,
   MIN_POLL_INTERVAL_SEC,
@@ -107,6 +109,8 @@ interface PipelineFormValues {
   deployPrune: boolean;
   deployEnvText?: string;
   deployTimeoutMs: number;
+  deployWaitCooldown: boolean;
+  deployCooldownBufferSec: number;
   imageRepoFilter?: string;
   imageCleanupEnabled: boolean;
   imageKeepCount: number;
@@ -346,6 +350,7 @@ export function GitDeployPipelinesPage() {
 
   const watchedRepoId = Form.useWatch('gitRepositoryId', form);
   const watchedDeployEnabled = Form.useWatch('deployEnabled', form);
+  const watchedDeployWaitCooldown = Form.useWatch('deployWaitCooldown', form);
   const watchedInjectGitEnv = Form.useWatch('injectGitEnv', form);
   const watchedImageCleanupEnabled = Form.useWatch('imageCleanupEnabled', form);
 
@@ -469,6 +474,8 @@ export function GitDeployPipelinesPage() {
       deployRepullImage: true,
       deployPrune: false,
       deployTimeoutMs: DEFAULT_TIMEOUT_MS,
+      deployWaitCooldown: true,
+      deployCooldownBufferSec: DEFAULT_DEPLOY_COOLDOWN_BUFFER_SEC,
       imageRepoFilter: '',
       imageCleanupEnabled: false,
       imageKeepCount: DEFAULT_IMAGE_KEEP_COUNT,
@@ -512,6 +519,8 @@ export function GitDeployPipelinesPage() {
       deployPrune: record.deployPrune,
       deployEnvText: record.deployEnvText ?? '',
       deployTimeoutMs: record.deployTimeoutMs,
+      deployWaitCooldown: record.deployWaitCooldown ?? true,
+      deployCooldownBufferSec: record.deployCooldownBufferSec ?? DEFAULT_DEPLOY_COOLDOWN_BUFFER_SEC,
       imageRepoFilter: record.imageRepoFilter ?? '',
       imageCleanupEnabled: record.imageCleanupEnabled,
       imageKeepCount: record.imageKeepCount ?? DEFAULT_IMAGE_KEEP_COUNT,
@@ -1300,6 +1309,47 @@ export function GitDeployPipelinesPage() {
                     <Checkbox>{t('Prune orphan services on redeploy')}</Checkbox>
                   </Form.Item>
                 </Space>
+
+                <Flex gap="middle" wrap="wrap" align="center">
+                  <Form.Item
+                    name="deployWaitCooldown"
+                    valuePropName="checked"
+                    style={{ flex: '2 1 340px', marginBottom: 12 }}
+                    extra={t(
+                      'When Portainer reports a cooldown, retry only the runtime deployment using the built image. The wait counts toward the deploy timeout.',
+                    )}
+                  >
+                    <Checkbox>{t('Wait for Portainer cooldown and retry')}</Checkbox>
+                  </Form.Item>
+                  <Form.Item
+                    name="deployCooldownBufferSec"
+                    label={t('Extra wait after cooldown (seconds)')}
+                    style={{ flex: '1 1 230px', marginBottom: 12 }}
+                    rules={
+                      watchedDeployWaitCooldown === false
+                        ? []
+                        : [
+                            {
+                              required: true,
+                              type: 'integer',
+                              min: 0,
+                              max: MAX_DEPLOY_COOLDOWN_BUFFER_SEC,
+                              message: t('Enter a whole number from 0 to {{max}}.', {
+                                max: MAX_DEPLOY_COOLDOWN_BUFFER_SEC,
+                              }),
+                            },
+                          ]
+                    }
+                  >
+                    <InputNumber
+                      disabled={watchedDeployWaitCooldown === false}
+                      min={0}
+                      max={MAX_DEPLOY_COOLDOWN_BUFFER_SEC}
+                      precision={0}
+                      style={{ width: '100%' }}
+                    />
+                  </Form.Item>
+                </Flex>
 
                 <Collapse
                   size="small"

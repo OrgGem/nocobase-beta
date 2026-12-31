@@ -25,6 +25,16 @@ NocoBase 2.x workflow integration (`client` v1, `client-v2`, and `server`) for o
   - Lists Docker images via Portainer's Docker proxy API (`/api/endpoints/{id}/docker/images/...`), correlates images to the Git flow/run that built them, and detects container in-use status.
   - Supports **Retag / Add Tag / Untag** (`POST .../images/{id}/tag`, `DELETE .../images/{ref}`) and **Rule-based Unused Image Cleanup** (`keepLatestCount`, `maxAgeDays`, `protectedTags`, dangling `<none>` prune, and BuildKit cache prune) both on demand (with Dry-Run Preview) and automatically after successful pipeline runs.
 
+## Runtime deployment cooldown (0.7.9)
+
+In the Git pipeline editor, under **Step 2**, **Wait for Portainer cooldown and retry** is on by default for both new and existing pipelines. **Extra wait after cooldown (seconds)** adds a safety margin of 0–300 seconds, with a default of 2. No delay is added on a normal deployment.
+
+When Portainer explicitly reports a Docker host deployment cooldown, the pipeline waits for the reported time plus the margin. For example, a 28-second cooldown with the default margin means a 30-second wait. Look for `[DEPLOY_COOLDOWN]` in the run log. A retry resends the same runtime stack request with the same environment, image tag and pull policy. It never reruns the builder. Configure an immutable tag in the runtime stack to keep it pinned to the original image.
+
+The setting covers a rejected runtime update and a cooldown returned later in the deployment status. Every wait, retry and health check shares the **Deploy timeout (ms)** budget. Canceling the run, activating a CI gate or running out of time stops the retry. Other errors, including network failures and ambiguous responses, fail the run. Build steps, webhooks and standalone workflow nodes keep their original behavior.
+
+Use the normal plugin upgrade procedure to add the two settings to existing pipelines. The change applies to new runs. It does not resume a previously failed run. For an older failed run, deploy the runtime stack using the image tag recorded by its successful build, following any configured approval policy.
+
 ## Build & Test
 
 ```powershell

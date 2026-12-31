@@ -26,6 +26,8 @@ export const INSTRUCTION_TYPES = {
 export const SECRET_MASK = '••••••••';
 export const DEFAULT_TIMEOUT_MS = 600_000;
 export const DEFAULT_BUILD_TIMEOUT_MS = 900_000;
+export const DEFAULT_DEPLOY_COOLDOWN_BUFFER_SEC = 2;
+export const MAX_DEPLOY_COOLDOWN_BUFFER_SEC = 300;
 export const DEFAULT_POLL_INTERVAL_SEC = 300;
 export const MIN_POLL_INTERVAL_SEC = 30;
 export const MAX_POLL_INTERVAL_SEC = 86_400;
@@ -39,3 +41,13 @@ export const DEFAULT_PROTECTED_IMAGE_TAGS = 'latest,prod,production,stable';
 export const DEFAULT_LIST_PAGE_SIZE = 10;
 export const MAX_LIST_PAGE_SIZE = 100;
 export const LIST_SNAPSHOT_CACHE_TTL_MS = 15_000;
+
+export function normalizeDeployCooldownBufferSec(value: unknown): number {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) {
+    return DEFAULT_DEPLOY_COOLDOWN_BUFFER_SEC;
+  }
+  const seconds = Number(value);
+  return Number.isFinite(seconds)
+    ? Math.min(MAX_DEPLOY_COOLDOWN_BUFFER_SEC, Math.max(0, Math.trunc(seconds)))
+    : DEFAULT_DEPLOY_COOLDOWN_BUFFER_SEC;
+}

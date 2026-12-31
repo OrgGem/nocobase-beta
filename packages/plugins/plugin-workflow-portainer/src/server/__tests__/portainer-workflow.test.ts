@@ -33,6 +33,7 @@ import {
   assertValidContainerId,
   assertValidPortainerUrl,
   computeDockerContainerStats,
+  deploymentCooldownSeconds,
   demuxDockerLogBuffer,
   encodeDockerImagePathRef,
   PortainerApiError,
@@ -62,6 +63,36 @@ function createFakeApp(instanceRow: Record<string, unknown>): Application {
     },
   } as unknown as Application;
 }
+
+describe('Portainer deployment cooldown errors', () => {
+  const message = 'failed to deploy a stack: Docker host deployment cooldown is active; retry in 28 seconds';
+  it('reads explicit retry seconds from a rejected write or a failed deployment', () => {
+    const put = new PortainerApiError('Unable to deploy', { code: 'HTTP_500', details: { details: message } });
+    expect(deploymentCooldownSeconds(put, false)).toBe(28);
+    expect(deploymentCooldownSeconds(new PortainerApiError(message, { code: 'HTTP_409' }), false)).toBe(28);
+    expect(
+      deploymentCooldownSeconds(
+        new PortainerApiError('Portainer deployment failed: ' + message, { code: 'DEPLOYMENT_FAILED' }),
+        true,
+      ),
+    ).toBe(28);
+  });
+
+  it('does not replay a write after a failed poll, network error, or unrelated retry hint', () => {
+    expect(deploymentCooldownSeconds(new PortainerApiError(message, { code: 'HTTP_500' }), true)).toBeUndefined();
+    expect(deploymentCooldownSeconds(new PortainerApiError(message, { code: 'ECONNRESET' }), false)).toBeUndefined();
+    for (const text of [
+      'retry in 28 seconds',
+      'Docker host has reached its limit of 1 concurrent deployments',
+      message.replace('28', '0'),
+      message.replace('28', '3601'),
+    ]) {
+      expect(
+        deploymentCooldownSeconds(new PortainerApiError(text, { code: 'DEPLOYMENT_FAILED' }), true),
+      ).toBeUndefined();
+    }
+  });
+});
 
 describe('plugin-workflow-portainer shared env & server instructions', () => {
   let server: http.Server;
@@ -428,7 +459,7 @@ describe('plugin-workflow-portainer shared env & server instructions', () => {
 
     expect(result.ok).toBe(true);
     expect(result.stackType).toBe('compose');
-    expect(result.composeProject).toBe(true);
+    expect(result).toMatchObject({ composeProject: true });
     expect(result.appliedEnv).toEqual({ IMAGE_TAG: 'v1.4.0', PORT: '9090' });
 
     const composePut = recorded.find((r) => r.method === 'PUT' && r.url.startsWith('/api/stacks/20?'));

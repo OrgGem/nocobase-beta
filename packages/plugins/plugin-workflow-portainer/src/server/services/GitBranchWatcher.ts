@@ -140,10 +140,11 @@ function scopeMatchesRepository(filter: unknown, repositoryId: ID): boolean | un
   }
   const operator = keys.find((key) => key === '$and' || key === '$or');
   if (operator) {
-    if (keys.length !== 1 || !Array.isArray(filter[operator])) {
+    const clauses = filter[operator];
+    if (keys.length !== 1 || !Array.isArray(clauses)) {
       return undefined;
     }
-    const branches = filter[operator].map((branch: unknown) => scopeMatchesRepository(branch, repositoryId));
+    const branches = clauses.map((branch: unknown) => scopeMatchesRepository(branch, repositoryId));
     if (branches.some((branch) => branch === undefined)) {
       return undefined;
     }

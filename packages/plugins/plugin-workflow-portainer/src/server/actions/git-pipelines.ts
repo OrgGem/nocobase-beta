@@ -15,6 +15,7 @@ import {
   DEFAULT_IMAGE_MAX_AGE_DAYS,
   DEFAULT_PROTECTED_IMAGE_TAGS,
   DEFAULT_TIMEOUT_MS,
+  normalizeDeployCooldownBufferSec,
   PLUGIN_NAMESPACE,
   PORTAINER_GIT_PIPELINE_RUNS_COLLECTION,
   PORTAINER_GIT_PIPELINES_COLLECTION,
@@ -208,6 +209,8 @@ export function createGitPipelineResourceActions(app: Application, getService: (
             deployPrune: Boolean(input.deployPrune),
             deployEnvText: typeof input.deployEnvText === 'string' ? input.deployEnvText : null,
             deployTimeoutMs: clampTimeoutMs(Number(input.deployTimeoutMs ?? DEFAULT_TIMEOUT_MS), DEFAULT_TIMEOUT_MS),
+            deployWaitCooldown: input.deployWaitCooldown !== false,
+            deployCooldownBufferSec: normalizeDeployCooldownBufferSec(input.deployCooldownBufferSec),
             imageRepoFilter: String(input.imageRepoFilter ?? '').trim() || null,
             imageCleanupEnabled: Boolean(input.imageCleanupEnabled),
             imageKeepCount: clampImageKeepCount(input.imageKeepCount, DEFAULT_IMAGE_KEEP_COUNT),
@@ -351,6 +354,12 @@ export function createGitPipelineResourceActions(app: Application, getService: (
         }
         if (typeof input.deployTimeoutMs !== 'undefined') {
           updates.deployTimeoutMs = clampTimeoutMs(Number(input.deployTimeoutMs), DEFAULT_TIMEOUT_MS);
+        }
+        if (typeof input.deployWaitCooldown !== 'undefined') {
+          updates.deployWaitCooldown = input.deployWaitCooldown !== false;
+        }
+        if (typeof input.deployCooldownBufferSec !== 'undefined') {
+          updates.deployCooldownBufferSec = normalizeDeployCooldownBufferSec(input.deployCooldownBufferSec);
         }
         if (typeof input.imageRepoFilter !== 'undefined') {
           updates.imageRepoFilter = String(input.imageRepoFilter ?? '').trim() || null;
