@@ -26,7 +26,7 @@ const ADMIN_READ_WITH_BODY = new Set([
   'listMyMarkdownSkills',
   'listMarkdownShares',
 ]);
-const ADMIN_READ_ACTIONS = new Set(['getSettings', 'installationStates', 'yankImpact']);
+const ADMIN_READ_ACTIONS = new Set(['listCatalog', 'getSettings', 'installationStates', 'yankImpact']);
 
 function allowedMethods(ctx: Context): readonly string[] | null {
   if (!ctx.action) return null;

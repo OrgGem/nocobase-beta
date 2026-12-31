@@ -15,12 +15,12 @@ import {
   type TableColumnsType,
   Tag,
 } from 'antd';
-import { useRequest } from 'ahooks';
+import { useDebounce, useRequest } from 'ahooks';
 import { useFlowContext } from '@nocobase/flow-engine';
 
 import { useT } from '../locale';
 import { useSkillRegistryPermissions } from '../permissions';
-import { type NocoBaseListBody, type NocoBaseResponse, unwrapRecords } from './api';
+import { type NocoBaseListBody, type NocoBaseResponse, unwrapListMeta, unwrapRecords } from './api';
 
 type RegistrySource = {
   id: string;
@@ -85,19 +85,36 @@ export default function SourcesPage() {
   const providerType = Form.useWatch('providerType', form);
   const advancedConfig = Form.useWatch('advancedConfig', form);
   const loadGitRepositories = shouldLoadGitRepositories({ canManage, open, providerType, advancedConfig });
-  const request = useRequest(() =>
-    ctx.api.request<NocoBaseListBody<RegistrySource>>({ url: 'skillRegistrySources:list', method: 'get' }),
+  const [page, setPage] = useState(1);
+  const pageSize = 20;
+  const [repositorySearch, setRepositorySearch] = useState('');
+  const query = useDebounce(repositorySearch.trim(), { wait: 250 });
+  const request = useRequest(
+    () =>
+      ctx.api.request<NocoBaseListBody<RegistrySource>>({
+        url: 'skillRegistrySources:list',
+        method: 'get',
+        params: { page, pageSize, sort: ['-id'] },
+      }),
+    { refreshDeps: [page] },
   );
   const repositoriesRequest = useRequest(
     () =>
       ctx.api.request<NocoBaseListBody<GitRepository>>({
         url: 'gitRepositories:list',
         method: 'get',
-        params: { pageSize: 200, sort: ['name'] },
+        params: {
+          pageSize: 200,
+          sort: ['name', 'id'],
+          filter: query
+            ? JSON.stringify({ $or: [{ name: { $includes: query } }, { defaultBranch: { $includes: query } }] })
+            : undefined,
+        },
       }),
-    { ready: loadGitRepositories },
+    { ready: loadGitRepositories, refreshDeps: [query] },
   );
   const sources = unwrapRecords<RegistrySource>(request.data);
+  const total = unwrapListMeta(request.data)?.count ?? sources.length;
   const repositories = unwrapRecords<GitRepository>(repositoriesRequest.data);
   const refreshRunningOperations = useCallback(async () => {
     const response = await ctx.api.request<NocoBaseListBody<{ sourceId: string }>>({
@@ -285,7 +302,11 @@ export default function SourcesPage() {
       setOpen(false);
       setEditing(null);
       form.resetFields();
-      await request.refreshAsync();
+      if (!editing && page > 1) {
+        setPage(1);
+      } else {
+        await request.refreshAsync();
+      }
     } catch {
       ctx.message.error(t('Action failed'));
     }
@@ -325,7 +346,7 @@ export default function SourcesPage() {
         rowKey="id"
         loading={request.loading}
         dataSource={sources}
-        pagination={{ pageSize: 20 }}
+        pagination={{ current: page, pageSize, total, onChange: setPage, showSizeChanger: false }}
         scroll={{ x: 'max-content' }}
         locale={{ emptyText: t('No data') }}
         columns={columns}
@@ -407,7 +428,9 @@ export default function SourcesPage() {
                   <Select
                     showSearch
                     loading={repositoriesRequest.loading}
-                    optionFilterProp="label"
+                    filterOption={false}
+                    onSearch={setRepositorySearch}
+                    onBlur={() => setRepositorySearch('')}
                     placeholder={t('Select a Git Manager repository')}
                     options={repositories.map((repository) => ({
                       value: repository.id,
@@ -415,6 +438,7 @@ export default function SourcesPage() {
                       disabled: !repository.registryExportEnabled,
                     }))}
                     onChange={(repositoryId) => {
+                      setRepositorySearch('');
                       const repository = repositories.find((item) => String(item.id) === String(repositoryId));
                       if (repository?.defaultBranch) {
                         form.setFieldValue('gitRef', repository.defaultBranch);

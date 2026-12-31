@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { RegistryModel } from '../services/model-values';
 import type { RegistryDatabase, RegistryRepository } from '../services/repository-types';
 import { SourceSyncService } from '../services/source-sync-service';
@@ -19,6 +28,7 @@ function repository(overrides: Partial<RegistryRepository> = {}): RegistryReposi
     create: vi.fn().mockResolvedValue(model({ id: 'created' })),
     update: vi.fn().mockResolvedValue(undefined),
     destroy: vi.fn().mockResolvedValue(undefined),
+    count: vi.fn().mockResolvedValue(0),
     ...overrides,
   };
 }
@@ -284,6 +294,43 @@ describe('SourceSyncService maintenance and locking', () => {
         }),
       }),
     );
+  });
+
+  it('records a conflict instead of mapping an imported skill to a Markdown package', async () => {
+    const source = model({ id: 'source-1', providerType: 'skill-hub', namespace: 'acme', providerConfig: {} });
+    const sourceItems = repository();
+    const packages = repository({
+      findOne: vi.fn().mockResolvedValue(model({ id: 'package-1', ownerId: 42, namespace: 'acme', slug: 'report' })),
+    });
+    const runs = repository({
+      create: vi.fn().mockResolvedValue(model({ id: 'run-1' })),
+      findOne: vi.fn().mockResolvedValue(model({ id: 'run-1', status: 'running' })),
+    });
+    const provider = {
+      type: 'skill-hub' as const,
+      discover: vi.fn().mockResolvedValue(['skillDefinitions:1']),
+      getCandidate: vi.fn().mockResolvedValue(validCandidate('source-1', 'skillDefinitions:1')),
+    };
+    const service = new SourceSyncService(
+      database({
+        skillRegistrySources: repository({ findOne: vi.fn().mockResolvedValue(source) }),
+        skillRegistrySyncRuns: runs,
+        skillRegistrySourceItems: sourceItems,
+        skillRegistryPackages: packages,
+      }),
+      new Map([['skill-hub', provider as never]]),
+    );
+    await service.sync('source-1', 'manual');
+    expect(sourceItems.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        values: expect.objectContaining({
+          packageId: null,
+          state: 'conflict',
+          conflictCode: 'PACKAGE_IDENTITY_COLLISION',
+        }),
+      }),
+    );
+    expect(packages.update).not.toHaveBeenCalled();
   });
 
   it('records a package ownership unique-index race as an identity conflict', async () => {

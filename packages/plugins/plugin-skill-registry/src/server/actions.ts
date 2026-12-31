@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { randomUUID } from 'crypto';
 
 import type { Context } from '@nocobase/actions';
@@ -95,6 +104,38 @@ function boundedIdentifierParam(ctx: Context, name: string, maximum: number): st
     return Number.isSafeInteger(value) && value > 0 ? value : undefined;
   }
   return boundedStringParam(ctx, name, maximum);
+}
+
+function sourceRecordId(ctx: Context, name: 'sourceId' | 'syncRunId') {
+  const id = boundedIdentifierParam(ctx, name, 19);
+  if (
+    id === undefined ||
+    !/^[1-9]\d*$/.test(String(id)) ||
+    (String(id).length === 19 && String(id) > '9223372036854775807')
+  ) {
+    throw new RegistryError('INVALID_REQUEST', 400, `${name} must be a positive integer.`);
+  }
+  return id;
+}
+
+function registryPage(ctx: Context) {
+  const { page = 1, pageSize = DEFAULT_PAGE_LIMIT } = values(ctx);
+  const parse = (value: unknown, max: number) =>
+    (typeof value === 'number' || typeof value === 'string') && /^[1-9]\d*$/.test(String(value)) && Number(value) <= max
+      ? Number(value)
+      : 0;
+  const size = parse(pageSize, MAX_PAGE_LIMIT);
+  const index = parse(page, Math.floor(Number.MAX_SAFE_INTEGER / MAX_PAGE_LIMIT));
+  if (!size || !index) {
+    throw new RegistryError('INVALID_REQUEST', 400, 'Invalid page or pageSize.');
+  }
+  return { page: index, pageSize: size };
+}
+
+function requireUserId(ctx: Context): string {
+  const id = currentUserId(ctx);
+  if (!id) throw new RegistryError('AUTHENTICATION_REQUIRED', 401, 'Authentication is required.');
+  return id;
 }
 
 function publicStringParam(ctx: Context, name: string, maximum: number): string | undefined {
@@ -339,7 +380,6 @@ export function createPublicActions(input: {
           channel,
           limit,
           after,
-          userId: currentUserId(ctx),
         });
         const rows = includeCompatibility
           ? result.rows
@@ -366,7 +406,7 @@ export function createPublicActions(input: {
       runAction(ctx, next, async () => {
         const packageName = publicPackageParam(ctx);
         const channel = publicChannelParam(ctx);
-        const packageRecord = await input.catalog.getPackage(packageName, currentUserId(ctx));
+        const packageRecord = await input.catalog.getPackage(packageName);
         const latest = await input.catalog.findLatestVersion(modelId(packageRecord), channel);
         const response = {
           name: `${getString(packageRecord, 'namespace')}/${getString(packageRecord, 'slug')}`,
@@ -402,8 +442,8 @@ export function createPublicActions(input: {
           query: { package: packageName, channel },
         };
         const after = decodePublicCursor(cursorParam(ctx), cursorScope);
-        const packageRecord = await input.catalog.getPackage(packageName, currentUserId(ctx));
-        const versions = await input.catalog.listVersions(packageRecord, channel, limit, after, currentUserId(ctx));
+        const packageRecord = await input.catalog.getPackage(packageName);
+        const versions = await input.catalog.listVersions(packageRecord, channel, limit, after);
         const response = {
           // Version history is deliberately a bounded summary. Returning up to
           // 100 full 10 MiB manifests would let one anonymous request allocate
@@ -430,12 +470,7 @@ export function createPublicActions(input: {
         const packageName = publicPackageParam(ctx);
         const version = publicVersionParam(ctx);
         const channel = publicChannelParam(ctx);
-        const { packageRecord, versionRecord } = await input.catalog.resolveVersion(
-          packageName,
-          version,
-          channel,
-          currentUserId(ctx),
-        );
+        const { packageRecord, versionRecord } = await input.catalog.resolveVersion(packageName, version, channel);
         const artifactId = getString(versionRecord, 'artifactId');
         const artifact = artifactId
           ? await input.database.getRepository('skillRegistryArtifacts').findOne({ filterByTk: artifactId })
@@ -602,6 +637,7 @@ export function createPublicActions(input: {
 }
 
 export function createAdminActions(input: {
+  catalog: CatalogService;
   sync: SourceSyncService;
   publish: PublishService;
   markdownSkill: MarkdownSkillService;
@@ -612,6 +648,18 @@ export function createAdminActions(input: {
   settings?: RegistrySettingsService;
 }) {
   return {
+    listCatalog: async (ctx: Context, next: () => Promise<void>) =>
+      runAction(ctx, next, async () => {
+        const userId = requireUserId(ctx);
+        const scope = values(ctx).scope ?? 'all';
+        if (scope !== 'all' && scope !== 'mineAndShared') {
+          throw new RegistryError('INVALID_REQUEST', 400, 'Unknown catalog scope.');
+        }
+        const { page, pageSize } = registryPage(ctx);
+        const q = publicStringParam(ctx, 'q', PUBLIC_INPUT_LIMITS.q);
+        const { rows, count } = await input.catalog.listAccessible({ userId, scope, q, page, pageSize });
+        (ctx as ActionContext).body = { rows, count, page, pageSize };
+      }),
     getSettings: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
         if (!input.settings) throw new RegistryError('SETTINGS_UNAVAILABLE', 503, 'Registry settings are unavailable.');
@@ -657,27 +705,18 @@ export function createAdminActions(input: {
       }),
     discover: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const sourceId = boundedIdentifierParam(ctx, 'sourceId', 128);
-        if (!sourceId) {
-          throw new RegistryError('INVALID_REQUEST', 400, 'sourceId is required.');
-        }
+        const sourceId = sourceRecordId(ctx, 'sourceId');
         (ctx as ActionContext).body = await input.sync.discover(sourceId, currentSourceAccess(ctx));
       }),
     sync: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const sourceId = boundedIdentifierParam(ctx, 'sourceId', 128);
-        if (!sourceId) {
-          throw new RegistryError('INVALID_REQUEST', 400, 'sourceId is required.');
-        }
+        const sourceId = sourceRecordId(ctx, 'sourceId');
         const run = await input.sync.sync(sourceId, 'manual', currentUserId(ctx), currentSourceAccess(ctx));
         (ctx as ActionContext).body = { runId: modelId(run), status: getString(run, 'status') };
       }),
     retry: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const syncRunId = boundedIdentifierParam(ctx, 'syncRunId', 128);
-        if (!syncRunId) {
-          throw new RegistryError('INVALID_REQUEST', 400, 'syncRunId is required.');
-        }
+        const syncRunId = sourceRecordId(ctx, 'syncRunId');
         const previous = await input.database.getRepository('skillRegistrySyncRuns').findOne({ filterByTk: syncRunId });
         if (!previous) {
           throw new RegistryError('SYNC_RUN_NOT_FOUND', 404, 'Sync run was not found.');
@@ -761,6 +800,9 @@ export function createAdminActions(input: {
                         updatedById: currentUserId(ctx) || null,
                       },
                     });
+                  }
+                  if (packageRecord.get('ownerId') != null) {
+                    throw new RegistryError('PACKAGE_IDENTITY_COLLISION', 409, 'A Markdown skill owns this package.');
                   }
                   const packageId = modelId(packageRecord);
                   const existingOwner = await sourceItems.findOne({
@@ -987,10 +1029,7 @@ export function createAdminActions(input: {
       }),
     createMarkdown: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const userId = currentUserId(ctx);
-        if (!userId) {
-          throw new RegistryError('AUTHENTICATION_REQUIRED', 401, 'Authentication is required.');
-        }
+        const userId = requireUserId(ctx);
         const body = values(ctx);
         const created = await input.markdownSkill.createSkill(
           {
@@ -1008,10 +1047,7 @@ export function createAdminActions(input: {
       }),
     updateMarkdown: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const userId = currentUserId(ctx);
-        if (!userId) {
-          throw new RegistryError('AUTHENTICATION_REQUIRED', 401, 'Authentication is required.');
-        }
+        const userId = requireUserId(ctx);
         const id = boundedIdentifierParam(ctx, 'markdownSkillId', 128);
         if (!id) {
           throw new RegistryError('INVALID_REQUEST', 400, 'markdownSkillId is required.');
@@ -1034,10 +1070,7 @@ export function createAdminActions(input: {
       }),
     deleteMarkdown: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const userId = currentUserId(ctx);
-        if (!userId) {
-          throw new RegistryError('AUTHENTICATION_REQUIRED', 401, 'Authentication is required.');
-        }
+        const userId = requireUserId(ctx);
         const id = boundedIdentifierParam(ctx, 'markdownSkillId', 128);
         if (!id) {
           throw new RegistryError('INVALID_REQUEST', 400, 'markdownSkillId is required.');
@@ -1047,7 +1080,7 @@ export function createAdminActions(input: {
       }),
     getMarkdown: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const userId = currentUserId(ctx);
+        const userId = requireUserId(ctx);
         const id = boundedIdentifierParam(ctx, 'markdownSkillId', 128);
         if (!id) {
           throw new RegistryError('INVALID_REQUEST', 400, 'markdownSkillId is required.');
@@ -1057,7 +1090,7 @@ export function createAdminActions(input: {
       }),
     getMarkdownDetail: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const userId = currentUserId(ctx);
+        const userId = requireUserId(ctx);
         const id = boundedIdentifierParam(ctx, 'markdownSkillId', 128);
         if (!id) {
           throw new RegistryError('INVALID_REQUEST', 400, 'markdownSkillId is required.');
@@ -1075,7 +1108,7 @@ export function createAdminActions(input: {
         if (!packageId) {
           throw new RegistryError('INVALID_REQUEST', 400, 'packageId is required.');
         }
-        const detail = await input.catalogSkillDetail.getPackageDetail(packageId);
+        const detail = await input.catalogSkillDetail.getPackageDetail(packageId, requireUserId(ctx));
         (ctx as ActionContext).body = {
           skill: detail.skill,
           markdown: detail.markdown,
@@ -1084,10 +1117,7 @@ export function createAdminActions(input: {
       }),
     publishMarkdown: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const userId = currentUserId(ctx);
-        if (!userId) {
-          throw new RegistryError('AUTHENTICATION_REQUIRED', 401, 'Authentication is required.');
-        }
+        const userId = requireUserId(ctx);
         const id = boundedIdentifierParam(ctx, 'markdownSkillId', 128);
         if (!id) {
           throw new RegistryError('INVALID_REQUEST', 400, 'markdownSkillId is required.');
@@ -1109,10 +1139,7 @@ export function createAdminActions(input: {
       }),
     shareMarkdown: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const userId = currentUserId(ctx);
-        if (!userId) {
-          throw new RegistryError('AUTHENTICATION_REQUIRED', 401, 'Authentication is required.');
-        }
+        const userId = requireUserId(ctx);
         const id = boundedIdentifierParam(ctx, 'markdownSkillId', 128);
         const targetUserId = boundedIdentifierParam(ctx, 'userId', 128);
         if (!id || !targetUserId) {
@@ -1123,10 +1150,7 @@ export function createAdminActions(input: {
       }),
     unshareMarkdown: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const userId = currentUserId(ctx);
-        if (!userId) {
-          throw new RegistryError('AUTHENTICATION_REQUIRED', 401, 'Authentication is required.');
-        }
+        const userId = requireUserId(ctx);
         const id = boundedIdentifierParam(ctx, 'markdownSkillId', 128);
         const targetUserId = boundedIdentifierParam(ctx, 'userId', 128);
         if (!id || !targetUserId) {
@@ -1137,10 +1161,7 @@ export function createAdminActions(input: {
       }),
     listMarkdownShares: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const userId = currentUserId(ctx);
-        if (!userId) {
-          throw new RegistryError('AUTHENTICATION_REQUIRED', 401, 'Authentication is required.');
-        }
+        const userId = requireUserId(ctx);
         const id = boundedIdentifierParam(ctx, 'markdownSkillId', 128);
         if (!id) {
           throw new RegistryError('INVALID_REQUEST', 400, 'markdownSkillId is required.');
@@ -1150,15 +1171,10 @@ export function createAdminActions(input: {
       }),
     listMyMarkdownSkills: async (ctx: Context, next: () => Promise<void>) =>
       runAction(ctx, next, async () => {
-        const userId = currentUserId(ctx);
-        if (!userId) {
-          throw new RegistryError('AUTHENTICATION_REQUIRED', 401, 'Authentication is required.');
-        }
-        const rawPage = values(ctx).page;
-        const rawPageSize = values(ctx).pageSize;
-        const page = typeof rawPage === 'number' && rawPage > 0 ? rawPage : 1;
-        const pageSize = typeof rawPageSize === 'number' && rawPageSize > 0 ? rawPageSize : 20;
-        const result = await input.markdownSkill.listOwnSkills(userId, page, pageSize);
+        const userId = requireUserId(ctx);
+        const { page, pageSize } = registryPage(ctx);
+        const q = publicStringParam(ctx, 'q', PUBLIC_INPUT_LIMITS.q);
+        const result = await input.markdownSkill.listOwnSkills(userId, page, pageSize, q);
         (ctx as ActionContext).body = {
           data: result.rows,
           meta: { count: result.count, page, pageSize },

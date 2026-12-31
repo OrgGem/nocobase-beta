@@ -8,6 +8,7 @@ describe('skill registry admin contracts', () => {
       publish: vi.fn().mockResolvedValue({ get: (key: string) => ({ id: 'v1', version: '1.0.0' })[key] }),
     };
     const actions = createAdminActions({
+      catalog: {} as never,
       markdownSkill: {} as never,
       catalogSkillDetail: {} as never,
       sync: {} as never,
@@ -36,6 +37,7 @@ describe('skill registry admin contracts', () => {
   it('accepts publish values from the HTTP request body', async () => {
     const publish = { publish: vi.fn().mockResolvedValue({ get: (key: string) => ({ version: '1.0.0' })[key] }) };
     const actions = createAdminActions({
+      catalog: {} as never,
       markdownSkill: {} as never,
       catalogSkillDetail: {} as never,
       sync: {} as never,
@@ -58,6 +60,7 @@ describe('skill registry admin contracts', () => {
   it('accepts a numeric source item ID when publishing an auto-increment record', async () => {
     const publish = { publish: vi.fn().mockResolvedValue({ get: (key: string) => ({ version: '1.0.1' })[key] }) };
     const actions = createAdminActions({
+      catalog: {} as never,
       markdownSkill: {} as never,
       catalogSkillDetail: {} as never,
       sync: {} as never,
@@ -89,6 +92,7 @@ describe('skill registry admin contracts', () => {
       sync: vi.fn().mockResolvedValue({ get: (key: string) => ({ id: 'run-1', status: 'succeeded' })[key] }),
     };
     const actions = createAdminActions({
+      catalog: {} as never,
       markdownSkill: {} as never,
       catalogSkillDetail: {} as never,
       sync: sync as never,
@@ -97,7 +101,7 @@ describe('skill registry admin contracts', () => {
       installationBridge: {} as never,
     });
     const ctx = {
-      action: { params: { values: { sourceId: 'source-1' } } },
+      action: { params: { values: { sourceId: '1' } } },
       auth: { user: { id: 'admin-1' } },
       state: { currentRoles: ['registry-manager'] },
       body: null,
@@ -107,8 +111,8 @@ describe('skill registry admin contracts', () => {
     await actions.sync(ctx as never, async () => undefined);
 
     const access = { kind: 'user', userId: 'admin-1', roles: ['registry-manager'] };
-    expect(sync.discover).toHaveBeenCalledWith('source-1', access);
-    expect(sync.sync).toHaveBeenCalledWith('source-1', 'manual', 'admin-1', access);
+    expect(sync.discover).toHaveBeenCalledWith('1', access);
+    expect(sync.sync).toHaveBeenCalledWith('1', 'manual', 'admin-1', access);
   });
 
   it('publishes selected candidates independently and reports partial results', async () => {
@@ -119,6 +123,7 @@ describe('skill registry admin contracts', () => {
         .mockRejectedValueOnce(new Error('provider failed')),
     };
     const actions = createAdminActions({
+      catalog: {} as never,
       markdownSkill: {} as never,
       catalogSkillDetail: {} as never,
       sync: {} as never,
@@ -145,6 +150,7 @@ describe('skill registry admin contracts', () => {
         .mockRejectedValueOnce(new Error('database failed')),
     };
     const actions = createAdminActions({
+      catalog: {} as never,
       markdownSkill: {} as never,
       catalogSkillDetail: {} as never,
       sync: {} as never,
@@ -168,6 +174,7 @@ describe('skill registry admin contracts', () => {
       unpublishSourceItem: vi.fn().mockResolvedValue({ sourceItemId: '12', state: 'ready', yanked: 2 }),
     };
     const actions = createAdminActions({
+      catalog: {} as never,
       markdownSkill: {} as never,
       catalogSkillDetail: {} as never,
       sync: {} as never,
@@ -187,6 +194,7 @@ describe('skill registry admin contracts', () => {
       discover: vi.fn().mockResolvedValue({ sourceId: '1', candidates: [] }),
     };
     const actions = createAdminActions({
+      catalog: {} as never,
       markdownSkill: {} as never,
       catalogSkillDetail: {} as never,
       sync: sync as never,
@@ -214,6 +222,7 @@ describe('skill registry admin contracts', () => {
       }),
     };
     const actions = createAdminActions({
+      catalog: {} as never,
       markdownSkill: {} as never,
       catalogSkillDetail: {} as never,
       sync: {} as never,
@@ -242,6 +251,7 @@ describe('skill registry admin contracts', () => {
       installationStates: vi.fn().mockResolvedValue([{ registryVersionId: 'version-1', status: 'installed' }]),
     };
     const actions = createAdminActions({
+      catalog: {} as never,
       markdownSkill: {} as never,
       catalogSkillDetail: {} as never,
       sync: {} as never,
@@ -275,6 +285,7 @@ describe('skill registry admin contracts', () => {
       }),
     };
     const actions = createAdminActions({
+      catalog: {} as never,
       markdownSkill: {} as never,
       catalogSkillDetail: {} as never,
       sync: {} as never,
@@ -305,6 +316,7 @@ describe('skill registry admin contracts', () => {
       }),
     };
     const actions = createAdminActions({
+      catalog: {} as never,
       markdownSkill: {} as never,
       catalogSkillDetail: {} as never,
       sync: {} as never,

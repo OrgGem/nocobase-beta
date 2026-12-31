@@ -2,8 +2,38 @@
 
 `plugin-skill-registry` is the immutable public catalog for portable Agent skills. It imports candidates from Skill Hub and Git Manager, publishes a versioned ZIP artifact, then lets Agent Orchestrator install that exact version as a local skill projection.
 
-The public surface needs no login, but it is available anonymously only after
-you explicitly opt in with `SKILL_REGISTRY_PUBLIC_ENABLED=true`:
+## Catalog in NocoBase 0.2.15
+
+Both clients use the same three views in **Skill Registry → Skills**.
+
+| View | Records | Endpoint |
+| --- | --- | --- |
+| All published skills | Public, owned and explicitly shared packages with a published release | `GET /api/skillRegistryAdmin:listCatalog?scope=all` |
+| Source skills | Imported candidates, including ready items and conflicts | `GET /api/skillRegistrySourceItems:list` |
+| My & shared skills | Owned packages and those explicitly shared with the caller, with a published release | `GET /api/skillRegistryAdmin:listCatalog?scope=mineAndShared` |
+
+The authenticated catalog requires the Registry read or manage permission. It works with the public API disabled.
+For example, `GET /api/skillRegistryAdmin:listCatalog?q=acme%2Freport&page=1&pageSize=20` returns a `data` array and
+`meta` with `count`, `page` and `pageSize`. The default scope is `all`. Pages start at 1, with 20 rows by default and
+at most 100 per page. The selected release is the stable release when available, otherwise the latest published
+release on another channel. Each result includes its channel. Responses are private and must not be cached.
+
+Search by namespace, slug, display name, description or a partial `namespace/slug`. Source skills also matches
+the source name and external key. For source and audit endpoints, send the `filter` query parameter as one JSON
+string to preserve the individual `$or` conditions. The Markdown skills editor also searches the owner's drafts
+via `POST /api/skillRegistryAdmin:listMyMarkdownSkills` with `q`, `page` and `pageSize` in the body.
+
+A Markdown skill binds to its package at first publication. Its owner can update visibility, publish and manage
+sharing. Switching to private revokes existing grants immediately. Switching back requires sharing again.
+An existing version can be retried only for the same published content, channel and binding. Changing channel
+or retrying a yanked version returns HTTP 409. Publish a new Markdown version to change channels.
+Markdown uses the instruction runtime and can be read in the catalog. The Agent installation bridge supports
+executable Python and Node.js packages.
+
+## Public API
+
+The following endpoints always use public visibility. To enable anonymous access, turn on public access in
+Registry settings or set `SKILL_REGISTRY_PUBLIC_ENABLED=true` when there is no saved override.
 
 - `skillRegistryPublic:list`
 - `skillRegistryPublic:get`
@@ -132,7 +162,7 @@ distributed readiness therefore fails closed.
 
 | Variable | Purpose |
 | --- | --- |
-| `SKILL_REGISTRY_PUBLIC_ENABLED` | Set exactly to `true` to enable anonymous public actions. Unset, `false`, typos, `0`, and every other value keep them disabled with `503 PUBLIC_REGISTRY_DISABLED`. |
+| `SKILL_REGISTRY_PUBLIC_ENABLED` | Saved Registry settings take precedence. Without an override, set `true` to enable public actions. Disabled by default with `503 PUBLIC_REGISTRY_DISABLED`. |
 | `SKILL_REGISTRY_TRUST_PROXY_CIDRS` | Comma-separated trusted proxy/CDN CIDRs. Forwarded IP headers are ignored unless the direct peer is trusted. |
 | `SKILL_REGISTRY_RATE_LIMIT_STORE` | Shared cache store name for rate limiting across replicas. |
 | `SKILL_REGISTRY_REQUIRE_DISTRIBUTED_BACKENDS` | Set to `true` for Kubernetes or another multi-replica deployment that cannot be inferred from `CLUSTER_MODE`; public traffic and maintenance fail closed until rate limiting, artifact storage, and operation locks are shared. Production `CLUSTER_MODE` values other than `0`/`1` enable this policy automatically. |

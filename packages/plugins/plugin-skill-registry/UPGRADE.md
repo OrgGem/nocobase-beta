@@ -5,6 +5,15 @@ mọi lần đọc repository đều mang theo danh tính người dùng. Điề
 một người có quyền quản lý Skill Registry đọc repository Git nằm ngoài scope
 `gitManager:fileContent` của họ.
 
+## Từ 0.2.14 lên 0.2.15
+
+- Cập nhật plugin và tải lại giao diện v1 hoặc v2. Bản này dùng các bảng hiện có. Không cần biến môi trường mới hoặc bật API công khai.
+- Trong **Skills**, danh sách mặc định hiển thị các gói đã công bố mà tài khoản được phép xem, kể cả gói chỉ có bản beta. Mở **Kỹ năng từ nguồn** để xử lý xung đột và công bố ứng viên. Mở **Của tôi và được chia sẻ** để xem các gói cá nhân. Bản nháp nằm trong **Markdown skills**.
+- Vai trò có quyền đọc hoặc quản lý Skill Registry được dùng API `skillRegistryAdmin:listCatalog`. Nếu cấp quyền từng action, hãy cấp quyền này cho người dùng Catalog.
+- Lưu một kỹ năng Markdown ở chế độ riêng tư sẽ thu hồi ngay mọi lượt chia sẻ. Khi đổi lại sang chế độ chia sẻ, chủ sở hữu cần cấp lại từng quyền.
+- Tên gói đã liên kết không thể đổi. Nếu đã thu hồi phiên bản hoặc muốn chuyển kênh, hãy công bố Markdown với số phiên bản mới. Lịch sử cũ được giữ nguyên.
+- Bản cập nhật không ghi đè dữ liệu cũ. Nếu trước đây đã đổi một kỹ năng sang riêng tư nhưng gói đã công bố vẫn ở chế độ chia sẻ, chủ sở hữu hãy lưu lại cài đặt riêng tư. Nếu gói có cả liên kết với nguồn nhập và Markdown, cần đối soát nguồn trước khi công bố tiếp.
+
 ## Giới hạn theo app từ 0.2.11
 
 Khi đặt `maxSourceTreeEntries` hoặc `maxSourceTreeOutputBytes` trong Settings, hãy triển khai Git Manager 1.2.28 trước hoặc cùng lúc với Skill Registry 0.2.11. Git Manager áp dụng giới hạn cho từng lần đọc và giữ mức trần của deployment. Với Git Manager cũ, thao tác đọc cây có override trả `SOURCE_PROVIDER_UNAVAILABLE` (HTTP 424). Các Git source dùng giới hạn mặc định vẫn tương thích với phiên bản tối thiểu bên dưới.

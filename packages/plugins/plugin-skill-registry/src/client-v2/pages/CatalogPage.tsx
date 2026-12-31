@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import {
+  Alert,
   Button,
   Card,
   Drawer,
@@ -16,9 +17,10 @@ import {
   Tag,
   Typography,
 } from 'antd';
-import { useRequest } from 'ahooks';
+import { useDebounceFn, useRequest } from 'ahooks';
 import { useFlowContext } from '@nocobase/flow-engine';
 
+import { sourceItemFilter } from '../../common/search';
 import { useT } from '../locale';
 import { useSkillRegistryPermissions } from '../permissions';
 import { unwrapListMeta, unwrapRecords } from './api';
@@ -28,6 +30,16 @@ import { VersionManagement, type RegistryPackageContext } from './VersionManagem
 type RegistryPackage = RegistryPackageContext & {
   visibility: string;
   updatedAt?: string;
+};
+
+type CatalogScope = 'all' | 'sources' | 'mineAndShared';
+
+type PublishedSkill = Pick<
+  RegistryPackage,
+  'id' | 'displayName' | 'namespace' | 'slug' | 'description' | 'visibility'
+> & {
+  tags: string[];
+  latest: { id: string; version: string; channel: string; runtime: string; publishedAt: string | null };
 };
 
 type SourceItem = {
@@ -55,6 +67,7 @@ export default function CatalogPage() {
   const ctx = useFlowContext();
   const t = useT();
   const { canPublish } = useSkillRegistryPermissions();
+  const [scope, setScope] = useState<CatalogScope>('all');
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState<string>();
@@ -66,36 +79,114 @@ export default function CatalogPage() {
   const [unpublishing, setUnpublishing] = useState(false);
   const [versionsPackage, setVersionsPackage] = useState<RegistryPackage | null>(null);
   const pageSize = 50;
+  const sourceMode = scope === 'sources';
   const skillsRequest = useRequest(
-    () =>
-      ctx.api.request({
-        url: 'skillRegistrySourceItems:list',
-        method: 'get',
-        params: {
-          appends: ['source', 'package', 'package.latestStableVersion'],
-          sort: ['-updatedAt'],
-          page,
-          pageSize,
-          filter: {
-            ...(status ? { state: status } : {}),
-            ...(search
-              ? {
-                  $or: [
-                    { displayName: { $includes: search } },
-                    { externalKey: { $includes: search } },
-                    { 'package.namespace': { $includes: search } },
-                    { 'package.slug': { $includes: search } },
-                    { 'source.name': { $includes: search } },
-                  ],
-                }
-              : {}),
-          },
-        },
-      }),
-    { refreshDeps: [page, search, status] },
+    async () => {
+      const response = sourceMode
+        ? await ctx.api.request({
+            url: 'skillRegistrySourceItems:list',
+            method: 'get',
+            params: {
+              appends: ['source', 'package', 'package.latestStableVersion'],
+              sort: ['-updatedAt', '-id'],
+              page,
+              pageSize,
+              filter: sourceItemFilter(search, status),
+            },
+          })
+        : await ctx.api.request({
+            url: 'skillRegistryAdmin:listCatalog',
+            method: 'get',
+            params: { scope, page, pageSize, q: search || undefined },
+          });
+      return { scope, response };
+    },
+    { refreshDeps: [scope, page, search, status] },
   );
-  const skills = unwrapRecords<SourceItem>(skillsRequest.data);
-  const total = unwrapListMeta(skillsRequest.data)?.count ?? skills.length;
+  const response = skillsRequest.data?.scope === scope ? skillsRequest.data.response : undefined;
+  const skills = sourceMode ? unwrapRecords<SourceItem>(response) : [];
+  const publishedSkills = sourceMode ? [] : unwrapRecords<PublishedSkill>(response);
+  const total = unwrapListMeta(response)?.count ?? (sourceMode ? skills.length : publishedSkills.length);
+
+  const changePage = (nextPage: number) => {
+    setSelectedCandidates([]);
+    setSelectedCandidateIds([]);
+    setPage(nextPage);
+  };
+  const applySearch = (value: string) => {
+    changePage(1);
+    setSearch(value.trim());
+  };
+  const deferredSearch = useDebounceFn(applySearch, { wait: 300 });
+  const pagination = { current: page, pageSize, showSizeChanger: false, total, onChange: changePage };
+  const publishedColumns: TableColumnsType<PublishedSkill> = [
+    {
+      title: t('Skill'),
+      key: 'identity',
+      render: (_, row) => (
+        <Space direction="vertical" size={0}>
+          <Typography.Text strong>{row.displayName}</Typography.Text>
+          <Typography.Text type="secondary">
+            {row.namespace}/{row.slug}
+          </Typography.Text>
+          {row.tags.length > 0 && (
+            <Space size={[0, 4]} wrap>
+              {row.tags.map((tag) => (
+                <Tag key={tag}>{tag}</Tag>
+              ))}
+            </Space>
+          )}
+        </Space>
+      ),
+    },
+    {
+      title: t('Description'),
+      dataIndex: 'description',
+      width: 320,
+      render: (value: string) => (
+        <Typography.Paragraph style={{ margin: 0 }} ellipsis={{ rows: 2, tooltip: value }}>
+          {value || '—'}
+        </Typography.Paragraph>
+      ),
+    },
+    {
+      title: t('Visibility'),
+      dataIndex: 'visibility',
+      render: (value: string) => (
+        <Tag>{value === 'private' ? t('Private') : value === 'shared' ? t('Shared') : t('Public')}</Tag>
+      ),
+    },
+    {
+      title: t('Version'),
+      key: 'version',
+      render: (_, row) => (
+        <Space>
+          {row.latest.version}
+          <Tag color={row.latest.channel === 'stable' ? 'green' : 'blue'}>{row.latest.channel}</Tag>
+        </Space>
+      ),
+    },
+    { title: t('Runtime'), dataIndex: ['latest', 'runtime'] },
+    {
+      title: t('Actions'),
+      key: 'actions',
+      render: (_, row) => (
+        <Button
+          onClick={() => {
+            const stable = row.latest.channel === 'stable' ? row.latest : undefined;
+            setVersionsPackage({
+              ...row,
+              status: 'published',
+              latestStableVersionId: stable?.id,
+              latestStableVersion: stable,
+            });
+          }}
+        >
+          {t('Manage')}
+        </Button>
+      ),
+    },
+  ];
   const [publishCandidate, setPublishCandidate] = useState<SourceItem | null>(null);
   const [resolveCandidate, setResolveCandidate] = useState<SourceItem | null>(null);
   const [publishForm] = Form.useForm<PublishValues>();
@@ -166,6 +257,8 @@ export default function CatalogPage() {
   });
 
   const refresh = async () => {
+    setSelectedCandidateIds([]);
+    setSelectedCandidates([]);
     await skillsRequest.refreshAsync();
   };
 
@@ -282,31 +375,49 @@ export default function CatalogPage() {
           </Button>
         }
       >
+        <Tabs
+          activeKey={scope}
+          onChange={(key) => {
+            setScope(key as CatalogScope);
+            setStatus(undefined);
+            changePage(1);
+          }}
+          items={[
+            { key: 'all', label: t('All published skills') },
+            { key: 'sources', label: t('Source skills') },
+            { key: 'mineAndShared', label: t('My & shared skills') },
+          ]}
+        />
         <Space wrap style={{ marginBottom: 16 }}>
           <Input.Search
             allowClear
             placeholder={t('Search skills')}
-            style={{ width: 320 }}
+            aria-label={t('Search skills')}
+            maxLength={200}
+            style={{ width: 'min(360px, 68vw)' }}
+            onChange={(event) => deferredSearch.run(event.target.value)}
             onSearch={(value) => {
-              setPage(1);
-              setSearch(value.trim());
+              deferredSearch.cancel();
+              applySearch(value);
             }}
           />
-          <Select
-            allowClear
-            placeholder={t('Filter by status')}
-            style={{ width: 180 }}
-            value={status}
-            onChange={(value) => {
-              setPage(1);
-              setStatus(value);
-            }}
-            options={['discovered', 'ready', 'published', 'conflict', 'blocked', 'error'].map((value) => ({
-              value,
-              label: value,
-            }))}
-          />
-          {canPublish ? (
+          {sourceMode && (
+            <Select
+              allowClear
+              placeholder={t('Filter by status')}
+              style={{ width: 180 }}
+              value={status}
+              onChange={(value) => {
+                changePage(1);
+                setStatus(value);
+              }}
+              options={['discovered', 'ready', 'published', 'conflict', 'blocked', 'error'].map((value) => ({
+                value,
+                label: value,
+              }))}
+            />
+          )}
+          {sourceMode && canPublish ? (
             <>
               <Button
                 type="primary"
@@ -337,28 +448,43 @@ export default function CatalogPage() {
             </>
           ) : null}
         </Space>
-        <Table
-          aria-label={t('Skills')}
-          rowKey="id"
-          loading={skillsRequest.loading}
-          pagination={{ current: page, pageSize, total, onChange: setPage }}
-          rowSelection={
-            canPublish
-              ? {
-                  selectedRowKeys: selectedCandidateIds,
-                  onChange: (keys, rows) => {
-                    setSelectedCandidateIds(keys.map((key) => (typeof key === 'bigint' ? key.toString() : key)));
-                    setSelectedCandidates(rows);
-                  },
-                  getCheckboxProps: (record) => ({ disabled: !['ready', 'published'].includes(record.state) }),
-                }
-              : undefined
-          }
-          scroll={{ x: 'max-content' }}
-          dataSource={skills}
-          locale={{ emptyText: t('No data') }}
-          columns={candidateColumns}
-        />
+        {skillsRequest.error ? (
+          <Alert type="error" showIcon message={t('Could not load skills. Please refresh to try again.')} />
+        ) : sourceMode ? (
+          <Table<SourceItem>
+            aria-label={t('Source skills')}
+            rowKey="id"
+            loading={skillsRequest.loading}
+            pagination={pagination}
+            rowSelection={
+              canPublish
+                ? {
+                    selectedRowKeys: selectedCandidateIds,
+                    onChange: (keys, rows) => {
+                      setSelectedCandidateIds(keys.map((key) => (typeof key === 'bigint' ? key.toString() : key)));
+                      setSelectedCandidates(rows);
+                    },
+                    getCheckboxProps: (record) => ({ disabled: !['ready', 'published'].includes(record.state) }),
+                  }
+                : undefined
+            }
+            scroll={{ x: 'max-content' }}
+            dataSource={skills}
+            locale={{ emptyText: t('No data') }}
+            columns={candidateColumns}
+          />
+        ) : (
+          <Table<PublishedSkill>
+            aria-label={scope === 'all' ? t('All published skills') : t('My & shared skills')}
+            rowKey="id"
+            loading={skillsRequest.loading}
+            pagination={pagination}
+            scroll={{ x: 930 }}
+            dataSource={publishedSkills}
+            locale={{ emptyText: t('No data') }}
+            columns={publishedColumns}
+          />
+        )}
       </Card>
       {canPublish ? (
         <>
@@ -442,7 +568,10 @@ export default function CatalogPage() {
         title={t('Manage')}
         width="min(1200px, 95vw)"
         open={Boolean(versionsPackage)}
-        onClose={() => setVersionsPackage(null)}
+        onClose={() => {
+          setVersionsPackage(null);
+          skillsRequest.refresh();
+        }}
         destroyOnClose
       >
         {versionsPackage ? (

@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { RegistrySkillCandidateV1, RegistrySourceProvider } from '../contracts/types';
 import { RegistryError } from '../contracts/errors';
 import type { RegistryModel } from '../services/model-values';
@@ -16,6 +25,7 @@ function repository(overrides: Partial<RegistryRepository> = {}): RegistryReposi
     create: vi.fn().mockResolvedValue(model({ id: 'created' })),
     update: vi.fn().mockResolvedValue(undefined),
     destroy: vi.fn().mockResolvedValue(undefined),
+    count: vi.fn().mockResolvedValue(0),
     ...overrides,
   };
 }
@@ -234,6 +244,33 @@ describe('PublishService concurrency', () => {
     expect(fixture.artifactStore.putAt).not.toHaveBeenCalled();
   });
 
+  it('retries the same release only on the original channel', async () => {
+    const fixture = createPublishFixture();
+    const existing = model({
+      id: 'v1',
+      status: 'published',
+      version: '1.0.0',
+      sourceItemId: 'item-1',
+      channel: 'beta',
+      candidateDigest: fixture.candidateDigest,
+    });
+    vi.mocked(fixture.versions.findOne).mockResolvedValue(existing);
+    const request = { sourceItemId: 'item-1', version: '1.0.0' };
+    await expect(fixture.service.publish({ ...request, channel: 'beta' })).resolves.toBe(existing);
+    await expect(fixture.service.publish(request)).rejects.toMatchObject({ code: 'VERSION_IMMUTABLE', status: 409 });
+    expect(fixture.artifactStore.putAt).not.toHaveBeenCalled();
+  });
+
+  it('refuses to publish into a package owned by a Markdown author', async () => {
+    const fixture = createPublishFixture();
+    vi.mocked(fixture.packages.findOne).mockResolvedValue(model({ id: 'package-1', ownerId: 1 }));
+    await expect(fixture.service.publish({ sourceItemId: 'item-1', version: '1.0.0' })).rejects.toMatchObject({
+      code: 'PACKAGE_IDENTITY_COLLISION',
+      status: 409,
+    });
+    expect(fixture.artifactStore.putAt).not.toHaveBeenCalled();
+  });
+
   it('does not silently republish a yanked immutable version', async () => {
     const fixture = createPublishFixture();
     vi.mocked(fixture.versions.findOne).mockResolvedValue(
@@ -282,8 +319,10 @@ describe('PublishService unpublish', () => {
     const packages = repository({
       findOne: vi.fn().mockResolvedValue(model({ id: 'package-1', latestStableVersionId: 'version-1' })),
     });
+    const markdown = repository({ findOne: vi.fn().mockResolvedValue(model({ id: 'skill-1' })) });
     const database: RegistryDatabase = {
       getRepository(name: string): RegistryRepository {
+        if (name === 'skillRegistryMarkdownSkills') return markdown;
         return name === 'skillRegistryVersions' ? versions : packages;
       },
       sequelize: { transaction: <T>(callback: (transaction: unknown) => Promise<T>) => callback({}) },
@@ -292,6 +331,9 @@ describe('PublishService unpublish', () => {
 
     await service.yank('version-1', 'Superseded');
 
+    expect(markdown.update).toHaveBeenCalledWith(
+      expect.objectContaining({ filterByTk: 'skill-1', values: { status: 'draft' } }),
+    );
     expect(packages.update).toHaveBeenCalledWith(
       expect.objectContaining({
         filterByTk: 'package-1',

@@ -1,3 +1,13 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { CatalogService } from './catalog-service';
 import { RegistryError } from '../contracts/errors';
 import { verifyArtifactBinding } from './artifact-verifier';
 import { sha256 } from './canonical-json';
@@ -96,6 +106,7 @@ export class AgentInstallationBridge {
     private readonly pluginManager: PluginManager,
     private readonly signatureService: SignatureService,
     private readonly lockManager?: RegistryOperationLockManager,
+    private readonly catalog = new CatalogService(database),
   ) {}
 
   private async findPublishedVersion(versionId: string | number): Promise<RegistryModel> {
@@ -147,10 +158,14 @@ export class AgentInstallationBridge {
     const packageRecord = await this.database.getRepository('skillRegistryPackages').findOne({
       filterByTk: getString(version, 'packageId'),
     });
+    if (!packageRecord) {
+      throw new RegistryError('PACKAGE_NOT_FOUND', 404, 'Package was not found.');
+    }
+    await this.catalog.assertAccess(packageRecord, installedById?.toString());
     const artifact = await this.database.getRepository('skillRegistryArtifacts').findOne({
       filterByTk: getString(version, 'artifactId'),
     });
-    if (!packageRecord || !artifact || getString(artifact, 'verificationStatus') !== 'verified') {
+    if (!artifact || getString(artifact, 'verificationStatus') !== 'verified') {
       throw new RegistryError('ARTIFACT_UNAVAILABLE', 409, 'Registry artifact is unavailable.');
     }
     const artifactBytes = await this.artifactStore.read(getString(artifact, 'storageKey'));

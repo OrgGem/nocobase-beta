@@ -51,13 +51,18 @@ export class PluginSkillRegistryServer extends Plugin {
     ['git-manager', new GitManagerSourceProvider(this.app.pm)],
   ]);
   private readonly catalogService = new CatalogService(this.database);
-  private readonly catalogSkillDetailService = new CatalogSkillDetailService(this.database, this.artifactStore);
+  private readonly catalogSkillDetailService = new CatalogSkillDetailService(
+    this.database,
+    this.artifactStore,
+    this.catalogService,
+  );
   private readonly installationBridge = new AgentInstallationBridge(
     this.database,
     this.artifactStore,
     this.app.pm,
     this.signatureService,
     this.app.lockManager,
+    this.catalogService,
   );
   private readonly sourceSyncService = new SourceSyncService(this.database, this.sourceProviders, this.app.lockManager);
   private readonly registryMaintenanceService = new RegistryMaintenanceService(
@@ -185,6 +190,7 @@ export class PluginSkillRegistryServer extends Plugin {
     this.app.resourceManager.define({
       name: 'skillRegistryAdmin',
       actions: createAdminActions({
+        catalog: this.catalogService,
         database: this.database,
         sync: this.sourceSyncService,
         publish: this.publishService,
@@ -213,6 +219,7 @@ export class PluginSkillRegistryServer extends Plugin {
       'skillRegistrySyncRuns:list',
       'skillRegistrySyncRuns:get',
       'skillRegistryHealth:readiness',
+      'skillRegistryAdmin:listCatalog',
       'skillRegistryAdmin:getSettings',
       'skillRegistryAdmin:installationStates',
       'skillRegistryAdmin:getCatalogSkillDetail',
@@ -307,6 +314,19 @@ export class PluginSkillRegistryServer extends Plugin {
       });
       if (!permission) {
         throw new RegistryError('FORBIDDEN', 403, 'Skill Registry management permission is required.');
+      }
+      ctx.set('Cache-Control', 'private, no-store');
+      if (
+        ['list', 'get'].includes(actionName) &&
+        (resourceName === 'skillRegistryPackages' || resourceName === 'skillRegistryVersions')
+      ) {
+        const access = await this.catalogService.accessFilter(
+          String(ctx.state.currentUser.id),
+          'all',
+          resourceName === 'skillRegistryVersions' ? 'package.' : '',
+        );
+        const { filter } = ctx.action.params;
+        ctx.action.params.filter = filter ? { $and: [filter, access] } : access;
       }
       await next();
     });

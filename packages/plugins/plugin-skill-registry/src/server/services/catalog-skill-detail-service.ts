@@ -1,3 +1,13 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { CatalogService } from './catalog-service';
 import { unpackArtifact } from './artifact-builder';
 import { RegistryError } from '../contracts/errors';
 import type { FilesystemArtifactStore } from './filesystem-artifact-store';
@@ -39,9 +49,10 @@ export class CatalogSkillDetailService {
   constructor(
     private readonly database: RegistryDatabase,
     private readonly artifactStore: FilesystemArtifactStore,
+    private readonly catalog = new CatalogService(database),
   ) {}
 
-  async getPackageDetail(packageId: string | number): Promise<CatalogSkillDetail> {
+  async getPackageDetail(packageId: string | number, userId?: string): Promise<CatalogSkillDetail> {
     const packageRecord = await this.database.getRepository('skillRegistryPackages').findOne({
       filterByTk: packageId,
       appends: ['owner'],
@@ -49,6 +60,7 @@ export class CatalogSkillDetailService {
     if (!packageRecord) {
       throw new RegistryError('PACKAGE_NOT_FOUND', 404, 'Package was not found.');
     }
+    await this.catalog.assertAccess(packageRecord, userId);
     const resolvedPackageId = modelId(packageRecord);
     const versionRows = await this.database.getRepository('skillRegistryVersions').find({
       filter: { packageId: resolvedPackageId },
@@ -73,7 +85,7 @@ export class CatalogSkillDetailService {
     const latestStableVersionId = packageRecord.get('latestStableVersionId');
     if (latestStableVersionId !== null && latestStableVersionId !== undefined && latestStableVersionId !== '') {
       const pointed = versionRows.find((version) => String(version.get('id')) === String(latestStableVersionId));
-      if (pointed) {
+      if (pointed && getString(pointed, 'status') === 'published') {
         return pointed;
       }
     }

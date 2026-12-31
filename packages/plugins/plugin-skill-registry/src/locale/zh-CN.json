@@ -189,5 +189,13 @@
   "Slug": "\u6807\u8bc6",
   "Share skill": "\u5206\u4eab\u6280\u80fd",
   "Unshared": "\u5df2\u53d6\u6d88\u5206\u4eab",
-  "Users": "\u7528\u6237"
+  "Users": "\u7528\u6237",
+  "All published skills": "\u6240\u6709\u5df2\u53d1\u5e03\u6280\u80fd",
+  "Source skills": "\u6765\u6e90\u6280\u80fd",
+  "My & shared skills": "\u6211\u7684\u548c\u5171\u4eab\u7ed9\u6211\u7684\u6280\u80fd",
+  "Public": "\u516c\u5f00",
+  "Could not load skills. Please refresh to try again.": "\u65e0\u6cd5\u52a0\u8f7d\u6280\u80fd\uff0c\u8bf7\u5237\u65b0\u91cd\u8bd5\u3002",
+  "This version cannot be reused. Publish with a new version number.": "\u65e0\u6cd5\u590d\u7528\u6b64\u7248\u672c\u3002\u8bf7\u4f7f\u7528\u65b0\u7684\u7248\u672c\u53f7\u53d1\u5e03\u3002",
+  "This package already belongs to another skill. Choose a different namespace or slug.": "\u6b64\u5305\u5df2\u5c5e\u4e8e\u5176\u4ed6\u6280\u80fd\uff0c\u8bf7\u9009\u62e9\u5176\u4ed6\u547d\u540d\u7a7a\u95f4\u6216\u6807\u8bc6\u3002",
+  "Saving as private revokes all existing shares immediately.": "\u4fdd\u5b58\u4e3a\u79c1\u6709\u540e\u5c06\u7acb\u5373\u64a4\u9500\u6240\u6709\u73b0\u6709\u5171\u4eab\u3002"
 }

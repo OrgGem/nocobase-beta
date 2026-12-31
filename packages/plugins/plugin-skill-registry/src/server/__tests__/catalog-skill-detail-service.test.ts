@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { buildArtifact } from '../services/artifact-builder';
 import { CatalogSkillDetailService } from '../services/catalog-skill-detail-service';
 import type { RegistrySkillCandidateV1 } from '../contracts/types';
@@ -15,6 +24,7 @@ function repository(overrides: Partial<RegistryRepository> = {}): RegistryReposi
     create: vi.fn().mockResolvedValue(model({ id: 'created' })),
     update: vi.fn().mockResolvedValue(undefined),
     destroy: vi.fn().mockResolvedValue(undefined),
+    count: vi.fn().mockResolvedValue(0),
     ...overrides,
   };
 }
@@ -23,7 +33,7 @@ function candidate(files: Array<{ path: string; content: Buffer }>): RegistrySki
   return {
     contractVersion: 'registry-candidate/v1',
     source: {
-      provider: 'github',
+      provider: 'git-manager',
       sourceId: '1',
       externalKey: 'repo:1',
       revision: 'sha256:source',

@@ -200,5 +200,13 @@
   "Slug": "Slug",
   "Share skill": "Share skill",
   "Unshared": "Unshared",
-  "Users": "Users"
+  "Users": "Users",
+  "All published skills": "All published skills",
+  "Source skills": "Source skills",
+  "My & shared skills": "My & shared skills",
+  "Public": "Public",
+  "Could not load skills. Please refresh to try again.": "Could not load skills. Please refresh to try again.",
+  "This version cannot be reused. Publish with a new version number.": "This version cannot be reused. Publish with a new version number.",
+  "This package already belongs to another skill. Choose a different namespace or slug.": "This package already belongs to another skill. Choose a different namespace or slug.",
+  "Saving as private revokes all existing shares immediately.": "Saving as private revokes all existing shares immediately."
 }

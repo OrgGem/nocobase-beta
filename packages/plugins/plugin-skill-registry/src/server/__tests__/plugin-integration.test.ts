@@ -147,7 +147,7 @@ describe('Skill Registry plugin integration', () => {
 
     // A missing source proves the request passed authentication/ACL and reached the
     // sync service. The same role must not cross the publish boundary.
-    const syncResponse = await syncAgent.post('/skillRegistryAdmin:sync').send({ sourceId: 'missing-source' });
+    const syncResponse = await syncAgent.post('/skillRegistryAdmin:sync').send({ sourceId: '999999999' });
     expect(syncResponse.status).toBe(404);
 
     const publishResponse = await syncAgent.post('/skillRegistryAdmin:publish').send({
@@ -155,6 +155,14 @@ describe('Skill Registry plugin integration', () => {
       version: '1.0.0',
     });
     expect(publishResponse.status).toBe(403);
+  });
+
+  it('rejects malformed source IDs before querying a bigint column', async () => {
+    if (!syncAgent) throw new Error('Registry sync test agent was not initialized.');
+    for (const sourceId of ['missing-source', '9223372036854775808', -1, 1.5]) {
+      const response = await syncAgent.post('/skillRegistryAdmin:sync').send({ sourceId });
+      expect(response.status).toBe(400);
+    }
   });
 
   it('blocks GET mutations, bulk writes, and generic upserts even for root', async () => {

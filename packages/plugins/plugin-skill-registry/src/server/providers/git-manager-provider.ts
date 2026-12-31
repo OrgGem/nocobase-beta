@@ -207,8 +207,9 @@ function normalizeRootPath(rootPath: string): string {
 
 function entryKey(entry: Record<string, unknown>): string | null {
   for (const key of ['folder', 'name', 'pluginSource']) {
-    if (typeof entry[key] === 'string' && entry[key].trim()) {
-      return entry[key].trim();
+    const value = entry[key];
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim();
     }
   }
   return null;

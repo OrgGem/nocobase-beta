@@ -7,6 +7,7 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import { packageSearchClauses } from '../../common/search';
 import { buildArtifact } from './artifact-builder';
 import { candidateDigest } from './canonical-json';
 import { RegistryError } from '../contracts/errors';
@@ -137,6 +138,55 @@ export class MarkdownSkillService {
     };
   }
 
+  private async getOwnedSkill(
+    id: string | number,
+    ownerId: string | number,
+    transaction?: unknown,
+  ): Promise<RegistryModel> {
+    const skill = await this.database.getRepository('skillRegistryMarkdownSkills').findOne({
+      filterByTk: id,
+      transaction,
+      lock: Boolean(transaction),
+    });
+    if (!skill) {
+      throw new RegistryError('MARKDOWN_SKILL_NOT_FOUND', 404, 'Markdown skill was not found.');
+    }
+    if (!ownerId || getString(skill, 'ownerId') !== String(ownerId)) {
+      throw new RegistryError('FORBIDDEN', 403, 'Only the owner can manage this markdown skill.');
+    }
+    return skill;
+  }
+
+  private async assertPackageBinding(
+    skill: RegistryModel,
+    record: RegistryModel | null,
+    transaction: unknown,
+  ): Promise<void> {
+    const binding = getString(skill, 'packageId');
+    if (
+      !record ||
+      getString(record, 'ownerId') !== getString(skill, 'ownerId') ||
+      (binding && binding !== modelId(record)) ||
+      (await this.database.getRepository('skillRegistrySourceItems').findOne({
+        filter: { packageId: modelId(record) },
+        transaction,
+      }))
+    ) {
+      throw new RegistryError('PACKAGE_IDENTITY_COLLISION', 409, 'This package is managed by another owner or source.');
+    }
+  }
+
+  private async setPackageVisibility(packageId: string, visibility: string, transaction: unknown): Promise<void> {
+    await this.database.getRepository('skillRegistryPackages').update({
+      filterByTk: packageId,
+      transaction,
+      values: { visibility },
+    });
+    if (visibility === 'private') {
+      await this.database.getRepository('skillRegistryPackageShares').destroy({ filter: { packageId }, transaction });
+    }
+  }
+
   private async findPublishedVersion(
     packageId: string,
     version: string,
@@ -174,13 +224,6 @@ export class MarkdownSkillService {
     input: Partial<MarkdownSkillInput>,
     ownerId: string | number,
   ): Promise<RegistryModel> {
-    const skill = await this.database.getRepository('skillRegistryMarkdownSkills').findOne({ filterByTk: id });
-    if (!skill) {
-      throw new RegistryError('MARKDOWN_SKILL_NOT_FOUND', 404, 'Markdown skill was not found.');
-    }
-    if (String(skill.get('ownerId')) !== String(ownerId)) {
-      throw new RegistryError('FORBIDDEN', 403, 'Only the owner can update this markdown skill.');
-    }
     const values: Partial<MarkdownSkillValues> = {};
     if (input.namespace !== undefined) {
       values.namespace = normalizeIdentity(input.namespace, 'namespace');
@@ -203,22 +246,43 @@ export class MarkdownSkillService {
     if (input.visibility !== undefined) {
       values.visibility = input.visibility;
     }
-    await this.database.getRepository('skillRegistryMarkdownSkills').update({
-      filterByTk: id,
-      values,
+    await withTransaction(this.database, async (transaction) => {
+      const skill = await this.getOwnedSkill(id, ownerId, transaction);
+      const packageId = getString(skill, 'packageId');
+      if (
+        packageId &&
+        ((values.namespace !== undefined && values.namespace !== getString(skill, 'namespace')) ||
+          (values.slug !== undefined && values.slug !== getString(skill, 'slug')))
+      ) {
+        throw new RegistryError(
+          'PACKAGE_IDENTITY_COLLISION',
+          409,
+          'A published skill cannot change its package identity.',
+        );
+      }
+      if (packageId && values.visibility) {
+        const linked = await this.database.getRepository('skillRegistryPackages').findOne({
+          filterByTk: packageId,
+          transaction,
+          lock: true,
+        });
+        await this.assertPackageBinding(skill, linked, transaction);
+        await this.setPackageVisibility(packageId, values.visibility, transaction);
+      }
+      await this.database.getRepository('skillRegistryMarkdownSkills').update({ filterByTk: id, values, transaction });
     });
     return this.getSkill(id, ownerId);
   }
 
   async deleteSkill(id: string | number, ownerId: string | number): Promise<void> {
-    const skill = await this.database.getRepository('skillRegistryMarkdownSkills').findOne({ filterByTk: id });
-    if (!skill) {
-      throw new RegistryError('MARKDOWN_SKILL_NOT_FOUND', 404, 'Markdown skill was not found.');
-    }
-    if (String(skill.get('ownerId')) !== String(ownerId)) {
-      throw new RegistryError('FORBIDDEN', 403, 'Only the owner can delete this markdown skill.');
-    }
-    await this.database.getRepository('skillRegistryMarkdownSkills').destroy({ filterByTk: id });
+    await withTransaction(this.database, async (transaction) => {
+      const skill = await this.getOwnedSkill(id, ownerId, transaction);
+      const packageId = getString(skill, 'packageId');
+      if (packageId) {
+        await this.database.getRepository('skillRegistryPackageShares').destroy({ filter: { packageId }, transaction });
+      }
+      await this.database.getRepository('skillRegistryMarkdownSkills').destroy({ filterByTk: id, transaction });
+    });
   }
 
   async getSkill(id: string | number, userId?: string | number): Promise<RegistryModel> {
@@ -261,15 +325,9 @@ export class MarkdownSkillService {
     version: string;
     channel?: string;
     changelog?: string;
-    publishedById?: string | number;
+    publishedById: string | number;
   }): Promise<RegistryModel> {
-    const skill = await this.database.getRepository('skillRegistryMarkdownSkills').findOne({
-      filterByTk: input.markdownSkillId,
-    });
-    if (!skill) {
-      throw new RegistryError('MARKDOWN_SKILL_NOT_FOUND', 404, 'Markdown skill was not found.');
-    }
-
+    const skill = await this.getOwnedSkill(input.markdownSkillId, input.publishedById);
     const candidate = this.buildCandidate(skill);
     const version = assertSemver(input.version);
     const channel = assertChannel(input.channel || 'stable');
@@ -291,23 +349,16 @@ export class MarkdownSkillService {
       );
     }
 
-    const createdVersion = attempted.value;
-
-    await this.database.getRepository('skillRegistryMarkdownSkills').update({
-      filterByTk: modelId(skill),
-      values: { status: 'published' },
-    });
-
-    return createdVersion;
+    return attempted.value;
   }
 
   private async publishWithLock(
-    skill: RegistryModel,
+    originalSkill: RegistryModel,
     candidate: ReturnType<typeof this.buildCandidate>,
     version: string,
     channel: string,
     changelog: string | undefined,
-    publishedById: string | number | undefined,
+    publishedById: string | number,
   ): Promise<RegistryModel> {
     const namespace = candidate.identity.namespace;
     const slug = candidate.identity.slug;
@@ -319,18 +370,15 @@ export class MarkdownSkillService {
       publishLockTtlMs(),
       async () => {
         return withTransaction(this.database, async (transaction) => {
+          const skill = await this.getOwnedSkill(modelId(originalSkill), publishedById, transaction);
+          if (this.buildCandidate(skill).candidateDigest !== candidate.candidateDigest) {
+            throw new RegistryError('SOURCE_REVISION_CHANGED', 409, 'The skill changed while publish was waiting.');
+          }
           const packages = this.database.getRepository('skillRegistryPackages');
-          let packageRecord = await packages.findOne({ filter: { namespace, slug }, transaction });
+          let packageRecord = await packages.findOne({ filter: { namespace, slug }, transaction, lock: true });
 
           if (packageRecord) {
-            const ownerId = packageRecord.get('ownerId');
-            if (ownerId && String(ownerId) !== String(skill.get('ownerId'))) {
-              throw new RegistryError(
-                'PACKAGE_IDENTITY_COLLISION',
-                409,
-                'This package identity is already owned by another user.',
-              );
-            }
+            await this.assertPackageBinding(skill, packageRecord, transaction);
           } else {
             packageRecord = await packages.create({
               transaction,
@@ -352,14 +400,31 @@ export class MarkdownSkillService {
 
           const existingVersion = await this.findPublishedVersion(packageId, version, transaction);
           if (existingVersion) {
-            if (getString(existingVersion, 'candidateDigest') === candidate.candidateDigest) {
-              return existingVersion;
+            if (
+              getString(existingVersion, 'candidateDigest') !== candidate.candidateDigest ||
+              getString(existingVersion, 'channel') !== channel ||
+              getString(existingVersion, 'status') !== 'published' ||
+              getString(packageRecord, 'status') !== 'published'
+            ) {
+              throw new RegistryError(
+                'VERSION_IMMUTABLE',
+                409,
+                'This version cannot be republished. Choose a new version.',
+              );
             }
-            throw new RegistryError(
-              'VERSION_IMMUTABLE',
-              409,
-              `Version ${version} already exists with different content.`,
-            );
+            // Repair bindings and visibility left out of sync by older releases, without changing the artifact.
+            const visibility = getString(skill, 'visibility', 'shared');
+            if (getString(packageRecord, 'visibility') !== visibility) {
+              await this.setPackageVisibility(packageId, visibility, transaction);
+            }
+            if (getString(skill, 'packageId') !== packageId || getString(skill, 'status') !== 'published') {
+              await this.database.getRepository('skillRegistryMarkdownSkills').update({
+                filterByTk: modelId(skill),
+                values: { packageId, status: 'published' },
+                transaction,
+              });
+            }
+            return existingVersion;
           }
 
           const manifest = { ...candidate.manifest, name: packageName, version };
@@ -418,7 +483,7 @@ export class MarkdownSkillService {
                 registrySignature: signature,
                 signatureKeyId: signature ? this.signatureService.keyId : null,
                 validationReport: { artifact: 'verified' },
-                publishedById: publishedById ?? null,
+                publishedById,
                 publishedAt: new Date(),
               },
             });
@@ -452,10 +517,6 @@ export class MarkdownSkillService {
               await this.artifactStore.remove(storedArtifact.storageKey).catch(() => undefined);
             }
             if (isUniqueConstraintError(error)) {
-              const raced = await this.findPublishedVersion(packageId, version, transaction);
-              if (raced && getString(raced, 'candidateDigest') === candidate.candidateDigest) {
-                return raced;
-              }
               throw new RegistryError(
                 'VERSION_IMMUTABLE',
                 409,
@@ -470,24 +531,25 @@ export class MarkdownSkillService {
   }
 
   async share(markdownSkillId: string | number, userId: string | number, sharedById: string | number): Promise<void> {
-    const skill = await this.getSkill(markdownSkillId, sharedById);
-    const packageId = skill.get('packageId');
-    if (!packageId) {
-      throw new RegistryError('MARKDOWN_SKILL_NOT_PUBLISHED', 409, 'Skill must be published before sharing.');
-    }
-    const existing = await this.database.getRepository('skillRegistryPackageShares').findOne({
-      filter: { packageId, userId },
-    });
-    if (existing) {
-      return;
-    }
-    await this.database.getRepository('skillRegistryPackageShares').create({
-      values: { packageId, userId },
+    await withTransaction(this.database, async (transaction) => {
+      const skill = await this.getOwnedSkill(markdownSkillId, sharedById, transaction);
+      const packageId = getString(skill, 'packageId');
+      if (!packageId || getString(skill, 'status') !== 'published') {
+        throw new RegistryError('MARKDOWN_SKILL_NOT_PUBLISHED', 409, 'Skill must be published before sharing.');
+      }
+      if (getString(skill, 'visibility') !== 'shared') {
+        throw new RegistryError('FORBIDDEN', 403, 'Private skills cannot be shared.');
+      }
+      const shares = this.database.getRepository('skillRegistryPackageShares');
+      const existing = await shares.findOne({ filter: { packageId, userId }, transaction });
+      if (!existing) {
+        await shares.create({ values: { packageId, userId }, transaction });
+      }
     });
   }
 
   async unshare(markdownSkillId: string | number, userId: string | number, sharedById: string | number): Promise<void> {
-    const skill = await this.getSkill(markdownSkillId, sharedById);
+    const skill = await this.getOwnedSkill(markdownSkillId, sharedById);
     const packageId = skill.get('packageId');
     if (!packageId) {
       return;
@@ -498,7 +560,7 @@ export class MarkdownSkillService {
   }
 
   async listShares(markdownSkillId: string | number, ownerId: string | number): Promise<RegistryModel[]> {
-    const skill = await this.getSkill(markdownSkillId, ownerId);
+    const skill = await this.getOwnedSkill(markdownSkillId, ownerId);
     const packageId = skill.get('packageId');
     if (!packageId) {
       return [];
@@ -525,8 +587,7 @@ export class MarkdownSkillService {
     if (String(skill.get('ownerId')) === String(userId)) {
       return true;
     }
-    const visibility = getString(skill, 'visibility') || 'shared';
-    if (visibility === 'private') {
+    if (getString(skill, 'visibility') !== 'shared' || getString(skill, 'status') !== 'published') {
       return false;
     }
     const packageId = skill.get('packageId');
@@ -543,15 +604,17 @@ export class MarkdownSkillService {
     userId: string | number,
     page: number,
     pageSize: number,
+    q?: string,
   ): Promise<{ rows: RegistryModel[]; count: number }> {
     const repository = this.database.getRepository('skillRegistryMarkdownSkills');
+    const filter = { ownerId: userId, ...(q && { $or: packageSearchClauses(q) }) };
     const rows = await repository.find({
-      filter: { ownerId: userId },
-      sort: ['-updatedAt'],
-      page,
-      pageSize,
+      filter,
+      sort: ['-updatedAt', '-id'],
+      limit: pageSize,
+      offset: (page - 1) * pageSize,
     });
-    const count = await repository.count({ filter: { ownerId: userId } });
+    const count = await repository.count({ filter });
     return { rows, count };
   }
 }

@@ -9,7 +9,7 @@
 
 import React, { useState } from 'react';
 import { Button, Card, Form, Input, Modal, Select, Space, Table, Tag, Typography, type TableColumnsType } from 'antd';
-import { useRequest } from 'ahooks';
+import { useDebounceFn, useRequest } from 'ahooks';
 import { useFlowContext } from '@nocobase/flow-engine';
 
 import { useT } from '../locale';
@@ -46,12 +46,20 @@ export default function MarkdownSkillsPage() {
   const t = useT();
   const { canMarkdown } = useSkillRegistryPermissions();
   const [page, setPage] = useState(1);
+  const [search, setSearch] = useState('');
+  const applySearch = (value: string) => {
+    setPage(1);
+    setSearch(value.trim());
+  };
+  const deferredSearch = useDebounceFn(applySearch, { wait: 300 });
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<MarkdownSkill | null>(null);
   const [viewSkillId, setViewSkillId] = useState<string | undefined>();
   const [publishSkill, setPublishSkill] = useState<MarkdownSkill | null>(null);
   const [shareSkill, setShareSkill] = useState<MarkdownSkill | null>(null);
   const [shareSearch, setShareSearch] = useState('');
+  const [sharePage, setSharePage] = useState(1);
+  const userPageSize = 20;
   const [form] = Form.useForm<SkillFormValues>();
   const [publishForm] = Form.useForm<{ version: string; channel: string }>();
   const pageSize = 50;
@@ -64,9 +72,10 @@ export default function MarkdownSkillsPage() {
         data: {
           page,
           pageSize,
+          q: search || undefined,
         },
       }),
-    { refreshDeps: [page] },
+    { refreshDeps: [page, search] },
   );
 
   const skills = unwrapRecords<MarkdownSkill>(request.data);
@@ -104,6 +113,18 @@ export default function MarkdownSkillsPage() {
     setOpen(true);
   };
 
+  const showSkillError = (error: unknown) => {
+    if (error && typeof error === 'object' && 'errorFields' in error) return;
+    const detail = ctx.api.toErrMessages(error)?.[0];
+    if (detail?.code === 'VERSION_IMMUTABLE') {
+      ctx.message.error(t('This version cannot be reused. Publish with a new version number.'));
+    } else if (detail?.code === 'PACKAGE_IDENTITY_COLLISION') {
+      ctx.message.error(t('This package already belongs to another skill. Choose a different namespace or slug.'));
+    } else {
+      ctx.message.error(detail?.message || t('Action failed'));
+    }
+  };
+
   const saveSkill = async () => {
     if (!canMarkdown) {
       return;
@@ -118,20 +139,26 @@ export default function MarkdownSkillsPage() {
         await ctx.api.request({
           url: 'skillRegistryAdmin:updateMarkdown',
           method: 'post',
+          skipNotify: true,
           data: { ...payload, markdownSkillId: editing.id },
         });
       } else {
         await ctx.api.request({
           url: 'skillRegistryAdmin:createMarkdown',
           method: 'post',
+          skipNotify: true,
           data: payload,
         });
       }
       ctx.message.success(editing ? t('Skill updated') : t('Skill created'));
       setOpen(false);
-      await refresh();
-    } catch {
-      ctx.message.error(t('Action failed'));
+      if (!editing && page > 1) {
+        setPage(1);
+      } else {
+        await refresh();
+      }
+    } catch (error) {
+      showSkillError(error);
     }
   };
 
@@ -144,30 +171,45 @@ export default function MarkdownSkillsPage() {
       await ctx.api.request({
         url: 'skillRegistryAdmin:publishMarkdown',
         method: 'post',
+        skipNotify: true,
         data: { markdownSkillId: publishSkill.id, version: values.version, channel: values.channel || 'stable' },
       });
       ctx.message.success(t('Skill published'));
       setPublishSkill(null);
       await refresh();
-    } catch {
-      ctx.message.error(t('Action failed'));
+    } catch (error) {
+      showSkillError(error);
     }
   };
 
+  const query = shareSearch.trim();
   const usersRequest = useRequest(
     () =>
       ctx.api.request({
         url: 'users:list',
         method: 'get',
         params: {
-          filter: shareSearch
-            ? { $or: [{ nickname: { $includes: shareSearch } }, { email: { $includes: shareSearch } }] }
-            : {},
-          pageSize: 200,
+          filter: query
+            ? JSON.stringify({
+                $or: [
+                  { nickname: { $includes: query } },
+                  { email: { $includes: query } },
+                  { username: { $includes: query } },
+                ],
+              })
+            : undefined,
+          fields: ['id', 'nickname', 'username', 'email'],
+          sort: ['id'],
+          page: sharePage,
+          pageSize: userPageSize,
         },
       }),
-    { refreshDeps: [shareSearch, shareSkill?.id] },
+    { ready: Boolean(shareSkill), debounceWait: 200, refreshDeps: [query, sharePage, shareSkill?.id] },
   );
+  const users = unwrapRecords<{ id: string | number; nickname?: string; email?: string; username?: string }>(
+    usersRequest.data,
+  );
+  const userTotal = unwrapListMeta(usersRequest.data)?.count ?? users.length;
 
   const sharesRequest = useRequest(
     () =>
@@ -254,7 +296,17 @@ export default function MarkdownSkillsPage() {
           >
             {t('Publish')}
           </Button>
-          {record.visibility === 'shared' ? <Button onClick={() => setShareSkill(record)}>{t('Share')}</Button> : null}
+          {record.visibility === 'shared' && record.status === 'published' ? (
+            <Button
+              onClick={() => {
+                setShareSearch('');
+                setSharePage(1);
+                setShareSkill(record);
+              }}
+            >
+              {t('Share')}
+            </Button>
+          ) : null}
         </Space>
       ),
     },
@@ -276,12 +328,24 @@ export default function MarkdownSkillsPage() {
         </Space>
       }
     >
+      <Input.Search
+        allowClear
+        aria-label={t('Search skills')}
+        placeholder={t('Search skills')}
+        maxLength={200}
+        style={{ width: 'min(360px, 68vw)', marginBottom: 16 }}
+        onChange={(event) => deferredSearch.run(event.target.value)}
+        onSearch={(value) => {
+          deferredSearch.cancel();
+          applySearch(value);
+        }}
+      />
       <Table
         aria-label={t('Markdown skills')}
         rowKey="id"
         loading={request.loading}
         dataSource={skills}
-        pagination={{ current: page, pageSize, total, onChange: setPage }}
+        pagination={{ current: page, pageSize, total, onChange: setPage, showSizeChanger: false }}
         scroll={{ x: 'max-content' }}
         locale={{ emptyText: t('No data') }}
         columns={columns}
@@ -309,10 +373,10 @@ export default function MarkdownSkillsPage() {
           }}
         >
           <Form.Item name="namespace" label={t('Namespace')} rules={[{ required: true }]}>
-            <Input placeholder="acme" />
+            <Input disabled={Boolean(editing?.packageId)} placeholder="acme" />
           </Form.Item>
           <Form.Item name="slug" label={t('Slug')} rules={[{ required: true }]}>
-            <Input placeholder="my-skill" />
+            <Input disabled={Boolean(editing?.packageId)} placeholder="my-skill" />
           </Form.Item>
           <Form.Item name="displayName" label={t('Display name')} rules={[{ required: true }]}>
             <Input />
@@ -331,7 +395,16 @@ export default function MarkdownSkillsPage() {
           <Form.Item name="tags" label={t('Tags')}>
             <Select mode="tags" />
           </Form.Item>
-          <Form.Item name="visibility" label={t('Visibility')} rules={[{ required: true }]}>
+          <Form.Item
+            name="visibility"
+            label={t('Visibility')}
+            rules={[{ required: true }]}
+            extra={
+              editing?.packageId && editing.visibility === 'shared'
+                ? t('Saving as private revokes all existing shares immediately.')
+                : undefined
+            }
+          >
             <Select
               options={[
                 { value: 'shared', label: t('Shared') },
@@ -368,19 +441,27 @@ export default function MarkdownSkillsPage() {
         {shareSkill ? (
           <>
             <Input.Search
+              allowClear
               placeholder={t('Search users')}
               value={shareSearch}
-              onChange={(event) => setShareSearch(event.target.value)}
+              onChange={(event) => {
+                setSharePage(1);
+                setShareSearch(event.target.value);
+              }}
               style={{ marginBottom: 16 }}
             />
             <Table
               aria-label={t('Users')}
               rowKey="id"
               loading={usersRequest.loading || sharesRequest.loading}
-              dataSource={unwrapRecords<{ id: string | number; nickname?: string; email?: string; username?: string }>(
-                usersRequest.data,
-              )}
-              pagination={false}
+              dataSource={users}
+              pagination={{
+                current: sharePage,
+                pageSize: userPageSize,
+                total: userTotal,
+                onChange: setSharePage,
+                showSizeChanger: false,
+              }}
               scroll={{ y: 300 }}
               locale={{ emptyText: t('No data') }}
               columns={[

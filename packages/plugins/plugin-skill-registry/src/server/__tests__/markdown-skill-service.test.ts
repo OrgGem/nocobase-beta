@@ -7,6 +7,13 @@
  * For more information, please refer to: https://www.nocobase.com/agreement.
  */
 
+import { generateKeyPairSync } from 'crypto';
+import { mkdtemp, rm } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { verifyArtifactBinding } from '../services/artifact-verifier';
+import { FilesystemArtifactStore } from '../services/filesystem-artifact-store';
+import { SignatureService } from '../services/signature-service';
 import { MarkdownSkillService } from '../services/markdown-skill-service';
 import type { RegistryModel } from '../services/model-values';
 import type { RegistryDatabase, RegistryRepository } from '../services/repository-types';
@@ -145,6 +152,7 @@ describe('MarkdownSkillService access control', () => {
       id: 'skill-1',
       ownerId: 'user-1',
       content: 'Body',
+      status: 'published',
       visibility: 'shared',
       packageId: 'package-1',
       ...overrides,
@@ -218,6 +226,70 @@ describe('MarkdownSkillService access control', () => {
     expect(shares.findOne).not.toHaveBeenCalled();
   });
 
+  it('keeps management actions exclusive to the owner even with a valid share', async () => {
+    const { service, shares } = accessService(sharedSkill(), model({ id: 'share-1' }));
+    const denied = { code: 'FORBIDDEN', status: 403 };
+    await expect(service.share('skill-1', 'user-3', 'user-2')).rejects.toMatchObject(denied);
+    await expect(service.unshare('skill-1', 'user-2', 'user-2')).rejects.toMatchObject(denied);
+    await expect(service.listShares('skill-1', 'user-2')).rejects.toMatchObject(denied);
+    await expect(
+      service.publish({ markdownSkillId: 'skill-1', publishedById: 'user-2', version: '2.0.0' }),
+    ).rejects.toMatchObject(denied);
+    expect(shares.create).not.toHaveBeenCalled();
+    expect(shares.destroy).not.toHaveBeenCalled();
+  });
+
+  it('does not permit sharing a private or withdrawn skill', async () => {
+    const { service } = accessService(sharedSkill({ visibility: 'private' }));
+    await expect(service.share('skill-1', 'user-2', 'user-1')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const draft = accessService(sharedSkill({ status: 'draft' }), model({ id: 'old-share' }));
+    await expect(draft.service.share('skill-1', 'user-2', 'user-1')).rejects.toMatchObject({
+      code: 'MARKDOWN_SKILL_NOT_PUBLISHED',
+    });
+    await expect(draft.service.getSkill('skill-1', 'user-2')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it('synchronizes visibility and revokes shares in the same transaction as the edit', async () => {
+    const skills = repository({ findOne: vi.fn().mockResolvedValue(sharedSkill()) });
+    const packages = repository({ findOne: vi.fn().mockResolvedValue(model({ id: 'package-1', ownerId: 'user-1' })) });
+    const shares = repository();
+    const repositories: Record<string, RegistryRepository> = {
+      skillRegistryMarkdownSkills: skills,
+      skillRegistryPackages: packages,
+      skillRegistryPackageShares: shares,
+      skillRegistrySourceItems: repository(),
+    };
+    const transaction = { id: 'tx' };
+    const service = new MarkdownSkillService(
+      {
+        getRepository: (name) => repositories[name],
+        sequelize: { transaction: (handler) => handler(transaction) },
+      },
+      {} as never,
+      {} as never,
+    );
+    await service.updateSkill('skill-1', { visibility: 'private' }, 'user-1');
+    expect(packages.update).toHaveBeenCalledWith({
+      filterByTk: 'package-1',
+      transaction,
+      values: { visibility: 'private' },
+    });
+    expect(shares.destroy).toHaveBeenCalledWith({ filter: { packageId: 'package-1' }, transaction });
+    expect(skills.update).toHaveBeenCalledWith({
+      filterByTk: 'skill-1',
+      transaction,
+      values: { visibility: 'private' },
+    });
+  });
+
+  it('prevents a bound skill from silently changing package identity', async () => {
+    const { service } = accessService(sharedSkill({ slug: 'report' }));
+    await expect(service.updateSkill('skill-1', { slug: 'different' }, 'user-1')).rejects.toMatchObject({
+      code: 'PACKAGE_IDENTITY_COLLISION',
+      status: 409,
+    });
+  });
+
   it('returns skill detail to a shared user', async () => {
     const { service } = accessService(sharedSkill(), model({ id: 'share-1' }));
 
@@ -230,6 +302,84 @@ describe('MarkdownSkillService access control', () => {
 });
 
 describe('MarkdownSkillService writes', () => {
+  it('uses deterministic ordering, limit and offset for the owner page', async () => {
+    const skills = repository({ count: vi.fn().mockResolvedValue(42) });
+    const service = createService({ skillRegistryMarkdownSkills: skills });
+    await expect(service.listOwnSkills(1, 3, 20)).resolves.toEqual({ rows: [], count: 42 });
+    expect(skills.find).toHaveBeenCalledWith({
+      filter: { ownerId: 1 },
+      sort: ['-updatedAt', '-id'],
+      limit: 20,
+      offset: 40,
+    });
+    expect(skills.count).toHaveBeenCalledWith({ filter: { ownerId: 1 } });
+  });
+
+  it.each([null, 'user-1', 'user-2'])('rejects a source-owned package with ownerId %s', async (ownerId) => {
+    const skill = model({ id: 'skill-1', namespace: 'acme', slug: 'report', ownerId: 'user-1', content: 'Body' });
+    const packages = repository({ findOne: vi.fn().mockResolvedValue(model({ id: 'pkg', ownerId })) });
+    const service = createService({
+      skillRegistryMarkdownSkills: repository({ findOne: vi.fn().mockResolvedValue(skill) }),
+      skillRegistryPackages: packages,
+      skillRegistrySourceItems: repository({ findOne: vi.fn().mockResolvedValue(model({ id: 'source-item' })) }),
+    });
+    await expect(
+      service.publish({ markdownSkillId: 'skill-1', version: '2.0.0', publishedById: 'user-1' }),
+    ).rejects.toMatchObject({ code: 'PACKAGE_IDENTITY_COLLISION', status: 409 });
+    expect(packages.update).not.toHaveBeenCalled();
+  });
+
+  it('only retries a matching live Markdown release and repairs stale package visibility', async () => {
+    const skill = model({
+      id: 'skill-1',
+      ownerId: 'user-1',
+      namespace: 'acme',
+      slug: 'report',
+      displayName: 'Report',
+      content: 'Instructions',
+      visibility: 'private',
+      packageId: 'package-1',
+      status: 'published',
+    });
+    const pkg = model({ id: 'package-1', ownerId: 'user-1', status: 'published', visibility: 'shared' });
+    const packages = repository({ findOne: vi.fn().mockResolvedValue(pkg) });
+    const versions = repository({
+      create: vi.fn(async ({ values }: { values: Record<string, unknown> }) => model({ ...values, id: 'v1' })),
+    });
+    const shares = repository();
+    const repositories: Record<string, RegistryRepository> = {
+      skillRegistryMarkdownSkills: repository({ findOne: vi.fn().mockResolvedValue(skill) }),
+      skillRegistryPackages: packages,
+      skillRegistrySourceItems: repository(),
+      skillRegistryVersions: versions,
+      skillRegistryArtifacts: repository(),
+      skillRegistryPackageShares: shares,
+    };
+    const store = {
+      keyForDigestGeneration: vi.fn().mockReturnValue('key'),
+      putAt: vi.fn().mockResolvedValue({ storageKey: 'key', sizeBytes: 10 }),
+    };
+    const service = new MarkdownSkillService(
+      { getRepository: (name) => repositories[name] },
+      store as never,
+      { signEnvelope: () => null } as never,
+    );
+    const request = { markdownSkillId: 'skill-1', publishedById: 'user-1', version: '1.0.0', channel: 'beta' };
+    const existing = await service.publish(request);
+    vi.mocked(versions.findOne).mockResolvedValue(existing);
+    expect(await service.publish(request)).toBe(existing);
+    expect(packages.update).toHaveBeenLastCalledWith(expect.objectContaining({ values: { visibility: 'private' } }));
+    expect(shares.destroy).toHaveBeenCalledWith(expect.objectContaining({ filter: { packageId: 'package-1' } }));
+    const conflict = { code: 'VERSION_IMMUTABLE', status: 409 };
+    await expect(service.publish({ ...request, channel: 'stable' })).rejects.toMatchObject(conflict);
+    vi.mocked(versions.findOne).mockResolvedValue(
+      model({ candidateDigest: existing.get('candidateDigest'), channel: 'beta', status: 'yanked' }),
+    );
+    await expect(service.publish(request)).rejects.toMatchObject(conflict);
+    expect(store.putAt).toHaveBeenCalledTimes(1);
+    expect(versions.create).toHaveBeenCalledTimes(1);
+  });
+
   it('publishes version-bound ZIPs that pass artifact and signature verification', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'registry-markdown-signing-'));
     const keys = generateKeyPairSync('ed25519');
@@ -266,6 +416,7 @@ describe('MarkdownSkillService writes', () => {
       });
       const repositories: Record<string, RegistryRepository> = {
         skillRegistryMarkdownSkills: skills,
+        skillRegistrySourceItems: repository(),
         skillRegistryPackages: packages,
         skillRegistryArtifacts: artifacts,
         skillRegistryVersions: versions,
@@ -328,6 +479,7 @@ describe('MarkdownSkillService writes', () => {
       findOne: vi.fn().mockResolvedValue(
         model({
           id: 'skill-1',
+          ownerId: 'user-1',
           namespace: 'acme',
           slug: 'report',
           content: 'Instructions',
@@ -336,16 +488,11 @@ describe('MarkdownSkillService writes', () => {
     });
     const tryAcquire = vi.fn().mockRejectedValue(new Error('busy'));
     const service = new MarkdownSkillService({ getRepository: () => skills }, {} as never, {} as never, { tryAcquire });
-    await expect(service.publish({ markdownSkillId: 'skill-1', version: '1.0.0' })).rejects.toMatchObject({
+    await expect(
+      service.publish({ markdownSkillId: 'skill-1', version: '1.0.0', publishedById: 'user-1' }),
+    ).rejects.toMatchObject({
       code: 'REGISTRY_OPERATION_BUSY',
     });
     expect(tryAcquire).toHaveBeenCalledWith('skill-registry:package-identity:acme/report', 0);
   });
 });
-import { generateKeyPairSync } from 'crypto';
-import { mkdtemp, rm } from 'fs/promises';
-import { tmpdir } from 'os';
-import { join } from 'path';
-import { verifyArtifactBinding } from '../services/artifact-verifier';
-import { FilesystemArtifactStore } from '../services/filesystem-artifact-store';
-import { SignatureService } from '../services/signature-service';

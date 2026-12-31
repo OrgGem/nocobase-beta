@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import type { RegistryModel } from './model-values';
 import { getString } from './model-values';
 import { buildArtifact } from './artifact-builder';
@@ -57,6 +66,7 @@ export class PublishService {
     identity: {
       packageId: string;
       version: string;
+      channel: string;
       sourceItemId: string;
       sourceRevision: string;
       candidateDigest: string;
@@ -70,17 +80,17 @@ export class PublishService {
     });
     if (sameVersion) {
       if (getString(sameVersion, 'candidateDigest') === identity.candidateDigest) {
-        if (getString(sameVersion, 'status') === 'published') {
+        if (
+          getString(sameVersion, 'status') === 'published' &&
+          getString(sameVersion, 'channel') === identity.channel &&
+          getString(sameVersion, 'sourceItemId') === identity.sourceItemId
+        ) {
           return sameVersion;
         }
         throw new RegistryError(
           'VERSION_IMMUTABLE',
           409,
-          `Version ${identity.version} is ${getString(
-            sameVersion,
-            'status',
-            'not published',
-          )} and cannot be republished.`,
+          `Version ${identity.version} cannot be republished with a different channel, status or source.`,
         );
       }
       throw new RegistryError(
@@ -215,10 +225,14 @@ export class PublishService {
       if (!packageRecord) {
         throw new RegistryError('PACKAGE_NOT_FOUND', 404, 'Package for this source item was not found.');
       }
+      if (getString(packageRecord, 'ownerId')) {
+        throw new RegistryError('PACKAGE_IDENTITY_COLLISION', 409, 'This package belongs to a markdown skill.');
+      }
       const versions = this.database.getRepository('skillRegistryVersions');
       const publishedIdentity = {
         packageId,
         version,
+        channel,
         sourceItemId: modelId(sourceItem),
         sourceRevision: candidate.source.revision,
         candidateDigest: candidate.candidateDigest,
@@ -308,7 +322,7 @@ export class PublishService {
                       lockedPackage,
                       'slug',
                     )}`;
-                    if (lockedPackageName !== packageName) {
+                    if (lockedPackageName !== packageName || getString(lockedPackage, 'ownerId')) {
                       throw new RegistryError(
                         'PACKAGE_IDENTITY_COLLISION',
                         409,
@@ -493,6 +507,14 @@ export class PublishService {
             yankReason: reason.trim() || 'Withdrawn by administrator.',
           },
         });
+        // Use the same lock order as Markdown publication and visibility updates.
+        const markdownSkill = getString(lockedVersion, 'sourceItemId')
+          ? null
+          : await this.database.getRepository('skillRegistryMarkdownSkills').findOne({
+              filter: { packageId },
+              transaction,
+              lock: true,
+            });
         const packages = this.database.getRepository('skillRegistryPackages');
         const packageRecord = await packages.findOne({ filterByTk: packageId, transaction, lock: true });
         if (!packageRecord) {
@@ -503,6 +525,13 @@ export class PublishService {
           sort: ['-publishedAt', '-id'],
           transaction,
         });
+        if (!remainingPublished && markdownSkill) {
+          await this.database.getRepository('skillRegistryMarkdownSkills').update({
+            filterByTk: modelId(markdownSkill),
+            values: { status: 'draft' },
+            transaction,
+          });
+        }
         const values: Record<string, unknown> = remainingPublished ? {} : { status: 'draft' };
         if (
           getString(lockedVersion, 'channel') === 'stable' &&

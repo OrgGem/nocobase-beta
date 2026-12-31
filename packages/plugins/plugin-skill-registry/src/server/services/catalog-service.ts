@@ -1,3 +1,13 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
+import { packageSearchClauses } from '../../common/search';
 import type { RegistryPublicPackage } from '../contracts/types';
 import { RegistryError } from '../contracts/errors';
 import { getString, type RegistryModel } from './model-values';
@@ -51,21 +61,30 @@ function publicVersion(model: RegistryModel) {
   };
 }
 
-function cursorAnchor(model: RegistryModel): PublicCursorAnchor {
-  const publishedAt = model.get('publishedAt');
-  let timestamp: number;
-  if (publishedAt instanceof Date) {
-    timestamp = publishedAt.getTime();
-  } else if (typeof publishedAt === 'string' || typeof publishedAt === 'number') {
-    timestamp = new Date(publishedAt).getTime();
-  } else {
-    timestamp = Number.NaN;
+function publishedAtIso(model: RegistryModel): string | null {
+  const value = model.get('publishedAt');
+  if (!(value instanceof Date) && typeof value !== 'string' && typeof value !== 'number') {
+    return null;
   }
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+function cursorAnchor(model: RegistryModel): PublicCursorAnchor {
+  const publishedAt = publishedAtIso(model);
   const id = modelId(model);
-  if (!Number.isFinite(timestamp) || !id) {
+  if (!publishedAt || !id) {
     throw new RegistryError('INTERNAL_ERROR', 500, 'An internal Skill Registry error occurred.');
   }
-  return { publishedAt: new Date(timestamp).toISOString(), id };
+  return { publishedAt, id };
+}
+
+function catalogFilter(access: Record<string, unknown>, q?: string): Record<string, unknown> {
+  const query = q?.trim();
+  if (!query) {
+    return { status: 'published', ...access };
+  }
+  return { $and: [{ status: 'published' }, access, { $or: packageSearchClauses(query) }] };
 }
 
 function afterFilter(
@@ -93,11 +112,98 @@ function afterFilter(
 export class CatalogService {
   constructor(private readonly database: RegistryDatabase) {}
 
-  private async sharedPackageIds(userId: string): Promise<string[]> {
+  async accessFilter(
+    userId: string | undefined,
+    scope: 'all' | 'mineAndShared' = 'all',
+    prefix: '' | 'package.' = '',
+  ): Promise<Record<string, unknown>> {
+    const visibilityKey = `${prefix}visibility`;
+    if (!userId) {
+      if (scope === 'mineAndShared') {
+        throw new RegistryError('AUTHENTICATION_REQUIRED', 401, 'Authentication is required.');
+      }
+      return { [visibilityKey]: 'public' };
+    }
     const shares = await this.database.getRepository('skillRegistryPackageShares').find({
       filter: { userId },
+      fields: ['packageId'],
     });
-    return shares.map((share) => getString(share, 'packageId'));
+    const clauses: Record<string, unknown>[] = [{ [`${prefix}ownerId`]: userId }];
+    if (scope === 'all') {
+      clauses.push({ [visibilityKey]: 'public' });
+    }
+    if (shares.length) {
+      clauses.push({
+        [visibilityKey]: 'shared',
+        [`${prefix}id`]: { $in: shares.map((share) => getString(share, 'packageId')) },
+      });
+    }
+    return { $or: clauses };
+  }
+
+  async listAccessible(input: {
+    userId: string;
+    scope: 'all' | 'mineAndShared';
+    q?: string;
+    page: number;
+    pageSize: number;
+  }) {
+    if (!input.userId) {
+      throw new RegistryError('AUTHENTICATION_REQUIRED', 401, 'Authentication is required.');
+    }
+    const packages = this.database.getRepository('skillRegistryPackages');
+    const access = await this.accessFilter(input.userId, input.scope);
+    // Filter on active versions before counting and paging. A package may only have a beta release.
+    const filter = { ...catalogFilter(access, input.q), 'versions.status': 'published' };
+    const count = await packages.count({ filter });
+    const page = count
+      ? await packages.find({
+          filter,
+          fields: [
+            'id',
+            'namespace',
+            'slug',
+            'displayName',
+            'description',
+            'tags',
+            'visibility',
+            'latestStableVersionId',
+            'publishedAt',
+          ],
+          sort: ['-publishedAt', 'id'],
+          offset: (input.page - 1) * input.pageSize,
+          limit: input.pageSize,
+        })
+      : [];
+    const stable = await this.findLatestVersions(page, 'stable');
+    const fallback = await this.findLatestVersions(page.filter((row) => !stable.has(modelId(row))));
+    const rows = page.flatMap((pkg) => {
+      const id = modelId(pkg);
+      const version = stable.get(id) || fallback.get(id);
+      if (!version) {
+        // The final release may have been withdrawn after the package query.
+        return [];
+      }
+      return [
+        {
+          id,
+          namespace: getString(pkg, 'namespace'),
+          slug: getString(pkg, 'slug'),
+          displayName: getString(pkg, 'displayName'),
+          description: getString(pkg, 'description'),
+          visibility: getString(pkg, 'visibility'),
+          tags: tags(pkg),
+          latest: {
+            id: modelId(version),
+            version: getString(version, 'version'),
+            channel: getString(version, 'channel'),
+            runtime: getString(version, 'runtime'),
+            publishedAt: publishedAtIso(version),
+          },
+        },
+      ];
+    });
+    return { rows, count };
   }
 
   async list(input: {
@@ -111,36 +217,7 @@ export class CatalogService {
   }): Promise<CatalogPage<RegistryPublicPackage>> {
     const packagesRepository = this.database.getRepository('skillRegistryPackages');
     const channel = input.channel || 'stable';
-    const sharedIds = input.userId ? await this.sharedPackageIds(input.userId) : [];
-    const baseFilter: Record<string, unknown> = input.userId
-      ? {
-          status: 'published',
-          $or: [{ visibility: 'public' }, { ownerId: input.userId }, { visibility: 'shared', id: { $in: sharedIds } }],
-        }
-      : { visibility: 'public', status: 'published' };
-
-    if (input.q) {
-      const query = input.q.trim();
-      const clauses: Record<string, unknown>[] = [
-        { namespace: { $includes: query } },
-        { slug: { $includes: query } },
-        { displayName: { $includes: query } },
-        { description: { $includes: query } },
-      ];
-      const [namespacePart, slugPart] = query.split('/');
-      if (namespacePart && slugPart) {
-        clauses.push({ $and: [{ namespace: { $includes: namespacePart } }, { slug: { $includes: slugPart } }] });
-      }
-      const andClauses: Record<string, unknown>[] = [{ status: baseFilter.status }, { $or: clauses }];
-      // Anonymous callers have no access OR-clause; emitting `{ $or: undefined }`
-      // would produce an invalid Sequelize filter and fail the whole query.
-      if (Array.isArray(baseFilter.$or)) {
-        andClauses.push({ $or: baseFilter.$or });
-      }
-      baseFilter.$and = andClauses;
-      delete baseFilter.$or;
-      delete baseFilter.status;
-    }
+    const baseFilter = catalogFilter(await this.accessFilter(input.userId), input.q);
 
     const results: Array<{ row: RegistryPublicPackage; anchor: PublicCursorAnchor }> = [];
     let scanAnchor = input.after;
@@ -212,7 +289,10 @@ export class CatalogService {
     };
   }
 
-  private async findLatestVersions(packageRows: RegistryModel[], channel: string): Promise<Map<string, RegistryModel>> {
+  private async findLatestVersions(
+    packageRows: RegistryModel[],
+    channel?: string,
+  ): Promise<Map<string, RegistryModel>> {
     const latest = new Map<string, RegistryModel>();
     const packageIds = packageRows.map(modelId);
     if (!packageIds.length) {
@@ -220,9 +300,10 @@ export class CatalogService {
     }
 
     const versions = this.database.getRepository('skillRegistryVersions');
+    const filters = channel ? { channel, status: 'published' } : { status: 'published' };
     if (typeof versions.findOne !== 'function') {
       const rows = await versions.find({
-        filter: { packageId: { $in: packageIds }, channel, status: 'published' },
+        filter: { packageId: { $in: packageIds }, ...filters },
         sort: ['-publishedAt', '-id'],
         limit: Math.min(CATALOG_SCAN_LIMIT, packageIds.length * 100),
       });
@@ -260,7 +341,7 @@ export class CatalogService {
       const rows = await Promise.all(
         batch.map((packageId) =>
           versions.findOne({
-            filter: { packageId, channel, status: 'published' },
+            filter: { packageId, ...filters },
             sort: ['-publishedAt', '-id'],
             fields: LATEST_VERSION_FIELDS,
           }),
@@ -336,7 +417,7 @@ export class CatalogService {
     return { packageRecord, versionRecord };
   }
 
-  private async assertAccess(packageRecord: RegistryModel, userId?: string): Promise<void> {
+  async assertAccess(packageRecord: RegistryModel, userId?: string): Promise<void> {
     const visibility = getString(packageRecord, 'visibility') || 'public';
     if (visibility === 'public') {
       return;

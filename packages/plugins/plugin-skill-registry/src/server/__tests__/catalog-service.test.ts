@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { isRecord } from '../contracts/types';
 import { CatalogService } from '../services/catalog-service';
 import type { RegistryModel } from '../services/model-values';
@@ -338,5 +347,126 @@ describe('CatalogService keyset pagination', () => {
     expect(versionFind.mock.calls.every(([options]) => !Object.prototype.hasOwnProperty.call(options, 'offset'))).toBe(
       true,
     );
+  });
+});
+
+describe('CatalogService authenticated catalog', () => {
+  it('limits shared entries to explicit shares with shared visibility and qualifies version filters', async () => {
+    const find = vi.fn().mockResolvedValue([model({ packageId: 15 })]);
+    const service = new CatalogService({
+      getRepository: () => ({ find }) as unknown as RegistryRepository,
+    });
+    await expect(service.accessFilter('7', 'mineAndShared')).resolves.toEqual({
+      $or: [{ ownerId: '7' }, { visibility: 'shared', id: { $in: ['15'] } }],
+    });
+    expect(find).toHaveBeenCalledWith(expect.objectContaining({ filter: { userId: '7' } }));
+
+    await expect(service.accessFilter('7', 'all', 'package.')).resolves.toEqual({
+      $or: [
+        { 'package.ownerId': '7' },
+        { 'package.visibility': 'public' },
+        { 'package.visibility': 'shared', 'package.id': { $in: ['15'] } },
+      ],
+    });
+    find.mockResolvedValueOnce([]);
+    await expect(service.accessFilter('7', 'mineAndShared')).resolves.toEqual({ $or: [{ ownerId: '7' }] });
+    await expect(service.accessFilter(undefined)).resolves.toEqual({ visibility: 'public' });
+    await expect(service.listAccessible({ userId: '', scope: 'all', page: 1, pageSize: 20 })).rejects.toMatchObject({
+      code: 'AUTHENTICATION_REQUIRED',
+    });
+  });
+
+  it('applies the search and release filters before pagination, prefers stable and falls back to active prereleases', async () => {
+    const info = {
+      namespace: 'acme',
+      displayName: 'Report',
+      description: 'Builds quarterly reports',
+      tags: ['test'],
+      visibility: 'public',
+    };
+    const packageFind = vi
+      .fn()
+      .mockResolvedValue([
+        model({ ...info, id: 1, slug: 'report-a', latestStableVersionId: 3 }),
+        model({ ...info, id: 2, slug: 'report-b' }),
+      ]);
+    const count = vi.fn().mockResolvedValue(5);
+    const publishedAt = new Date('2026-10-01T00:00:00Z');
+    const versionFind = vi
+      .fn()
+      .mockResolvedValue([
+        model({ id: 3, packageId: 1, version: '1.0.0', channel: 'stable', runtime: 'node', publishedAt }),
+      ]);
+    const versionFindOne = vi
+      .fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(
+        model({
+          id: 4,
+          packageId: 2,
+          version: '1.0.1',
+          channel: 'beta',
+          runtime: 'instruction',
+          manifest: { excluded: true },
+        }),
+      );
+    const service = new CatalogService({
+      getRepository(name) {
+        if (name === 'skillRegistryPackages') {
+          return { count, find: packageFind } as unknown as RegistryRepository;
+        }
+        if (name === 'skillRegistryPackageShares') {
+          return { find: vi.fn().mockResolvedValue([]) } as unknown as RegistryRepository;
+        }
+        return { find: versionFind, findOne: versionFindOne } as unknown as RegistryRepository;
+      },
+    });
+    const page = await service.listAccessible({ userId: '7', scope: 'all', q: ' acme/report ', page: 2, pageSize: 2 });
+    const filter = {
+      'versions.status': 'published',
+      $and: [
+        { status: 'published' },
+        { $or: [{ ownerId: '7' }, { visibility: 'public' }] },
+        {
+          $or: expect.arrayContaining([
+            { description: { $includes: 'acme/report' } },
+            { $and: [{ namespace: { $includes: 'acme' } }, { slug: { $includes: 'report' } }] },
+          ]),
+        },
+      ],
+    };
+    expect(count).toHaveBeenCalledWith({ filter });
+    expect(packageFind).toHaveBeenCalledWith(
+      expect.objectContaining({ filter, sort: ['-publishedAt', 'id'], limit: 2, offset: 2 }),
+    );
+    expect(versionFindOne).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        filter: { packageId: '2', status: 'published' },
+        sort: ['-publishedAt', '-id'],
+      }),
+    );
+    expect(page).toEqual({
+      count: 5,
+      rows: [
+        {
+          ...info,
+          id: '1',
+          slug: 'report-a',
+          latest: {
+            id: '3',
+            version: '1.0.0',
+            channel: 'stable',
+            runtime: 'node',
+            publishedAt: publishedAt.toISOString(),
+          },
+        },
+        {
+          ...info,
+          id: '2',
+          slug: 'report-b',
+          latest: { id: '4', version: '1.0.1', channel: 'beta', runtime: 'instruction', publishedAt: null },
+        },
+      ],
+    });
   });
 });

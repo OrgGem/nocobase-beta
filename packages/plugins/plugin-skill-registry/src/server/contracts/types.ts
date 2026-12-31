@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 export type JsonPrimitive = boolean | number | string | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 
@@ -110,7 +119,8 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function asJsonValue(value: unknown, fallback: JsonValue): JsonValue {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+  if (value === null) return null;
+  if (typeof value === 'string' || typeof value === 'boolean') {
     return value;
   }
   if (typeof value === 'number' && Number.isFinite(value)) {

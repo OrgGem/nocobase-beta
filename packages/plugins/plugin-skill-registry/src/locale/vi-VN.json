@@ -191,5 +191,13 @@
   "Slug": "\u0110\u1ecbnh danh",
   "Share skill": "Chia s\u1ebb k\u1ef9 n\u0103ng",
   "Unshared": "\u0110\u00e3 h\u1ee7y chia s\u1ebb",
-  "Users": "Ng\u01b0\u1eddi d\u00f9ng"
+  "Users": "Ng\u01b0\u1eddi d\u00f9ng",
+  "All published skills": "T\u1ea5t c\u1ea3 k\u1ef9 n\u0103ng \u0111\u00e3 c\u00f4ng b\u1ed1",
+  "Source skills": "K\u1ef9 n\u0103ng t\u1eeb ngu\u1ed3n",
+  "My & shared skills": "C\u1ee7a t\u00f4i v\u00e0 \u0111\u01b0\u1ee3c chia s\u1ebb",
+  "Public": "C\u00f4ng khai",
+  "Could not load skills. Please refresh to try again.": "Kh\u00f4ng t\u1ea3i \u0111\u01b0\u1ee3c k\u1ef9 n\u0103ng. H\u00e3y l\u00e0m m\u1edbi \u0111\u1ec3 th\u1eed l\u1ea1i.",
+  "This version cannot be reused. Publish with a new version number.": "Kh\u00f4ng th\u1ec3 d\u00f9ng l\u1ea1i phi\u00ean b\u1ea3n n\u00e0y. H\u00e3y c\u00f4ng b\u1ed1 v\u1edbi s\u1ed1 phi\u00ean b\u1ea3n m\u1edbi.",
+  "This package already belongs to another skill. Choose a different namespace or slug.": "G\u00f3i n\u00e0y \u0111\u00e3 thu\u1ed9c v\u1ec1 m\u1ed9t k\u1ef9 n\u0103ng kh\u00e1c. H\u00e3y ch\u1ecdn namespace ho\u1eb7c slug kh\u00e1c.",
+  "Saving as private revokes all existing shares immediately.": "Khi l\u01b0u \u1edf ch\u1ebf \u0111\u1ed9 ri\u00eang t\u01b0, m\u1ecdi quy\u1ec1n chia s\u1ebb hi\u1ec7n c\u00f3 s\u1ebd b\u1ecb thu h\u1ed3i ngay."
 }

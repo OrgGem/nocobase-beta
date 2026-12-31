@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import React, { useState } from 'react';
 import { Button, Card, Table, type TableColumnsType, Tag } from 'antd';
 import { useRequest } from 'ahooks';
@@ -5,7 +14,7 @@ import { useFlowContext } from '@nocobase/flow-engine';
 
 import { useT } from '../locale';
 import { useSkillRegistryPermissions } from '../permissions';
-import { type NocoBaseListBody, type NocoBaseResponse, unwrapRecords } from './api';
+import { type NocoBaseListBody, type NocoBaseResponse, unwrapListMeta, unwrapRecords } from './api';
 
 type SyncRun = {
   id: string;
@@ -24,14 +33,19 @@ export default function SyncRunsPage() {
   const t = useT();
   const { canSync } = useSkillRegistryPermissions();
   const [retryingRunId, setRetryingRunId] = useState<string | null>(null);
-  const request = useRequest(() =>
-    ctx.api.request<NocoBaseListBody<SyncRun>>({
-      url: 'skillRegistrySyncRuns:list',
-      method: 'get',
-      params: { sort: ['-createdAt'], pageSize: 50 },
-    }),
+  const [page, setPage] = useState(1);
+  const pageSize = 50;
+  const request = useRequest(
+    () =>
+      ctx.api.request<NocoBaseListBody<SyncRun>>({
+        url: 'skillRegistrySyncRuns:list',
+        method: 'get',
+        params: { sort: ['-createdAt', '-id'], page, pageSize },
+      }),
+    { refreshDeps: [page] },
   );
   const runs = unwrapRecords<SyncRun>(request.data);
+  const total = unwrapListMeta(request.data)?.count ?? runs.length;
 
   const retryRun = async (syncRunId: string) => {
     if (!canSync || retryingRunId) {
@@ -95,7 +109,7 @@ export default function SyncRunsPage() {
         rowKey="id"
         loading={request.loading}
         dataSource={runs}
-        pagination={{ pageSize: 50 }}
+        pagination={{ current: page, pageSize, total, onChange: setPage, showSizeChanger: false }}
         scroll={{ x: 'max-content' }}
         locale={{ emptyText: t('No data') }}
         columns={columns}

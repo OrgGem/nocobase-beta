@@ -1,3 +1,12 @@
+/**
+ * This file is part of the NocoBase (R) project.
+ * Copyright (c) 2020-2024 NocoBase Co., Ltd.
+ * Authors: NocoBase Team.
+ *
+ * This project is dual-licensed under AGPL-3.0 and NocoBase Commercial License.
+ * For more information, please refer to: https://www.nocobase.com/agreement.
+ */
+
 import { AgentInstallationBridge } from '../services/agent-installation-bridge';
 import { buildArtifact } from '../services/artifact-builder';
 import type { RegistrySkillManifestV1 } from '../contracts/types';
@@ -99,6 +108,19 @@ function registryDatabase(
 }
 
 describe('AgentInstallationBridge', () => {
+  it('checks current package access before installing a version from a stale catalog view', async () => {
+    const artifact = artifactFixture();
+    const store = { read: vi.fn() };
+    const bridge = new AgentInstallationBridge(
+      registryDatabase(artifact, { package: { visibility: 'private', ownerId: 42 } }),
+      store as never,
+      { get: vi.fn() },
+      new SignatureService(),
+    );
+    await expect(bridge.install('version-1', 'pinned', 17)).rejects.toMatchObject({ code: 'PACKAGE_NOT_FOUND' });
+    expect(store.read).not.toHaveBeenCalled();
+  });
+
   it('reads installation states only through the Agent Orchestrator service contract', async () => {
     const artifact = artifactFixture();
     const installationService = {

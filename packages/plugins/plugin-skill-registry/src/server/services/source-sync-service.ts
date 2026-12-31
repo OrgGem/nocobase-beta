@@ -582,8 +582,16 @@ export class SourceSyncService {
       filter: { sourceId, externalKey: candidate.source.externalKey },
       transaction,
     });
+    const identity = { namespace: candidate.identity.namespace, slug: candidate.identity.slug };
+    const existingPackageId = existing ? getString(existing, 'packageId') : '';
+    // An identity already mapped on the item (auto-mapped or set by skillRegistryAdmin:resolve) stays
+    // authoritative, so a later sync does not recompute it from the manifest and undo the resolution.
+    let targetPackage = existingPackageId
+      ? await packages.findOne({ filterByTk: existingPackageId, transaction })
+      : null;
     if (
       existing &&
+      !(targetPackage && getString(targetPackage, 'ownerId')) &&
       getString(existing, 'sourceRevision') === candidate.source.revision &&
       getString(existing, 'candidateDigest') === candidate.candidateDigest
     ) {
@@ -598,13 +606,6 @@ export class SourceSyncService {
       return 'unchanged';
     }
 
-    const identity = { namespace: candidate.identity.namespace, slug: candidate.identity.slug };
-    const existingPackageId = existing ? getString(existing, 'packageId') : '';
-    // An identity already mapped on the item (auto-mapped or set by skillRegistryAdmin:resolve) stays
-    // authoritative, so a later sync does not recompute it from the manifest and undo the resolution.
-    let targetPackage = existingPackageId
-      ? await packages.findOne({ filterByTk: existingPackageId, transaction })
-      : null;
     if (!targetPackage) {
       targetPackage = await packages.findOne({ filter: identity, transaction });
     }
@@ -629,9 +630,9 @@ export class SourceSyncService {
     const targetPackageId = modelId(targetPackage);
     const mappedItems = await sourceItems.find({ filter: { packageId: targetPackageId }, transaction });
     const hasAnotherSource = mappedItems.some((item) => getString(item, 'sourceId') !== sourceId);
-    if (hasAnotherSource && !existingPackageId) {
+    if (getString(targetPackage, 'ownerId') || (hasAnotherSource && !existingPackageId)) {
       const values = {
-        packageId: existingPackageId || null,
+        packageId: null,
         displayName: candidate.manifest.displayName,
         sourceRevision: candidate.source.revision,
         candidateDigest: candidate.candidateDigest,

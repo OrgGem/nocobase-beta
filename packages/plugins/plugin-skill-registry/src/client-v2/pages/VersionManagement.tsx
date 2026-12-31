@@ -27,6 +27,7 @@ import { useFlowContext } from '@nocobase/flow-engine';
 
 import { useT } from '../locale';
 import { useSkillRegistryPermissions } from '../permissions';
+import { packageSearchClauses } from '../../common/search';
 import { unwrapData, unwrapListMeta, unwrapRecords } from './api';
 
 export type RegistryPackageContext = {
@@ -116,26 +117,19 @@ export function VersionManagement({
           sort: ['-publishedAt', '-id'],
           page,
           pageSize,
-          filter: {
+          filter: JSON.stringify({
             ...(packageRecord ? { packageId: packageRecord.id } : {}),
             ...(status ? { status } : {}),
             ...(channel ? { channel } : {}),
             ...(search
               ? auditMode
-                ? {
-                    $or: [
-                      { version: { $includes: search } },
-                      { 'package.namespace': { $includes: search } },
-                      { 'package.slug': { $includes: search } },
-                      { 'package.displayName': { $includes: search } },
-                    ],
-                  }
+                ? { $or: [{ version: { $includes: search } }, ...packageSearchClauses(search, 'package.')] }
                 : { version: { $includes: search } }
               : {}),
-          },
+          }),
         },
       }),
-    { refreshDeps: [packageRecord?.id, page, search, status, channel] },
+    { refreshDeps: [packageRecord?.id, auditMode, page, search, status, channel] },
   );
   const versions = unwrapRecords<RegistryVersion>(request.data);
   const total = unwrapListMeta(request.data)?.count ?? versions.length;
@@ -376,7 +370,7 @@ export function VersionManagement({
         loading={request.loading || installationRequest.loading}
         dataSource={versions}
         columns={columns}
-        pagination={{ current: page, pageSize, total, onChange: setPage }}
+        pagination={{ current: page, pageSize, total, onChange: setPage, showSizeChanger: false }}
         scroll={{ x: 'max-content' }}
         locale={{ emptyText: t('No data') }}
       />
