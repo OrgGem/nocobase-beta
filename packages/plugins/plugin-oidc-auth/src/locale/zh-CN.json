@@ -63,5 +63,10 @@
   "Identity provider profile": "身份提供方配置",
   "Standard OpenID Connect": "标准 OpenID Connect",
   "NocoBase IdP": "NocoBase IdP",
-  "For NocoBase IdP, use signed ID-token claims and do not trust email verification claims.": "对于 NocoBase IdP，使用已验证签名的 ID 令牌声明，不信任电子邮箱验证声明。"
+  "For NocoBase IdP, use signed ID-token claims and do not trust email verification claims.": "对于 NocoBase IdP，使用已验证签名的 ID 令牌声明，不信任电子邮箱验证声明。",
+  "A verified email can link one existing account even when automatic signup is off. Existing links are never replaced.": "即使关闭自动注册，也可通过已验证的邮箱关联唯一匹配的现有账号。不会覆盖已有的关联。",
+  "This account or OIDC identity is already linked to a different login.": "此账号或 OIDC 身份已关联到其他登录信息。",
+  "Multiple or ambiguous email matches. Contact your administrator.": "该邮箱匹配到多个账号或无法确定唯一匹配项。请联系管理员。",
+  "The identity provider did not return an email claim.": "身份提供商未返回 email 声明。",
+  "No matching NocoBase account was found. Automatic OIDC user signup is disabled.": "找不到匹配的 NocoBase 账号。已禁用 OIDC 自动注册。"
 }

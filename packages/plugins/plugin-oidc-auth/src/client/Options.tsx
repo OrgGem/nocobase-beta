@@ -211,6 +211,11 @@ const schema = {
                   title: '{{t("Bind existing users by email")}}',
                   'x-component': 'Checkbox',
                   'x-decorator': 'FormItem',
+                  'x-decorator-props': {
+                    tooltip: lang(
+                      'A verified email can link one existing account even when automatic signup is off. Existing links are never replaced.',
+                    ),
+                  },
                   default: true,
                 },
                 trustedEmailDomains: {

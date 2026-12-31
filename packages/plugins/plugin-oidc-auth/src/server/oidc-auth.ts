@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { AuthConfig, BaseAuth } from '@nocobase/auth';
-import type { Model } from '@nocobase/database';
+import { Op, type Transaction } from '@nocobase/database';
 import { AuthModel } from '@nocobase/plugin-auth';
 import {
   authorizationCodeGrant,
@@ -74,13 +74,17 @@ function scalarClaim(value: unknown): string | number | boolean | null | undefin
     : undefined;
 }
 
+function normalizeEmail(value: unknown) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
 function normalizeDomains(value: OidcOptions['trustedEmailDomains']) {
   const items = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/[\s,]+/) : [];
   return items.map((item) => item.trim().toLowerCase().replace(/^@/, '')).filter(Boolean);
 }
 
 export function validateEmailClaims(claims: Claims, options: OidcOptions) {
-  const email = stringClaim(claims, 'email');
+  const email = normalizeEmail(claims.email);
   if (!email) return;
   const trustedDomains = normalizeDomains(options.trustedEmailDomains);
   const domain = email.split('@').pop()?.toLowerCase();
@@ -213,10 +217,10 @@ export class OIDCAuth extends BaseAuth {
       validateEmailClaims(claims, this.getOptions());
     } catch (error) {
       if (error instanceof Error && error.message === 'The identity provider did not verify this email address') {
-        throw this.translatedError('The identity provider did not verify this email address.');
+        throw this.linkingError('unverified_email', 'The identity provider did not verify this email address.');
       }
       if (error instanceof Error && error.message === 'The email domain is not allowed') {
-        throw this.translatedError('The email domain is not allowed.');
+        throw this.linkingError('domain_not_allowed', 'The email domain is not allowed.');
       }
       throw error;
     }
@@ -226,7 +230,7 @@ export class OIDCAuth extends BaseAuth {
     return new Error(this.ctx.t(message, { ns: namespace }));
   }
 
-  private buildUserFields(claims: Claims) {
+  private async buildUserFields(claims: Claims, currentUsername?: unknown) {
     const fields: Record<string, string | number | boolean | null> = {};
     const defaults: Array<[string, string]> = [
       ['username', 'preferred_username'],
@@ -253,11 +257,93 @@ export class OIDCAuth extends BaseAuth {
       const value = scalarClaim(claims[source]);
       if (value !== undefined) fields[target] = value;
     }
+    // A provider username may already belong to someone else, including on the login after a link was restored.
+    const { username } = fields;
+    if (
+      typeof username !== 'string' ||
+      username === currentUsername ||
+      !this.validateUsername(username) ||
+      (await this.userRepository.findOne({ filter: { username } }))
+    ) {
+      delete fields.username;
+    }
     return fields;
   }
 
-  private async updateUser(user: Model, userFields: Record<string, string | number | boolean | null>) {
-    await this.userRepository.update({ filter: { id: user.get('id') }, values: userFields });
+  private linkingError(reason: string, message: string) {
+    this.ctx.logger?.warn('OIDC account linking declined', { authenticator: this.authenticator.name, reason });
+    return this.translatedError(message);
+  }
+
+  private conflict() {
+    return this.linkingError(
+      'identity_conflict',
+      'This account or OIDC identity is already linked to a different login.',
+    );
+  }
+
+  private async findEmailUser(email: string, transaction?: Transaction) {
+    const { sequelize } = this.userCollection.db;
+    const column = sequelize.col(this.userCollection.getField('email').columnName());
+    const matches = await this.userCollection.model.findAll({
+      where: sequelize.where(sequelize.fn('LOWER', sequelize.fn('TRIM', column)), email),
+      limit: 2,
+      transaction,
+      lock: Boolean(transaction),
+    });
+    // Some database collations also equate accents. Do not accept a broader match than the plugin allows.
+    if (matches.length > 1 || (matches.length && normalizeEmail(matches[0].get('email')) !== email)) {
+      throw this.linkingError('ambiguous_email', 'Multiple or ambiguous email matches. Contact your administrator.');
+    }
+    return matches[0];
+  }
+
+  private async linkExistingUser(identityKey: string, email: string, verified: boolean) {
+    const db = this.userCollection.db;
+    const authenticator = this.authenticator.name;
+    return db.sequelize.transaction(async (transaction) => {
+      const user = await this.findEmailUser(email, transaction);
+      if (!user) return;
+      if (!verified) {
+        throw this.linkingError('unverified_email', 'The identity provider did not verify this email address.');
+      }
+      const { bindExistingUserByEmail, userBindField } = this.getOptions();
+      if (bindExistingUserByEmail === false || userBindField === 'none') {
+        throw this.linkingError(
+          'linking_disabled',
+          'A NocoBase account already uses this email, but automatic verified-email linking is disabled.',
+        );
+      }
+
+      // Coordinate with other nodes even if they use separate in-memory locks and target different users.
+      await db.getModel('authenticators').findOne({
+        attributes: ['name'],
+        where: { name: authenticator },
+        transaction,
+        lock: true,
+      });
+      const userId = user.get('id');
+      const links = db.getModel('usersAuthenticators');
+      const existing = await links.findAll({
+        where: { authenticator, [Op.or]: [{ userId }, { uuid: identityKey }] },
+        transaction,
+        lock: true,
+        limit: 2,
+      });
+      if (existing.length) {
+        if (
+          existing.length !== 1 ||
+          existing[0].get('uuid') !== identityKey ||
+          String(existing[0].get('userId')) !== String(userId)
+        ) {
+          throw this.conflict();
+        }
+        return user;
+      }
+      // addUser can overwrite the through row. Only insert a missing link, without modifying the local profile.
+      await links.create({ authenticator, userId, uuid: identityKey }, { transaction });
+      return user;
+    });
   }
 
   private async provisionUser(claims: Claims) {
@@ -266,48 +352,56 @@ export class OIDCAuth extends BaseAuth {
     if (!issuer || !subject) throw new Error('OIDC response is missing issuer or subject');
     const identityKey = `${issuer}|${subject}`;
     const authenticator = this.authenticator as AuthModel;
-    const userFields = this.buildUserFields(claims);
+    const email = normalizeEmail(claims.email);
+    const verified = claims.email_verified === true;
     const user = await authenticator.findUser(identityKey);
     if (user) {
-      // An existing issuer+sub link is already the authentication identity.
-      // Email verification is required only when provisioning or linking it.
-      await this.updateUser(user, userFields);
+      // A returning user authenticates by issuer and subject. Never transfer a verified address from another account.
+      const userFields = await this.buildUserFields(claims, user.get('username'));
+      if (!verified || !email || email === normalizeEmail(user.get('email'))) {
+        delete userFields.email;
+      } else {
+        this.assertEmailPolicy(claims);
+        const owner = await this.findEmailUser(email);
+        if (owner && String(owner.get('id')) !== String(user.get('id'))) throw this.conflict();
+        userFields.email = email;
+      }
+      await this.userRepository.update({ filter: { id: user.get('id') }, values: userFields });
       return user;
     }
 
     this.assertEmailPolicy(claims);
-
-    const email = stringClaim(claims, 'email');
-    // Older versions exposed `username`. Treat that stored value as the safe
-    // verified-email mode now that username-based account linking is removed.
-    const userBindField = this.getOptions().userBindField === 'none' ? 'none' : 'email';
-    if (email) {
-      const emailUser = await this.userRepository.findOne({ filter: { email } });
-      if (emailUser) {
-        // Signup policy cannot authorize linking a new issuer/subject to an existing account.
-        if (claims.email_verified !== true) {
-          throw this.translatedError('The identity provider did not verify this email address.');
+    // A missing link has no row to lock yet. Serialize first logins per authenticator, including signup.
+    return this.ctx.app.lockManager.runExclusive(
+      `${namespace}:provision:${authenticator.name}`,
+      async () => {
+        const linked = await authenticator.findUser(identityKey);
+        if (linked) {
+          if (verified && email && normalizeEmail(linked.get('email')) !== email) throw this.conflict();
+          return linked;
         }
-        if (this.getOptions().bindExistingUserByEmail === false || userBindField !== 'email') {
-          throw this.translatedError(
-            'A NocoBase account already uses this email, but automatic verified-email linking is disabled.',
+        if (email) {
+          const existing = await this.linkExistingUser(identityKey, email, verified);
+          if (existing) {
+            this.ctx.logger?.info('OIDC account linked', { authenticator: authenticator.name });
+            return existing;
+          }
+        }
+        if (!this.options?.public?.autoSignup) {
+          if (!email) {
+            throw this.linkingError('missing_email', 'The identity provider did not return an email claim.');
+          }
+          throw this.linkingError(
+            'email_not_found',
+            'No matching NocoBase account was found. Automatic OIDC user signup is disabled.',
           );
         }
-        await this.updateUser(emailUser, userFields);
-        await authenticator.addUser(emailUser.get('id'), { through: { uuid: identityKey } });
-        return emailUser;
-      }
-    }
 
-    if (!this.options?.public?.autoSignup) {
-      throw this.translatedError('Automatic OIDC user signup is disabled.');
-    }
-    const username = typeof userFields.username === 'string' ? userFields.username : undefined;
-    if (username) {
-      const existingUsername = await this.userRepository.findOne({ filter: { username } });
-      if (!this.validateUsername(username) || existingUsername) delete userFields.username;
-    }
-    return authenticator.newUser(identityKey, userFields);
+        const userFields = await this.buildUserFields(claims);
+        return authenticator.newUser(identityKey, userFields);
+      },
+      30000,
+    );
   }
 
   async validate() {
@@ -332,6 +426,11 @@ export class OIDCAuth extends BaseAuth {
     if (!isNocobase && config.serverMetadata().userinfo_endpoint && tokens.access_token) {
       const userInfo = await fetchUserInfo(config, tokens.access_token, idTokenClaims.sub);
       claims = { ...claims, ...userInfo, iss: idTokenClaims.iss, sub: idTokenClaims.sub };
+      // A verification flag belongs to the address supplied by the same source.
+      if (normalizeEmail(userInfo.email) !== normalizeEmail(idTokenClaims.email)) {
+        if (userInfo.email !== undefined) claims.email_verified = userInfo.email_verified;
+        else if (userInfo.email_verified === true) claims.email_verified = idTokenClaims.email_verified;
+      }
     }
     // The stock NocoBase provider infers this claim from email presence, without verification evidence.
     if (isNocobase) delete claims.email_verified;

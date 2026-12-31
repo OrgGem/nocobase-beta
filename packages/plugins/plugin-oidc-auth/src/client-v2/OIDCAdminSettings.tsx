@@ -106,6 +106,9 @@ export default function OIDCAdminSettings() {
               <Form.Item
                 name={['options', 'oidc', 'bindExistingUserByEmail']}
                 label={t('Bind existing users by email')}
+                extra={t(
+                  'A verified email can link one existing account even when automatic signup is off. Existing links are never replaced.',
+                )}
                 valuePropName="checked"
                 initialValue
               >

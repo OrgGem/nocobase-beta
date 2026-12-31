@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import type { Context, Next } from '@nocobase/actions';
 import { AppSupervisor } from '@nocobase/server';
 import { OIDCAuth } from '../oidc-auth';
@@ -35,7 +37,10 @@ export const redirect = async (ctx: Context, next: Next) => {
       })}`,
     );
   } catch (error) {
-    ctx.logger.error('OIDC auth error', { error });
+    ctx.logger.error('OIDC auth error', {
+      authenticator: transaction.authenticator,
+      errorType: error instanceof Error ? error.name : 'unknown',
+    });
     ctx.redirect(
       `${prefix}${appendInternalQuery('/signin', {
         redirect: returnTo,

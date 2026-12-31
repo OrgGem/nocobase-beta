@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { timingSafeEqual } from 'crypto';
 import type { Context } from '@nocobase/actions';
 import { randomState } from 'openid-client';
@@ -78,14 +80,15 @@ export async function storeTransaction(ctx: Context, transaction: OidcTransactio
 }
 
 function equalSecret(left: string, right: string) {
-  const leftBuffer = Buffer.from(left);
-  const rightBuffer = Buffer.from(right);
+  const encoder = new TextEncoder();
+  const leftBuffer = encoder.encode(left);
+  const rightBuffer = encoder.encode(right);
   return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
 }
 
 export async function consumeTransaction(ctx: Context, state: string) {
   const key = transactionKey(state);
-  const transaction = await ctx.app.cache.get<OidcTransaction>(key);
+  const transaction: OidcTransaction | undefined = await ctx.app.cache.get(key);
   await ctx.app.cache.del(key);
   const cookieName = transactionCookieName(state);
   const browserBinding = ctx.cookies.get(cookieName);

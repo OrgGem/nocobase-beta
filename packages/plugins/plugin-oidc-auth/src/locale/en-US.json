@@ -75,5 +75,10 @@
   "Identity provider profile": "Identity provider profile",
   "Standard OpenID Connect": "Standard OpenID Connect",
   "NocoBase IdP": "NocoBase IdP",
-  "For NocoBase IdP, use signed ID-token claims and do not trust email verification claims.": "For NocoBase IdP, use signed ID-token claims and do not trust email verification claims."
+  "For NocoBase IdP, use signed ID-token claims and do not trust email verification claims.": "For NocoBase IdP, use signed ID-token claims and do not trust email verification claims.",
+  "A verified email can link one existing account even when automatic signup is off. Existing links are never replaced.": "A verified email can link one existing account even when automatic signup is off. Existing links are never replaced.",
+  "This account or OIDC identity is already linked to a different login.": "This account or OIDC identity is already linked to a different login.",
+  "Multiple or ambiguous email matches. Contact your administrator.": "Multiple or ambiguous email matches. Contact your administrator.",
+  "The identity provider did not return an email claim.": "The identity provider did not return an email claim.",
+  "No matching NocoBase account was found. Automatic OIDC user signup is disabled.": "No matching NocoBase account was found. Automatic OIDC user signup is disabled."
 }

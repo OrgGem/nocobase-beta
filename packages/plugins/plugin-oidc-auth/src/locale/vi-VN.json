@@ -38,5 +38,10 @@
   "Signup with an unverified email is disabled.": "Đăng ký bằng email chưa xác minh đã bị tắt.",
   "A NocoBase account already uses this email. Sign in to that account and ask an administrator to link the OIDC identity manually.": "Một tài khoản NocoBase đã sử dụng email này. Hãy đăng nhập tài khoản đó và yêu cầu quản trị viên liên kết thủ công danh tính OIDC.",
   "This OIDC identity cannot be linked because the identity provider did not verify its email address.": "Không thể liên kết danh tính OIDC vì nhà cung cấp danh tính chưa xác minh địa chỉ email.",
-  "A NocoBase account already uses this email, but automatic verified-email linking is disabled.": "Một tài khoản NocoBase đã sử dụng email này, nhưng chức năng tự động liên kết bằng email đã xác minh đang bị tắt."
+  "A NocoBase account already uses this email, but automatic verified-email linking is disabled.": "Một tài khoản NocoBase đã sử dụng email này, nhưng chức năng tự động liên kết bằng email đã xác minh đang bị tắt.",
+  "A verified email can link one existing account even when automatic signup is off. Existing links are never replaced.": "Email đã xác minh có thể liên kết với một tài khoản duy nhất ngay cả khi tắt đăng ký tự động. Các liên kết hiện có được giữ nguyên.",
+  "This account or OIDC identity is already linked to a different login.": "Tài khoản hoặc danh tính OIDC này đã có liên kết khác.",
+  "Multiple or ambiguous email matches. Contact your administrator.": "Không xác định được duy nhất một tài khoản khớp với email. Vui lòng liên hệ quản trị viên.",
+  "The identity provider did not return an email claim.": "Nhà cung cấp danh tính không trả về trường email.",
+  "No matching NocoBase account was found. Automatic OIDC user signup is disabled.": "Không tìm thấy tài khoản NocoBase có email khớp. Tính năng tự động đăng ký qua OIDC đang tắt."
 }
